@@ -400,7 +400,7 @@ Pydantic AI has two families of user-defined events. They ride the same stream a
 | | [`CustomEvent`][pydantic_ai.messages.CustomEvent] | [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] |
 |---|---|---|
 | **Use it when** | your application wants to tell its own stream consumer or frontend something | your [capability](capabilities/overview.md) wants to tell other capabilities and the host application something |
-| **Emit from** | an application tool, an [output validator](output.md#output-validator-functions), a [hook](hooks.md), an `event_stream_handler`, or [`AgentRun.emit()`][pydantic_ai.run.AgentRun.emit] | a [capability](capabilities/custom.md) hook or a tool the capability contributes |
+| **Emit from** | an application tool, an [output validator](output.md#output-validator-functions), a [hook](hooks.md), an `event_stream_handler`, or [`AgentRun.emit()`][pydantic_ai.run.AgentRun.emit] | a [capability](capabilities/custom.md) hook, a tool the capability contributes or its [wrapper toolset](capabilities/custom.md#toolset-wrapping) |
 | **Naming** | flat and process-wide, like `progress` | namespaced, like `workspace.file_read` |
 | **Reaches the frontend** | yes, via the [AG-UI](ui/ag-ui.md) and [Vercel AI](ui/vercel-ai.md) adapters | no, it is an internal signal; re-publish it as a `CustomEvent` if the frontend needs it |
 | **Can carry a decision** | no | yes, with `dispatch='immediate'` |
@@ -968,7 +968,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 Externally cancelling the consuming task works here too: the background run tears down, the propagating `CancelledError` carries the run state for `from_cancellation()`, and the handle's `all_messages()` and `usage` remain accessible afterwards.
 
-To request cancellation from a tool, an `event_stream_handler`, or a capability hook, call [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel]. This requests first-party cancellation, so the run ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] rather than an external `CancelledError`. `cancel()` itself returns normally — the cancellation is delivered at the calling code's next `await`, and the tool's return value is discarded — so a tool can still run cleanup after requesting it:
+To request cancellation from a tool, an `event_stream_handler`, or a capability hook, call [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel]. This requests first-party cancellation, so the run ends with [`RunCancelled`][pydantic_ai.exceptions.RunCancelled] rather than an external `CancelledError`. `cancel()` itself returns normally, so a tool can still run cleanup after requesting it. The cancellation is delivered at the calling code's next `await`, and the tool's return value is discarded whether or not it awaits. A tool or hook that returns without awaiting still stops the model request or tool call it would have reached next in that task:
 
 ```python {title="run_cancel_from_tool.py"}
 from pydantic_ai import Agent, RunCancelled, RunContext
@@ -1173,7 +1173,7 @@ The refusal also applies to a step that would send no request, such as a [hook](
 
 Token and cost limits are checked once a response has arrived and been billed, so the response that crosses one is kept in the run's messages, which [`capture_run_messages`][pydantic_ai.capture_run_messages] returns, and counts towards [`RunUsage.requests`][pydantic_ai.usage.RunUsage.requests]. The run stopped before acting on it, so it's kept with `state='interrupted'`, like the [partial messages of a failed run](#model-errors).
 
-Neither way of continuing from those messages requests that response again. A run given them and no new prompt acts on it, running any tool calls it made. A run given them with a new prompt closes out its tool calls as interrupted and sends the prompt. While streaming, token limits are also checked as the response arrives, so a response a limit cuts short is kept with only the parts streamed so far. If a hook rejected the response that crosses a limit with [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], that response isn't kept, so resuming requests it again.
+Neither way of continuing from those messages requests that response again. A run given them and no new prompt acts on it, running any tool calls it made, unless the run stopped before its response checks saw the response: a streamed response a token limit cut short, or a continued one (such as Anthropic `pause_turn` or OpenAI background mode) that a limit stopped mid-request. Then the run closes out its calls as interrupted and sends a new request instead of acting on it unchecked, as [message history](message-history.md#making-histories-provider-valid) describes. A run given them with a new prompt closes out its tool calls as interrupted and sends the prompt. While streaming, token limits are also checked as the response arrives, so a response a limit cuts short is kept with only the parts streamed so far. If a hook rejected the response that crosses a limit with [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], that response isn't kept, so resuming requests it again.
 
 Restricting the number of requests can be useful in preventing infinite loops or excessive tool calling. The request count, [`RunUsage.requests`][pydantic_ai.usage.RunUsage.requests], counts the model responses committed to the run's history, one per turn of the agent loop (including the one a token or cost limit stops the run on), rather than every request sent to the provider: attempts a [fallback model](models/overview.md#fallback-model) moved on from, the continuation requests that complete a turn a provider paused (Anthropic `pause_turn`, OpenAI background mode), and [provider SDK and transport retries](retries.md#retry-multiplication) aren't counted. The tokens and cost of a response a fallback model rejected, and of continuation requests, still count towards the token and cost limits.
 
@@ -1949,6 +1949,38 @@ Note that returning an empty string will result in no instruction message added.
 
 Instructions can also come from [capabilities](capabilities/overview.md) via [`get_instructions()`][pydantic_ai.capabilities.AbstractCapability.get_instructions], [toolsets](toolsets.md#building-a-custom-toolset) via [`get_instructions()`][pydantic_ai.toolsets.AbstractToolset.get_instructions], or from [template strings](agent-spec.md#template-strings) rendered against the agent's dependencies.
 
+### State the model sees {#state}
+
+A value your code reads at run time, such as the user's name, what's in their cart or the document they have open, goes in state rather than in instructions, even when it doesn't change. Register a function that returns it with [`@agent.state`][pydantic_ai.agent.Agent.state]:
+
+```python {title="agent_state_intro.py"}
+from pydantic_ai import Agent, RunContext, StatePart
+
+agent = Agent('test', deps_type=dict[str, int], instructions='Help the user shop.')
+
+
+@agent.state(authority='user', description="The items in the user's cart.")  # (1)!
+def cart(ctx: RunContext[dict[str, int]]) -> dict[str, int]:
+    return ctx.deps
+
+
+first = agent.run_sync('What is in my cart?', deps={'milk': 1})
+second = agent.run_sync('I added eggs.', deps={'milk': 1, 'eggs': 12}, message_history=first.all_messages())
+current = StatePart.current(second.all_messages(), 'cart')  # (2)!
+assert current is not None
+print(current.description)
+#> The items in the user's cart.
+print(current.text)
+#> {"milk":1,"eggs":12}
+```
+
+1. `authority` says whose value it is: the user's cart is the user's. The key is the function's name.
+2. The model is sent the value before each request, and only what changed after that.
+
+_(This example is complete, it can be run "as is")_
+
+Instructions say how the agent should behave; state says what things currently are, in the voice of whoever they came from. See [State the model sees](capabilities/custom.md#state) for descriptions, rendering, state from capabilities and tools, and how it's recorded.
+
 !!! tip "Instructions that change during a conversation"
     By default, an instruction whose text changes rewrites the instruction prefix, so the provider can't reuse the cached conversation behind it. For operator-controlled state that changes as the conversation goes on, such as a todo list, memory, or the app section a user is in, opt into `on_change='append'` so each change is appended to the history instead. See [Appending instruction changes](#appending-instruction-changes), and [keep untrusted text out of instructions](#untrusted-instruction-text).
 
@@ -2199,7 +2231,7 @@ A [template string](agent-spec.md#template-strings) can't opt in yet, because it
 
 The request that starts a run of appended changes records the instructions it was sent as an [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]: every block, in order, with the appending ones in full and the others as an [`InstructionDigest`][pydantic_ai.messages.InstructionDigest] (id and content hash), so a long block rewritten on every request isn't stored again each time. Later requests are sent the same prefix and append their changes after it. When the prefix has to change anyway, because a block that isn't appending changed, a block's policy changed, the history was compacted, or a request was sent without instructions (for example because a hook unset them), the request records a new baseline with current values, which costs no more cache than the change itself. On a model that reads dynamic instructions after the cached prefix, a change to one doesn't record a new baseline (see [OpenAI prompt caching](models/openai.md#prompt-caching)). The baseline is never sent to a model.
 
-Persist the complete [message history](message-history.md), including these baseline parts, to retain the original prefix when another agent instance continues the conversation. Every previously sent replacement stays in history even after it is superseded. Compaction, or removing the baseline from history, starts a fresh baseline from current instructions. Do not prune old replacements independently if you want to preserve the prefix.
+Persist the complete [message history](message-history.md), including these baseline parts, to retain the original prefix when another agent instance continues the conversation. Every previously sent replacement stays in history even after it is superseded. Compaction, or removing the baseline from history, starts a fresh baseline from current instructions; a compaction starts it on the compacted request itself, unless a `before_model_request` or `prepare_model_request` hook changed that request's instruction parts, in which case it starts on the next request. Do not prune old replacements independently if you want to preserve the prefix.
 
 The guarantee concerns instruction-induced prefix changes between baseline resets, with other request inputs unchanged. Changes to tools, models, provider caching rules, or cache expiry can still prevent cache reuse. History written by a newer Pydantic AI version with an instruction source this version doesn't know also starts a fresh baseline.
 
@@ -2277,7 +2309,7 @@ print(instructions_sent(TestModel()))
 
 #### Keep untrusted text out of instructions {#untrusted-instruction-text}
 
-Instructions carry operator authority, and appended changes are sent as system messages on models that support them, so the model treats their text as your instruction. Build instructions only from state you control: fixed strings, counts, values from a fixed set, or routing your application resolved. Never put tool arguments, tool output, user input, or retrieved content in them, even in append mode, where escaping closing tags only stops the text from breaking out of its element, not from being obeyed. Send untrusted values to the model in user messages or tool results instead.
+Instructions carry operator authority, and appended changes are sent as system messages on models that support them, so the model treats their text as your instruction. Build instructions only from state you control: fixed strings, counts, values from a fixed set, or routing your application resolved. Never put tool arguments, tool output, user input, or retrieved content in them, even in append mode, where escaping closing tags only stops the text from breaking out of its element, not from being obeyed. Send untrusted values to the model in user messages, tool results or [state](capabilities/custom.md#state) at `'user'` or `'none'` authority instead.
 
 ## Reflection and self-correction
 

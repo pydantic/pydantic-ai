@@ -13,6 +13,7 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
@@ -59,6 +60,14 @@ history compaction, so `compaction` runs alongside it. While a plugin includes a
 included one stays off and `/plugins` greys it out, so a second chain is never registered. Keyed
 by factory, not id, so a user's own id for the same plugin, or a row saved from the former harness
 catalog, matches too.
+"""
+
+SOLE_CONTEXT: Mapping[str, Binds] = {'pydantic_ai_pax.builtin_plugins.freehand': Freehand}
+"""Factory of a plugin that, while it binds these, includes every other plugin whose `Plugin.shapes_context` holds.
+
+A plugin a launch keeps, such as `web` under `pax --web`, is left on, as is any declaration of a factory whose
+trusted (built-in, saved, or installed) declaration says it doesn't shape it. A drop-in file or a project's declaration
+is not imported to read its class, so otherwise it counts as shaping the context.
 """
 
 AGENT_INCLUDED: Mapping[str, Binds] = {

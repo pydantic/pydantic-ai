@@ -15,6 +15,7 @@ from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config.settings_store import MODEL_PREFERENCES
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.ui.control_hints import fit_hints
 from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit_chain, rename_chain
 from pydantic_ai_pax.ui.menus.dialogs import preview_width, wrap
@@ -132,7 +133,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
         .style(markdown_style())
         .items(items)
         .initial_index(initial)
-        .preview(partial(_picker_preview, chains=chains, protected=protected))
+        .preview(partial(_picker_preview, chains=chains, protected=protected, cooldowns=context.cooldowns))
     )
     hotkeys = {
         'ctrl-d': _delete_key,
@@ -145,13 +146,16 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
 
 
 def _status(context: CommandContext, name: str, protected: dict[str, str]) -> str:
+    tags: list[str] = []
     if name == context.settings.model:
-        return ' (current)'
-    if chain_name(name) in context.settings.chains:
-        return ' (settings)'
-    if name not in protected:
-        return ''
-    return ' (saved default)' if protected[name] == _SAVED_DEFAULT else ' (in use)'
+        tags.append('current')
+    elif chain_name(name) in context.settings.chains:
+        tags.append('settings')
+    elif name in protected:
+        tags.append('saved default' if protected[name] == _SAVED_DEFAULT else 'in use')
+    if context.cooldowns is not None and (cooldown := context.cooldowns.status_label(name)) is not None:
+        tags.append(cooldown)
+    return f' ({", ".join(tags)})' if tags else ''
 
 
 def _delete_key(menu: Menu, item: MenuItem) -> MenuResult | None:
@@ -165,22 +169,39 @@ def _chain_key(action: type[EditChain] | type[RenameChain], menu: Menu, item: Me
     return None if name is None else MenuResult(item=MenuItem(item.label, value=action(name=name)))
 
 
-def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
-    return '\n'.join(wrap(_picker_details(item, chains=chains, protected=protected), preview_width()))
+def _picker_preview(
+    item: MenuItem,
+    *,
+    chains: dict[str, list[str]],
+    protected: dict[str, str],
+    cooldowns: ModelCooldowns | None = None,
+) -> str:
+    return '\n'.join(
+        wrap(_picker_details(item, chains=chains, protected=protected, cooldowns=cooldowns), preview_width())
+    )
 
 
-def _picker_details(item: MenuItem, *, chains: dict[str, list[str]], protected: dict[str, str]) -> str:
+def _picker_details(
+    item: MenuItem,
+    *,
+    chains: dict[str, list[str]],
+    protected: dict[str, str],
+    cooldowns: ModelCooldowns | None = None,
+) -> str:
     if item.disabled:
         return item.label
     if isinstance(item.value, str):
         deletion = (
             protected.get(item.value) or 'Ctrl+D or Delete removes this model and its settings after confirmation.'
         )
+        cooldown_note = ''
+        if cooldowns is not None and (label := cooldowns.status_label(item.value)) is not None:
+            cooldown_note = f'\n\nWarning: {label}.'
         if (chain := chain_name(item.value)) is not None:
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
             lines += ['Ctrl+E changes its models, Ctrl+R renames it.', '', deletion]
-            return '\n'.join(lines)
-        return f'{item.value}\n\nEnter selects this model for the next prompt.\n\n{deletion}'
+            return '\n'.join(lines) + cooldown_note
+        return f'{item.value}{cooldown_note}\n\nEnter selects this model for the next prompt.\n\n{deletion}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain: models tried in order, each taking over when the one before it fails.'
     if item.value is ModelPickerAction.DECISION:

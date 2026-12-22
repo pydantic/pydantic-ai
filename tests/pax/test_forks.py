@@ -663,7 +663,7 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         return '!make test'
 
     async def run_shell_command(
-        command: str, *, console: Console, interrupts: object, cwd: Path
+        command: str, *, console: Console, interrupts: object, cwd: Path, **kwargs: object
     ) -> list[UserPromptPart]:
         # The fork finishes while the command owns the terminal; its output must wait.
         model.release.set()
@@ -680,7 +680,7 @@ async def test_shell_passthrough_holds_fork_output(tmp_path: Path, monkeypatch: 
         for _ in range(20):  # pragma: no branch
             if 'FORK #1' in output.getvalue():
                 break
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.01)  # pragma: lax no cover -- the banner may print first.
         return '/exit'
 
     Script(['/fork block', after_fork_started, after_command]).install(monkeypatch)

@@ -183,12 +183,12 @@ def test_measured_cells_only_go_up() -> None:
     }
     assert counts == snapshot(
         {
-            'dbos': 68,
-            'temporal': 68,
-            'prefect': 68,
-            'aws_lambda': 68,
-            'absurd': 68,
-            'pgtask': 68,
+            'dbos': 69,
+            'temporal': 69,
+            'prefect': 69,
+            'aws_lambda': 69,
+            'absurd': 69,
+            'pgtask': 69,
             'azure_durable_task': 1,
             'render': 1,
             'hatchet': 1,
@@ -208,6 +208,7 @@ def test_pending_engines_keep_their_measured_scenarios() -> None:
         engine: sorted(name for name in SCENARIOS if name in _table(engine).support) for engine in PENDING_ENGINES
     }
     every = [
+        'BackgroundTools.reports_in_call_order',
         'BackgroundTools.runs_in_background',
         'BackgroundTools.survives_approval_wait',
         'FunctionToolset.returns_file_shaped_data',
@@ -290,7 +291,6 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         cells = _table(engine).support
         exempt = {name for name, cell in cells.items() if name in CASES and cell.level in ('refused', 'broken')}
         assert (set(contract.exempt), len(contract.exempt)) == (exempt, len(exempt))
-    assert DURABLE_DBOS.exempt['SubAgents'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/16919')
     assert DURABLE_DBOS.exempt['Timers'].reason == 'in-process timers cannot survive replay or worker restart'
 
 

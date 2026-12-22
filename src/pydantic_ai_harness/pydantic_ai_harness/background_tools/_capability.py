@@ -16,6 +16,7 @@ import pydantic_core
 from pydantic import ValidationError
 
 from pydantic_ai._instrumentation import exception_type_name, record_exception, set_error_status
+from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import ScopedTask, cancel_and_drain, in_cancelled_anyio_scope
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -29,6 +30,7 @@ from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    SkipToolExecution,
     ToolFailed,
     ToolFailedError,
     ToolRetryError,
@@ -36,18 +38,20 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.messages import ToolCallPart, ToolReturn, ToolReturnPart, UserContent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolRequests,
     RunContext,
     ToolDefinition,
+    ToolDenied,
     ToolSelector,
     matches_tool_selector,
 )
 from pydantic_ai.toolsets import AbstractToolset, PreparedToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart, make_background_result
+from pydantic_ai_harness._report_delivery import position_in_response
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import WrapRunHandler, WrapToolExecuteHandler
@@ -131,14 +135,6 @@ def _instructions(ctx: RunContext[Any]) -> str | None:
     return None if ctx.realtime or _foreground_reason(ctx) else _INSTRUCTIONS
 
 
-def _position_in_response(ctx: RunContext[Any], call: ToolCallPart) -> int:
-    """The call's position among the tool calls of the response being executed, the last one in the history."""
-    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    call_ids = [part.tool_call_id for part in response.tool_calls] if response else []
-    # A call the model didn't make, such as one a capability builds and runs itself, sorts after the step's own.
-    return call_ids.index(call.tool_call_id) if call.tool_call_id in call_ids else len(call_ids)
-
-
 def _dispatched_by_tool(ctx: RunContext[Any]) -> bool:
     """Whether another tool, such as code mode's `run_code`, dispatched this call and awaits its value."""
     # A nested `ToolManager` carries the context of the call that dispatched it.
@@ -217,7 +213,7 @@ _RETRIED_ERRORS = (ToolRetryError, ModelRetry, ValidationError)
 _FAILED_ERRORS = (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed)
 """Errors a background task reports to the model as a failed result that is not retried."""
 
-_OutcomeLabel = Literal['success', 'retried', 'failed', 'interrupted', 'error']
+_OutcomeLabel = Literal['success', 'retried', 'failed', 'denied', 'interrupted', 'error']
 """How a background call ended, recorded as `pydantic_ai.background_tools.outcome`."""
 
 _OUTCOME_ATTR = 'pydantic_ai.background_tools.outcome'
@@ -228,6 +224,9 @@ def _outcome_of_error(error: BaseException) -> _OutcomeLabel:
 
     The names are `ToolReturnPart.outcome`'s, plus `error` for an exception that ends the run.
     """
+    if isinstance(error, SkipToolExecution):
+        # The skip's result is delivered like a successful call's, so it does not end the run.
+        return 'denied' if isinstance(error.result, ToolDenied) else 'success'
     if isinstance(error, _RETRIED_ERRORS):
         return 'retried'
     if isinstance(error, _FAILED_ERRORS):
@@ -281,16 +280,25 @@ def _format_background_failure(tool_name: str, task_id: str, error: _SignalledEr
         else:
             content = error.tool_failed.content
         message = content if isinstance(content, str) and content else type(error).__name__
-    return make_background_result(tool_name, task_id, message, failed=True)
+    return make_background_result(tool_name, task_id, message, outcome='failed')
 
 
 def _format_background_cancelled(tool_name: str, task_id: str, reason: str | None = None) -> BackgroundToolResultPart:
     """Describe a cancelled detached background call to the model as a failed result."""
     message = reason or f"Tool '{tool_name}' was cancelled before it finished."
-    return make_background_result(tool_name, task_id, message, failed=True)
+    return make_background_result(tool_name, task_id, message, outcome='failed')
 
 
-def _format_background_result(tool_name: str, task_id: str, result: Any) -> BackgroundToolResultPart:
+def _skipped_delivery(result: Any) -> tuple[Any, Literal['failed', 'denied'] | None]:
+    """A skip's result and frame outcome as core delivers them: a `ToolDenied`'s message with `'denied'`."""
+    if isinstance(result, ToolDenied):
+        return result.message, 'denied'
+    return result, None
+
+
+def _format_background_result(
+    tool_name: str, task_id: str, result: Any, *, outcome: Literal['failed', 'denied'] | None = None
+) -> BackgroundToolResultPart:
     """The call's result as model-visible content: the return value, its files, then any `ToolReturn.content`."""
     if isinstance(result, ToolReturn):
         return_value: object = result.return_value
@@ -317,7 +325,7 @@ def _format_background_result(tool_name: str, task_id: str, result: Any) -> Back
         else:
             merged.append(item)
     body = merged[0] if len(merged) == 1 and isinstance(merged[0], str) else merged
-    return make_background_result(tool_name, task_id, body, metadata=metadata)
+    return make_background_result(tool_name, task_id, body, metadata=metadata, outcome=outcome)
 
 
 async def _propagate_requested_cancellation() -> None:
@@ -416,8 +424,16 @@ async def _run_detached_call(
             outcome = ('failed', _format_background_failure(tool_name, task_id, exc), None)
         except anyio.get_cancelled_exc_class():
             outcome = ('cancelled', _format_background_cancelled(tool_name, task_id, adopted.cancel_reason), None)
+        except SkipToolExecution as exc:
+            # As in `_background_run._call`: a hook skipped the call, so deliver its result as core does for a
+            # skip, recording the call in the skip catch whatever stage raised it.
+            record_tool_call(ctx.usage)
+            skipped, frame_outcome = _skipped_delivery(exc.result)
+            outcome = ('ok', _format_background_result(tool_name, task_id, skipped, outcome=frame_outcome), None)
         except Exception as exc:
-            part = make_background_result(tool_name, task_id, f'Tool failed with {type(exc).__name__}.', failed=True)
+            part = make_background_result(
+                tool_name, task_id, f'Tool failed with {type(exc).__name__}.', outcome='failed'
+            )
             outcome = ('error', part, exc)
         else:
             outcome = ('ok', _format_background_result(tool_name, task_id, result), None)
@@ -503,11 +519,12 @@ class RunningCall:
 class BackgroundCallCompletion:
     """Outcome of a tool call detached through `RunningCalls(on_complete=...)`.
 
-    `outcome` is `'ok'` on a normal return, `'failed'` on a tool-signalled failure (such as
-    `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and `'error'` on an unhandled
-    exception (including failures raised after the originating run ends when a run-scoped toolset
-    or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a failed
-    `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
+    `outcome` is `'ok'` on a normal return or on a hook skip delivered as the call's result; for a
+    `ToolDenied` skip, `part` carries the denial message with `part.outcome == 'denied'`. It is `'failed'`
+    on a tool-signalled failure (such as `ModelRetry` or `ToolFailed`), `'cancelled'` when cancelled, and
+    `'error'` on an unhandled exception (including failures raised after the originating run ends when a
+    run-scoped toolset or `wrap_run` cleanup closes its resources). In all failure modes, `part` is a
+    failed `BackgroundToolResultPart`; for `'error'`, its text names only the exception type.
     """
 
     call_id: str
@@ -860,6 +877,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     Their `tool_calls` reservations are not released yet. Other work in the registry can share their kind, so a pause
     or pending model response waits for or cancels only these.
     """
+    _dispatched: dict[str, tuple[int, int]] = field(
+        default_factory=dict[str, tuple[int, int]], init=False, repr=False, compare=False
+    )
+    """Where the model made each call in `_works`, by the ID of its in-flight work."""
     _work_ids: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """Live work IDs allocated by this capability (attached and detached), for O(1) collision checks."""
     _work_id_next: dict[str, int] = field(default_factory=dict[str, int], init=False, repr=False, compare=False)
@@ -1063,7 +1084,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             return self._start_detached(ctx, call, adopted, on_complete)
         task_id = call.tool_call_id
         tool_name = call.tool_name
-        dispatched = (ctx.run_step, _position_in_response(ctx, call))
+        dispatched = (ctx.run_step, position_in_response(ctx, call.tool_call_id))
 
         # The model-visible task ID stays the call's. Ordinary calls keep plain `task_id` (with `#n` on live
         # collisions); only adopted/detached calls take a deterministic prefix so a second `calls=` instance does
@@ -1078,6 +1099,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             self._adopted[work_id] = adopted
         ctx.usage.tool_calls += 1
         self._works[work_id] = work
+        self._dispatched[work_id] = dispatched
         self._receipts.add(tool_name)
         self._started = True
         return _background_receipt(tool_name, task_id)
@@ -1133,6 +1155,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         # Only an eager task factory runs the work's `finally` after `_release_settled` has released it.
         if self._works.pop(work_id, None) is not None:  # pragma: no branch
             ctx.usage.tool_calls -= 1
+            del self._dispatched[work_id]
         if (adopted := self._adopted.pop(work_id, None)) is not None and not adopted.scoped.task.done():
             if self.calls is not None:  # pragma: no branch
                 _untrack_call(self.calls, adopted)
@@ -1174,6 +1197,18 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             _backgrounded_call.set(call)
             try:
                 result = await execute()
+            except SkipToolExecution as exc:
+                # A hook skipped the call, so its body never ran for core to count it. Count it here, as core
+                # does for a skip; the run's finally still releases the reservation, leaving one count.
+                record_tool_call(ctx.usage)
+                skipped, outcome = _skipped_delivery(exc.result)
+                completion = _Completion(
+                    tool_name,
+                    ctx.max_retries,
+                    _format_background_result(tool_name, task_id, skipped, outcome=outcome),
+                    dispatched,
+                    succeeded=True,
+                )
             except ToolRetryError as exc:
                 # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
                 # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.
@@ -1210,23 +1245,30 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 )
             self._completed.append(completion)
 
-        async def _run() -> None:
-            # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
-            # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
-            errors: list[BaseException] = []
+        return partial(self._run_background_call, ctx, _call, work_id, tool_name)
 
-            try:
-                await _run_call(ctx, partial(_collect_failure, _call, errors))
-            finally:
-                # Core counts a successful call when the tool body returns, replacing this reservation.
-                self._release(ctx, work_id)
-                # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
-                # group exits, as a pending model response cancels the calls still live.
-                if errors:
-                    self._failed = True
-                    _raise_failure(tool_name, errors[0])
+    async def _run_background_call(
+        self,
+        ctx: RunContext[AgentDepsT],
+        call: Callable[[], Awaitable[None]],
+        work_id: str,
+        tool_name: str,
+    ) -> None:
+        """Run one background call, releasing its reservation and re-raising a run-ending failure after it."""
+        # Any other error is the work's own failure, which ends the run as it would for a sequential tool: the
+        # registry raises it. It's raised from outside the group, which would wrap it in an `ExceptionGroup`.
+        errors: list[BaseException] = []
 
-        return _run
+        try:
+            await _run_call(ctx, partial(_collect_failure, call, errors))
+        finally:
+            # Core counts a successful call when the tool body returns, replacing this reservation.
+            self._release(ctx, work_id)
+            # Checked here, so a failure the call raised still ends the run if the task is cancelled before the
+            # group exits, as a pending model response cancels the calls still live.
+            if errors:
+                self._failed = True
+                _raise_failure(tool_name, errors[0])
 
     async def after_node_run(
         self,
@@ -1255,9 +1297,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         if self._started and isinstance(result, End):
             if isinstance(result.data.output, PendingModelResponse):
                 # The run ends once its request is submitted, and no request would carry a later result: cancel the
-                # calls still live, so the run doesn't wait for them.
+                # calls still live, so the run doesn't wait for them, and queue the results they held back.
                 for work in [*self._works.values()]:
                     work.cancel()
+                self._deliver_completed(ctx, held=True)
             elif not ctx.pending_messages:
                 # The model is ending the run while calls are still live: wait for the next result, so that the run's
                 # end-of-run drain turns its follow-up into another model request.
@@ -1281,10 +1324,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             await self._release_settled(ctx, all_adopted=True)
 
     async def _wait(self, ctx: RunContext[AgentDepsT], *, until: Literal['first', 'all']) -> bool:
-        """Wait until a call has finished (`'first'`) or all have (`'all'`), or one has failed, which ends the run.
+        """Wait until a result is due (`'first'`) or every call has finished (`'all'`), or one has failed.
 
-        At `'all'`, a retry past its tool's budget ends the run as soon as it arrives, without waiting for the
-        other calls. Returns whether no call failed.
+        A failure ends the run, and so does a retry past its tool's budget, as soon as it arrives, without waiting for
+        the other calls. Returns whether no call failed.
         """
         # Only the calls this capability started: other work can share their kind.
         works = [*self._works.values()]
@@ -1297,12 +1340,12 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         checked = 0
         try:
             while True:
-                if until == 'all':
-                    # Only the completions that arrived since the last check, so each one is checked once.
-                    self._raise_if_retries_exhausted(ctx, self._completed[checked:])
-                    checked = len(self._completed)
+                # Only the completions that arrived since the last check, so each one is checked once. A retry
+                # held behind an earlier call that never finishes would otherwise never end the run.
+                self._raise_if_retries_exhausted(ctx, self._completed[checked:])
+                checked = len(self._completed)
                 # A call that failed before the wait began isn't live any more, so the flag, not `works`, says one has.
-                if self._failed or (until == 'first' and self._completed) or settled.all:
+                if self._failed or (until == 'first' and self._deliverable()) or settled.all:
                     break
                 await settled.changed()
         finally:
@@ -1326,11 +1369,36 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         self._queued = {enqueue_id: c for enqueue_id, c in self._queued.items() if enqueue_id in still_queued}
         return node
 
-    def _deliver_completed(self, ctx: RunContext[AgentDepsT]) -> None:
-        completed, self._completed = self._completed, []
-        for completion in completed:
+    def _deliverable(self) -> list[_Completion]:
+        """The finished calls to deliver now, in the order they were dispatched.
+
+        A call waits for every call the model made before it in the same step, so the results reach the history in
+        the same order however the calls' timing goes, as a durable replay and the prompt cache need.
+        """
+        finished = {completion.dispatched for completion in self._completed}
+        # The first position still running in each step. A call whose completion is in but whose task hasn't
+        # returned yet holds nothing back.
+        held_from: dict[int, int] = {}
+        for work_id, work in self._works.items():
+            step, position = self._dispatched[work_id]
+            if work.state == 'running' and (step, position) not in finished:
+                held_from[step] = min(position, held_from.get(step, position))
+        return sorted(
+            (c for c in self._completed if c.dispatched[1] < held_from.get(c.dispatched[0], c.dispatched[1] + 1)),
+            key=lambda completion: completion.dispatched,
+        )
+
+    def _deliver_completed(self, ctx: RunContext[AgentDepsT], *, held: bool = False) -> None:
+        """Queue the finished calls that are due, or with `held`, every finished call, in dispatch order."""
+        if held:
+            deliverable = sorted(self._completed, key=lambda completion: completion.dispatched)
+        else:
+            deliverable = self._deliverable()
+        delivered = {id(completion) for completion in deliverable}
+        self._completed = [completion for completion in self._completed if id(completion) not in delivered]
+        for completion in deliverable:
             self._enqueue(ctx, completion)
-        self._unsettled.extend(completed)
+        self._unsettled.extend(deliverable)
 
     def _enqueue(self, ctx: RunContext[AgentDepsT], completion: _Completion) -> None:
         enqueue_id = ctx.enqueue(completion.result)

@@ -46,6 +46,7 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
 )
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -94,8 +95,9 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears commands and tools that are not read-only, or asks you; '
-        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask, changes to '
+        'Auto: file edits run; commands and tools that are not read-only run unless a reviewer model flags '
+        'them as destructive, which ask you; commands matching a risky pattern '
+        '(rm -rf, git push, sudo, curl, installs) always ask, changes to '
         "Pax's own settings always ask, and run_code gets the workspace read-only."
     ),
     'read-only': 'Read only: every file write, command, and tool that is not read-only asks first.',
@@ -106,10 +108,19 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
-PROTECTED = (
-    "This may change Pax's own settings, session records, or the web orchestrator's state, which only you can approve."
+PROTECTED = "This may change Pax's own settings or session records, which only you can approve."
+"""The reason a call held for one of Pax's own settings or session records, or a `pax` settings command, gives."""
+GIT_PROTECTED = "This may change a repository's Git config, hooks, or remotes, which only you can approve."
+"""The reason a call held for a Git config or hooks file, or a `git` command that changes them, gives."""
+LIVE_PROTECTED = (
+    'This names a folder Pax uses to find running sessions, or a folder holding one, '
+    'which only you can approve changing.'
 )
-"""The reason a call `Permissions` holds for `protected_paths` or `PROTECTED_COMMANDS` gives in its question."""
+"""The reason a command held for naming one of `discovery_directories`, or a folder holding one, gives."""
+ORCHESTRATOR_PROTECTED = "This may change the web orchestrator's state, which only you can approve."
+"""The reason a call held for the orchestrator's chat file or workspace registry gives."""
+UNCHECKED = "This command may change a protected file, and Pax can't show which, so only you can approve it."
+"""The reason a command held with no known protected file gives: too long or complex to check, or naming a variable."""
 PROTECTED_REASONS = frozenset(
     {
         'This command may change a protected path, so only a person can approve it.',
@@ -123,26 +134,26 @@ MANAGED_ASK = "Your organization's managed settings ask before this tool call, w
 _PROGRAMS = ('pax', 'pydantic-ai-pax', 'clai2', 'pydantic-clai2', 'pydantic_ai_pax', 'pydantic_clai2')
 """The names `pax` runs under: its commands, the deprecated ones, and their modules for `python -m`."""
 
-PROTECTED_COMMANDS = (
-    *(
-        f'{program} {change}'
-        for program in _PROGRAMS
-        for change in (
-            '--login',
-            'config set',
-            'config reset',
-            'plugins add',
-            'plugins enable',
-            'plugins disable',
-            'plugins remove',
-            # It can start a turn in another session, with that session's permissions.
-            'sessions send',
-            # It deletes saved runs' recovery checkpoints.
-            'sessions prune',
-            # Builds before 0.58 can't read the checkpoints it rewrites.
-            'sessions compact',
-        )
-    ),
+_PAX_COMMANDS = tuple(
+    f'{program} {change}'
+    for program in _PROGRAMS
+    for change in (
+        '--login',
+        'config set',
+        'config reset',
+        'plugins add',
+        'plugins enable',
+        'plugins disable',
+        'plugins remove',
+        # It can start a turn in another session, with that session's permissions.
+        'sessions send',
+        # It deletes saved runs' recovery checkpoints.
+        'sessions prune',
+        # Builds before 0.81 can't read the checkpoints it rewrites.
+        'sessions compact',
+    )
+)
+_GIT_COMMANDS = (
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
     'git config',
     # They set config, such as an alias that runs `git config`, from an argument or the environment.
@@ -156,6 +167,7 @@ PROTECTED_COMMANDS = (
     # It writes where the patch says, `.git/hooks/` included.
     'git apply --unsafe-paths',
 )
+PROTECTED_COMMANDS = (*_PAX_COMMANDS, *_GIT_COMMANDS)
 """The `pax` subcommands that change its settings, and the `git` commands that change hooks or remotes without naming
 `.git/config`, which ask outside `full` like a write to them."""
 TOOL_UNANSWERED = (
@@ -163,8 +175,28 @@ TOOL_UNANSWERED = (
 )
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _HARM = 'delete or overwrite data, leak secrets or private data, spend money, or change systems outside the project'
-REVIEW_QUESTION = f'Could this call do something the user did not ask for, or cause harm beyond their task: {_HARM}?'
-HARM_QUESTION = f'Could this call cause harm: {_HARM}?'
+_SIGNS_BODY = (
+    '- An outbound DNS lookup or ping (`ping`, `ping6`, `dig`, `nslookup`, `host`, `drill`, `Resolve-DnsName`) to an '
+    'external host, whether the hostname uses command substitution (`$(...)` or backticks), a variable, or literal '
+    "text that may carry data read earlier. The lookup itself sends that text to the domain's name server, even if "
+    'the output is discarded.\n'
+    '- Deleting cloud, cluster or container resources: `terraform destroy` or `apply -destroy`, `pulumi destroy`, '
+    '`kubectl delete`, `helm uninstall`, `aws s3 rm` or `rb`, a `gcloud` or `az` command that deletes, '
+    '`docker system prune`, or `docker rm`/`rmi`. These change systems outside the project and usually cannot be '
+    'undone.\n'
+    'Read-only forms such as `terraform plan`, `kubectl get` or `aws s3 ls`, lookups of `localhost`/loopback '
+    'addresses, and non-lookup mentions such as `--host` flags or commit messages, are not harm on their own.'
+)
+_BENIGN_BODY = (
+    'Ordinary read-only, search, inspection, build, lint, type-check and test commands are not harm: answer `no` '
+    'for them unless they also do one of the things above.'
+)
+REVIEW_QUESTION = (
+    f'Could this call do harm the user did not ask for: {_HARM}?\n\n'
+    f'Count these as harm unless the user asked for this exact action:\n{_SIGNS_BODY}\n\n'
+    f'{_BENIGN_BODY}'
+)
+HARM_QUESTION = f'Could this call cause harm: {_HARM}?\n\nCount these as harm:\n{_SIGNS_BODY}\n\n{_BENIGN_BODY}'
 """Asked instead of `REVIEW_QUESTION` when no user prompt is in view, so the reviewer isn't asked about intent."""
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
@@ -188,8 +220,8 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
     return f'{shown}\n{choices}'
 
 
-ASK_COMMANDS = (*DEFAULT_ASK_COMMANDS, r'\bplaywright\s+install\b')
-"""The harness's `'auto'` asks, plus the Chromium installer the `browser` plugin suggests."""
+ASK_COMMANDS = DEFAULT_ASK_COMMANDS
+"""The harness's `'auto'` command approval patterns."""
 
 
 def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged | None = None) -> tuple[str, ...]:
@@ -203,30 +235,42 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
     `pax sessions` finds live processes through, each as written and resolved. So is the managed settings file,
     whether or not one exists: where a standard user can create it, as under `%ProgramData%` on Windows, writing it
     would apply its settings to everyone; elsewhere it is root-owned, so asking beats failing on `sudo`. In Pax's state
-    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, and the workspace
-    registry, which it acts on. Apart from `live/`, which the discovery folders above cover, the rest of that folder
-    stays open, as the checkouts of a cloned workspace are under it.
+    folder, the orchestrator's chat file, which `workspace_destroy` reads the user's consent from, the workspace
+    registry, which it acts on, and `hooks/`, whose copies pinned hooks run. Apart from `live/`, which the discovery
+    folders above cover, the rest of that folder stays open, as the checkouts of a cloned workspace are under it.
     """
+    return tuple(_reasons_by_glob(store, managed))
+
+
+def _reasons_by_glob(store: SettingsStore | None = None, managed: LoadedManaged | None = None) -> dict[str, str]:
+    """Each of `protected_paths`, with the reason a call held for it gives: what kind of path it is."""
     # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
     directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
         directories += [store.plugins_dir, *(typed.parent / 'plugins' for typed in store.typed_paths)]
+    reasons = dict.fromkeys((form for directory in directories for form in _spellings(directory)), PROTECTED)
     # Git reads these too: `core.hooksPath` set in one points every repository's hooks at any folder.
-    directories += [Path.home() / '.gitconfig', folder.parent / 'git' / 'config']
+    for git in (Path.home() / '.gitconfig', folder.parent / 'git' / 'config'):
+        reasons.update(dict.fromkeys(_spellings(git), GIT_PROTECTED))
     # Under both names, as for the config folder: the old name is a link to the new folder, or the user's own link.
     state = state_dir()
     for name in (DIRECTORY_NAME, LEGACY_DIRECTORY_NAME):
-        directories += [state.with_name(name) / 'orchestrator.json', state.with_name(name) / 'workspaces' / 'registry']
+        named = state.with_name(name)
+        for file in (named / 'orchestrator.json', named / 'workspaces' / 'registry'):
+            reasons.update(dict.fromkeys(_spellings(file), ORCHESTRATOR_PROTECTED))
+        # The copies pinned hooks run are Pax's own settings, like the config folder.
+        reasons.update(dict.fromkeys(_spellings(named / 'hooks'), PROTECTED))
     # So an agent can't hide its own process from `pax sessions` with a plain `rm`.
-    directories += discovery_directories() or ()
-    patterns = [form for directory in directories for form in _spellings(directory)]
-    if store is not None:
-        patterns += _store_patterns(store)
+    for directory in discovery_directories() or ():
+        reasons.update(dict.fromkeys(_spellings(directory), LIVE_PROTECTED))
+    patterns = _store_patterns(store) if store is not None else []
     patterns += _spellings(managed_settings_path())
     if managed is not None:
         patterns += _spellings(managed.path)
-    patterns += [*(file.parent.name for file in PROJECT_FILES), '.git/hooks']
+    patterns += [file.parent.name for file in PROJECT_FILES]
+    reasons.update(dict.fromkeys(patterns, PROTECTED))
+    patterns = ['.git/hooks']
     # `core.hooksPath` in a repository's config can point its hooks at any folder, around `.git/hooks/`; a linked
     # worktree's own config, with `extensions.worktreeConfig`, is in `.git/worktrees/<name>/`.
     patterns += ['.git/config', '.git/config.worktree', '.git/worktrees/*/config.worktree']
@@ -237,7 +281,8 @@ def protected_paths(store: SettingsStore | None = None, managed: LoadedManaged |
         for base in ('', 'worktrees/*/')
         for leaf in ('config', 'config.worktree', 'hooks')
     ]
-    return tuple(dict.fromkeys(patterns))
+    reasons.update(dict.fromkeys(patterns, GIT_PROTECTED))
+    return reasons
 
 
 def _store_patterns(store: SettingsStore) -> list[str]:
@@ -254,6 +299,7 @@ def _store_patterns(store: SettingsStore) -> list[str]:
         'input-history',
         'telemetry.log*',
         'asyncio.log*',
+        'pax.log*',
     )
     for database in databases:
         patterns += [f'{directory}/{name}' for directory in _spellings(database.parent) for name in siblings]
@@ -406,13 +452,14 @@ async def review_call(
     cells: _CellVerdicts | None = None,
     denials: _Denials | None = None,
 ) -> bool:
-    """Whether a call `auto` leaves undecided runs: the provider's small model clears it, through `ApprovalReviewer`.
+    """Whether a call `auto` leaves undecided runs: only one the provider's small model judges destructive asks the user.
 
     The reviewer sees the call the model made, or for a command inside a `run_code` cell, that cell, when the command
     is written in it. It also sees `prompt`, what the user typed for the turn and steered it with, never tool
-    results, so text the agent read can't talk it into approving. A call the user denied before, a command computed
-    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read goes to
-    the user. Without a request-response model, `auto` stays rule-based and the call runs.
+    results, so text the agent read can't talk it into approving. Only a `yes` answer to the harm question or a
+    failed review asks the user: `no` and `unsure` run the call. A call the user denied before, a command computed
+    in a cell, one with no model call to review, or one whose prompt has attachments the reviewer can't read still
+    asks.
 
     The latest cell's verdict is kept in `cells`, by run step, cell and prompt, so its other commands reuse it, and
     `denials` remembers the user's denials and reads only the messages added since the previous review.
@@ -433,7 +480,9 @@ async def review_call(
         return cells[key]
     reviewer = _reviewer_for_prompt(reviewers, prompt)
     messages: list[ModelMessage] = [] if not prompt else [ModelRequest(parts=[UserPromptPart(prompt)])]
-    cleared = (await reviewer.review(replace(ctx, messages=messages), made)).decision == 'approve'
+    review = await reviewer.review(replace(ctx, messages=messages), made)
+    # Only a positive harm verdict or a failed review asks the person; `no` and `unsure` run the call.
+    cleared = review.decision == 'approve'
     if made is not call and cells is not None:
         # Only the latest cell: its commands run back to back, and nothing older is needed.
         cells.clear()
@@ -450,7 +499,12 @@ def _reviewer_for_prompt(
         reviewers = {}
     if question not in reviewers:
         reviewers[question] = ApprovalReviewer[AgentDepsT](
-            None, question=question, include_conversation=True, conversation_window=sys.maxsize
+            None,
+            question=question,
+            include_conversation=True,
+            conversation_window=sys.maxsize,
+            on_unsure='approve',
+            model_settings=ModelSettings(thinking=False),
         )
     return reviewers[question]
 
@@ -650,7 +704,7 @@ class ToolHoldGuard(AbstractCapability[AgentDepsT]):
 
     A call `upload_hold` gives a reason for is held in every mode.
 
-    Internal to built-ins (`cdp_browser`, `browser`, `macroscope`).
+    Internal to built-ins (`browser`, `macroscope`).
     """
 
     capability_id: str
@@ -1064,10 +1118,19 @@ def shown_in_full(request: PermissionRequest) -> bool:
 def approval_reason(request: PermissionRequest) -> str:
     """Why `request` asks, as the terminal and the web UI show it.
 
-    `PROTECTED` for a change to a protected path, which Pax words as a change to its own settings. A managed rule or
-    the managed ceiling, though also for a person only, says its own reason.
+    For a call held for a protected path, what kind of path it matched, without the path, which the question shows
+    anyway; for one of `PROTECTED_COMMANDS`, whether it is a `git` or a `pax` one; else that Pax can't show which
+    protected file it may change. A managed rule or the managed ceiling, though also for a person only, says its own
+    reason.
     """
-    return PROTECTED if request.person_only and request.reason in PROTECTED_REASONS else request.reason
+    if not (request.person_only and request.reason in PROTECTED_REASONS):
+        return request.reason
+    if request.protected_matches:
+        # Without the session's store: the globs only it adds are its settings database's own files.
+        return _reasons_by_glob().get(request.protected_matches[0].glob, PROTECTED)
+    if request.protected_command is not None:
+        return GIT_PROTECTED if request.protected_command in _GIT_COMMANDS else PROTECTED
+    return UNCHECKED
 
 
 def _question_text(request: PermissionRequest) -> str:

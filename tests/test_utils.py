@@ -24,6 +24,7 @@ import pytest
 
 import pydantic_ai._utils as utils_module
 from pydantic_ai import Agent, UserError
+from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, resolve_json_pointer
 from pydantic_ai._utils import (
     UNSET,
     PeekableAsyncStream,
@@ -40,6 +41,7 @@ from pydantic_ai._utils import (
     is_provider_file_url,
     is_str_dict,
     is_youtube_url,
+    json_nesting_exceeds,
     merge_json_schema_defs,
     replace_no_init,
     run_in_executor,
@@ -1087,6 +1089,41 @@ def test_merge_json_schema_defs_internal_refs_in_renamed_defs():
     )
 
 
+def test_merge_json_schema_defs_renamed_def_keeps_percent_from_title():
+    """A renamed definition keeps a `%` from its `title` in its name, as written, and its `$ref` still resolves and inlines.
+
+    Providers match a `$ref` to a name as written, so the name is not changed; a resolver looks the name up as written
+    before it percent-decodes it.
+
+    Unit test: `merge_json_schema_defs` writes the key and the `$ref` before any request is built.
+    """
+
+    def schema(title: str, item_type: str) -> dict[str, Any]:
+        return {
+            '$defs': {'Item': {'type': 'object', 'properties': {'v': {'type': item_type}}}},
+            'properties': {'item': {'$ref': '#/$defs/Item'}},
+            'type': 'object',
+            'title': title,
+        }
+
+    rewritten_schemas, all_defs = merge_json_schema_defs(
+        [schema('First', 'string'), schema('10%Cash', 'integer'), schema('Plain', 'number')]
+    )
+
+    assert sorted(all_defs) == snapshot(['10%Cash_Item_1', 'Item', 'Plain_Item_1'])
+    assert [s['properties']['item']['$ref'] for s in rewritten_schemas] == snapshot(
+        ['#/$defs/Item', '#/$defs/10%Cash_Item_1', '#/$defs/Plain_Item_1']
+    )
+    for rewritten in rewritten_schemas:
+        ref = rewritten['properties']['item']['$ref']
+        assert resolve_json_pointer({'$defs': all_defs}, ref) == all_defs[ref.removeprefix('#/$defs/')]
+
+    inlined = InlineDefsJsonSchemaTransformer({'anyOf': rewritten_schemas, '$defs': all_defs}).walk()
+    assert [member['properties']['item']['properties']['v']['type'] for member in inlined['anyOf']] == snapshot(
+        ['string', 'integer', 'number']
+    )
+
+
 def test_merge_json_schema_defs_non_renamed_def_refs_renamed_def():
     """A non-renamed def that references a renamed def must also have its $refs updated."""
     schema_a = {
@@ -1741,3 +1778,17 @@ def test_sync_entry_point_does_not_warn_about_a_missing_event_loop(
     with warnings.catch_warnings():
         warnings.simplefilter('error', DeprecationWarning)
         entry_point()
+
+
+@pytest.mark.parametrize(
+    ('text', 'exceeds'),
+    [
+        ('{"a": [1, {"b": 2}]}', False),
+        ('{"a": [[[1]]]}', True),
+        ('{"a": "[[[[ \\" {{{{"}', False),
+        ('[{}, {}, {}]', False),
+    ],
+)
+def test_json_nesting_exceeds(text: str, exceeds: bool):
+    """Brackets inside strings, escaped quotes included, don't count."""
+    assert json_nesting_exceeds(text, 3) is exceeds

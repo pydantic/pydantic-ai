@@ -219,7 +219,9 @@ Ctrl+C during an agent run keeps the prompt and captured partial messages in
 conversation history for the next turn. Cancellation still reaches the running
 tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
-core can close unanswered tool calls on the next prompt without replaying them.
+core can close unanswered tool calls on the next prompt without replaying them. A
+call the turn left running instead gets a result from Pax saying its outcome is
+unknown (or what its recorded tool effect says), so it never runs again.
 A prompt cancelled by `on_turn_start` never starts an agent run and is not retained.
 For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus
 each batched follow-up) and `on_turn_end` fires once with `TurnEnd.text` holding the
@@ -683,20 +685,23 @@ A widget opened from inside a tool call, including the inline `ask_user` picker,
 has to wait for streamed text to finish and the editor and status row to
 get out of the way. `host.full_screen()` flushes pending output, suspends the
 editor's input reader, and restores the editor and its draft when the block exits.
-The editor remains active during agent turns. By default, Enter queues a separate
-turn with its own `on_turn_start` and `on_turn_end` hooks; after an interrupted turn,
-consecutive plain queued prompts go into one turn as separate user parts (stopping at
-a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or `on_turn_start`
-cancellation). Opt-in
-`input.busy_delivery=next-checkpoint` instead steers new busy composer prompts
-through the same native enqueue path described below. The configured queue key (F4 by default) shows the saved delivery
+The editor remains active during agent turns. By default
+(`input.busy_delivery=next-checkpoint`), Enter steers a busy composer prompt into the
+active run through the same native enqueue path described below, whatever is already
+queued; the steer key (Alt+Enter by default) queues it as a separate turn with its own
+`on_turn_start` and `on_turn_end` hooks instead. `input.busy_delivery=after-turn` swaps the two.
+After an interrupted turn, Pax announces `Interrupted. Sending N queued message(s)...`
+and sends consecutive plain queued prompts in one turn as separate user parts (stopping
+at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or `on_turn_start`
+cancellation); a stray Esc within 1.5 seconds of starting that queued turn warns instead
+of cancelling it, and prompts cancelled before `Session.prompt` finishes are still
+persisted as interrupted history.
+The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers
-questions or grants approval. With saved edits or older queued entries, Send opens
-a delivery choice: `s` Steer/promote only the eligible draft at the next checkpoint,
-explicitly bypassing older entries, or `q` Keep queue position for after-turn delivery
-(a separate turn once work ends). Esc/Ctrl+C cancels the choice without moving the
-draft/edit. If steering fails, the choice and draft remain; there is no silent fallback.
+questions or grants approval. A prompt the run does not take (it has ended or is not
+accepting steering) is queued once after older entries, with the reason in the footer
+until the turn ends; no menu opens and nothing is dropped.
 Commands and shell lines keep their explicit routing and are never steered. Changing
 the mode does not promote existing entries. Accepted checkpoint input joins the
 active run and transcript, not the editable after-turn queue. Plugin `send_input`
@@ -705,14 +710,13 @@ and browser submissions keep their existing queue behavior. See
 
 A held queue edit shows **Editing - won't send while you edit it** and is left out
 of the terminal's pending count; `LiveSession.queue` still lists it at its place.
-Save/requeue in after-turn mode, or Keep queue position in the delivery choice,
-restores its stable ID and reserved ordering slot. Stop editing (Esc) restores the
+Save/requeue restores its stable ID and reserved ordering slot. Stop editing (Esc) restores the
 unchanged entry, or removes it if cleared; explicit Steer/send is a different action.
 
-Alt+M (Option+M when the terminal sends Option as Alt) or
-Alt+Enter (Ctrl+Enter on Windows) sends the typed
-draft, or with an empty draft the oldest queued follow-up, to the active run
-through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
+Enter (or, with `input.busy_delivery=after-turn`, Alt+M, Option+M when the terminal sends
+Option as Alt, or Alt+Enter, Ctrl+Enter on Windows) sends the typed
+draft to the active run, and the steer key with an empty draft sends the oldest queued
+follow-up, through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
 steers the oldest queued follow-up while preserving the draft, and its hint
 appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
@@ -944,14 +948,12 @@ class MyPlugin(Plugin[MySettings]):
 
 `SavedKey` is a capability `auth` function. It looks the key up on every run and
 raises with `setup` when the key is missing, so a deleted key fails closed rather
-than falling back to something else. To let the user choose a key, call `prompt_api_key(prompt=..., label=...)`: it
-returns a `KeyReference` to a saved key, a masked new value for you to
-`save_key(name=..., value=...)`, or `None` when cancelled. Then call
-`self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.current_settings()` (or
-`self.host.settings(Model)`) returns the new
-values from then on. From a settings menu, `choose_key` (below) asks through the
-menu's `Dialogs` and saves the new value for you.
+than falling back to something else. To let the user choose a key, call
+`choose_key` (below): it returns a `KeyReference` to a saved key or to a new one
+it saved, or `None` when cancelled. Then call `self.host.save_settings(settings)`
+with the new reference. It saves your plugin's declaration as `plugins add`
+would, and `self.current_settings()` (or `self.host.settings(Model)`) returns the
+new values from then on. `prompt_api_key` is deprecated in its favour.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -1082,7 +1084,7 @@ declared menu, as a command can, stays supported. Declare every menu with
 `settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
-secret in them: keep it in `/keys` with `prompt_api_key` and `save_key`, save only
+secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
 its name as a `KeyReference`, and call `resolve_key` when connecting, so a key
 replaced in `/keys` applies and a deleted one fails closed. Name a new key with
 the conventional environment-style label (`GITHUB_TOKEN`, `ORDINAL_ACCESS_TOKEN`)
@@ -1093,9 +1095,11 @@ For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pyd
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
 opened. `check`, if given, raises `ValueError` for a picked or typed value the
-service would reject. It saves a new value under `name` only after confirming a
-replacement, and returns a `KeyReference` to persist in place of the secret, or
-`None` when the user backed out. The built-in `slack` plugin is a complete
+service would reject. It runs in a worker thread, so it must be a blocking,
+thread-safe callable, and it is abandoned if the user cancels. It saves a new
+value under `name` only after confirming a replacement, and returns a
+`KeyReference` to persist in place of the secret, or `None` when the user backed
+out. The built-in `slack` plugin is a complete
 example.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
@@ -1113,7 +1117,8 @@ saved in plugin settings is protected from renames the same way:
 - `.save(ref)` saves a reference under the `/keys` lock.
 - `.clear()` forgets the slot reference without touching `/keys`.
 - `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
-  optional `label` and `check`) and saves the picked reference.
+  optional `label` and `check`, which runs in a worker thread as there) and saves
+  the picked reference.
 - `.pick_action(*, label, chosen, unchanged=(), check=...)` returns a settings menu
   action that runs `.choose` and answers `[chosen(reference)]`, `unchanged` when the
   user backed out, or the error when the key was rejected or deleted meanwhile.
@@ -1222,6 +1227,18 @@ class ExamplePlugin(Plugin):
     credentials = (KEY_SLOT, sign_in)
 ```
 
+### Stay on under `freehand`: `Plugin.shapes_context`
+
+While the `freehand` plugin is on, every other plugin that changes what the model is sent (instructions, tools,
+history, requests, or prompts) stays off, shown as `included in freehand`. A plugin counts as one unless its class
+sets `shapes_context = False`, as one that only shows, reports, or records should. A drop-in file or a project's
+declaration is not imported to read it, so it always counts.
+
+```python
+class ExamplePlugin(Plugin):
+    shapes_context = False
+```
+
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
@@ -1317,9 +1334,16 @@ tests need no special case. The status row itself is Pax's; a plugin adds to it
 with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
 or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a sub-agent, the row
-shows that sub-agent's figures instead. These fields keep the main conversation's
-values meanwhile and show again when it settles. Plugin fragments stay with the
-main footer's `plugins` field, subject to its visibility and position.
+shows that sub-agent's figures instead, unless the turn is stopping after an interrupt.
+These fields keep the main conversation's values meanwhile and show again when it
+settles. Plugin fragments stay with the main footer's `plugins` field, subject to its
+visibility and position.
+
+`interrupting` says whether the turn is stopping after Esc, Ctrl+C or `interrupt()`:
+`None` when it isn't, `''` before a cleanup stage is named, else the stage
+(`'saving turn'`, `'closing model'` or `'stopping tasks'`). While it is set, `activity`
+reads `interrupting` or `interrupting: <stage>`. The shell owns it: read it, but don't
+call `set_interrupting`, which holds `activity` until the shell releases it.
 
 The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
@@ -1853,7 +1877,7 @@ A `LiveSession` is one live session:
 | `forks` | its background `/fork` runs, oldest first, each a `ForkInfo` as `/forks` lists it |
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
-| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
+| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, delegated task, or peer message held after an interrupt, so closing or restarting it loses nothing |
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and its built-in approval prompts automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
@@ -1866,8 +1890,8 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session, else `'queued'` until its run would end, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
-| `interrupt()` | cancel its running turn or command; `False` when nothing was running |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
+| `interrupt()` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 
 Process-scoped plugins can read `waiting_for` through `host.live.listing()`, `get(id)`, or

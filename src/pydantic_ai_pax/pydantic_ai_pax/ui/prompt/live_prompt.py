@@ -32,7 +32,7 @@ from pydantic_ai_pax.ui.control_hints import ControlHints, fit_hints, keyboard_h
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from pydantic_ai_pax.ui.prompt.image_input import ATTACHED, ImageInput, clipboard_images, pasted_paths, read_images
 from pydantic_ai_pax.ui.prompt.input_setup import InputContext, PromptCalibration, SendRoute, describe_send_route
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
+from pydantic_ai_pax.ui.prompt.interrupts import STILL_INTERRUPTING, Interrupts
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.prompt_completion import CompletionWorker
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys, ctrl_enter_steers
@@ -47,7 +47,7 @@ from pydantic_ai_pax.ui.prompt.prompt_queue import (
     queue_index,
     requeue_index,
 )
-from pydantic_ai_pax.ui.prompt.prompt_queue_actions import PromptDeliveryChoice, PromptQueuePanel
+from pydantic_ai_pax.ui.prompt.prompt_queue_actions import PromptQueuePanel
 from pydantic_ai_pax.ui.prompt.prompt_resize import resize_notifications
 from pydantic_ai_pax.ui.prompt.prompt_selection import LINK_END, LINK_START, hyperlink
 from pydantic_ai_pax.ui.prompt.prompt_surface import TRANSCRIPT_KEYS, PromptSurface
@@ -70,6 +70,15 @@ an idle editor sleeps between them.
 ANIMATED_REPAINT = 0.1
 """Seconds between timed repaints while the editor animates, unless the spinner is faster."""
 
+AFTER_RUN = 'Run was ending; queued to run after it.'
+"""The notice for a next-checkpoint draft that came after the run's last checkpoint, until the turn is over."""
+
+NOT_ACCEPTING = 'Run not accepting steering; queued after this turn.'
+"""The notice for a next-checkpoint draft the active run refused, queued as a follow-up instead."""
+
+QUEUED_ESCAPE_GRACE = 1.5
+"""Seconds after a post-interrupt queued turn starts during which a stray Esc warns instead of cancelling."""
+
 
 class PromptRewind(Exception):
     """Open the rewind picker without submitting or clearing the draft."""
@@ -91,6 +100,8 @@ class LivePrompt:
         interrupts: Interrupts,
         toolbar: Callable[[], list[tuple[str, str]]],
         steer: Callable[[str], bool] | None = None,
+        steering_status: Callable[[], str] = lambda: '',
+        run_ending: Callable[[], bool] = lambda: False,
         run_now: Callable[[str], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
@@ -108,12 +119,14 @@ class LivePrompt:
         queue_in_toolbar: Callable[[], bool] | None = None,
         full_screen: bool = False,
         selected: Callable[[Callable[[], Sequence[SelectedSpan]]], None] = lambda _: None,
+        shell_workspace: Callable[[], tuple[str, bool]] = lambda: ('this folder', True),
     ) -> None:
         """Bind editing state, terminal ownership and per-session services.
 
         `chords` maps a key or sequence such as `'ctrl-b'` or `'ctrl-x ctrl-s'` to an action returning a
         footer notice. `pinned` returns an optional styled row painted above the footer.
         `run_now` may take an accepted draft instead of queueing it, returning whether it did.
+        `run_ending` tells whether the active turn's run has ended, so a draft for its next checkpoint runs next instead.
         `spinner` returns the working animation; it is read on every frame, so a new choice shows at once.
         `panel` receives the current spinner frame and returns styled rows painted above the queue,
         such as running forks; it is read on every repaint, including between turns.
@@ -121,6 +134,8 @@ class LivePrompt:
         `queue_in_toolbar=None` appends the queue count here; a callback leaves it to the toolbar,
         except over a notice when the callback returns `True`.
         `full_screen` takes the whole terminal from the start; otherwise the panel starts compact and grows.
+        `shell_workspace` returns `(name, is_local)` for where a `!` line runs, read on every paint of a `!` draft;
+        `is_local` decides whether `!!`, which needs this terminal, reads as available.
         """
         self.console = console
         self.commands = commands
@@ -129,9 +144,12 @@ class LivePrompt:
         self.interrupts = interrupts
         self.toolbar = toolbar
         self.steer = steer
+        self.steering_status = steering_status
+        self.run_ending = run_ending
         self.run_now = run_now
         self.clock = clock
         self.selected = selected
+        self.shell_workspace = shell_workspace
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
         self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
@@ -166,15 +184,6 @@ class LivePrompt:
             set_notice=self._set_notice,
             on_toggle=self._clear_question_focus,
         )
-        self.delivery = PromptDeliveryChoice(
-            busy_delivery=lambda: self.busy_delivery(),
-            steer=self._steered,
-            finish_steering=self.finish_steering,
-            keep_position=lambda: self.accept(follow_up=True, keep_position=True),
-            paste=self.paste,
-            set_notice=self._set_notice,
-            on_open=self.queue_panel.close,
-        )
         self.queue_in_toolbar = queue_in_toolbar
         self.ctrl_enter_steers = ctrl_enter_steers()
         """Whether Ctrl+Enter (and Ctrl+J, which older terminals send for it) steers, as Alt+Enter does.
@@ -184,6 +193,10 @@ class LivePrompt:
         self.notice = ''
         self._chord_prefix = ''
         self._last_escape: float | None = None
+        self.on_empty_enter: Callable[[], bool] | None = None
+        """Optional hook called on Enter with an empty draft; returning `True` wakes the prompt reader."""
+        self._escape_guard: tuple[float, str] | None = None
+        """Deadline and warning notice protecting a post-interrupt queued turn from a stray second Esc."""
         self.buffer = PromptBuffer(history=list(reversed(list(history.load_history_strings()))))
         self.output = PromptSurface(
             output=console.file,
@@ -377,7 +390,6 @@ class LivePrompt:
         self._recall_queue, self._recall_target, self._search_target = [], None, None
         self.notice, self._chord_prefix, self._last_escape = '', '', None
         self.queue_panel.close()
-        self.delivery.close()
         self.dismiss_completions()
         self.calibration.end()
         if queued:
@@ -404,7 +416,6 @@ class LivePrompt:
         Dropping the one being edited ends the edit: the draft stays, and Enter queues it as a new prompt.
         """
         if entry is self._editing:
-            self.delivery.close()
             self._keep_edit_as_draft()
         else:
             self._discard(entry)
@@ -439,11 +450,12 @@ class LivePrompt:
     async def read(self) -> str:
         """Consume queued submissions in order, first showing the status the shell set up for this read.
 
-        With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now, unless an
-        explicit delivery choice still holds it.
+        With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now.
         """
-        # Keep the reserved edit while a delivery choice spans completion of the surrounding queue.
-        if not self._submissions and not self.delivery.active:
+        # The turn that queued a draft for after it is over, so the footer shows status again.
+        if self.notice in (AFTER_RUN, NOT_ACCEPTING):
+            self.notice = ''
+        if not self._submissions:
             self._keep_edit_as_draft()
         self.paint()
         while not self._submissions and not self._wake_pending:
@@ -453,8 +465,7 @@ class LivePrompt:
         self._animated_at = self.clock()
         self._animate.set()
         if not self._submissions:
-            if not self.delivery.active:
-                self._keep_edit_as_draft()
+            self._keep_edit_as_draft()
             self._wake_pending = False
             self._submitted.clear()
             raise PromptWakeup
@@ -527,7 +538,6 @@ class LivePrompt:
             self.interrupts.active
             and self._editing is None
             and self.calibration.test is None
-            and not self.delivery.active
             and not self.queue_panel.open
             and not (self.questions.focused or self.questions.routing)
             and all(_edits_draft(held) for held, _ in self._pasted_keys or ())
@@ -558,9 +568,6 @@ class LivePrompt:
                 self.notice = 'Copied the selection to the clipboard.'
                 self.selected(self.output.selected_spans)
                 self.paint()
-            return
-        if self.delivery.feed(key, data, draft=self.buffer):
-            self.paint()
             return
         bindings = self.bindings()
         if self.queue_panel.feed(key, data, draft=self.buffer, bindings=bindings):
@@ -678,26 +685,32 @@ class LivePrompt:
         )
 
     def send_route(self) -> SendRoute:
-        """Whether Send saves, answers, or delivers this draft, and when."""
+        """Whether Send saves, answers, or delivers this draft, and when.
+
+        A held edit keeps its queue slot; older queued entries never change when a new draft is delivered.
+        """
         if self._editing is not None:
-            return (
-                'choose-save'
-                if self.busy_delivery() == 'next-checkpoint' and can_steer(expand_bare_command(self.buffer.text))
-                else 'save'
-            )
+            return 'save'
         if self.questions.menu is not None:
             return 'question'
-        if (
-            self._submissions
-            and self.busy_delivery() == 'next-checkpoint'
-            and can_steer(expand_bare_command(self.buffer.text))
-        ):
-            return 'choose'
         if not self.interrupts.active:
             return 'send'
         if not can_steer(expand_bare_command(self.buffer.text)):
             return 'after-turn'
         return self.busy_delivery()
+
+    def _steers_on_send(self, text: str) -> bool:
+        """Whether Send hands this new draft to the active run's next checkpoint rather than queueing it.
+
+        Never while a question or approval waits: Send then answers it or queues a follow-up, as its hint says.
+        """
+        return (
+            self.busy_delivery() == 'next-checkpoint'
+            and self.interrupts.active
+            and self._editing is None
+            and self.questions.menu is None
+            and can_steer(expand_bare_command(text))
+        )
 
     def _route(self, key: str, data: str) -> None:
         cycles = key in ('up', 'down') and self._arrows_cycle_completions()
@@ -731,7 +744,7 @@ class LivePrompt:
             case 'up' | 'down':
                 self.recall(backwards=key == 'up')
             case _:
-                self.buffer.edit(key)
+                self._edit_draft(key)
         if key not in ('tab', 'backtab', 'escape') and not cycles:
             self.refresh_completions()
 
@@ -746,14 +759,40 @@ class LivePrompt:
         """Expand or collapse the output of every finished command in the transcript, for Ctrl+O."""
         return 'Showing command output.' if self.output.toggle_details() else 'Hiding command output.'
 
+    def guard_queued_escape(self, *, count: int, seconds: float = QUEUED_ESCAPE_GRACE) -> None:
+        """Warn on a single Esc during the first `seconds` of a turn started from the queue after an interrupt."""
+        noun = 'message' if count == 1 else 'messages'
+        self._escape_guard = (self.clock() + seconds, f'Sending queued {noun}. Press Esc again to cancel.')
+
+    def clear_escape_guard(self) -> None:
+        """Remove any active post-interrupt queued-turn Esc guard."""
+        self._escape_guard = None
+
+    def _interrupt_from_escape(self) -> None:
+        """Cancel the active operation; a repeat press on a visible one says cleanup is still running.
+
+        Within the grace window of a turn started from the queue after an interrupt, one press only warns.
+        """
+        if self._escape_guard is not None:
+            deadline, notice = self._escape_guard
+            self._escape_guard = None
+            if self.clock() < deadline:
+                self.notice = notice
+                return
+        already = self.interrupts.interrupting and self.interrupts.visible
+        cancelled = self.interrupts.cancel(exit_on_repeat=False)
+        telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
+        if already:
+            stage = self.interrupts.stage
+            self.notice = f'{STILL_INTERRUPTING} ({stage})...' if stage else f'{STILL_INTERRUPTING}...'
+
     def escape(self) -> None:
         """Stop editing a queued prompt, then cancel or dismiss; only consecutive idle presses request a rewind."""
         previous, self._last_escape = self._last_escape, None
         if self._editing is not None:
             self.stop_editing()
         elif self.interrupts.active:
-            cancelled = self.interrupts.cancel(exit_on_repeat=False)
-            telemetry.record('prompt interrupt', key='escape', cancelled_turn=cancelled)
+            self._interrupt_from_escape()
         elif self.buffer.search is not None:
             self.search('escape')
         elif self._completions or self._completion_pending:
@@ -867,7 +906,7 @@ class LivePrompt:
         return False
 
     def accept(self, *, follow_up: bool = False, keep_position: bool = False) -> None:
-        """Accept a completion, route a pending question, or choose delivery for the nonempty draft."""
+        """Accept a completion, route a pending question, or steer or queue the nonempty draft."""
         if self._selection >= 0:
             item = self._completions[self._selection]
             if self.buffer.text[self._completion_start(item) : self.buffer.cursor] != item.text:
@@ -883,21 +922,13 @@ class LivePrompt:
         ):
             return
         text = self.buffer.text.strip()
-        if (
-            not keep_position
-            and text
-            and self.delivery.checkpoint(
-                expand_bare_command(text),
-                draft=self.buffer,
-                active_turn=self.interrupts.active,
-                editing=self._editing is not None,
-                has_queued=bool(self._submissions),
-            )
-        ):
+        if not follow_up and not keep_position and text and self._steers_on_send(text):
+            self._steer_or_queue(text)
             return
         # The prompt being edited is out of the queue: each outcome below returns it or leaves it out.
         target, self._editing = self._editing, None
         if not text and target is None:
+            self._accept_empty()
             return
         recalled = self.buffer.history_index is not None
         self.buffer.reset()
@@ -922,6 +953,10 @@ class LivePrompt:
         self.restore_action_draft()
         telemetry.record('prompt submitted', route=route, recalled=recalled, **_submission(command, self.commands))
 
+    def _accept_empty(self) -> None:
+        if self.on_empty_enter is not None and self.on_empty_enter():
+            self.wake()
+
     def _deliver(self, command: str, *, recorded: str, target: QueuedPrompt | None) -> str:
         """Run, rewrite, or queue an accepted draft, returning the route telemetry records."""
         if self.run_now is not None and self.run_now(command):
@@ -936,6 +971,15 @@ class LivePrompt:
         route = 'queued' if self.interrupts.active else 'submitted'
         self._enqueue(QueuedPrompt(command, recorded=recorded))
         return route
+
+    def _edit_draft(self, key: str) -> None:
+        """Edit the draft, keeping the cursor after a shell draft's hidden prefix and deletions after its bangs."""
+        _, bangs, skip = _shell_prefix(self.buffer.text)
+        if key == 'backspace' and self.buffer.cursor == skip > bangs:
+            # The hidden whitespace goes with the bang before it: one press leaves the mode, or steps `!!` down to `!`.
+            self.buffer.replace_range(bangs - 1, skip, '', group='backspace')
+        else:
+            self.buffer.edit(key, floor=bangs if key in _KILL_KEYS else skip)
 
     def recall(self, *, backwards: bool) -> None:
         """Walk queued prompts, newest first, before command history.
@@ -953,6 +997,7 @@ class LivePrompt:
             backwards=backwards,
             queued=tuple(entry.text for entry in self._recall_queue),
             recorded=tuple(entry.recorded for entry in self._recall_queue),
+            floor=_shell_prefix(self.buffer.text)[2],
         )
         offset = self.buffer.recall_offset
         if offset == 0:
@@ -972,26 +1017,39 @@ class LivePrompt:
         return steered
 
     def steer_draft(self) -> None:
-        """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
+        """Deliver the draft with the other timing than Send: after the turn where Send steers, else to the active run.
+
+        A draft that cannot steer is taken as Send would take it; one the active run refuses is queued after the turn.
+        """
         text = self.buffer.text.strip()
-        if not self._steered(text):
-            if (
-                self.busy_delivery() == 'next-checkpoint'
-                and self.interrupts.active
-                and can_steer(expand_bare_command(text))
-            ):
-                self.delivery.choose()
-                self.notice = 'Cannot steer; nothing was sent.'
-            else:
-                self.accept()
-            return
-        self.finish_steering(text)
+        if self._steers_on_send(text):
+            # Send steers this draft, so this key is the explicit follow-up after the turn.
+            self.accept(follow_up=True, keep_position=True)
+        elif self._steered(text):
+            self.finish_steering(text)
+        elif self.interrupts.active and can_steer(expand_bare_command(text)):
+            self._queue_refused()
+        else:
+            self.accept()
+
+    def _steer_or_queue(self, text: str) -> None:
+        """Hand the draft to the active run's next checkpoint, or queue it after the turn when the run refuses it."""
+        if self._steered(text):
+            self.finish_steering(text)
+        else:
+            self._queue_refused()
+
+    def _queue_refused(self) -> None:
+        """Queue a draft the active run did not take as a follow-up after the turn, saying why until the turn ends.
+
+        That is the earliest delivery left; the draft is never held for a choice or dropped. A held edit keeps its slot.
+        """
+        notice = AFTER_RUN if self.run_ending() else NOT_ACCEPTING
+        self.accept(follow_up=True, keep_position=True)
+        self.notice = notice
 
     def finish_steering(self, text: str) -> None:
         """Consume a draft only after native steering accepted it, restoring any earlier composer."""
-        if self.busy_delivery() == 'next-checkpoint':
-            self.notice = f'Next checkpoint (sent to active run): {" ".join(terminal_text(text).split())}'
-        self.delivery.close()
         # The steered text may be an edit of a queued prompt, which then no longer waits for its own turn.
         edited = self._editing is not None
         self._drop_editing()
@@ -1124,12 +1182,6 @@ class LivePrompt:
         """Render explicit key testing or queue actions without a second input owner."""
         if (rows := self.calibration.frame(width=width, height=height)) is not None:
             return rows
-        if (
-            rows := self.delivery.frame(
-                draft=self.buffer, width=width, height=height, active_turn=self.interrupts.active, notice=self.notice
-            )
-        ) is not None:
-            return rows
         if self.questions.focused or self.questions.routing:
             rows = self.questions.rows(
                 width=width,
@@ -1176,7 +1228,7 @@ class LivePrompt:
             room=room - (self._editing is not None),
             more=muted + '+{} more' + reset,
         )
-        # Only opt-in checkpoint delivery has two timings for a preview to tell apart.
+        # Only checkpoint delivery has two timings for a preview to tell apart.
         timing = ' (after turn)' if self.busy_delivery() == 'next-checkpoint' else ''
         queued = [
             muted
@@ -1192,30 +1244,11 @@ class LivePrompt:
             # Keep the non-runnable state visible even when the queue preview is capped.
             rows.insert(0, muted + truncate("Editing - won't send while you edit it", width) + reset)
         rows += _capped(queued, limit=limit, room=room - len(rows), more=muted + '+{} more queued' + reset)
-        title = self._working_title(width, muted=muted) if self.interrupts.active else ''
-        rows.append(muted + title + '─' * max(0, width - visible_length(title)) + reset)
-        # The box has no side borders: the draft and the suggestions are rows between the top and
-        # bottom rules, so no row can drift out of alignment with the corners. The draft wraps two
-        # cells narrower, after a `❯ ` (or `! ` for shell input) marker on its first row shown
-        # (a tall draft scrolls to the cursor, and the marker stays visible) and an indent on the rest.
         # The pinned row only takes a spare row: `paint` keeps `height - 2` rows, and the title,
         # one draft row, the rule, and the footer come first.
-        pinned = self.pinned() if height - len(rows) - 5 >= 1 else ''
-        inner = max(1, height - len(rows) - 4 - bool(pinned))
-        popup_want = min(6, len(self._completions))
-        draft = self.buffer.rows(width=width - 2, limit=max(1, min(height // 3, inner - popup_want)))
-        accent = theme.sgr(theme.ACCENT)
-        marker = {'shell': '!'}.get(input_kind(self.buffer.text), '❯')
-        rows.append(f'{accent}{marker}{reset} {draft[0]}')
-        rows.extend(map('  {}'.format, draft[1:]))
-        popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
-        start = max(0, self._selection - popup_limit + 1)
-        for index, item in enumerate(self._completions[start : start + popup_limit], start=start):
-            line = truncate(
-                ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
-            )
-            rows.append((accent if index == self._selection else muted) + line + reset)
-        rows.append(muted + '─' * width + reset)
+        pinned = self.pinned() if height - len(rows) - 6 >= 1 else ''
+        inner = max(1, height - len(rows) - 5 - bool(pinned))
+        rows.extend(self._composer_rows(width=width, height=height, inner=inner, muted=muted))
         if pinned:
             rows.append(truncate(pinned, width) + reset)
         rows.append(muted + truncate(self._footer(width, muted=muted), width) + reset)
@@ -1225,32 +1258,99 @@ class LivePrompt:
             rows.insert(-1 - bool(pinned), muted + self.input_hint(width=width) + reset)
         return tuple(rows)
 
+    def _composer_rows(self, *, width: int, height: int, inner: int, muted: str) -> list[str]:
+        """Top rule, draft with prompt/shell marker, completion popup, and bottom rule."""
+        reset = '\x1b[0m'
+        prefix, _, skip = _shell_prefix(self.buffer.text)
+        shell_mode = bool(prefix)
+        rule_color = theme.sgr(theme.SHELL) if shell_mode else muted
+        title = self._working_title(width, muted=rule_color) if self.interrupts.visible else ''
+        rows = [rule_color + title + '─' * max(0, width - visible_length(title)) + reset]
+        # The box has no side borders: the draft and the suggestions are rows between the top and
+        # bottom rules, so no row can drift out of alignment with the corners. The draft wraps
+        # narrower by the marker plus one space (`❯ `, `! `, or `!! `) on its first row shown
+        # (a tall draft scrolls to the cursor, and the marker stays visible) and an indent on the rest.
+        popup_want = min(6, len(self._completions))
+        marker = prefix or '❯'
+        marker_width = len(marker) + 1
+        draft = self.buffer.rows(
+            width=max(1, width - marker_width),
+            limit=max(1, min(height // 3, inner - popup_want)),
+            skip=skip,
+        )
+        accent = theme.sgr(theme.ACCENT)
+        marker_color = theme.sgr(theme.SHELL) if shell_mode else accent
+        rows.append(f'{marker_color}{marker}{reset} {draft[0]}')
+        rows.extend(map((' ' * marker_width + '{}').format, draft[1:]))
+        popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
+        start = max(0, self._selection - popup_limit + 1)
+        for index, item in enumerate(self._completions[start : start + popup_limit], start=start):
+            line = truncate(
+                ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
+            )
+            rows.append((accent if index == self._selection else muted) + line + reset)
+        rows.append(
+            self._bottom_rule(
+                width, shell_mode=shell_mode, interactive=prefix == '!!', rule_color=rule_color, muted=muted
+            )
+        )
+        return rows
+
+    def _bottom_rule(self, width: int, *, shell_mode: bool, interactive: bool, rule_color: str, muted: str) -> str:
+        """The rule below the draft: shell-mode hint when in shell mode, else the session's steering status."""
+        reset = '\x1b[0m'
+        if not shell_mode:
+            # Use the session's current delivery state, not a notice that survives until the next key.
+            status = truncate(self.steering_status(), width)
+            return muted + status + '─' * max(0, width - visible_length(status)) + reset
+        workspace_raw, is_local = self.shell_workspace()
+        workspace = ' '.join(terminal_text(workspace_raw, keep='').split())
+        if interactive and not is_local:
+            head = '─ shell mode (terminal)'
+            candidates = [
+                f'not available in {workspace} · Backspace to exit',
+                f'not available in {workspace}',
+                'not available here',
+                '',
+            ]
+        elif interactive:
+            head = '─ shell mode (terminal)'
+            candidates = [
+                'runs on this machine · output not saved · Backspace to exit',
+                'runs on this machine · output not saved',
+                'output not saved · Backspace to exit',
+                'Backspace to exit',
+                '',
+            ]
+        else:
+            head = '─ shell mode'
+            candidates = [
+                f'runs in {workspace} · output saved for the next prompt · Backspace to exit',
+                f'runs in {workspace} · Backspace to exit',
+                f'runs in {workspace}',
+                '',
+            ]
+        label = truncate(f'{head} ', width)
+        for detail in candidates:
+            candidate = f'{head} · {detail} ' if detail else f'{head} '
+            if visible_length(candidate) <= width:
+                label = candidate
+                break
+        if label.startswith(head):
+            styled = f'{rule_color}{head}{reset}{muted}{label[len(head) :]}{reset}'
+        else:
+            styled = f'{rule_color}{label}{reset}'
+        return styled + rule_color + '─' * max(0, width - visible_length(label)) + reset
+
     def _working_title(self, width: int, *, muted: str) -> str:
         """The rule above the draft while work runs: the animation, its time, and the keys that act on it.
 
         The first of the candidate rows that fits wins; a draft's own keys outrank the Esc hint and the time.
         """
-        head, glyph, reset = '─ Working ', self.spinner().frame(self.clock()), '\x1b[0m'
-        controls = self.control_hints()
-        interrupt = controls.hint('interrupt').render(separator=' to ')
-        stop_editing = controls.hint('stop-editing').render(separator=' to ')
-        elapsed = format_duration(self.interrupts.elapsed)
-        if self._editing is not None:
-            # Esc stops the edit rather than interrupting, so the edit's keys replace the Esc hint.
-            keys = self.working_keys()
-            candidates = [[elapsed, *keys], keys, [stop_editing]]
-        else:
-            # Esc, unlike Ctrl+C, never counts toward the double press that quits.
-            candidates = [[elapsed, interrupt]]
-            # Queue and steer hints only matter once there is something to send.
-            if keys := self.working_keys():
-                candidates = [[elapsed, interrupt, *keys], [elapsed, *keys], keys]
-                if self.queued_messages and self.questions.menu is None:
-                    # Ctrl+N is the first hint to give way when the row is full.
-                    candidates.insert(
-                        0, [elapsed, interrupt, *keys, controls.hint('steer-next').render(separator=' to ')]
-                    )
-            candidates.append([interrupt])
+        interrupting = self.interrupts.interrupting
+        head = '─ Interrupting ' if interrupting else '─ Working '
+        glyph, reset = self.spinner().frame(self.clock()), '\x1b[0m'
+        candidates = self._interrupting_title_candidates() if interrupting else self._working_title_candidates()
         title = truncate(head + glyph, width)
         for parts in candidates:
             candidate = f'{head}{glyph} {" · ".join(parts)} '
@@ -1261,16 +1361,49 @@ class LivePrompt:
             title = f'{head}{theme.sgr(theme.ACCENT)}{glyph}{reset}{muted}{title[len(head + glyph) :]}'
         return title
 
+    def _interrupting_title_candidates(self) -> list[list[str]]:
+        """Candidate fragments for the Interrupting rule; names the cleanup stage once it passes a second."""
+        elapsed = format_duration(self.interrupts.elapsed)
+        stage = self.interrupts.stage if self.interrupts.interrupted_elapsed >= 1.0 else ''
+        detail = [elapsed, stage] if stage else [elapsed]
+        if self._editing is not None:
+            keys = self.working_keys()
+            stop_editing = self.control_hints().hint('stop-editing').render(separator=' to ')
+            return [[*detail, *keys], keys, [stop_editing]]
+        if keys := self.working_keys():
+            return [[*detail, *keys], [elapsed, *keys], keys, *([[stage]] if stage else ()), [elapsed]]
+        return [detail, [stage], [elapsed]] if stage else [detail]
+
+    def _working_title_candidates(self) -> list[list[str]]:
+        """Candidate fragments for the Working rule while work runs normally."""
+        controls = self.control_hints()
+        interrupt = controls.hint('interrupt').render(separator=' to ')
+        stop_editing = controls.hint('stop-editing').render(separator=' to ')
+        elapsed = format_duration(self.interrupts.elapsed)
+        if self._editing is not None:
+            # Esc stops the edit rather than interrupting, so the edit's keys replace the Esc hint.
+            keys = self.working_keys()
+            return [[elapsed, *keys], keys, [stop_editing]]
+        # Esc, unlike Ctrl+C, never counts toward the double press that quits.
+        candidates = [[elapsed, interrupt]]
+        # Queue and steer hints only matter once there is something to send.
+        if keys := self.working_keys():
+            candidates = [[elapsed, interrupt, *keys], [elapsed, *keys], keys]
+            if self.queued_messages and self.questions.menu is None:
+                # Ctrl+N is the first hint to give way when the row is full.
+                candidates.insert(0, [elapsed, interrupt, *keys, controls.hint('steer-next').render(separator=' to ')])
+        candidates.append([interrupt])
+        return candidates
+
     def working_keys(self) -> list[str]:
         """The working title's keys: queue edits and question routing come before generic sending.
 
-        After-turn delivery keeps "Enter to queue"; only opt-in delivery names its timing.
+        After-turn delivery keeps "Enter to queue"; otherwise Send and the steer key name their timing.
         """
         send = self.key_label('send')
         if self._editing is not None:
-            save = 'choose delivery' if self.send_route() == 'choose-save' else 'save'
             return [
-                f'{send} to {save}',
+                f'{send} to save',
                 self.control_hints().hint('stop-editing').render(separator=' to '),
                 'Clear it to remove',
             ]
@@ -1280,14 +1413,11 @@ class LivePrompt:
             )
         if not (self.queued_messages or self.buffer.text.strip()):
             return []
-        route = self.send_route()
-        if self.busy_delivery() == 'after-turn':
-            action = 'queue'
-        elif route == 'choose':
-            action = 'choose delivery'
-        else:
-            action = 'send at next checkpoint' if route == 'next-checkpoint' else 'queue after turn'
-        return [f'{send} to {action}', f'{self.key_label("steer")} to steer']
+        steer = self.key_label('steer')
+        if self.send_route() == 'next-checkpoint':
+            return [f'{send} to send at next checkpoint', f'{steer} to queue after turn']
+        action = 'queue' if self.busy_delivery() == 'after-turn' else 'queue after turn'
+        return [f'{send} to {action}', f'{steer} to steer']
 
     def input_hint(self, *, width: int | None = None) -> str:
         """Keep effective controls discoverable without truncating notices or model status."""
@@ -1295,9 +1425,8 @@ class LivePrompt:
         hints: list[str]
         if self._editing is not None:
             steer = self.key_label('steer')
-            action = 'Choose delivery' if self.send_route() == 'choose-save' else 'Save/requeue'
             stop = self.control_hints().hint('stop-editing', 'Stop editing').render(separator=': ')
-            hints = [f'{send}: {action}', stop, f'{steer}: Steer/send', 'Clear to remove']
+            hints = [f'{send}: Save/requeue', stop, f'{steer}: Steer/send', 'Clear to remove']
         elif self.questions.menu is not None:
             hints = self.questions.hints(
                 send_label=send, newline_label=newline, question_label=self.key_label('question')
@@ -1355,7 +1484,7 @@ class LivePrompt:
         existing loop, without adding periodic polling.
         """
         now = self.clock()
-        if self.interrupts.active or self._panel_shown:
+        if self.interrupts.visible or self._panel_shown:
             self._animated_at = now
         expired = self.images.expire_notice()
         if not self._suspended and (
@@ -1369,7 +1498,7 @@ class LivePrompt:
         else:
             # Output written too soon after the last frame waits for this, idle or not.
             self.output.refresh()
-        if self.interrupts.active:
+        if self.interrupts.visible:
             return min(ANIMATED_REPAINT, self.spinner().interval, self.images.notice_remaining())
         # The frame just painted may have found the panel's first fork or task.
         if self._panel_shown or now - self._animated_at < IDLE_REPAINT:
@@ -1384,6 +1513,11 @@ class LivePrompt:
             self.refresh_completions()
             self.paint()
             self.keys.start()
+
+    @property
+    def stepped_aside(self) -> int:
+        """How many menus, dialogs or commands hold the editor suspended now."""
+        return self._suspended
 
     @asynccontextmanager
     async def suspended(self) -> AsyncGenerator[None]:
@@ -1455,6 +1589,22 @@ class LivePrompt:
             self.output.restore()
 
 
+def _shell_prefix(text: str) -> tuple[str, int, int]:
+    """`(marker, bangs, skip)` matching `shell_command(text)`, or `('', 0, 0)`.
+
+    `bangs` ends the last `!`; `skip` also hides the whitespace before the command once one follows, so a bare `! `
+    still shows its space.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith('!'):
+        return '', 0, 0
+    first_end = len(text) - len(stripped) + 1
+    after_first = text[first_end:].lstrip()
+    marker, bangs = ('!!', len(text) - len(after_first) + 1) if after_first.startswith('!') else ('!', first_end)
+    command = text[bangs:].lstrip()
+    return marker, bangs, len(text) - len(command) if command else bangs
+
+
 def _capped(rows: list[str], *, limit: int, room: int, more: str) -> list[str]:
     """Up to `limit` rows plus a `more` count for the rest, never taller than `room`."""
     if len(rows) <= min(limit, room):
@@ -1489,6 +1639,7 @@ def _toolbar_text(text: str) -> str:
 
 
 _DRAFT_EDIT_KEYS = frozenset({'backspace', 'delete', 'left', 'right', 'home', 'end'})
+_KILL_KEYS = frozenset({'ctrl-u', 'ctrl-w', 'alt-backspace'})
 
 
 def _edits_draft(key: str) -> bool:

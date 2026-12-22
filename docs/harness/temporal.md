@@ -10,8 +10,6 @@ description: "Make Pydantic AI agents durable with Temporal, running model reque
 
 Import [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] and its supporting types from `pydantic_ai_harness.temporal`, and install the `pydantic-ai-harness[temporal]` extra. The code lives in `pydantic_ai.durable_exec.temporal` until Pydantic AI v3, when it moves to the harness. Both paths give the same objects, so imports from `pydantic_ai.durable_exec.temporal` keep working until v3, and switching between them doesn't change any recorded activity name. The deprecated `TemporalAgent` is not re-exported here; it stays importable from the core path until v3.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Durable Execution
 
 In Temporal's durable execution implementation, a program that crashes or encounters an exception while interacting with a model or API will retry until it can successfully complete.
@@ -306,7 +304,8 @@ Temporal workflow, as they do on DBOS and Prefect. Three things are specific to 
 `FileChangeRequestedEvent`, `FileWrittenEvent`, `FileEditedEvent` and `DirectoryCreatedEvent` reach your
 listeners as they happen. Other tools run in activities, and their events arrive when the activity completes,
 before the tool's result: `FileReadEvent`, `DirectoryListedEvent` and `FilesSearchedEvent` from the file
-tools, and `CommandStartedEvent`, `CommandOutputEvent` and `CommandFinishedEvent` from `shell`. A replay
+tools, and `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent` and `CommandFinishedEvent` from
+`shell`, so a `CommandProgressEvent` says the log grew, not that the command is still running. A replay
 delivers the same events again from the activity's recorded result. When Temporal replays a workflow,
 approval listeners run again, so make their external effects idempotent. Keep the write tools in the workflow: one moved into an activity, for example with
 `SetToolMetadata(temporal=...)`, raises `UserError` rather than writing without asking listeners.
@@ -360,7 +359,7 @@ Attach [capabilities](../capabilities/overview.md) that need registering when th
 
 Inside a workflow, the deprecated `TemporalAgent` refuses a per-run capability that can't run durably at all, such as [`PlaywrightBrowser`](playwright.md), [`CDPBrowser`](cdp-browser.md), [`Peers`](peers.md) or [`IPythonCodeMode`](ipython-code-mode.md): passing one to `agent.run(capabilities=[...])` raises a `UserError`, as wrapping an agent that uses one does.
 
-[`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.root_capability.capabilities` to keep the bound [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a workflow, the capabilities the list adds are held to the same rule as `agent.run(capabilities=[...])`.
+[`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override] replaces the agent's capabilities, so build its list from `agent.effective_root_capability.capabilities` to keep the bound [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability]: a list without it raises a [`UserError`][pydantic_ai.exceptions.UserError]. Inside a workflow, the capabilities the list adds are held to the same rule as `agent.run(capabilities=[...])`.
 
 ### Instructions that read external data
 
@@ -732,6 +731,8 @@ Under the hood, the live model stream is published by [`workflow_stream_event_ha
 Events emitted via [`ctx.emit()`][pydantic_ai.tools.RunContext.emit] from a tool, which runs inside an activity that can't reach the run's event stream, are recorded in the activity's result, and the workflow emits them when the activity completes, before the tool's [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent]. A replay emits them again from the recorded result, and only the attempt that completes counts. This covers both [custom events](../agent.md#custom-events) emitted by application tools and [capability events](../capabilities/overview.md#capability-events) emitted by a capability's own tools or its [`@durable_operation`][pydantic_ai.capabilities.durable_operation] methods. Emitting from an event stream handler, or emitting a capability event that's dispatched immediately from any activity, raises a `UserError`: emit those from [capability](../capabilities/overview.md) hooks, which run in the workflow, instead.
 
 Capability listeners registered with [`@on_event`][pydantic_ai.capabilities.on_event] run in workflow code rather than in a durable unit, so they re-run on every workflow replay and must be deterministic. Keep I/O in a durability `event_stream_handler=`, which runs in its own activity.
+
+[State functions](../capabilities/custom.md#state) (`get_state()` and `@agent.state` or `@capability.state` functions) also run in workflow code and must be deterministic. Read values from `deps`, or fetch them through a [durable operation](../capabilities/custom.md#durable-capability-operations).
 
 [`Agent.run_stream_sync()`][pydantic_ai.agent.Agent.run_stream_sync] is not for workflow code: it requires no running event loop and wraps `run_stream()`. Under [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], use the buffered async streaming APIs above or [`Agent.run()`][pydantic_ai.agent.Agent.run] with an event stream handler. Outside a workflow, an agent with `TemporalDurability` behaves like a normal agent, so `run_stream_sync()` works as usual. (Wrapper `TemporalAgent` forbids `run_stream` inside workflows — use `run` + event stream handler there.)
 

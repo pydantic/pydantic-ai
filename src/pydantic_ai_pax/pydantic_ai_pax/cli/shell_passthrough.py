@@ -10,16 +10,19 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING
 
+import anyio
 from rich.console import Console
 from rich.text import Text
 
 from pydantic_ai.messages import ModelRequestPart, ToolResultSource
 from pydantic_ai.workspaces import CommandResult, Workspace
+from pydantic_ai_pax.cli.bang_lines import BangLine
 from pydantic_ai_pax.cli.shell_terminal import (
     COMMAND_ENVIRONMENT,
     PtyRun,
@@ -42,6 +45,8 @@ if TYPE_CHECKING:
 HELP = (
     '!COMMAND: Run COMMAND with the system shell (/bin/sh, or cmd.exe on Windows); save command and output for the next prompt.'
     ' In a /workspace conversation it runs in the sandbox.'
+    ' It runs beside the prompt: Esc or Ctrl+C stops it, Ctrl+B moves it to the background,'
+    ' and /tasks stop ID stops it there.'
     ' On this machine, a full-screen program such as `!vim` gets the terminal, and only its exit status is saved\n'
     '!!COMMAND: Give COMMAND the terminal from the start, for prompts and REPLs; save only its exit status.'
     ' Only on this machine, not in a sandbox'
@@ -51,6 +56,12 @@ HELP = (
 _INTERRUPT_GRACE = 0.25
 _OUTPUT_DRAIN_GRACE = 0.1
 _MAX_OUTPUT_CHARS = 100_000
+_FOOTER_LINES = 10
+"""Output lines shown when a `!` line that ran out of the transcript ends."""
+_SECRET_POLL = 0.1
+"""Seconds between checks whether a `!` line beside the editor reads a password."""
+_ENDED_GRANT_GRACE = 0.1
+"""Seconds a `!` line whose command has ended still waits for a terminal no other line holds."""
 
 
 def _shell_output(command: str, *, exit_code: int | None, content: str) -> list[ModelRequestPart]:
@@ -81,8 +92,9 @@ def _uncaptured(command: str, *, exit_code: int | None, status: str) -> list[Mod
 class _ShellOutput(asyncio.SubprocessProtocol):
     """Observe shell exit independently of descendants keeping its output pipes open."""
 
-    def __init__(self, *, console: Console) -> None:
+    def __init__(self, *, console: Console, line: BangLine | None = None) -> None:
         self.console = console
+        self.line = line
         self.pty: PtyRun | None = None
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         self.exited, self.closed = asyncio.Event(), asyncio.Event()
@@ -99,7 +111,9 @@ class _ShellOutput(asyncio.SubprocessProtocol):
             captured.write(text[:remaining])
             if len(text) > remaining:
                 captured.write(_truncated())
-        if text:
+        if text and self.line is not None:
+            self.line.output(text)
+        if text and (self.line is None or self.line.echo):
             # A printed file may hold terminal controls; none reach the terminal live.
             self.console.print(
                 terminal_text(text, keep='\n\t\r'), end='', markup=False, highlight=False, soft_wrap=True
@@ -149,7 +163,13 @@ def shell_command(text: str) -> str | None:
 
 
 async def run_shell_command(
-    command: str, *, console: Console, interrupts: Interrupts, cwd: Path
+    command: str,
+    *,
+    console: Console,
+    interrupts: Interrupts,
+    cwd: Path,
+    line: BangLine | None = None,
+    released: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
 ) -> list[ModelRequestPart]:
     """Run locally in `cwd`, the session's directory, and return parts for the next model request.
 
@@ -158,12 +178,14 @@ async def run_shell_command(
     exit status. A leading `!` (typed as `!!command`) gives the command the terminal from the start
     (`run_in_terminal`). Ctrl+C cancels only this command, not Pax; cancellation terminates the
     shell's process tree.
+
+    With `line`, the editor stays live: keys stay with it and `line` stops the command. A password prompt gets the
+    keys, and a full-screen program the terminal, inside `released`, when it grants them.
     """
     if command.startswith('!'):
         return await run_in_terminal(command[1:].strip(), console=console, cwd=cwd)
-    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
-    console.print('Shell command and output saved for the next prompt', style=theme.color(theme.MUTED))
-    output = _ShellOutput(console=console)
+    _header(console, command, line, 'Shell command and output saved for the next prompt')
+    output = _ShellOutput(console=console, line=line)
     terminal = attached_terminal()
     pty = (
         None
@@ -171,24 +193,41 @@ async def run_shell_command(
         else PtyRun(
             terminal=terminal,
             capture=lambda data: output.pipe_data_received(1, data),
-            interrupt=interrupts.cancel,
+            interrupt=interrupts.cancel if line is None else line.cancel,
+            keys=line is None,
         )
     )
     output.pty = pty
+
+    # Beside the editor, a command without a pseudo-terminal must not read the composer's keys.
+    stdin = None if line is None else subprocess.DEVNULL
+
+    async def execute() -> None:
+        if pty is None or line is None or released is None:
+            return await _execute(command, output=output, cwd=cwd, stdin=stdin)
+        finished = anyio.Event()
+        # A task, not a task group, so a launch error reaches the handler below unwrapped.
+        screen = asyncio.create_task(_terminal_on_demand(pty, line, released, finished))
+        try:
+            await _execute(command, output=output, cwd=cwd)
+        finally:
+            finished.set()
+            await screen
 
     started = time.monotonic()
     error: str | None = None
     completed = True
     try:
-        completed = await interrupts.run(_execute(command, output=output, cwd=cwd))
+        completed = await (interrupts.run if line is None else line.run)(execute())
     except (OSError, ValueError) as exc:  # `ValueError`: the command text contains a NUL byte.
         error = str(exc)
     finally:
         if pty is not None:
             pty.close()
             output.pipe_connection_lost(1, None)
-    if output.needs_newline:
+    if output.needs_newline and (line is None or line.echo):
         console.print()
+    _footer(console, command, line, output.stdout.getvalue() + output.stderr.getvalue())
     if pty is not None and pty.handed_over:
         console.print('Full-screen command: only its exit status is saved', style=theme.color(theme.MUTED))
         status = _report(console, error=error, completed=completed, exit_code=output.exit_code, started=started)
@@ -204,13 +243,18 @@ async def run_shell_command(
 
 
 async def run_workspace_command(
-    command: str, *, place: 'ShellLineWorkspace', console: Console, interrupts: Interrupts
+    command: str,
+    *,
+    place: 'ShellLineWorkspace',
+    console: Console,
+    interrupts: Interrupts,
+    line: BangLine | None = None,
 ) -> list[ModelRequestPart] | None:
     """Run in `place`, such as the conversation's sandbox, and return parts for the next model request.
 
     The workspace returns the output once the command exits, so it shows then, not as it arrives.
     Ctrl+C cancels the command, read as a key (`ctrl_c_as_key`) as for a local one. A `!!command` needs
-    this terminal, so it is refused and `None` returned.
+    this terminal, so it is refused and `None` returned. With `line`, keys stay with the editor and `line` stops it.
     """
     if command.startswith('!'):
         console.print(
@@ -219,8 +263,9 @@ async def run_workspace_command(
             markup=False,
         )
         return None
-    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
-    console.print(f'Runs in {place.name}; command and output saved for the next prompt', style=theme.color(theme.MUTED))
+    _header(console, command, line, f'Runs in {place.name}; command and output saved for the next prompt')
+    if line is not None:
+        line.activity = f'running in {place.name}'
     started = time.monotonic()
     error: str | None = None
     result: CommandResult | None = None
@@ -230,10 +275,10 @@ async def run_workspace_command(
         result = await Workspace(place.workspace).run(command, shell=True)
 
     completed = True
-    terminal = attached_terminal()
+    terminal = attached_terminal() if line is None else None
     try:
         with contextlib.nullcontext() if terminal is None else ctrl_c_as_key(terminal, interrupts.cancel):
-            completed = await interrupts.run(execute())
+            completed = await (interrupts.run if line is None else line.run)(execute())
     except Exception as exc:  # noqa: BLE001 -- a failed sandbox command must not end the shell.
         error = error_message(exc)
     stdout = stderr = ''
@@ -241,7 +286,7 @@ async def run_workspace_command(
     if result is not None:
         stdout, stderr, exit_code = _capped(result.stdout), _capped(result.stderr), result.exit_code
         for text in (stdout, stderr):
-            if text:
+            if text and (line is None or line.echo):
                 # The sandbox's output, which a file it prints may control, gets no terminal escapes; the model sees it as is.
                 console.print(
                     terminal_text(text),
@@ -250,6 +295,7 @@ async def run_workspace_command(
                     highlight=False,
                     soft_wrap=True,
                 )
+    _footer(console, command, line, stdout + stderr)
     status = _report(console, error=error, completed=completed, exit_code=exit_code, started=started)
     return _captured(
         command,
@@ -258,6 +304,106 @@ async def run_workspace_command(
         stdout=stdout,
         stderr=stderr,
     )
+
+
+def _header(console: Console, command: str, line: BangLine | None, note: str) -> None:
+    """Echo the command and where its output goes, unless `line` runs it out of the transcript."""
+    if line is None or line.echo:
+        console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
+        console.print(note, style=theme.color(theme.MUTED))
+
+
+def _footer(console: Console, command: str, line: BangLine | None, output: str) -> None:
+    """Name a line that ran out of the transcript, with its last output lines, above how it ended."""
+    if line is None or line.echo:
+        return
+    console.print(Text.assemble(('$ ', theme.color(theme.ACCENT)), command))
+    if tail := output.rstrip('\n').splitlines()[-_FOOTER_LINES:]:
+        console.print(terminal_text('\n'.join(tail)), markup=False, highlight=False, soft_wrap=True)
+    where = 'in the background' if line.backgrounded else 'during the turn'
+    console.print(f'Ran {where}; command and output saved for the next prompt', style=theme.color(theme.MUTED))
+
+
+async def _terminal_on_demand(
+    pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+) -> None:
+    """Give a foreground line the keys while it reads a password, and the terminal once it goes full screen."""
+    # A screen request is taken even when the command has already ended: its held output is still to be shown.
+    while not pty.wants_terminal.is_set():
+        if finished.is_set():
+            return
+        # Checked on the clock, not on output: a prompt may go to stderr, or be followed by none.
+        if pty.reading_secret() and not line.backgrounded:
+            await _relay_secret(pty, released, finished)
+        with anyio.move_on_after(_SECRET_POLL):
+            await _either(finished, pty.wants_terminal)
+    await _take_screen(pty, line, released, finished)
+
+
+async def _either(finished: anyio.Event, requested: asyncio.Event) -> None:
+    """Wait until the command ends or asks for the terminal."""
+    async with anyio.create_task_group() as race:
+
+        async def ask() -> None:
+            await requested.wait()
+            race.cancel_scope.cancel()
+
+        race.start_soon(ask)
+        await finished.wait()
+        race.cancel_scope.cancel()
+
+
+@asynccontextmanager
+async def _granted(
+    released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event, *, grace: float = 0
+) -> AsyncGenerator[bool]:
+    """`released()`, or `False` once the command has ended and `grace` passed with another line on the terminal.
+
+    With `grace`, an ended command still gets a terminal no one holds, so a full-screen program that exits at
+    once is shown; without it, an ended command gets none.
+    """
+    granted = False
+    async with AsyncExitStack() as stack:
+        async with anyio.create_task_group() as race:
+
+            async def stop() -> None:
+                await finished.wait()
+                await anyio.sleep(grace)
+                race.cancel_scope.cancel()
+
+            race.start_soon(stop)
+            granted = await stack.enter_async_context(released())
+            race.cancel_scope.cancel()
+        yield granted and (bool(grace) or not finished.is_set())
+
+
+async def _take_screen(
+    pty: PtyRun, line: BangLine, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+) -> None:
+    """Hand a full-screen command the terminal until it ends, or drop its screen when there is none to take."""
+    if line.backgrounded:
+        return pty.discard_screen()
+    async with _granted(released, finished, grace=_ENDED_GRANT_GRACE) as granted:
+        # Its session is no longer on the terminal, or it ended while another line had it.
+        if not granted:
+            return pty.discard_screen()
+        try:
+            pty.take_terminal()
+            await finished.wait()
+            # A command that ended before the handover may have output left to show.
+            await pty.drain()
+        finally:
+            pty.close()
+
+
+async def _relay_secret(
+    pty: PtyRun, released: Callable[[], AbstractAsyncContextManager[bool]], finished: anyio.Event
+) -> None:
+    """Send typed keys to the command while it reads a password, with the editor stepped aside."""
+    async with _granted(released, finished) as granted:
+        with pty.keys_relayed() if granted else contextlib.nullcontext():
+            while pty.reading_secret() and not finished.is_set():
+                await anyio.sleep(_SECRET_POLL)
 
 
 def _truncated() -> str:
@@ -270,7 +416,7 @@ def _capped(text: str) -> str:
     return text if len(text) <= _MAX_OUTPUT_CHARS else text[:_MAX_OUTPUT_CHARS] + _truncated()
 
 
-async def _execute(command: str, *, output: _ShellOutput, cwd: Path) -> None:
+async def _execute(command: str, *, output: _ShellOutput, cwd: Path, stdin: int | None = None) -> None:
     """Run `command` in `cwd` through `output`, on its pseudo-terminal if it has one, and record its exit status."""
     pty = output.pty
     loop = asyncio.get_running_loop()
@@ -283,7 +429,7 @@ async def _execute(command: str, *, output: _ShellOutput, cwd: Path) -> None:
             lambda: output,
             command,
             start_new_session=True,
-            stdin=None,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=cwd,

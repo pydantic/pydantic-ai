@@ -511,10 +511,12 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         'root_capability',  # live capability chain, reattached from the worker's agent on load
         'pending_messages',  # live run queue; replaced by an `EnqueueGuard` on load
         '_compaction_requests',  # live run state; `request_compaction` raises inside a child task
+        '_code_unloaded_cache',  # run-local cache of history-derived state; a child task's context starts its own
         'messages',  # full history would ride in every child task payload
         'prompt',  # multi-modal content would ride in every child task payload
         'validation_context',  # arbitrary user object; rebuilt from the worker's agent on load
         'model_settings',  # only set for model requests, which receive it as their own parameter
+        'model_request_parameters',  # only set while `process_history` runs; documented to raise in a durable one
         '_mcp_tool_defs_cache',  # run-local cache read and written workflow-side
         '_appended_messages',  # run-local record of the history, kept workflow-side
         '_event_stream_buffer',  # live run event buffer; child task events cross as recorded effects

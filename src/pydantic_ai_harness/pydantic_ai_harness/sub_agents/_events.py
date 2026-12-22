@@ -110,6 +110,8 @@ class DelegationFinishedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name
     """The task whose run started this one, or `None` when the top-level run did."""
     duration_ms: float
     """Wall-clock milliseconds from just after the start event was emitted until the delegation settled."""
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
 
     @model_validator(mode='before')
     @classmethod

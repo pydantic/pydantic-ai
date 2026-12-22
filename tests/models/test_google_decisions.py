@@ -1,8 +1,8 @@
 """Tests for `GoogleDecisionsModel`, the Gemini API's decisions endpoint as a decision model.
 
-The recorded tests run against `gemini-decision-1`. The mocked ones cover what no real response produces, with bodies
-shaped like the live ones: answers keyed by the question IDs the request used, unrounded float64 probabilities, and
-usage in `total_input_tokens`.
+The recorded tests run against `gemini-decision-1` and `gemini-decision-2`. The mocked ones cover what no
+real response produces, with bodies shaped like the live ones: answers keyed by the question IDs the
+request used, unrounded float64 probabilities, and usage in `total_input_tokens`.
 """
 
 from __future__ import annotations as _annotations
@@ -21,6 +21,8 @@ from pydantic_ai import (
     BinaryImage,
     BoolCriteria,
     ModelAPIError,
+    ModelAuthenticationError,
+    ModelConnectionError,
     ModelHTTPError,
     ModelRequest,
     ModelResponse,
@@ -43,7 +45,13 @@ from .._inline_snapshot import snapshot
 from ..conftest import IsStr, RequestCapture, TestEnv, try_import
 
 with try_import() as imports_successful:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
+    from google.genai import Client
     from google.genai.types import PartMediaResolution, PartMediaResolutionLevel
+    from google.oauth2.credentials import Credentials as GoogleCredentials
 
     from pydantic_ai.models.google_decisions import GoogleDecisionsModel
     from pydantic_ai.providers.google import GoogleProvider
@@ -51,6 +59,7 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='google-genai not installed')
 
 MODEL_NAME = 'gemini-decision-1'
+MODEL_2_NAME = 'gemini-decision-2'
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
 Answer = dict[str, JsonValue]
@@ -74,9 +83,9 @@ class Captured:
         return [_json.validate_json(request.content) for request in self.requests]
 
 
-def mock_model(handler: Handler) -> GoogleDecisionsModel:
+def mock_model(handler: Handler, model_name: str = MODEL_NAME) -> GoogleDecisionsModel:
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    return GoogleDecisionsModel(MODEL_NAME, provider=GoogleProvider(api_key='test-key', http_client=http_client))
+    return GoogleDecisionsModel(model_name, provider=GoogleProvider(api_key='test-key', http_client=http_client))
 
 
 def decisions_response(answers: Mapping[str, Answer], input_tokens: int = 280) -> httpx2.Response:
@@ -506,6 +515,50 @@ async def test_connection_error(allow_model_requests: None):
         await agent.run('Server is down')
 
 
+@pytest.mark.parametrize(
+    ('make_error', 'expected'),
+    [
+        pytest.param(
+            lambda: GoogleAuthTransportError('token endpoint unreachable'), ModelConnectionError, id='transport'
+        ),
+        pytest.param(lambda: GoogleAuthRefreshError('missing token file'), ModelAuthenticationError, id='permanent'),
+    ],
+)
+async def test_credential_refresh_error(
+    allow_model_requests: None,
+    make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
+    expected: type[ModelConnectionError | ModelAuthenticationError],
+):
+    """A failed credential refresh raises a `ModelAPIError`, not google-auth's own error (#17379).
+
+    A decision model reaches the Gemini API through a client the caller built, so one built with Google
+    Cloud credentials refreshes them before the request. Nothing is sent, so there is nothing to record.
+    """
+    error = make_error()
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    client = Client(vertexai=True, credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleDecisionsModel(MODEL_NAME, provider=GoogleProvider(client=client))
+    agent = Agent(model, output_type=bool, instructions='Urgent?')
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        await agent.run('Server is down')
+
+    assert type(exc_info.value) is expected
+    assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
+    assert exc_info.value.__cause__ is error
+
+
 def _not_json(request: httpx2.Request) -> httpx2.Response:
     return httpx2.Response(200, text='not json')
 
@@ -580,20 +633,102 @@ async def test_question_limit():
     assert endpoint.requests == []
 
 
-def test_infer_model(env: TestEnv):
+@pytest.mark.parametrize('model_name', [MODEL_NAME, MODEL_2_NAME])
+def test_infer_model(env: TestEnv, model_name: str):
     env.set('GOOGLE_API_KEY', 'test-key')
 
-    model = infer_model(f'google-decisions:{MODEL_NAME}')
+    model = infer_model(f'google-decisions:{model_name}')
 
     assert isinstance(model, GoogleDecisionsModel)
     assert (model.model_id, model.system, model.base_url) == (
-        f'google-decisions:{MODEL_NAME}',
+        f'google-decisions:{model_name}',
         'google-decisions',
         'https://generativelanguage.googleapis.com/',
     )
-    profile = infer_model_profile(f'google-decisions:{MODEL_NAME}')
+    profile = infer_model_profile(f'google-decisions:{model_name}')
     assert (profile.get('supports_text_output'), profile.get('default_structured_output_mode')) == (False, 'tool')
     assert model.profile.get('supports_image_input') is True
+
+
+@pytest.mark.vcr
+async def test_output_type_decision_2(allow_model_requests: None, gemini_api_key: str, request_capture: RequestCapture):
+    """`gemini-decision-2` answers the same three question kinds in the same shape as `gemini-decision-1`.
+
+    Its `noul` probabilities are not clamped to `0.01..0.99`, and a `score` answer's `confidence` is
+    spread-aware rather than the likeliest level's probability: the snapshot below pins the recorded
+    `urgency` confidence below its top level probability, from the one recorded response.
+    """
+    provider = GoogleProvider(api_key=gemini_api_key, http_client=request_capture.http_client(timeout=30))
+    model = GoogleDecisionsModel(MODEL_2_NAME, provider=provider)
+    agent = Agent(model, output_type=Ticket)
+
+    result = await agent.run('The blender arrived with a cracked jar. I want my money back today.')
+
+    assert request_capture.paths == ['/v1beta/decisions']
+    assert request_capture.bodies('/decisions') == snapshot(
+        [
+            {
+                'model': 'gemini-decision-2',
+                'input': 'The blender arrived with a cracked jar. I want my money back today.',
+                'questions': {
+                    'q0': {
+                        'type': 'noul',
+                        'instructions': '{"field": "refund", "question": "Do they want a refund?", "goal": "Triage a support ticket."}',
+                        'criteria': {
+                            'true_description': 'They ask for their money back.',
+                            'false_description': 'They do not.',
+                        },
+                    },
+                    'q1': {
+                        'type': 'choice',
+                        'instructions': '{"field": "area", "question": "Which team owns it?", "goal": "Triage a support ticket."}',
+                        'criteria': {'billing': None, 'product defect': None},
+                    },
+                    'q2': {
+                        'type': 'score',
+                        'instructions': '{"field": "urgency", "question": "How urgent is it?", "goal": "Triage a support ticket."}',
+                        'criteria': ['Can wait a week', 'Should be handled today', 'Needs a reply within the hour'],
+                    },
+                },
+            }
+        ]
+    )
+
+    assert result.output == snapshot(Ticket(refund=True, area='product defect', urgency=1))
+    assert (result.response.provider_name, result.response.model_name) == ('google-decisions', MODEL_2_NAME)
+    assert result.response.provider_details == snapshot(
+        {
+            'confidence': {'refund': 0.986666, 'area': 0.7645209598993988, 'urgency': 0.5555290249552334},
+            'probabilities': {
+                'area': {'billing': 0.2354790401006013, 'product defect': 0.7645209598993988},
+                'urgency': {'0': 0.08800985963503222, '1': 0.6394734720678669, '2': 0.272516668297101},
+            },
+            'scores': {'urgency': 1.1845068086620687},
+        }
+    )
+
+
+@pytest.mark.parametrize('noul,expected', [(0.0, False), (1.0, True)])
+async def test_decision_2_noul_at_the_bounds(allow_model_requests: None, noul: float, expected: bool):
+    """A `noul` of exactly `0.0` or `1.0` is accepted and reports confidence `1.0`.
+
+    Mocked, because no recorded response carries an exact bound; whether the API emits one is a provider
+    property this test cannot verify.
+    """
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return decisions_response({'q0': {'type': 'noul', 'noul': noul, 'confidence': max(noul, 1 - noul)}})
+
+    agent = Agent(mock_model(respond, MODEL_2_NAME), output_type=bool, instructions='Is this true?')
+
+    result = await agent.run('Water is wet.')
+
+    assert result.output is expected
+    # The boolean alone cannot tell `0.0`/`1.0` from a clamp to `0.01`/`0.99`, but its reported
+    # confidence can: unclamped bounds report `1.0`, where clamped ones would report `0.98`.
+    assert result.response.provider_details == snapshot(
+        {'confidence': {'response': 1.0}, 'probabilities': {}, 'scores': {}}
+    )
 
 
 @pytest.mark.parametrize('provider', ['google', 'google-decisions'])

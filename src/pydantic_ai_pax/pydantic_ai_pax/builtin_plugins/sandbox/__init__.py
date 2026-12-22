@@ -277,11 +277,16 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         """Where the tools run; a change, such as `/workspace bubblewrap` or `/permissions full`, is appended."""
         return lambda ctx: InstructionPart(self._instructions(ctx), dynamic=True, name='workspace', on_change='append')
 
+    _BUBBLEWRAP_NAME = 'the bubblewrap wrapper'
+
     def local_wrapper(self) -> LocalWrapper[None] | None:
         return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
 
+    def local_wrapper_name(self) -> str | None:
+        return self._BUBBLEWRAP_NAME if self.plugin.bubblewrap() else None
+
     def local_shell_line_workspace(self, local: WorkspaceBackend) -> ShellLineWorkspace:
-        return ShellLineWorkspace(workspace=bubblewrapped(local), name='the bubblewrap wrapper')
+        return ShellLineWorkspace(workspace=bubblewrapped(local), name=self._BUBBLEWRAP_NAME)
 
     def _instructions(self, ctx: RunContext[None]) -> str:
         if (ref := _owned(ctx.workspace.ref)) is None:
@@ -397,10 +402,19 @@ class _ConversationSandbox(ConversationWorkspace[None]):
     def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> ShellLineWorkspace | None:
         if (ref := history_sandbox(messages)) is None:
             return None
+        name = self.shell_line_workspace_name(messages)
+        assert name is not None
         return ShellLineWorkspace(
             workspace=_TrustSavingWorkspace(self._workspace(ref, messages), save=partial(self.plugin.sync_trust, ref)),
-            name=f'the {self.plugin.sandbox(ref, messages).provider.title} sandbox',
+            name=name,
         )
+
+    def shell_line_workspace_name(self, messages: Sequence[ModelMessage]) -> str | None:
+        if (ref := history_sandbox(messages)) is None:
+            return None
+        provider = _owner(ref)
+        assert provider is not None
+        return f'the {provider.title} sandbox'
 
     def _workspace(self, ref: WorkspaceRef, messages: Sequence[ModelMessage]) -> Workspace:
         """The sandbox `ref` names, with the variables `request_env` gave it; agent runs and `!` lines both use it."""
@@ -476,6 +490,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     `/workspace bubblewrap` wraps this folder's commands in bubblewrap instead, keeping every conversation in place.
     """
+
+    shapes_context = False
 
     # Tagged, so a build without bubblewrap uses the default instead of failing to load `workspace`.
     requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
