@@ -570,7 +570,7 @@ class Instrumentation(AbstractCapability[Any]):
             run_metadata=ctx.metadata,
             # A durable engine suspending this run mid-request (a polling or Retry-After wait) is
             # control flow: like the parent run span, the chat span stays UNSET.
-            is_control_flow=lambda error: suspends_run(ctx, error),
+            is_control_flow=ctx.durability.is_suspension_error,
         ) as (finish, _):
             self._record_step_composition(ctx, request_context)
             captured_response: ModelResponse | None = None

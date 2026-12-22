@@ -513,10 +513,10 @@ class RunInstrumentation:
         sets no attribute. Neither is a deferral, an approval request, a skip or a retried model request
         (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`,
         `RetryModelRequest`): they leave the status unset and set `pydantic_ai.control_flow` to the exception's
-        class name, as is an error the run's durable engine suspends the run with (AWS Lambda's is a
-        `BaseException`, so it leaves the status unset without that attribute).
-        A tool's `ModelRetry` or `ToolFailed` is an error, as
-        it is on the tool call's `execute_tool` span. `links` relate the span to spans that caused it
+        class name. So is the error the run's durable engine suspends it with, listed in its
+        `control_flow_error_types` (AWS Lambda's is a `BaseException`, so it leaves the status unset without
+        setting that attribute). A tool's `ModelRetry` or `ToolFailed` is an error, as it is on the tool call's
+        `execute_tool` span. `links` relate the span to spans that caused it
         without making them its parent, such as the `execute_tool` span of the call that started background work. In a
         Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
 
@@ -545,7 +545,7 @@ class RunInstrumentation:
             content=content,
             links=links,
             parent=self._parent_context(parent),
-            is_control_flow=lambda error: self._ctx.durability.is_suspension_error(error),
+            is_control_flow=self._ctx.durability.is_suspension_error,
         ) as span:
             yield span
 

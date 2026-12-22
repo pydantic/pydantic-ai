@@ -1719,6 +1719,9 @@ def open_model_request_span(
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
     `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
+    `is_control_flow` marks errors that end the request as control flow, left unrecorded with the status
+    unset; the agent flow passes the run's durable suspension check, while standalone `InstrumentedModel`
+    requests pass none.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
