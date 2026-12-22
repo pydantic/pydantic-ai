@@ -3104,7 +3104,7 @@ class TestNodeRunHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()
+                    await stream.get_output()  # pragma: lax no cover
             else:
                 await agent.run('hello')
 
@@ -3139,7 +3139,7 @@ class TestNodeRunHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()
+                    await stream.get_output()  # pragma: lax no cover
             else:
                 await agent.run('hello')
 
@@ -3160,7 +3160,7 @@ class TestNodeRunHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()
+                    await stream.get_output()  # pragma: lax no cover
             else:
                 await agent.run('hello')
 
@@ -3358,7 +3358,7 @@ class TestRunErrorHooks:
         with pytest.raises(UserError) as exc_info:
             if streaming:
                 async with agent.run_stream('hello') as stream:
-                    await stream.get_output()
+                    await stream.get_output()  # pragma: lax no cover
             else:
                 await agent.run('hello')
 
@@ -3909,7 +3909,7 @@ class TestToolValidateErrorHooks:
             return None  # pyright: ignore[reportReturnType]
 
         def bad_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[ToolCallPart('add', {'a': 'not a number', 'b': 2})])
+            return ModelResponse(parts=[ToolCallPart('add', {'a': 'not a number', 'b': 2})])  # pragma: no cover
 
         agent = Agent(FunctionModel(bad_args_model, stream_function=tool_calling_stream_function), capabilities=[hooks])
 
