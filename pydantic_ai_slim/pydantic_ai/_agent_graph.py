@@ -7925,7 +7925,7 @@ class SetFinalResult(AgentNode[DepsT, NodeRunEndT]):
 
 
 def _drop_unanswered_request_scoped_prompts(state: GraphAgentState) -> None:
-    """Remove the request-scoped `SystemPromptPart`s that no response will answer, in place.
+    """Remove the request-scoped system prompts and capability parts that no response will answer, in place.
 
     Called once a step has given up on getting a response: the run raised or was cancelled, or a
     capability asked for a retry without one. The parts were written for that step alone, so leaving
