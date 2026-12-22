@@ -6324,6 +6324,37 @@ def _recording_summarizer(prompts: list[str], output: str = 'THE SUMMARY') -> Fu
     return FunctionModel(model_fn)
 
 
+async def test_the_summarizer_isnt_shown_a_rewrite_value_a_kept_statement_replaced() -> None:
+    """A replaced `on_change='rewrite'` value was never sent to the model, so the summarizer isn't shown it either.
+
+    The statement that replaced it is in the message the compaction keeps, outside what it summarizes.
+    """
+    prompts: list[str] = []
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('start'),
+                StatePart(key='secret', content='OLD-SECRET', on_change='rewrite', source=UserSource()),
+            ]
+        ),
+        _assistant('x'),
+        _user('more'),
+        _assistant('y'),
+        ModelRequest(
+            parts=[
+                StatePart(key='secret', content='NEW-SECRET', on_change='rewrite', source=UserSource()),
+                UserPromptPart('go'),
+            ]
+        ),
+    ]
+
+    await compacted(SummarizingCompaction(model=_recording_summarizer(prompts), keep_messages=1), history)
+
+    [prompt] = prompts
+    assert 'start' in prompt
+    assert 'OLD-SECRET' not in prompt
+
+
 def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:
     """A stream-only summarizer that records its prompt and yields the summary in chunks."""
 

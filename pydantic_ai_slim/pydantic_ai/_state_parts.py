@@ -924,25 +924,27 @@ def _is_statement(part: ModelRequestPart, record_ids: Collection[str]) -> bool:
     return isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id in record_ids
 
 
-def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
+def drop_rewritten_state(
+    messages: list[ModelMessage], *, history: Sequence[ModelMessage] | None = None
+) -> list[ModelMessage]:
     """`messages` without the statements of `on_change='rewrite'` keys that `project_state` leaves out.
 
     For a realtime session's seeded history, which sends every other statement in full, and for a history rendered as
     data for another model to read (`render_history_as_data`): a rewrite key's earlier values are never sent, and
-    neither is its withdrawal.
+    neither is its withdrawal. One message for each of `messages`, so an index into them names the same message.
+
+    `history` is the whole history when `messages` is a part of it, such as the older messages a compaction
+    summarizes: which statements are replaced is decided against it, so a value a later statement outside `messages`
+    replaces is left out too. Statements are matched by `record_id`.
     """
     messages = _revive_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
-    last, ended = _latest(
-        part
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, StatePart)
-    )
+    statements = _statement_parts(messages if history is None else history)
+    last, ended = _latest(statements)
+    rewritten = {part.record_id for part in statements if _rewritten(part, last, ended)}
     return [
-        replace(message, parts=[part for part in message.parts if not _rewritten(part, last, ended)])
+        replace(message, parts=[part for part in message.parts if not _is_statement(part, rewritten)])
         if isinstance(message, ModelRequest)
         else message
         for message in messages

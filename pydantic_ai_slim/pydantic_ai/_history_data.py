@@ -135,7 +135,7 @@ def render_history_as_data(
     `summary`, `data` or `system`) and the `authority` it reaches a model with as attributes, plus the `tool` and
     `call_id` of a tool part, a tool return's `outcome`, a retry's `cause`, a capability part's `kind`, and a statement
     of state's `key`, with `change="withdrawn"` on a withdrawal. A statement of an `on_change='rewrite'` key that a
-    later one replaces is left out, as the model is only sent the latest. The body is
+    later statement in `messages` replaces is left out, as the model is only sent the latest. The body is
     escaped with [`wrap`][pydantic_ai.framing.wrap] as written, so no part's text can end its element, open another or
     speak in the application's voice, and a line in it that looks like another message stays inside its element.
     A file attached to a user prompt is never sent: the description or text of it that
