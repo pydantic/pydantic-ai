@@ -399,10 +399,10 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='outermost')
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> DetectLoops[AgentDepsT]:
-        """Return a fresh instance, so runs don't share the response being streamed, and an instance registered more
-        than once keeps a record for each registration.
+        """Return a fresh instance, so runs don't share the response being streamed.
 
-        What a run recorded is per-run capability state, kept for each `for_run` copy apart from the others.
+        It also keeps a record for each registration of an instance registered more than once: what a run recorded is
+        per-run capability state, kept for each `for_run` copy apart from the others.
         """
         return replace(self)
 
