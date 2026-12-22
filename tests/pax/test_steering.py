@@ -5,7 +5,7 @@ These tests pin Pax's local editor and session state machine and the order of it
 and `ProcessHistory` gates. They make no provider request, so there is nothing for a cassette to record.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from io import StringIO
 from itertools import takewhile
@@ -20,12 +20,14 @@ from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, FinalResultEven
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
+from pydantic_ai_pax.runtime import session as session_module
 from pydantic_ai_pax.runtime.peer_input import peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -95,7 +97,7 @@ async def test_checkpoint_refusal_queues_the_draft_once_after_the_turn() -> None
                 assert session.steering_status() == 'Steering at next checkpoint: 1'
                 release.set()
                 live.feed('escape')
-        assert session.steering_status() == 'Steering delivered: 1'
+        assert session.steering_status() == ''
 
 
 @pytest.mark.parametrize('retry', [False, True])
@@ -145,8 +147,7 @@ async def test_checkpoint_between_tool_and_request(retry: bool) -> None:
         sum(isinstance(p, UserPromptPart) and p.content == 'correction' for m in request for p in m.parts)
         for request in requests
     ] == ([0, 1, 1] if retry else [0, 1])
-    # Idle after the turn: the delivered count stays until the next prompt starts.
-    assert session.steering_status() == 'Steering delivered: 1'
+    assert session.steering_status() == ''
     assert session.unread_steering == []
     assert [
         part.content for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)
@@ -1544,7 +1545,7 @@ async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(wh
         part.content for message in session.messages for part in message.parts if isinstance(part, UserPromptPart)
     ] == ['start', 'late']
     assert session.unread_steering == [] and not session.steering_closed
-    assert session.steering_status() == 'Steering delivered: 1'
+    assert session.steering_status() == ''
 
 
 async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Path) -> None:
@@ -1585,3 +1586,46 @@ async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Pat
             assert rows[-1].startswith('ready')
             live.feed('up')
             assert live.buffer.text == 'change direction'
+
+
+async def test_steering_delivered_clears_after_a_few_seconds_and_when_the_turn_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(session_module, 'monotonic', lambda: now)
+    started, release, held, finish = anyio.Event(), anyio.Event(), anyio.Event(), anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        tools = ['work', 'hold'][sum(isinstance(m, ModelResponse) for m in messages) :]
+        yield {0: DeltaToolCall(name=tools[0])} if tools else 'done'
+
+    agent = Agent(FunctionModel(stream_function=respond))
+
+    @agent.tool_plain
+    async def work() -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    @agent.tool_plain
+    async def hold() -> str:
+        held.set()
+        await finish.wait()
+        return 'done'
+
+    session = Session(agent, deps=None)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(session.prompt, 'start')
+            await started.wait()
+            assert session.steer('correction')
+            release.set()
+            await held.wait()
+            assert session.steering_status() == 'Steering delivered: 1'
+            now = 4.9
+            assert session.steering_status() == 'Steering delivered: 1'
+            now = 5.0
+            assert session.steering_status() == ''
+            now = 0.0
+            finish.set()
+    assert session.steering_status() == ''
