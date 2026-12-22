@@ -137,6 +137,28 @@ def test_anthropic_provider_model_profile_inline_system_prompts(model_name: str,
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'request_scoped', 'mid_conversation_effort'),
+    [
+        ('claude-sonnet-5-6', True, True),
+        ('claude-opus-5-6', True, True),
+        ('claude-sonnet-5', False, False),
+    ],
+)
+def test_anthropic_provider_model_profile_request_scoped_and_mid_conversation_effort(
+    model_name: str, request_scoped: bool, mid_conversation_effort: bool
+):
+    """Both flags are set by `AnthropicProvider.model_profile()` from the published prefix lists.
+
+    Sonnet 5 is the negative case worth pinning: it accepts a request-scoped system entry but ignores it,
+    so it stays off both lists.
+    """
+    profile = AnthropicProvider.model_profile(model_name)
+    assert isinstance(profile, dict)
+    assert profile.get('supports_request_scoped_system_prompts', False) is request_scoped
+    assert profile.get('supports_mid_conversation_effort', False) is mid_conversation_effort
+
+
+@pytest.mark.parametrize(
     ('model_name', 'expected_mode'),
     [('claude-haiku-5-5', 'by_reference'), ('claude-sonnet-5', None)],
 )
