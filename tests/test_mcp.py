@@ -42,7 +42,7 @@ from opentelemetry import propagate
 from packaging.version import Version
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai import Agent, ConcurrencyLimiter, ToolsetTool, models
+from pydantic_ai import Agent, AgentRunResult, ConcurrencyLimiter, ToolsetTool, models
 from pydantic_ai._run_context import RunContext, get_current_run_context, set_current_run_context
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability, Instrumentation, Toolset
@@ -1712,7 +1712,7 @@ class TestMCPToolsetIntegration:
         opener, opener_opened, other = (
             (lowered, opened_events['wiki'], operator) if opener_lowered else (operator, opened_events['docs'], lowered)
         )
-        results: list[Any] = []
+        results: list[AgentRunResult[str]] = []
 
         async def run(agent: Agent[None, str]) -> None:
             results.append(await agent.run('Hello'))

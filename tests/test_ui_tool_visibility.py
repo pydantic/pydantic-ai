@@ -2167,6 +2167,7 @@ async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: Pr
 
 
 @pytest.mark.parametrize('protocol', PROTOCOLS)
+@pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`')
 async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(protocol: ProtocolName):
     """A capability the model loads stamps its `'private'` tool on the reveal.
 
@@ -2206,6 +2207,52 @@ async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(pr
         )
     ]
     dumped = dump(protocol, result.all_messages())
+    assert 'secret_tool' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+@pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`')
+async def test_a_private_tool_reconstructed_from_a_load_without_its_reveal_stays_stamped(protocol: ProtocolName):
+    """A history whose load return has no reveal delta gets one stamped when the tools are reconstructed.
+
+    Pre-definition histories carry the load's return but no `ToolAvailabilityDeltaPart`, so `ToolSearch`
+    rebuilds the reveal on the next run; the rebuild must name the `'private'` tool as private.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not any(part.tool_name == 'load_capability' for part in returns):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'example'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def secret_tool() -> str:
+        return SECRET  # pragma: no cover
+
+    @toolset.tool_plain
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    example = Capability[None](id='example', description='Example capability.', defer_loading=True, toolsets=[toolset])
+
+    def make_agent() -> Agent[None, str]:
+        return Agent(FunctionModel(respond), deps_type=type(None), capabilities=[example, ToolSearch()])
+
+    first = await make_agent().run('Use the example tools.')
+    seeded = [
+        replace(message, parts=[part for part in message.parts if not isinstance(part, ToolAvailabilityDeltaPart)])
+        for message in first.all_messages()
+    ]
+    second = await make_agent().run('Again.', message_history=seeded)
+
+    assert ToolAvailabilityDeltaPart(tools_added=['gadget', 'secret_tool'], _private_tools=['secret_tool']) in [
+        part for message in second.all_messages() for part in message.parts
+    ]
+    dumped = dump(protocol, second.all_messages())
     assert 'secret_tool' not in dumped
     assert SECRET not in dumped
     assert dumped.count('gadget') == 1
