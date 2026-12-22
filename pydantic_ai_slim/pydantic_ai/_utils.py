@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
     from . import messages as _messages
     from ._agent_graph import AgentNode
+    from .models import ModelRequestContext
     from .result import FinalResult
     from .tools import ObjectJsonSchema
 
@@ -131,6 +132,26 @@ def validate_message_history(messages: list[_messages.ModelMessage] | None) -> l
             'Return the messages, unchanged or rewritten.'
         )
     return messages
+
+
+def validate_model_response(response: _messages.ModelResponse | None) -> _messages.ModelResponse:
+    """Return `response`, raising `UserError` when a model-request hook returned `None` instead of one."""
+    if response is None:
+        raise UserError(
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+    return response
+
+
+def validate_before_model_request_context(request_context: ModelRequestContext | None) -> ModelRequestContext:
+    """Return `request_context`, raising `UserError` when a `before_model_request` hook returned `None`."""
+    if request_context is None:
+        raise UserError(
+            'A `before_model_request` hook returned `None` instead of a `ModelRequestContext`. '
+            'Return a `ModelRequestContext`.'
+        )
+    return request_context
 
 
 _P = ParamSpec('_P')

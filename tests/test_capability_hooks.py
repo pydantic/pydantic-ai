@@ -26,6 +26,8 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent, capture_run_messages
 from pydantic_ai.capabilities import (
     CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
     SelectModel,
     ToolSearch,
     UseThreadExecutor,
@@ -39,6 +41,7 @@ from pydantic_ai.capabilities.abstract import (
     WrapToolValidateHandler,
 )
 from pydantic_ai.capabilities.hooks import Hooks
+from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -477,6 +480,224 @@ class TestModelRequestHooks:
         agent = Agent(FunctionModel(simple_model_function), capabilities=[ModifyResponseCap()])
         result = await agent.run('hello')
         assert result.output == 'modified by after hook'
+
+    @pytest.mark.parametrize('implementation', ['capability', 'Hooks', 'lowered'])
+    async def test_before_model_request_returning_none_raises_user_error(self, implementation: str):
+        capability: Any
+        if implementation in ('capability', 'lowered'):
+
+            class ReturnNoneCap(AbstractCapability[None]):
+                async def before_model_request(
+                    self, ctx: RunContext[None], request_context: ModelRequestContext
+                ) -> ModelRequestContext:
+                    return None  # pyright: ignore[reportReturnType]
+
+            capability = ReturnNoneCap()
+            if implementation == 'lowered':
+                capability = capability.with_authority('user')
+        else:
+            hooks = Hooks()
+
+            @hooks.on.before_model_request
+            async def _(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+                return None  # pyright: ignore[reportReturnType]
+
+            capability = hooks
+
+        agent = Agent(TestModel(), capabilities=[capability])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `before_model_request` hook returned `None` instead of a `ModelRequestContext`. '
+            'Return a `ModelRequestContext`.'
+        )
+
+    @pytest.mark.parametrize('implementation', ['capability', 'Hooks'])
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_after_model_request_returning_none_raises_user_error(self, implementation: str, instrumented: bool):
+        capability: Any
+        if implementation == 'capability':
+
+            class ReturnNoneCap(AbstractCapability[None]):
+                async def after_model_request(
+                    self,
+                    ctx: RunContext[None],
+                    *,
+                    request_context: ModelRequestContext,
+                    response: ModelResponse,
+                ) -> ModelResponse:
+                    return None  # pyright: ignore[reportReturnType]
+
+            capability = ReturnNoneCap()
+        else:
+            hooks = Hooks()
+
+            @hooks.on.after_model_request
+            async def _(
+                ctx: RunContext[Any],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+            capability = hooks
+
+        agent = Agent(TestModel(), capabilities=[capability, *([Instrumentation()] if instrumented else [])])
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    async def test_after_model_request_none_mid_chain_replaced_by_later_hook_still_completes(self):
+        seen: list[ModelResponse | None] = []
+
+        class ReplaceResponseCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse | None,
+            ) -> ModelResponse:
+                seen.append(response)
+                return make_text_response('replaced')
+
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[ReplaceResponseCap(), ReturnNoneCap()])
+        result = await agent.run('hello')
+        assert seen == [None]
+        assert result.output == 'replaced'
+
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_outer_wrap_replacing_after_model_request_none_still_completes(self, instrumented: bool):
+        class OuterWrapReplacesCap(AbstractCapability[Any]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                await handler(request_context)
+                return make_text_response('outer')
+
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(
+            FunctionModel(simple_model_function),
+            capabilities=[OuterWrapReplacesCap(), ReturnNoneCap(), *([Instrumentation()] if instrumented else [])],
+        )
+        result = await agent.run('hello')
+        assert result.output == 'outer'
+
+    async def test_after_model_request_returning_none_raises_user_error_in_run_stream(self):
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def after_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                response: ModelResponse,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(
+            FunctionModel(simple_model_function, stream_function=simple_stream_function),
+            capabilities=[ReturnNoneCap()],
+        )
+        with pytest.raises(UserError) as exc_info:
+            async with agent.run_stream('hello') as stream:
+                await stream.get_output()
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize('calls_handler', [False, True])
+    @pytest.mark.parametrize('instrumented', [False, True])
+    async def test_wrap_model_request_returning_none_raises_user_error(
+        self, streaming: bool, calls_handler: bool, instrumented: bool
+    ):
+        class ReturnNoneCap(AbstractCapability[Any]):
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[None],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                if calls_handler:
+                    await handler(request_context)
+                return None  # pyright: ignore[reportReturnType]
+
+        model: Any = (
+            FunctionModel(simple_model_function, stream_function=simple_stream_function) if streaming else TestModel()
+        )
+        agent = Agent(model, capabilities=[ReturnNoneCap(), *([Instrumentation()] if instrumented else [])])
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()
+            else:
+                await agent.run('hello')
+        assert str(exc_info.value) == (
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+
+    async def test_wrap_model_request_returning_none_in_compact_history_still_completes(self):
+        """A compaction run discards the response, so a `wrap_model_request` returning `None` there completes."""
+
+        class CompactAndReturnNone(AbstractCapability[Any]):
+            async def compact_history(
+                self, ctx: RunContext[Any], request: CompactionRequest
+            ) -> CompactionResult | None:
+                raise NotImplementedError
+
+            async def wrap_model_request(
+                self,
+                ctx: RunContext[Any],
+                *,
+                request_context: ModelRequestContext,
+                handler: Any,
+            ) -> ModelResponse:
+                return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[CompactAndReturnNone()])
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('hi')]),
+            ModelResponse(parts=[TextPart('hello')]),
+            ModelRequest(parts=[UserPromptPart('next')]),
+        ]
+        compacted = await agent.compact_history(history)
+        # The hook never called its handler, so nothing compacted and the history is as given.
+        assert compacted.compactions == []
+        assert [type(message).__name__ for message in compacted.all_messages()] == [
+            'ModelRequest',
+            'ModelResponse',
+            'ModelRequest',
+        ]
 
     async def test_after_model_request_sees_the_settings_before_model_request_set(self):
         """`ctx.model_settings` in `after_model_request` is what a `before_model_request` hook set, as the model got."""
