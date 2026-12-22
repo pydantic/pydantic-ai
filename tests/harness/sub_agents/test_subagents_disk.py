@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -62,7 +62,7 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
 from tests.harness.conftest import Instrumented
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
-from tests.harness.sub_agents.test_task_control import call, scripted, text as reply
+from tests.harness.sub_agents.test_task_control import call, scripted, task_id_in, text as reply, tool_returns
 
 
 def _delegate_then_finish(agent_name: str) -> FunctionModel:
@@ -1496,3 +1496,100 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert _framed(seen.parent[0]) == [
             '<pyai:data kind="sub_agents.listing">researcher: Researches topics.</pyai:data>'
         ]
+
+
+_Answer = Literal['person', 'agent', 'nobody']
+
+
+def _answering(
+    answers: list[_Answer], asked: list[tuple[str, Any]]
+) -> Callable[[RunContext[object], DeferredToolRequests], DeferredToolResults | None]:
+    """A handler answering each approval in turn, recording it as given by `answers`' next, then declining."""
+
+    def handle(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
+        if len(answers) < len(requests.approvals):
+            return None
+        results = DeferredToolResults()
+        for part in requests.approvals:
+            asked.append((part.tool_name, requests.metadata.get(part.tool_call_id)))
+            results.approvals[part.tool_call_id] = True
+            if (by := answers.pop(0)) != 'nobody':
+                results.metadata[part.tool_call_id] = approval_metadata(by)
+        return results
+
+    return handle
+
+
+def _resuming(child_answers: list[int]) -> FunctionModel:
+    """As the parent, delegates to `researcher`, messages the finished task, then repeats what that returned.
+
+    As the sub-agent, which inherits it, answers with how many times it has run.
+    """
+
+    def respond(messages: list[ModelMessage]) -> ModelResponse:
+        first = messages[0]
+        assert isinstance(first, ModelRequest)
+        if not any(isinstance(part, UserPromptPart) and part.content == 'Go.' for part in first.parts):
+            child_answers.append(len(messages))
+            return reply(f'answer {len(child_answers)}')
+        returns = tool_returns(messages)
+        if not returns:
+            return call('delegate_task', agent_name='researcher', task='First.')
+        if len(returns) == 1:
+            return call('message_task', task_id=task_id_in(returns[0]), message='And then?')
+        return reply(returns[-1])
+
+    return scripted(*[respond] * 8)
+
+
+class TestResumingUntrustedTasks:
+    """With `task_control`, resuming a finished task of a sub-agent at `'none'` authority starts a new run of it."""
+
+    async def _run(self, tmp_path: Path, answers: list[_Answer]) -> tuple[Any, list[int], list[tuple[str, Any]]]:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        child_answers: list[int] = []
+        asked: list[tuple[str, Any]] = []
+        agent = Agent(
+            _resuming(child_answers),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                SubAgents(agent_folders='agents', task_control=TaskControl()),
+                HandleDeferredToolCalls(handler=_answering(answers, asked)),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
+        )
+        result = await agent.run('Go.')
+        return result.output, child_answers, asked
+
+    async def test_a_message_to_a_finished_task_waits_for_a_person(self, tmp_path: Path) -> None:
+        output, child_answers, asked = await self._run(tmp_path, ['person', 'person'])
+
+        assert isinstance(output, str) and output.endswith('answer 2')
+        assert len(child_answers) == 2
+        # Each new run of the sub-agent was asked about: the delegation, then the message that resumed it.
+        assert [tool_name for tool_name, _ in asked] == ['delegate_task', 'message_task']
+        assert asked[1][1] == snapshot(
+            {
+                'reason': "Runs the sub-agent 'researcher', whose definition comes from a folder that is not trusted.",
+                'permissions': {'person_only': True},
+            }
+        )
+        assert person_only_request(asked[1][1])
+
+    async def test_an_agents_approval_of_a_message_holds_it_again(self, tmp_path: Path) -> None:
+        output, child_answers, asked = await self._run(tmp_path, ['person', 'agent'])
+
+        assert isinstance(output, DeferredToolRequests)
+        [held] = output.approvals
+        assert held.tool_name == 'message_task'
+        assert person_only_request(output.metadata[held.tool_call_id])
+        assert [tool_name for tool_name, _ in asked] == ['delegate_task', 'message_task']
+        assert len(child_answers) == 1
+
+    async def test_a_message_approved_without_recording_a_person_is_refused(self, tmp_path: Path) -> None:
+        output, child_answers, _ = await self._run(tmp_path, ['person', 'nobody'])
+
+        assert output == snapshot(
+            "Only a person may approve running this sub-agent, and its approval doesn't record that a person gave it, so it did not run."
+        )
+        assert len(child_answers) == 1

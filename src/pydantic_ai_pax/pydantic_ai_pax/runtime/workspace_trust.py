@@ -446,6 +446,8 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
         if skills:
             prompt_found.append('skills')
         found_agents = _folders(folder, _AGENT_FOLDERS, start)
+        if found_agents:
+            prompt_found.append(_AGENT_FOLDERS_LABEL)
         trusted += [*skills, *found_agents]
         agents += found_agents
         for entry, prompt_label in _approved_in_folder(folder, start):
@@ -475,6 +477,10 @@ def _approved_in_folder(folder: Path, start: Path) -> list[tuple[tuple[str, str]
     return found
 
 
+_AGENT_FOLDERS_LABEL = 'agent folders'
+"""How the trust prompt names the agent folders it found."""
+
+
 def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
     return [_label(folder / name, start) for name in names if os.path.isdir(folder / name)]
 
@@ -501,6 +507,9 @@ def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
     """One dim detail line for the trust prompt, naming what answering No leaves untrusted."""
     _, found, separately = _scan_repository_files(directory)
     parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
+    if _AGENT_FOLDERS_LABEL in found:
+        # Untrusted, their sub-agents are still offered to the model: say what declining means for them.
+        parts.append('each run of their sub-agents asks you first')
     if separately:
         verb = 'needs' if len(separately) == 1 and separately[0] in _PROJECT_FILE_LABELS else 'need'
         parts.append(f'{_join_list(separately)} still {verb} approval')

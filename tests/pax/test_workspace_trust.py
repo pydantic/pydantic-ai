@@ -1131,12 +1131,19 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     trust = WorkspaceTrust.saved(store, repository)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
-    # Declining leaves the folder's sub-agents waiting for approval, but the detail still names only instruction files
-    # and skills: agent folders stay out of what the prompt counts as found.
+    # Declining keeps the folder's agent folders untrusted: their sub-agents are still offered, but each run asks first.
     (repository / '.agents' / 'agents').mkdir(parents=True)
-    assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
+    assert prompt_detail(trust, repository) == (
+        'No keeps its agent folders untrusted; each run of their sub-agents asks you first; /trust changes it.'
+    )
 
     (repository / 'AGENTS.md').write_text('Rules')
+    assert prompt_detail(trust, repository) == (
+        'No keeps its AGENTS.md and agent folders untrusted; each run of their sub-agents asks you first; '
+        '/trust changes it.'
+    )
+
+    (repository / '.agents' / 'agents').rmdir()
     assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md untrusted; /trust changes it.'
 
     (repository / '.claude' / 'skills').mkdir(parents=True)
