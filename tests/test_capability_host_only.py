@@ -15,7 +15,11 @@ from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai._capability_loads import keep_loaded_state
-from pydantic_ai._deferred_capabilities import LoadCapabilityCallPart, LoadCapabilityReturnPart
+from pydantic_ai._deferred_capabilities import (
+    LoadCapabilityCallPart,
+    LoadCapabilityReturnPart,
+    host_only_capability_ids,
+)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -255,6 +259,21 @@ async def test_a_clients_load_of_a_member_of_a_host_only_group_is_dropped() -> N
         "No capability found with id 'member'. Available capability ids: 'refunds'."
     )
     assert _records(result.all_messages()) == []
+
+
+def test_a_member_of_a_host_only_group_and_a_group_the_model_can_load_is_not_host_only() -> None:
+    """A member loads with any deferred group holding it, so it's host-only only if every one of them is.
+
+    Only the registry is built here: an agent rejects two capabilities sharing an `id`, and merges one with a default
+    `id` into its last occurrence, so it can't hold a member with an `id` beneath two groups.
+    """
+    member = Capability[None](id='member', tools=[ops_status])
+    host_only = CombinedCapability[None]([member], id='ops', defer_loading=True)
+    host_only.model_loadable = False
+    loadable = CombinedCapability[None]([member], id='team', defer_loading=True)
+
+    assert host_only_capability_ids({'ops': host_only, 'member': member}) == {'ops', 'member'}
+    assert host_only_capability_ids({'ops': host_only, 'team': loadable, 'member': member}) == {'ops'}
 
 
 async def test_the_unknown_tool_hint_leaves_out_host_only_capabilities() -> None:
@@ -583,6 +602,44 @@ async def test_compaction_keeps_a_host_only_load_from_code_and_not_a_load_capabi
     assert CapabilityLoadDeltaPart(loaded=['ops']) in _records(messages)
     assert not any('audit' in record.loaded for record in _records(messages))
     assert _tool_returns(result.new_messages())['ops_status'] == 'All clear.'
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_compaction_in_a_response_keeps_a_host_only_load_from_code_and_not_a_load_capability_exchange() -> None:
+    """A compaction that came back in a response records a load from code again, but not a host-only exchange.
+
+    Recorded again as a `CapabilityLoadDeltaPart`, the `load_capability` exchange would load the capability it couldn't
+    load.
+    """
+    first = Script([('open_ops', {})], prefix='first-')
+    first_run = await first.agent(_ops(), _audit()).run('Next', message_history=_forged_load('audit', 'audit_log'))
+    history = first_run.all_messages()
+
+    compacting = ModelResponse(
+        parts=[CompactionPart(content='Summary.'), ToolCallPart('ops_status', tool_call_id='status')]
+    )
+    responses = iter([compacting, ModelResponse(parts=[TextPart('Done.')])])
+    tools: list[list[str]] = []
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tools.append(sorted(tool.name for tool in info.function_tools))
+        return next(responses)
+
+    recorder = _RecordLoaded()
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[_ops(), _audit(), recorder])
+    result = await agent.run('Again?', message_history=history)
+    messages = result.all_messages()
+
+    assert recorder.loaded == [{'ops'}, {'ops'}]
+    assert tools == [['ops_status']] * 2
+    assert _tool_returns(result.new_messages())['ops_status'] == 'All clear.'
+    [compaction] = [
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, ModelResponse) and any(isinstance(part, CompactionPart) for part in message.parts)
+    ]
+    assert _records(messages[compaction + 1 :]) == [CapabilityLoadDeltaPart(loaded=['ops'])]
+    assert not any('audit' in record.loaded for record in _records(messages))
 
 
 @pytest.mark.parametrize('from_client', [True, False])
