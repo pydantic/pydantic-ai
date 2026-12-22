@@ -512,6 +512,11 @@ def _tool_ui_visibilities(tools: Sequence[ToolDefinition]) -> dict[str, ToolUIVi
     return {tool.name: visibility for tool in tools if (visibility := tool_def_ui_visibility(tool)) is not None}
 
 
+def _raw_tool_ui_visibilities(tools: Sequence[ToolDefinition]) -> dict[str, ToolUIVisibility]:
+    """Each tool's own `ui_visibility` by name, unmapped: what a reveal is stamped from, as in a standard run."""
+    return {tool.name: visibility for tool in tools if (visibility := tool.ui_visibility) is not None}
+
+
 def _reveal_private_subset(
     recorded: Sequence[str], carried_private: Sequence[str], visibilities: Mapping[str, ToolUIVisibility]
 ) -> list[str]:
@@ -3269,12 +3274,13 @@ class RealtimeSession:
             revealed.extend(match['name'] for match in result_part.discovered_tools)
         self._revealed_tool_names.update(revealed)
         advertised = {tool.name for tool in self._advertised_tools}
+        advertised_visibilities = _raw_tool_ui_visibilities(self._advertised_tools)
         if not (names := {name for name in revealed if name not in advertised}):
-            return recorded, _reveal_private_subset(recorded, carried_private, self._tool_ui_visibilities), None
+            return recorded, _reveal_private_subset(recorded, carried_private, advertised_visibilities), None
         if not (added := await self._unadvertised_tools(call_part, names, tool_manager)):
-            return recorded, _reveal_private_subset(recorded, carried_private, self._tool_ui_visibilities), None
+            return recorded, _reveal_private_subset(recorded, carried_private, advertised_visibilities), None
         tools_private = _reveal_private_subset(
-            recorded, carried_private, {**self._tool_ui_visibilities, **_tool_ui_visibilities(added)}
+            recorded, carried_private, {**advertised_visibilities, **_raw_tool_ui_visibilities(added)}
         )
         if not self._profile.get('supports_tool_updates', False):
             if not self._warned_undelivered_reveal:
