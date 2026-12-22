@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
 from pydantic_ai_harness._warn import (
@@ -212,10 +211,12 @@ class FileSystem(AbstractCapability[AgentDepsT]):
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _loaded_working_directory: LoadedWorkingDirectory = field(
-        default_factory=LoadedWorkingDirectory, init=False, repr=False, compare=False
+    # A deferred one's working-directory line, worked out once per run. Only its instructions read and change it, in
+    # the run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload.
+    _loaded_working_directory: ClassVar[CapabilityState[LoadedWorkingDirectory]] = CapabilityState(
+        LoadedWorkingDirectory
     )
-    """A deferred one's working-directory line, worked out once per run."""
 
     def __post_init__(self) -> None:
         if self.cwd is not None:
@@ -266,11 +267,8 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
-            # A shallow copy, not `replace`, which would run `__post_init__` again: the copy keeps the toolset durable
-            # execution registered, and only its working-directory line is the run's own.
-            run = copy.copy(self)
-            run._loaded_working_directory = LoadedWorkingDirectory()
-            return run
+            # Its working-directory line is per-run capability state, so the run needs no copy of its own.
+            return self
         return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
@@ -278,7 +276,10 @@ class FileSystem(AbstractCapability[AgentDepsT]):
 
         Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
         """
-        return self._loaded_working_directory if self.defer_loading else None
+        return self._loaded_working_directory_line if self.defer_loading else None
+
+    async def _loaded_working_directory_line(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        return await self._loaded_working_directory(ctx)(ctx)
 
     def get_toolset(self) -> FileSystemToolset[AgentDepsT] | FilteredToolset[AgentDepsT]:
         """The filesystem toolset, the same one for every run, so durable execution sees the leaf it registered."""

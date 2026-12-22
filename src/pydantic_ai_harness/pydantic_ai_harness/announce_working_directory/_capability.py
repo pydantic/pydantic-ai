@@ -28,7 +28,8 @@ class LoadedWorkingDirectory:
     """What a deferred `FileSystem` or `Shell` says about the working directory in its own loaded instructions.
 
     It's resolved when the capability loads, which is when the workspace starts, and once per run like
-    `AnnounceWorkingDirectory`'s line: the capability gives each run a fresh one. An active `AnnounceWorkingDirectory`
+    `AnnounceWorkingDirectory`'s line: the capability keeps one as per-run `CapabilityState`, so each run starts from a
+    fresh one. An active `AnnounceWorkingDirectory`
     (one of yours, or one an always-on `FileSystem` or `Shell` brought) already states the line, so there's none here.
 
     Nor is there one below `'operator'` workspace authority: the workspace reports the path, and these are the
