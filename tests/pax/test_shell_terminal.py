@@ -356,30 +356,48 @@ async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(
     _assert_interactive(parts, command, 'Exit code 0')
 
 
-async def test_an_ended_password_line_takes_no_keys_once_the_terminal_frees(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only a full-screen handover waits for a terminal after the command ends; a password relay gives up at once."""
-    from pydantic_ai_pax.cli import shell_passthrough
+async def test_a_password_prompt_that_ends_before_the_keys_free_never_takes_them(
+    terminal: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keys freed only after a password-reading command has ended are not taken: there is nothing left to read."""
+    ended = anyio.Event()
+    drain = PtyRun.drain
 
-    finished = anyio.Event()
-    finished.set()
+    async def drained(self: PtyRun) -> None:
+        await drain(self)
+        ended.set()
+
+    relayed: list[bool] = []
+    keys_relayed = PtyRun.keys_relayed
+
+    def recorded(self: PtyRun) -> AbstractContextManager[None]:
+        relayed.append(True)
+        return keys_relayed(self)
+
+    entered = anyio.Event()
 
     @asynccontextmanager
     async def released() -> AsyncGenerator[bool]:
+        # Another line holds the terminal until the command has ended and drained.
+        entered.set()
+        await ended.wait()
         yield True
 
-    relayed: list[bool] = []
-
-    class Pty:
-        def reading_secret(self) -> bool:
-            return False  # pragma: no cover
-
-        @contextmanager
-        def keys_relayed(self) -> Generator[None]:  # pragma: no cover -- an ended command gets no keys.
-            relayed.append(True)
-            yield
-
-    await shell_passthrough._relay_secret(Pty(), released, finished)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    monkeypatch.setattr(PtyRun, 'drain', drained)
+    monkeypatch.setattr(PtyRun, 'keys_relayed', recorded)
+    command = 'stty -echo; sleep 0.3; stty echo'
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=tmp_path,
+            line=BangLine(command, started=0.0),
+            released=released,
+        )
+    assert entered.is_set()
     assert relayed == []
+    assert _output_text(parts).startswith('Exit code 0\n')
 
 
 async def test_an_ended_line_stops_waiting_for_a_terminal_another_line_holds(user: int) -> None:
