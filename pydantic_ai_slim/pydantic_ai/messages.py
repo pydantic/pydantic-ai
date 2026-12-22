@@ -10305,6 +10305,10 @@ class EnqueuedMessagesEvent:
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]. Its `messages` then holds a request of its own
     with the delivered parts, a view of what was delivered rather than a message in history, and `parts`
     holds those parts as they sit in history. Events are emitted in the order their content lands in history.
+
+    An event can also settle content without delivering it, when the history the run started from already holds
+    it: [`already_in_history`][pydantic_ai.messages.EnqueuedMessagesEvent.already_in_history] is then `True`, and
+    `messages` and `parts` are empty.
     """
 
     enqueue_id: str
