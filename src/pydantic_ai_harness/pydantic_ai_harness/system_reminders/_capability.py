@@ -88,8 +88,8 @@ Hatchet, refuses one that differs from what the run recorded, so a run recorded 
 recorded: the first one in the window, whichever run sent it.
 """
 
-_goal_is_run_scoped: ContextVar[str | None] = ContextVar(
-    'pydantic_ai_harness_system_reminders_goal_is_run_scoped', default=None
+_run_scoped_goal_run_id: ContextVar[str | None] = ContextVar(
+    'pydantic_ai_harness_system_reminders_run_scoped_goal_run_id', default=None
 )
 """The `run_id` of the run whose answer a dynamic reminder called now takes its goal by, or `None`.
 
@@ -447,11 +447,11 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         # spent or reports a fire that never reached the model.
         fired = self._eligible_static(ctx)
         # A dynamic reminder reads this run's answer for the patch while it's called.
-        goal_scope = _goal_is_run_scoped.set(ctx.run_id if self._run_scoped_goal else None)
+        goal_scope = _run_scoped_goal_run_id.set(ctx.run_id if self._run_scoped_goal else None)
         try:
             dynamic_texts = await self._collect_dynamic(ctx)
         finally:
-            _goal_is_run_scoped.reset(goal_scope)
+            _run_scoped_goal_run_id.reset(goal_scope)
         reminders: list[str | _StaticText | GeneratedReminder] = [*(text for _, text in fired), *dynamic_texts]
         if not reminders:
             return request_context
@@ -1010,7 +1010,7 @@ def _goal_run_id(ctx: RunContext[AgentDepsT]) -> str | None:
     a nested run inside another run's callback, whose `run_id` is not the publishing run's: all keep the goal the
     window starts with.
     """
-    return ctx.run_id if ctx.run_id is not None and _goal_is_run_scoped.get() == ctx.run_id else None
+    return ctx.run_id if ctx.run_id is not None and _run_scoped_goal_run_id.get() == ctx.run_id else None
 
 
 def _original_goal(window: Sequence[ModelMessage], run_id: str | None = None) -> _Goal | None:
