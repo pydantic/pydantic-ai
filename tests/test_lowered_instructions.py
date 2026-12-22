@@ -1740,8 +1740,8 @@ async def test_lowering_an_eager_capability_with_append_mode_instructions_opens_
 class _ServerToolset(FunctionToolset[None]):
     """A toolset whose instructions append, as an `MCPToolset` returns its server's."""
 
-    async def get_instructions(self, ctx: RunContext[None]) -> InstructionPart:
-        return InstructionPart('Always search the docs first.', on_change='append')
+    async def get_instructions(self, ctx: RunContext[None]) -> list[InstructionPart] | None:
+        return [InstructionPart('Always search the docs first.', on_change='append')]
 
 
 class _LoweredOnPrompt(Capability[None]):
