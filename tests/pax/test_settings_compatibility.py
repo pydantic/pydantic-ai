@@ -2756,6 +2756,37 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
 
 
+def test_database_from_before_one_time_notices_keeps_its_settings(tmp_path: Path) -> None:
+    """A database an older build wrote has no `shown_notices` table: it gains an empty one and keeps the rest."""
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)')
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('model', '"test"'))
+        connection.execute('INSERT INTO settings VALUES (?, ?)', ('future.setting', '1'))
+    store = SettingsStore(path)
+    assert store.first_notice('persistent-reasoning')
+    assert not SettingsStore(path).first_notice('persistent-reasoning')
+    assert store.overrides() == {'model': 'test'}
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT value_json FROM settings WHERE key = 'future.setting'").fetchone() == ('1',)
+        assert connection.execute('PRAGMA user_version').fetchone() == (1,)
+
+
+def test_older_builds_ignore_a_saved_persistent_reasoning_setting(tmp_path: Path) -> None:
+    """A build without the setting reads the rest of the row, and its edits keep the setting saved."""
+    store = SettingsStore(tmp_path / 'config.db')
+    model = 'openai:gpt-6.3-astra'
+    store.save_model_settings(model, {'openai_persistent_reasoning': False, 'max_tokens': 100})
+    legacy = {k: v for k, v in store.model_settings(model).items() if k != 'openai_persistent_reasoning'}
+    assert model_settings_from_json(legacy).model_dump(exclude_none=True) == {'max_tokens': 100}
+    source = ModelSettingsSource(store, model)
+    row = FieldMenu(source).row_for('max_tokens')
+    assert row is not None
+    source.reset(row)
+    assert store.model_settings(model) == {'openai_persistent_reasoning': False}
+
+
 def test_input_preferences_roundtrip_and_unknown_settings_survive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
