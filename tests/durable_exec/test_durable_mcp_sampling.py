@@ -1,6 +1,6 @@
-"""MCP sampling served inside a durable unit whose run context is rebuilt from its serialized form.
+"""MCP sampling refused inside a durable unit whose run context is rebuilt from its serialized form.
 
-Not VCR tests: what they pin is the channel the server's system prompt reaches the sampling model on, which a
+Not VCR tests: what they pin is whether the server's sampling request reaches the sampling model at all, which a
 `FunctionModel` sampling model shows offline without a provider exchange.
 """
 
@@ -20,7 +20,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import try_import
 from ..test_lowered_instructions import INLINE
-from ..test_mcp import MCP_SDK_V2, SERVER_SYSTEM_PROMPT, make_legacy_client, system_prompt_sampling_server, system_texts
+from ..test_mcp import MCP_SDK_V2, make_legacy_client, system_prompt_sampling_server
 
 with try_import() as imports_successful:
     from pydantic_ai.capabilities import MCP
@@ -38,12 +38,13 @@ pytestmark = [
 SPEC = DurabilityEngineSpec(engine_name='Example', durable_unit_noun='activity', durable_container_noun='workflow')
 
 
-async def test_a_lowered_capabilitys_server_system_prompt_in_a_durable_unit_is_sent_as_sent():
+async def test_a_lowered_capabilitys_server_is_refused_sampling_in_a_durable_unit():
     """A durable unit's rebuilt run context has no `tool_manager`, so the capability connecting the server isn't found.
 
     The run context is serialized at a tool call and rebuilt with `DurableRunContext.restore`, as a Temporal activity
     rebuilds it, then installed as the current run context while the toolset connects and calls the server's tool, as
-    the activity does. The server's system prompt goes out as a system message: the documented exception (#18896).
+    the activity does. The request is refused, as one served outside any run is, so the server's system prompt never
+    reaches the sampling model as a system message.
     """
     payloads: list[dict[str, Any]] = []
     toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
@@ -64,13 +65,15 @@ async def test_a_lowered_capabilitys_server_system_prompt_in_a_durable_unit_is_s
 
     received: list[list[ModelMessage]] = []
 
-    def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
         received.append(messages)
         return ModelResponse(parts=[TextPart('A summary.')])
 
     toolset.set_sampling_model(FunctionModel(sample, profile=INLINE))
     with anyio.fail_after(READINESS_WAIT_TIMEOUT), set_current_run_context(unit_ctx):
         async with toolset:
-            assert await toolset.direct_call_tool('summarize', {}) == 'summarized'
-    (sampled,) = received
-    assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
+            result = await toolset.direct_call_tool('summarize', {})
+    assert received == []
+    assert isinstance(result, str)
+    assert result.startswith('Refused: ')
+    assert 'it arrived outside any agent run, or in a durable execution activity' in result

@@ -1227,6 +1227,18 @@ class ExamplePlugin(Plugin):
     credentials = (KEY_SLOT, sign_in)
 ```
 
+### Stay on under `freehand`: `Plugin.shapes_context`
+
+While the `freehand` plugin is on, every other plugin that changes what the model is sent (instructions, tools,
+history, requests, or prompts) stays off, shown as `included in freehand`. A plugin counts as one unless its class
+sets `shapes_context = False`, as one that only shows, reports, or records should. A drop-in file or a project's
+declaration is not imported to read it, so it always counts.
+
+```python
+class ExamplePlugin(Plugin):
+    shapes_context = False
+```
+
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
