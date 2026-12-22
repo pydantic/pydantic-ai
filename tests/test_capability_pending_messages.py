@@ -627,6 +627,427 @@ async def test_enqueue_delivery_event_via_run_stream():
     ]
 
 
+def _queued_before_or_while_text_streams_agent(
+    *, while_streaming: bool
+) -> tuple[Agent[None, str], list[RunContext[None]], list[list[str]]]:
+    """An agent whose tool queues `'QUEUED'` before the model answers with text.
+
+    With `while_streaming`, the tool keeps its context, and the model queues the message through it as the text
+    streams instead. The model answers `'final'` once it has seen the message.
+    """
+    contexts: list[RunContext[None]] = []
+    prompts_seen: list[list[str]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        prompts = [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        prompts_seen.append(prompts)
+        if 'QUEUED' in prompts:
+            yield 'final'
+        elif any(isinstance(message, ModelResponse) for message in messages):
+            yield 'part1 '
+            if while_streaming:
+                contexts[0].enqueue('QUEUED')
+            yield 'part2'
+        else:
+            yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), deps_type=type(None))
+
+    @agent.tool
+    def note(ctx: RunContext[None]) -> str:
+        contexts.append(ctx)
+        if not while_streaming:
+            ctx.enqueue('QUEUED', priority='when_idle')
+        return 'noted'
+
+    return agent, contexts, prompts_seen
+
+
+def _drain_work_queues_after_text_agent() -> tuple[Agent[None, str], list[RunContext[None]]]:
+    """An agent whose tool starts `'drain'` work that queues `'WORK DONE'` once the model's text answer has started."""
+    contexts: list[RunContext[None]] = []
+    release = anyio.Event()
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if any(isinstance(message, ModelResponse) for message in messages):
+            yield 'part1 '
+            release.set()
+            yield 'part2'
+        else:
+            yield {0: DeltaToolCall(name='start_work', json_args='{}', tool_call_id='call-work')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), deps_type=type(None))
+
+    @agent.tool
+    async def start_work(ctx: RunContext[None]) -> str:
+        contexts.append(ctx)
+
+        async def work() -> None:
+            await release.wait()
+            ctx.enqueue('WORK DONE')
+
+        ctx.in_flight.start(work, kind='test', name='work', id='work')
+        return 'started'
+
+    return agent, contexts
+
+
+class _Answer(BaseModel):
+    value: int
+
+
+def _queued_after_output_tool_agent() -> tuple[Agent[None, _Answer], list[RunContext[None]]]:
+    """An agent whose model queues `'FIRST'` and `'SECOND'` once its output tool call has started streaming."""
+    contexts: list[RunContext[None]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            yield {0: DeltaToolCall(name='note', json_args='{}', tool_call_id='call-note')}
+            return
+        output_tool = info.output_tools[0].name
+        yield {0: DeltaToolCall(name=output_tool, json_args='{"value": ', tool_call_id='call-output')}
+        contexts[0].enqueue('FIRST')
+        contexts[0].enqueue('SECOND')
+        yield {0: DeltaToolCall(json_args='1}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), deps_type=type(None), output_type=_Answer)
+
+    @agent.tool
+    def note(ctx: RunContext[None]) -> str:
+        contexts.append(ctx)
+        return 'noted'
+
+    return agent, contexts
+
+
+async def test_run_stream_text_output_with_content_queued_goes_on_to_deliver_it():
+    """`run_stream()` doesn't commit a text output while content is queued, so the content reaches the model.
+
+    As in `run()`, the text ends the model's turn, the end-of-run drain sends the queued content in another request,
+    and the answer to that one is the output the caller streams.
+
+    A `FunctionModel` test, not VCR: the claim is when queued content is sent relative to the streamed text, which a
+    recording of the requests can't pin.
+    """
+    agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=False)
+    events: list[AgentStreamEvent] = []
+
+    async def handler(_: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert [text async for text in result.stream_text(debounce_by=None)] == ['final']
+        assert await result.get_output() == 'final'
+
+    assert prompts_seen == [['Hello'], ['Hello'], ['Hello', 'QUEUED']]
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='note', args='{}', tool_call_id='call-note')],
+                usage=RequestUsage(input_tokens=50, output_tokens=1),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='note', content='noted', tool_call_id='call-note', timestamp=IsDatetime()),
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='part1 part2')],
+                usage=RequestUsage(input_tokens=50, output_tokens=2),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[UserPromptPart(content='QUEUED', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='final')],
+                usage=RequestUsage(input_tokens=50, output_tokens=1),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    delivered = [event for event in events if isinstance(event, EnqueuedMessagesEvent)]
+    assert [event.messages for event in delivered] == [(result.all_messages()[4],)]
+    assert contexts[0].pending_messages == []
+
+
+async def test_run_stream_leaves_content_queued_after_it_committed_a_text_output():
+    """Content queued once `run_stream()` handed a text output to the caller stays queued rather than being lost.
+
+    The caller already has the output, so the run ends there without another model request: the content isn't
+    delivered, and isn't taken off the queue either.
+
+    A `FunctionModel` test, not VCR: the claim is what's left in the in-process queue after the stream commits, which
+    no request shows.
+    """
+    agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=True)
+    events: list[AgentStreamEvent] = []
+
+    async def handler(_: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert await result.get_output() == 'part1 part2'
+
+    assert prompts_seen == [['Hello'], ['Hello']]
+    assert not any(isinstance(event, EnqueuedMessagesEvent) for event in events)
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='note', args='{}', tool_call_id='call-note')],
+                usage=RequestUsage(input_tokens=50, output_tokens=1),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='note', content='noted', tool_call_id='call-note', timestamp=IsDatetime()),
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='part1 part2')],
+                usage=RequestUsage(input_tokens=50, output_tokens=2),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    assert [pending.messages for pending in queue] == snapshot(
+        [[ModelRequest(parts=[UserPromptPart(content='QUEUED', timestamp=IsDatetime())])]]
+    )
+    with pytest.raises(UserError):
+        contexts[0].enqueue('too late')
+
+
+async def test_run_stream_leaves_queued_what_drain_work_queues_after_a_text_output():
+    """Content `'drain'` work queues once `run_stream()` committed a text output stays queued rather than being lost.
+
+    The run waits for the work before it ends, as in `run()`, but the caller already has the output, so the result
+    the work queued isn't delivered or recorded.
+
+    A `FunctionModel` test, not VCR: the claim is the order of the in-process work, the commit and the queue, which a
+    recording can't pin.
+    """
+    agent, contexts = _drain_work_queues_after_text_agent()
+    events: list[AgentStreamEvent] = []
+
+    async def handler(_: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert await result.get_output() == 'part1 part2'
+
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='start_work', args='{}', tool_call_id='call-work')],
+                usage=RequestUsage(input_tokens=50, output_tokens=1),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='start_work',
+                        content='started',
+                        tool_call_id='call-work',
+                        timestamp=IsDatetime(),
+                    ),
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='part1 part2')],
+                usage=RequestUsage(input_tokens=50, output_tokens=2),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    assert not any(isinstance(event, EnqueuedMessagesEvent) for event in events)
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    assert [pending.messages for pending in queue] == snapshot(
+        [[ModelRequest(parts=[UserPromptPart(content='WORK DONE', timestamp=IsDatetime())])]]
+    )
+
+
+async def test_run_stream_leaves_content_queued_after_it_committed_an_output_tool_call():
+    """Content queued once `run_stream()` committed an output tool call stays queued, none of it recorded.
+
+    Taking it off the queue would record all but the last message in the history and report them as delivered,
+    though the run ends without the request the last one was for.
+
+    A `FunctionModel` test, not VCR: the claim is the history shape and the in-process queue once the output tool call
+    is cut, which no request shows.
+    """
+    agent, contexts = _queued_after_output_tool_agent()
+    events: list[AgentStreamEvent] = []
+
+    async def handler(_: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    async with agent.run_stream('Hello', event_stream_handler=handler) as result:
+        assert await result.get_output() == _Answer(value=1)
+
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[ToolCallPart(tool_name='note', args='{}', tool_call_id='call-note')],
+                usage=RequestUsage(input_tokens=50, output_tokens=1),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(tool_name='note', content='noted', tool_call_id='call-note', timestamp=IsDatetime()),
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args='{"value": 1}', tool_call_id='call-output', tool_kind='output'
+                    ),
+                ],
+                usage=RequestUsage(input_tokens=50, output_tokens=4),
+                model_name='function::stream_fn',
+                model_id='function:function::stream_fn',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id='call-output',
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    ),
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+    assert not any(isinstance(event, EnqueuedMessagesEvent) for event in events)
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    assert [pending.messages for pending in queue] == snapshot(
+        [
+            [ModelRequest(parts=[UserPromptPart(content='FIRST', timestamp=IsDatetime())])],
+            [ModelRequest(parts=[UserPromptPart(content='SECOND', timestamp=IsDatetime())])],
+        ]
+    )
+
+
+async def test_run_stream_recorded_committing_a_text_output_with_content_queued_replays_that_way(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A durable run recorded while `run_stream()` committed a text output with content queued replays as recorded.
+
+    Its next recorded unit is the caller's, not another model request, so the text is committed, and the content
+    stays queued.
+
+    A `FunctionModel` test, not VCR: the claim is which branch a replay takes on a mocked patch answer, which no
+    request shows.
+    """
+    asked: list[str] = []
+
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return False
+
+    monkeypatch.setattr(RunDurability, '_patched', patched)
+    agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=False)
+
+    async with agent.run_stream('Hello') as result:
+        assert await result.get_output() == 'part1 part2'
+
+    assert asked == ['pydantic_ai:run_stream_text_waits_for_queued']
+    assert prompts_seen == [['Hello'], ['Hello']]
+    queue = contexts[0].pending_messages
+    assert queue is not None
+    [queued] = queue
+    assert queued.priority == 'when_idle'
+
+
 async def test_with_event_stream_buffer_drains_around_node_stream():
     """`_with_event_stream_buffer` yields buffered events before and after the node stream.
 

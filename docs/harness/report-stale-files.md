@@ -68,6 +68,8 @@ flowchart TB
 
 Every check reads each recorded file in full, which detects a rewrite that keeps the size. Before every request, each recorded file costs a `realpath`, a `stat` and a read, one file after another, even when nothing changed. On a remote workspace each is a round trip, and on a backend without native `realpath` that one runs a shell command, so with the defaults a remote sandbox can pay up to 300 sequential round trips per request. `max_checked_bytes` bounds the bytes read; lower `max_tracked_files` if requests slow down.
 
+Two `ReportStaleFiles` on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is sent once; an option both set takes the later value. A `ReportStaleFiles` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
+
 ## Scope
 
 - Records are kept in process memory, per conversation. They are held on the instance the agent was built with and keyed by the run's `conversation_id`, so a run continued from an earlier run's `message_history` is told about changes made between the runs. A conversation continued through another instance, process, or worker starts with no records, and a run in another workspace than the one a file was read in doesn't check that file. An instance keeps the 1,024 most recently used conversations.

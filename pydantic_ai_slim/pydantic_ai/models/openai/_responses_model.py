@@ -16,7 +16,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
 
 import anyio
-from httpx2 import URL as HTTPX2URL, HTTPStatusError, Timeout as HTTPX2Timeout
+from httpx2 import URL as HTTPX2URL, Timeout as HTTPX2Timeout
 from openai import (
     NOT_GIVEN,
     APIConnectionError,
@@ -192,6 +192,7 @@ from ._computer import (
     stored_computer_call,
 )
 from ._errors import (
+    TRANSPORT_STATUS_ERRORS,
     check_azure_content_filter,
     is_azure,
     map_api_errors,
@@ -995,8 +996,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             raise
         except APIConnectionError as e:  # pragma: lax no cover
             raise map_connection_error(e, self.model_name) from e
-        except HTTPStatusError as e:
-            # A status a retrying transport gave up on arrives as `httpx2.HTTPStatusError` instead. As on
+        except TRANSPORT_STATUS_ERRORS as e:
+            # A status a retrying transport gave up on arrives as the client's `HTTPStatusError` instead. As on
             # `responses.create`, it isn't checked for an Azure content filter: it stays a `ModelHTTPError`, so
             # fallback moves on to the next model, see https://github.com/pydantic/pydantic-ai/pull/11934.
             raise map_transport_status_error(e, self.model_name, self._provider.model_id_namespace) from e
@@ -1613,6 +1614,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             streamed_response.provider_details = {**(streamed_response.provider_details or {}), 'background': True}
         return streamed_response
 
+    @staticmethod
+    def _has_response_compaction(messages: Sequence[ModelMessage]) -> bool:
+        """Whether the history holds a provider's compaction, which can retain leading items.
+
+        A request-side `CompactionPart` is a local summary, sent as user text.
+        """
+        return any(
+            isinstance(part, CompactionPart)
+            for message in messages
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+        )
+
     def _effort_delta_request(
         self,
         messages: list[ModelRequest | ModelResponse],
@@ -1642,12 +1656,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 self._overrides_unified_effort(model_settings)
                 or model_settings.get('openai_truncation') == 'auto'
                 or model_settings.get('openai_context_management')
-                or any(
-                    isinstance(part, CompactionPart)
-                    for message in messages
-                    if isinstance(message, ModelResponse)
-                    for part in message.parts
-                )
+                or self._has_response_compaction(messages)
             )
         ):
             if baseline is not None and isinstance(model_request_parameters.thinking, str):
@@ -1899,7 +1908,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         On a model whose profile sends the instructions that keep the prefix stable as leading input messages, a request
         that starts the chain or resends the history sends them there, and a request that continues it leaves them out.
         Each response's history digest records them, so a request only continues while it would send the same ones.
-        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a compacted history,
+        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a provider's compaction,
         whose compaction item keeps the window's leading system items.
         """
         profile = self.profile
@@ -1907,7 +1916,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings.get('openai_previous_response_id') != 'auto'
             or not profile.get('openai_responses_stable_instructions_as_input', False)
             or self._instructions_stay_top_level(profile.get('openai_system_prompt_role', None) or 'system', messages)
-            or any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+            or self._has_response_compaction(messages)
         ):
             return []
         stable, _ = split_stable_instructions(self._get_instruction_parts(messages, model_request_parameters) or [])
@@ -3092,6 +3101,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # across a second compaction in probing, so each freshly built window plants it explicitly.
         messages = self._trim_before_compaction(messages, standing_prompt_retained=standing_prompt_retained)
         messages = self._restore_response_scoped_tool_call_ids(messages, previous_response_id=previous_response_id)
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(messages)
         profile = self.profile
         context = _ResponsesMapMessagesContext(
             messages=messages,
