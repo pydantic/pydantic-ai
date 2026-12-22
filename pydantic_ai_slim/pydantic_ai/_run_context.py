@@ -905,8 +905,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         Read from the message history: an unload with [`unload_capability`][pydantic_ai.tools.RunContext.unload_capability]
         or [`AgentRun.unload_capability`][pydantic_ai.run.AgentRun.unload_capability] adds its capability, with its
-        `reloadable`, and a later load of it removes it. A capability a `DynamicCapability` stopped returning isn't in
-        it. So a `before_run` hook that loads a capability at the start of a conversation can tell, when the
+        `reloadable`, and a later load of it removes it, as does a compaction that removes the record of a reloadable
+        unload: only one with `reloadable=False` outlives that. A capability a `DynamicCapability` stopped returning
+        isn't in it. So a `before_run` hook that loads a capability at the start of a conversation can tell, when the
         conversation [is resumed](../capabilities/on-demand.md#resumable-across-runs), that the application has
         unloaded it since, such as a mode the user left, and leave it unloaded. A copy: changing it changes nothing.
         """
