@@ -770,8 +770,7 @@ class MistralModel(Model[Mistral]):
         # `True` asks for `'high'`, Mistral's recommended default.
         elif thinking is True:
             requested = 'high'
-        # The API also takes `'max'`, but `mistralai` before 3.5 doesn't list it and leaves it out of the request
-        # instead of sending it, so `'max'` asks for the highest effort the SDK can send.
+        # The API also takes `'max'`; Pydantic AI maps it to `'xhigh'`, the highest effort it sends, for now (#19603).
         elif thinking == 'max':
             requested = 'xhigh'
         else:

@@ -4214,7 +4214,7 @@ async def test_deepseek_v4_1_flash_requested_efforts_map_to_closest_supported_le
 ) -> None:
     """DeepSeek V4.1 Flash on Mistral accepts `'none'`/`'low'`/`'high'`/`'xhigh'`, so `thinking=False` sends `'none'`.
 
-    The API also accepts `'max'`, which the pinned `mistralai` can't send, so `'max'` sends `'xhigh'`.
+    The API also accepts `'max'`, which Pydantic AI maps to `'xhigh'` for now (#19603), so `'max'` sends `'xhigh'`.
     A unit test, so every level is pinned without a recording each; `test_thinking_wire_contract.py` records the
     `True`, `False` and `'max'` cases against the API.
     """
@@ -4249,7 +4249,7 @@ async def test_glm_5_3_requested_efforts_map_to_closest_supported_level(
 ) -> None:
     """GLM-5.3 on Mistral accepts `'low'`/`'high'` and can't turn reasoning off, so `thinking=False` sends `'low'`.
 
-    The API also accepts `'max'`, which the pinned `mistralai` can't send, so `'max'` sends `'high'`.
+    The API also accepts `'max'`, which Pydantic AI maps to `'high'` for now (#19603), so `'max'` sends `'high'`.
     A unit test, so every level on every id is pinned without a recording each; `test_thinking_wire_contract.py`
     records the `False` case on each id against the API.
     """

@@ -103,7 +103,7 @@ agent = Agent(
 ...
 ```
 
-A single run can override the agent-level settings through its own `model_settings`. Pydantic AI forwards the flag only; it neither detects nor strips watermarks. Detection is statistical and has limits: text under about 200 tokens may not be reliably detected, constrained output such as JSON mode carries less signal, source code isn't marked at all, and detection can miss marked output or flag text Mistral did not generate. See [Mistral's watermarking documentation](https://docs.mistral.ai/inference/watermarking) for the detection API and its limits.
+A single run can override the agent-level settings through its own `model_settings`. Pydantic AI forwards the flag only; it neither detects nor strips watermarks. Detection is statistical and has limits: text under about 200 tokens may not be reliably detected, constrained output such as JSON mode carries less signal, source code isn't marked at all, lowering `temperature` or `top_p` or setting presence or frequency penalties weakens the watermark, and detection can miss marked output or flag text Mistral did not generate. See [Mistral's watermarking documentation](https://docs.mistral.ai/inference/watermarking) for the detection API and its limits.
 
 ## Tool call IDs
 

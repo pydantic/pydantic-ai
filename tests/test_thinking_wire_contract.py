@@ -619,7 +619,7 @@ CASES = [
         match_body=True,
     ),
     # DeepSeek V4.1 Flash on Mistral reasons only when asked to, and accepts `'none'`/`'low'`/`'high'`/`'xhigh'`
-    # (and `'max'`, which the pinned `mistralai` can't send).
+    # (and `'max'`, which Pydantic AI maps to `'xhigh'` for now, #19603).
     WireCase(
         id='mistral-deepseek-v4-1-flash-thinking-true',
         provider='mistral',
