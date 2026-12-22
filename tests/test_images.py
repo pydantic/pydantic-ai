@@ -1231,7 +1231,7 @@ async def test_google_image_generation_caller_built_client_api_version():
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
 async def test_google_image_generation_warns_for_unmergeable_extra_body():
-    """Only a `dict` can be merged into a JSON body.
+    """Only a string-keyed `dict` can be merged into a JSON body; other `Mapping`s are reported as ignored.
 
     Anything else is dropped, and dropping an explicitly-set portable setting without saying so is what
     the xAI sibling already warns about for the same field.
