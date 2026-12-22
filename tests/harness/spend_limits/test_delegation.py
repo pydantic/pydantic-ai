@@ -7,11 +7,11 @@ from datetime import UTC, datetime
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
 from pydantic_ai_harness.spend_limits import (
@@ -19,11 +19,10 @@ from pydantic_ai_harness.spend_limits import (
     InMemorySpendStore,
     SpendLimitExceeded,
     SpendLimits,
-    SpendRecordedEvent,
+    SpendSnapshot,
     Spent,
 )
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
-from tests.harness.spend_limits._events import EventFunctionModel, spend_recorder
 from tests.harness.sub_agents._sent import sent_texts
 
 NOW = datetime(2026, 12, 15, tzinfo=UTC)
@@ -54,14 +53,14 @@ def _model(
             return ModelResponse(parts=[call], usage=usage)
         return ModelResponse(parts=[TextPart('done')], usage=usage)
 
-    return EventFunctionModel(respond)
+    return FunctionModel(respond)
 
 
 def _agent(
     delegate_to: str,
-    *limits: AbstractCapability[object],
+    *limits: SpendLimits[object],
     prompts: list[str] | None = None,
-    shared: AbstractCapability[object] | None = None,
+    shared: SpendLimits[object] | None = None,
 ) -> Agent[object, str]:
     model = _model(delegate_to, prompts)
     if delegate_to == 'self':
@@ -289,11 +288,14 @@ async def test_a_copy_does_not_replace_the_delegate_override() -> None:
 
 @pytest.mark.parametrize('delegate_to', ['self', 'helper'])
 async def test_spend_is_reported_only_by_the_delegate_own_spend_limits(delegate_to: str) -> None:
-    """A copy enforces and accrues but does not report: a `self` delegate reports each response once, a helper none."""
-    prompts: list[str] = []
-    events: list[SpendRecordedEvent] = []
-    limits = SpendLimits(budgets=[Budget[object](window='run')], on_unpriced='zero')
-    recorder = spend_recorder(events)
-    await _agent(delegate_to, limits, recorder, prompts=prompts, shared=recorder).run('parent')
+    """A copy enforces and accrues but does not report: a `self` delegate reports each response once, a helper none.
 
-    assert len(events) == (len(prompts) if delegate_to == 'self' else prompts.count('parent'))
+    `on_spend` is called with each `SpendRecordedEvent`, so counting it counts the events.
+    """
+    prompts: list[str] = []
+    reported: list[SpendSnapshot] = []
+    with pytest.warns(HarnessDeprecationWarning, match='on_spend'):
+        limits = SpendLimits(budgets=[Budget[object](window='run')], on_unpriced='zero', on_spend=reported.append)
+    await _agent(delegate_to, limits, prompts=prompts).run('parent')
+
+    assert len(reported) == (len(prompts) if delegate_to == 'self' else prompts.count('parent'))

@@ -6,17 +6,21 @@ import asyncio
 import hashlib
 import math
 import posixpath
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+import re
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from typing import TypeVar
 from uuid import uuid4
 
 import anyio
 
+from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._telemetry import open_core_span
 from pydantic_ai.durable_exec._workspace import workspace_create_token
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
-from pydantic_ai.workspaces import WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
+from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceCommand, WorkspaceRef, WorkspaceTimeoutError
+from pydantic_ai.workspaces._authority_paths import with_path_authority
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -82,6 +86,31 @@ def check_provider(ref: WorkspaceRef, provider: str) -> None:
     """Raise `ValueError` unless `ref` names a workspace of `provider`."""
     if ref.provider != provider:
         raise ValueError(f'unsupported workspace provider {ref.provider!r}; expected {provider!r}')
+
+
+@contextmanager
+def lifecycle_span(backend: WorkspaceBackend, provider: str, *, attach: bool) -> Generator[None]:
+    """Trace the backend creating its environment, or attaching to the one its `ref` names, as `workspace create` or `workspace attach`.
+
+    Opened on the run making the call, like the `workspace {operation}` span of the call that needed the
+    environment, which it nests under. A backend wraps all of its startup in it (building its client, creating or
+    reconnecting, making `working_dir`), so its duration is the whole startup cost and the rest of the call's
+    span is the operation itself. Outside a run, such as on `result.workspace` after it, it records nothing; under Temporal, a call on
+    `result.workspace` runs in an activity on the saved run context, so it is recorded there.
+    The id is read from `backend.ref` at the end, so the block should end once the backend has recorded its ref.
+    """
+    run = get_current_run_context()
+    if run is None:
+        yield
+        return
+    with open_core_span(run, 'workspace attach' if attach else 'workspace create') as span:
+        try:
+            yield
+        finally:
+            if span.is_recording():
+                span.set_attribute('pydantic_ai.workspace.provider', provider)
+                if (ref := backend.ref) is not None:
+                    span.set_attribute('pydantic_ai.workspace.id', ref.id)
 
 
 def new_create_name() -> str:
@@ -267,23 +296,68 @@ def check_env(env: Mapping[str, str] | None) -> None:
         raise ValueError('env keys must be non-empty without `=` or NUL, and values must not contain NUL')
 
 
+_ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def check_env_names(env: Mapping[str, str], *, reserved_prefix: str) -> None:
+    """Raise `ValueError` unless each name in `env` is a shell identifier that doesn't start with `reserved_prefix`.
+
+    A backend that carries values under names of its own reserves their prefix, so a caller's name can't collide.
+    """
+    for name in env:
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f'invalid environment variable name: {name!r}')
+        if name.startswith(reserved_prefix):
+            raise ValueError(f'environment variable names starting with {reserved_prefix!r} are reserved: {name!r}')
+
+
+_FIND_ENV = '__pydantic_ai_env=/usr/bin/env; [ -x "$__pydantic_ai_env" ] || __pydantic_ai_env=env; '
+"""Picks the absolute `env`, falling back to the one on `PATH`."""
+
+
+def env_setting_script(names: Sequence[str], carried: Sequence[str]) -> str:
+    """A `sh -c` script that runs `"$@"` with each of `names` set to what the matching `carried` variable holds.
+
+    The values reach the command through `env`, not shell assignments: a shell refuses to assign a name it keeps
+    read-only, such as `UID` in bash, and a non-interactive POSIX shell exits on that. The carried variables are unset
+    first, so the command doesn't see them. `env` is the absolute one when there is one, so a `PATH` that leaves it
+    out, as a minimal image's can, still finds it.
+    """
+    copies = ''.join(
+        f'__pydantic_ai_value_{index}=${carried_name}; unset {carried_name}; '
+        for index, carried_name in enumerate(carried)
+    )
+    settings = ' '.join(f'"{name}=$__pydantic_ai_value_{index}"' for index, name in enumerate(names))
+    return f'{copies}{_FIND_ENV}exec "$__pydantic_ai_env" {settings} "$@"'
+
+
 def check_working_dir(value: str | None) -> None:
     """Raise `UserError` unless a provider's `working_dir` is an absolute POSIX path or `None`."""
     if value is not None and not posixpath.isabs(value):
         raise UserError(f'working_dir must be an absolute POSIX path or None, got {value!r}.')
 
 
-def check_path_authority(path_authority: Mapping[str, Authority] | None) -> None:
-    """Raise `UserError` for a `path_authority` key starting with `~`, which a sandbox or remote host doesn't expand.
+def workspace_authority(
+    owner: str,
+    authority: Authority | Mapping[str, Authority],
+    path_authority: Mapping[str, Authority] | None,
+    *,
+    stacklevel: int = 3,
+) -> Authority | dict[str, Authority]:
+    """A workspace capability's `authority`, with its deprecated `path_authority` merged in, warning if it's passed.
 
-    `AuthorityWorkspace` refuses it too, but only when the run builds the workspace; this fails where it's written.
+    Raises `UserError` for a path starting with `~`, which a sandbox or remote host doesn't expand. `AuthorityWorkspace`
+    refuses it too, but only when the run builds the workspace; this fails where it's written. `stacklevel` counts from
+    the caller, by default a dataclass's `__post_init__`.
     """
-    for path in path_authority or ():
+    authority = with_path_authority(authority, path_authority, owner=owner, stacklevel=stacklevel + 1)
+    for path in () if isinstance(authority, str) else authority:
         if path.startswith('~'):
             raise UserError(
-                f'`path_authority` paths are paths on the sandbox or host, so `~` is not expanded: got {path!r}. '
+                f'`authority` paths are paths on the sandbox or host, so `~` is not expanded: got {path!r}. '
                 'Pass an absolute path, or one relative to the working directory.'
             )
+    return authority
 
 
 def check_integer(name: str, value: int | None, *, minimum: int = 1, optional: bool = False) -> None:

@@ -465,7 +465,7 @@ def _collect_turn_returns(messages: list[ModelMessage]) -> tuple[dict[str, objec
             for part in message.parts:
                 if isinstance(part, ToolReturnPart):
                     returns[part.tool_name] = part.content
-                elif '<tool_result tool_name="slow_tool"' in str(part):
+                elif '<pyai:data kind="background_tools.tool_result" tool_name="slow_tool"' in str(part):
                     saw_bg_followup = True
     return returns, saw_bg_followup
 
@@ -1058,7 +1058,7 @@ async def _wait_for_condition(shell: SessionRuntime[None, str], predicate: objec
 
 
 def _saw_bg_tool_result(messages: list[ModelMessage], tool_name: str) -> bool:
-    needle = f'<tool_result tool_name="{tool_name}"'
+    needle = f'<pyai:data kind="background_tools.tool_result" tool_name="{tool_name}"'
     return any(
         isinstance(part, BackgroundToolResultPart) and part.tool_name == tool_name or needle in str(part)
         for msg in messages

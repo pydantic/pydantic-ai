@@ -9,9 +9,18 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import FrameType
-from typing import TypeAlias
+from typing import Literal, TypeAlias
 
 import anyio
+
+CancelStage: TypeAlias = Literal['saving turn', 'closing model', 'stopping tasks']
+"""The cleanup step a cancelled turn waits on, which the rule and `Status.activity` name."""
+
+InterruptStage: TypeAlias = CancelStage | Literal['']
+"""A `CancelStage`, or `''` while a stopping operation has named none yet."""
+
+STILL_INTERRUPTING = 'Still interrupting'
+"""How the notice for a repeat Esc during cleanup starts, so it can be told apart and cleared."""
 
 
 class Interrupts:
@@ -26,10 +35,12 @@ class Interrupts:
         """
         self.signals = signals
         self._clock = clock
+        self.on_change: Callable[[], None] | None = None
+        """Called when the newest operation's interrupting state or cleanup stage changes."""
         self._last: float | None = None
         self.exit_requested = False
-        self._runs: list[tuple[Callable[[bool], None], float, _Handler]] = []
-        """How to cancel each operation `run` awaits, when it started, and its Ctrl+C handler, newest last.
+        self._runs: list[_Run] = []
+        """Operations `run` awaits now, newest last.
 
         Runs can end in any order; the newest still running is the one `cancel`, `elapsed` and `focus` act on.
         """
@@ -47,25 +58,60 @@ class Interrupts:
         return bool(self._runs)
 
     @property
+    def visible(self) -> bool:
+        """Whether the newest active operation shows the working/interrupting rule."""
+        return bool(self._runs) and self._runs[-1].visible
+
+    @property
+    def interrupting(self) -> bool:
+        """Whether the newest active operation has been interrupted and is finishing cleanup."""
+        return bool(self._runs) and self._runs[-1].interrupted
+
+    @property
+    def stopped_by_user(self) -> bool:
+        """Whether the newest active operation is stopping because the user cancelled it, not because its caller was."""
+        return self.interrupting and not self._runs[-1].external
+
+    @property
+    def interrupted_elapsed(self) -> float:
+        """Seconds since the newest active operation was interrupted; `0` when none is interrupting."""
+        if not self._runs or (interrupted_at := self._runs[-1].interrupted_at) is None:
+            return 0
+        return self._clock() - interrupted_at
+
+    @property
+    def stage(self) -> InterruptStage:
+        """What cleanup step the newest active operation is waiting on; empty when none is reported."""
+        return self._runs[-1].stage if self._runs else ''
+
+    def set_stage(self, stage: InterruptStage) -> None:
+        """Report the cleanup step the newest active operation is waiting on."""
+        if not self._runs or self._runs[-1].stage == stage:
+            return
+        self._runs[-1].stage = stage
+        if self.on_change is not None:
+            self.on_change()
+
+    @property
     def elapsed(self) -> float:
         """Seconds the operation `run` awaits now has been running; `0` when none is."""
-        return self._clock() - self._runs[-1][1] if self._runs else 0
+        return self._clock() - self._runs[-1].started if self._runs else 0
 
     def cancel(self, *, exit_on_repeat: bool = True) -> bool:
         """Interrupt active work from an editor key without sending a process signal."""
         if not self._runs:
             return False
-        self._runs[-1][0](exit_on_repeat)
+        self._runs[-1].cancel(exit_on_repeat)
         return True
 
     def focus(self, *, signals: bool) -> None:
         """Take Ctrl+C, or give it up, also for the operation `run` awaits now: the terminal moved to or from it."""
         self.signals = signals
         if self._runs:
-            handler = self._runs[-1][2]
+            handler = self._runs[-1].handler
             self._take(handler) if signals else self._give(handler)
 
-    async def run(self, operation: Awaitable[None]) -> bool:
+    async def run(self, operation: Awaitable[None], *, visible: bool = True) -> bool:
         """Return false for user cancellation; propagate external task cancellation."""
         loop = asyncio.get_running_loop()
 
@@ -73,15 +119,16 @@ class Interrupts:
             await operation
 
         task = asyncio.create_task(invoke())
-        interrupted = False
 
         def cancel(exit_on_repeat: bool) -> None:
-            nonlocal interrupted
             if exit_on_repeat:
                 self.press()
-            if not interrupted:
-                interrupted = True
+            if not entry.interrupted:
+                entry.interrupted = True
+                entry.interrupted_at = self._clock()
                 task.cancel()
+                if self.on_change is not None:
+                    self.on_change()
 
         def on_signal(signum: int, frame: FrameType | None) -> None:
             # A Python signal handler can run between any two bytecodes, including inside asyncio's
@@ -90,7 +137,7 @@ class Interrupts:
             loop.call_soon_threadsafe(cancel, True)
 
         handler = _Handler(handle=on_signal, loop=loop)
-        entry = (cancel, self._clock(), handler)
+        entry = _Run(cancel=cancel, started=self._clock(), handler=handler, visible=visible)
         self._runs.append(entry)
         try:
             self._take(handler)
@@ -99,6 +146,7 @@ class Interrupts:
                 # `CancelledError` here is always external and must propagate.
                 await asyncio.wait({task})
             except asyncio.CancelledError:
+                entry.external = True
                 cancel(False)
                 # Wait out its cleanup without cancelling it again, which would pierce a shield it holds. The shield
                 # stops anyio re-cancelling this wait on every await; a plain `Task.cancel` still lands and is absorbed.
@@ -107,13 +155,15 @@ class Interrupts:
                         with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.wait({task})
                 raise
-            if interrupted and task.cancelled():
+            if entry.interrupted and task.cancelled():
                 return False
             await task  # Re-raise the operation's failure, or a cancellation that was not ours.
             return True
         finally:
             self._runs.remove(entry)
             self._give(handler)
+            if entry.interrupted and self.on_change is not None:
+                self.on_change()
 
     def _take(self, handler: '_Handler') -> None:
         global _stop_waking
@@ -145,6 +195,18 @@ class Interrupts:
         if not _TAKEN:
             stop, _stop_waking = _stop_waking, _no_wakeup
             stop()
+
+
+@dataclass(kw_only=True, eq=False)
+class _Run:
+    cancel: Callable[[bool], None]
+    started: float
+    handler: '_Handler'
+    visible: bool = True
+    interrupted: bool = False
+    interrupted_at: float | None = None
+    external: bool = False
+    stage: InterruptStage = ''
 
 
 @dataclass(kw_only=True, eq=False)

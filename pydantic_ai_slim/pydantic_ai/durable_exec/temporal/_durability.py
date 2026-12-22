@@ -25,6 +25,7 @@ from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrde
 from pydantic_ai.durable_exec._base import (
     CHILD_WORKFLOW_USAGE_PATCH,
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
+    REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH,
     REFUSE_OUTPUT_WHILE_PENDING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
@@ -693,6 +694,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(RUN_STREAM_DEFERRED_HANDLERS_PATCH)
+
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or workflow.patched(REFUSE_CALLS_TO_WITHDRAWN_TOOLS_PATCH)
 
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or workflow.patched(REFUSE_OUTPUT_WHILE_PENDING_PATCH)

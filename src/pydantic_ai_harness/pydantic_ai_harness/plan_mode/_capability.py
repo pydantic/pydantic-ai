@@ -33,6 +33,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai_harness._capability_tree import capabilities_of_type
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._plan_mode_kinds import (
     EXIT_PLAN_MODE_KIND,
@@ -40,8 +41,10 @@ from pydantic_ai_harness._plan_mode_kinds import (
     ExitPlanModeArgs,
     ExitPlanModeCallPart,
 )
+from pydantic_ai_harness._plan_mode_markers import DENIED_IN_PLAN_MODE_METADATA_KEY
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness._tool_names import tool_name_exposes
+from pydantic_ai_harness.capability_creation._toolset import AUTHORING_TOOL_METADATA_KEY, WRITING_AUTHORING_TOOL_NAMES
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.planning import Planning
@@ -294,6 +297,8 @@ class PlanMode(CombinedCapability[AgentDepsT]):
 
     While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`) and the ACP editor's `write_file`,
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
+    `DynamicWorkflow` workflows, `CapabilityCreation`'s `author_capability` and `disable_authored_capability`,
+    `LocalStack`'s `aws_cli` commands,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
     `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other
     custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not
@@ -422,6 +427,33 @@ def _denied_delegation(
     return None
 
 
+def _denied_harness_tool(tool_def: ToolDefinition) -> tuple[_PlanAction, str] | None:
+    """Deny the harness tools marked for plan mode, `DynamicWorkflow`'s workflows and `CapabilityCreation`'s writes."""
+    metadata = tool_def.metadata or {}
+    if isinstance(denied := metadata.get(DENIED_IN_PLAN_MODE_METADATA_KEY), str):
+        return (
+            'command',
+            f'Plan mode is active: {denied} are disabled until the user approves the plan. '
+            'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
+        )
+    if metadata.get(RUN_WORKFLOW_METADATA_KEY):
+        # A workflow agent may have write tools, and nothing marks one read-only, so every workflow is denied.
+        return (
+            'delegate',
+            'Plan mode is active: running workflows is disabled until the user approves the plan. Explore with '
+            'read-only tools or read-only delegates, update the plan, and call `exit_plan_mode` when ready.',
+        )
+    if metadata.get(AUTHORING_TOOL_METADATA_KEY) and any(
+        tool_name_exposes(tool_def.name, name) for name in WRITING_AUTHORING_TOOL_NAMES
+    ):
+        return (
+            'write',
+            'Plan mode is active: authoring and disabling capabilities is disabled until the user approves the plan. '
+            'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
+        )
+    return None
+
+
 def _denied_action(
     ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]
 ) -> tuple[_PlanAction, str] | None:
@@ -444,6 +476,8 @@ def _denied_action(
             'Plan mode is active: IPython code execution is disabled until the user approves the plan. '
             'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
         )
+    if (denied := _denied_harness_tool(tool_def)) is not None:
+        return denied
     owner = ctx.capabilities.get(tool_def.capability_id or '')
     if owner is not None:
         for sub_agents in capabilities_of_type((owner,), SubAgents):

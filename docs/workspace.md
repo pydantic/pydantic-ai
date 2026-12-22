@@ -485,7 +485,7 @@ When no capability supplies the workspace:
 - `workspace=` with a `WorkspaceRef` or `'new'` raises `UserError`.
 - Without a reference, the run has no workspace, and tools that use it raise `WorkspaceUnavailableError`.
 
-In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every run in that directory,
+In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every non-realtime run in that directory,
 whatever the agent's capability, the history or `workspace=` say. `LocalWorkspaceBackend` is the class that
 does `LocalWorkspace`'s work, without the capability around it.
 
@@ -631,5 +631,7 @@ A tool that builds paths or shell commands itself can read
 - `LocalWorkspace` background processes outlive the run. Redirect their output to a file so the command
   doesn't wait for them, and stop them before your program exits.
 - Run spans and [workspace spans](logfire.md#workspace-spans) record the workspace id, a `LocalWorkspace`'s
-  directory path included, even with `include_content=False`.
+  directory path included, even with `include_content=False`. With content on, workspace spans also record
+  file paths and the commands tools run, but not a command's `env`. An error's message is recorded as
+  the backend wrote it, so keep secrets out of backend errors.
 - Realtime sessions don't select a workspace yet.

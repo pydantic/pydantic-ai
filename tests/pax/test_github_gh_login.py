@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,7 +168,7 @@ async def test_sign_in_continues_when_no_browser_opens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh
 ) -> None:
     def no_browser(url: str) -> bool:
-        raise webbrowser.Error('no browser')
+        return False
 
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.github.OPEN_BROWSER', no_browser)
     shell = Shell(tmp_path)

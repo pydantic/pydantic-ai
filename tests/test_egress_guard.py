@@ -333,9 +333,12 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai/providers/azure.py::AzureProvider._create_client': _PROVIDER,
     'pydantic_ai/providers/bedrock.py::BedrockProvider.__init__': _PROVIDER,
     'pydantic_ai/providers/bedrock_mantle.py::BedrockMantleProvider.__init__': _PROVIDER,
+    'pydantic_ai/providers/claude_agent.py::ClaudeAgentProvider.__init__': _PROVIDER,
     'pydantic_ai/providers/cloudflare.py::CloudflareProvider.__init__': _PROVIDER,
     'pydantic_ai/providers/cohere.py::CohereProvider.__init__': _PROVIDER,
+    'pydantic_ai/providers/deepgram.py::DeepgramProvider.__init__': _PROVIDER,
     'pydantic_ai/providers/elevenlabs.py::ElevenLabsProvider.__init__': _PROVIDER,
+    'pydantic_ai/providers/fishaudio.py::FishAudioProvider.__init__': _PROVIDER,
     'pydantic_ai/providers/gateway.py::gateway_provider.build_anthropic_provider': _PROVIDER,
     'pydantic_ai/providers/github.py::GitHubProvider.__init__': _PROVIDER,
     'pydantic_ai/providers/google.py::GoogleProvider.__init__': _PROVIDER,
@@ -490,9 +493,6 @@ CLASSIFIED: dict[str, Site] = {
     'pydantic_ai_pax/builtin_plugins/aoe.py::run_command': Site(
         'operator', 'Runs the `aoe` CLI to rename the Agent of Empires session.'
     ),
-    'pydantic_ai_pax/builtin_plugins/browser.py::_chromium_installed': Site(
-        'operator', 'Starts the Playwright driver to read where Chromium is installed, without launching a browser.'
-    ),
     'pydantic_ai_pax/builtin_plugins/herdr_client.py::HerdrClient._request': Site(
         'operator', 'Sends a request to herdr over its local Unix socket.'
     ),
@@ -604,8 +604,8 @@ CLASSIFIED: dict[str, Site] = {
         'operator', 'Runs `taskkill` on Windows to stop a process tree Pax started.'
     ),
     'pydantic_ai_pax/runtime/project_identity.py::_git_path': _LOCAL_GIT,
+    'pydantic_ai_pax/runtime/project_identity.py::_worktree_listing': _LOCAL_GIT,
     'pydantic_ai_pax/runtime/project_identity.py::project_identity': _LOCAL_GIT,
-    'pydantic_ai_pax/runtime/project_identity.py::worktree_roots': _LOCAL_GIT,
     'pydantic_ai_pax/runtime/session.py::_submodule_paths': _LOCAL_GIT,
     'pydantic_ai_pax/runtime/worktrees.py::_git': _LOCAL_GIT,
     'pydantic_ai_pax/runtime/worktrees.py::_remove_with_command': Site(

@@ -9,7 +9,6 @@ import httpx
 import httpx2
 from anyio import to_thread
 from openai import AsyncOpenAI
-from prompt_toolkit import PromptSession
 from pydantic import (
     Field,
     HttpUrl,
@@ -28,11 +27,14 @@ from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config.api_keys import KeyReference, prompt_api_key, resolve_key
+from pydantic_ai_pax.config.api_keys import KeyReference, resolve_key
 from pydantic_ai_pax.config.credential_store import load_credentials
 from pydantic_ai_pax.models import COMPATIBLE, DEPRECATED_CONNECTIONS, connections
 from pydantic_ai_pax.models.connections import TokenConnection, save_token_connection
-from pydantic_ai_pax.models.profiles import parse_model
+from pydantic_ai_pax.models.key_profiles import saved_key
+from pydantic_ai_pax.models.profiles import key_name, parse_model
+from pydantic_ai_pax.ui.menus.dialogs import command_dialogs
+from pydantic_ai_pax.ui.menus.key_picker import TypedKey, ask_new_key
 
 if TYPE_CHECKING:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -151,16 +153,35 @@ async def discover(
     return {model.id: model.context_window for model in sorted(served, key=lambda model: model.id)}
 
 
-def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | AnthropicModel':
-    """Build a saved connection's model, never with the environment's API keys."""
+def _url_problem(value: str) -> str | None:
+    try:
+        api_url(value)
+    except (UserError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> 'OpenAIChatModel | AnthropicModel':
+    """Build a saved connection's model, never with the environment's API keys.
+
+    `api_key` names a `/keys` entry saved in `/model settings`, overriding the connection's token.
+    """
     ref = parse_model(name)
     provider = DEPRECATED_CONNECTIONS.get(ref.provider, ref.provider)
-    if ref.profile is not None:
-        setup = f'/login {ref.account}'
+    override_key = None if api_key is None else saved_key(api_key)
+    if override_key is not None and base_url is not None:
+        key = override_key
+        endpoint = base_url
     else:
-        setup = f'/model add > {provider}' + (f', then use {provider}:{ref.name}' if provider != ref.provider else '')
-    connection = connections.saved_connection(Connection, account=ref.account, setup=setup)
-    key = resolve_key(token=connection.token) or 'not-required'
+        if ref.profile is not None:
+            setup = f'/login {ref.account}'
+        else:
+            setup = f'/model add > {provider}' + (
+                f', then use {provider}:{ref.name}' if provider != ref.provider else ''
+            )
+        connection = connections.saved_connection(Connection, account=ref.account, setup=setup)
+        key = override_key if override_key is not None else (resolve_key(token=connection.token) or 'not-required')
+        endpoint = base_url or api_url(connection.url)
     if provider == ANTHROPIC:
         if os.environ.get('ANTHROPIC_CUSTOM_HEADERS'):
             # The Anthropic SDK would send them, maybe with another service's token, to this server (#17801).
@@ -182,7 +203,7 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
                 return ANTHROPIC
 
         # The Anthropic SDK adds `/v1` itself; the key placeholder keeps `ANTHROPIC_API_KEY` from being sent.
-        root = (base_url or api_url(connection.url)).rstrip('/').removesuffix('/v1')
+        root = endpoint.rstrip('/').removesuffix('/v1')
         return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
     # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back, and vLLM's
     # profile. Any other server gets core's OpenAI-compatible defaults, but may serve an open-weight model under a
@@ -192,7 +213,7 @@ def model(name: str, *, base_url: str | None = None) -> 'OpenAIChatModel | Anthr
         if ref.provider in DEPRECATED_CONNECTIONS
         else ModelProfile(may_tokenize_special_tokens_in_content=True)
     )
-    openai = RetryingProvider(ref.provider, base_url=base_url or api_url(connection.url), api_key=key, profile=profile)
+    openai = RetryingProvider(ref.provider, base_url=endpoint, api_key=key, profile=profile)
     return OpenAIChatModel(ref.name, provider=openai)
 
 
@@ -216,14 +237,27 @@ async def connect(context: CommandContext, provider: str) -> str:
     )
 
 
-async def prompt_connection(provider: str = OPENAI) -> Connection | None:
-    """Collect connection details without recording them in history."""
-    prompt: PromptSession[str] = PromptSession()
-    try:
-        url = api_url(await prompt.prompt_async(f'{provider} server URL: '))
-        token = await prompt_api_key(prompt=prompt, label='Token (optional, Enter for none): ', optional=True)
-    except (EOFError, KeyboardInterrupt):
+async def prompt_connection(provider: str = OPENAI, *, account: str | None = None) -> Connection | None:
+    """Collect the URL without recording it in history, then an optional token from `/keys` or typed.
+
+    A typed token is kept for `save_token_connection`, which saves it under `account`'s key name (`provider`'s by
+    default).
+    """
+    dialogs = command_dialogs()
+    raw_url = await dialogs.text(
+        title=f'{provider} server URL',
+        label='Server URL',
+        placeholder='https://... or http://localhost:8000',
+        check=_url_problem,
+    )
+    if raw_url is None:
         return None
-    if token is None:
+    url = api_url(raw_url)
+    key = await ask_new_key(
+        name=key_name(account or provider), label='Token (optional)', dialogs=dialogs, optional=True
+    )
+    if key is None:
         return None
-    return Connection(url=url, token=token if isinstance(token, KeyReference) else SecretStr(token))
+    if isinstance(key, TypedKey):
+        return Connection(url=url, token=key.value, pending_key=key)
+    return Connection(url=url, token=key) if key else Connection(url=url)

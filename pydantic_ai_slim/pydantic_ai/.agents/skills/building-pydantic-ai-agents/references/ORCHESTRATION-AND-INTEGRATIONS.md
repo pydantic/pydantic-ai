@@ -1,6 +1,6 @@
 # Orchestration and Integrations
 
-Read this file when the user wants multi-agent coordination, graphs, direct model calls, A2A, durable execution, embeddings, image generation, evals, or third-party integrations.
+Read this file when the user wants multi-agent coordination, graphs, direct model calls, A2A, durable execution, embeddings, image generation, transcription, evals, or third-party integrations.
 
 ## Coordinate Multiple Agents
 
@@ -229,7 +229,7 @@ Only `MCPToolset` and dynamic toolsets have both their listing and their calls w
 
 Engines that register durable units before their workers start (Temporal, DBOS, Hatchet) need capabilities attached at agent construction time. Inside one of their workflows or durable tasks, a per-run `run(capabilities=[...])` capability that only adds hooks, instructions or settings is allowed. One that contributes an executing toolset (anything but an `ExternalToolset`, or a `FunctionToolset` whose tools all opt out with `metadata={'temporal': False}` on Temporal or are async with `durable=False`), declares `@durable_operation` methods, wraps the run's toolsets (`get_wrapper_toolset`), supplies a workspace (`get_workspace`), or chooses or wraps the model (`resolve_model_id`, `get_model`, `get_wrapper_model`) raises a `UserError`. To use a test model with a durable agent built at module level, call `durability.register_model('test', model)` in test setup and select it with `agent.override(model='test')`; on Temporal, enter the override inside the workflow body and run the test worker with `UnsandboxedWorkflowRunner()`. Prefect creates tasks per call, so it has no such registration boundary and accepts a per-run capability that contributes no executing toolset; one that does is still rejected by the runtime-toolset guard.
 
-`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow. Inside a workflow or flow, the deprecated wrapper agents also refuse a `run(capabilities=[...])` capability that can't run durably at all, such as the harness's `PlaywrightBrowser`, `CDPBrowser`, `Peers` or `IPythonCodeMode`, which they also refuse on the agent they wrap.
+`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.effective_root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow. Inside a workflow or flow, the deprecated wrapper agents also refuse a `run(capabilities=[...])` capability that can't run durably at all, such as the harness's `PlaywrightBrowser`, `CDPBrowser`, `Peers` or `IPythonCodeMode`, which they also refuse on the agent they wrap.
 
 A run-time `model=` inside a workflow must be a model-name string or an instance registered in the durability capability's `models=`. An unregistered `Model` instance raises a `UserError`: it can't be serialized into the activity/step/task, and rebuilding it from its `model_id` would build a different model. To build a specific instance inside the durable unit (e.g. per-user credentials from `deps`), pass a string and use a `ResolveModelId` capability.
 
@@ -280,6 +280,24 @@ Pass reference images through `images=[...]` to edit or transform them. A provid
 When the agent rather than the application should decide, use the `ImageGeneration` capability with `fallback_image_model='openai:gpt-image-2'` (or an `ImageGenerationModel`; an `ImageGenerator` goes on `local`), which calls the direct image model as a tool when the conversational model has no native image generation.
 
 The image such a run generates is in its message history, not in `result.output`: a local fallback returns it from the `generate_image` tool call (`ToolReturnPart.files`), and the native tool puts it in that response's `ModelResponse.images`. `output_type=BinaryImage` requires the agent's model itself to support image output, and the output is then that model's own image, even beside `native=False`, not the fallback's.
+
+## Transcribe Audio
+
+Use `Transcriber(...)` for batch speech-to-text: one request per clip, audio in and text out. It's the way to handle voice input for an agent whose model doesn't take audio; for live voice conversations, use realtime instead.
+
+```python
+from pathlib import Path
+
+from pydantic_ai import BinaryContent, Transcriber
+
+transcriber = Transcriber('openai:gpt-transcribe', settings={'languages': ['en']})
+result = transcriber.transcribe_sync(BinaryContent.from_path(Path('voice-message.ogg')))
+text = result.text
+```
+
+Use `await transcriber.transcribe(...)` from async code. Built-in providers: `openai:`, `azure:`, `groq:`, `elevenlabs:`, `deepgram:`, and `cohere:` (plus `gateway/openai:` and `gateway/groq:`, or any OpenAI-compatible provider via `OpenAITranscriptionModel`). Audio input is `AudioUrl`, `VideoUrl`, or `BinaryContent` (including `BinaryAudio`). Providers that support remote URLs (Groq, ElevenLabs, and Deepgram) pass `AudioUrl`/`VideoUrl` directly unless `force_download=True`.
+
+Shared `TranscriptionSettings` carries `languages` (ISO-639-1 or BCP-47; pass whenever known because detection can guess wrong on short clips), `timestamps` (`True`, `False`, `'word'`, or `'segment'`), `diarize`, `keyterms`, `timeout`, `extra_headers`, `extra_body`, and `extra_query`; provider-specific options live on `<Provider>TranscriptionSettings` (e.g. `OpenAITranscriptionSettings`, `DeepgramTranscriptionSettings`, `ElevenLabsTranscriptionSettings`, `GroqTranscriptionSettings`, `CohereTranscriptionSettings`). Override per-model capability flags (such as multi-language support on a custom Azure deployment) via `profile=` (`TranscriptionModelProfile`). `TranscriptionResult` holds `text`, detected `language`, `timestamps` (`SpeechTimestamp`, including optional `speaker_id`), `usage` (tokens or `audio_seconds`), `provider_details`, and `cost()`, plus `to_speech_part()` to turn it into a `SpeechPart`. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
 
 ## Use LangChain Tools
 

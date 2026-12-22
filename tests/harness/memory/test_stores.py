@@ -33,6 +33,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.memory import (
     ChildListingMemoryStore,
     FileMemoryStore,
@@ -696,6 +697,23 @@ async def test_file_store_refuses_to_read_through_a_symlink_escape(tmp_path: Pat
         await FileMemoryStore('.', workspace=LocalWorkspaceBackend(root)).read('scope/MEMORY.md', max_chars=100)
 
 
+async def test_file_store_refuses_a_symlink_into_another_namespace(tmp_path: Path) -> None:
+    store = FileMemoryStore('.', workspace=LocalWorkspaceBackend(tmp_path))
+    await store.write('alice/main/MEMORY.md', 'alice', expected_version=None)
+    (tmp_path / 'bob' / 'main').mkdir(parents=True)
+    os.symlink('../../alice/main/MEMORY.md', tmp_path / 'bob' / 'main' / 'notes.md')
+    os.symlink('../alice', tmp_path / 'bob' / 'linked')
+
+    for path in ('bob/main/notes.md', 'bob/linked/main/MEMORY.md'):
+        with pytest.raises(ValueError, match='goes through a symlink'):
+            await store.read(path, max_chars=100)
+        with pytest.raises(ValueError, match='goes through a symlink'):
+            await store.write(path, 'bob', expected_version=None)
+    assert (tmp_path / 'alice' / 'main' / 'MEMORY.md').read_text() == 'alice'
+    result = await store.search('bob/main/', 'alice', limit=10, max_files=10, max_chars=1000, max_file_chars=1000)
+    assert result.matches == []
+
+
 async def test_file_store_refuses_a_receipts_file_linked_outside_the_store(tmp_path: Path) -> None:
     root = tmp_path / 'root'
     root.mkdir()
@@ -752,6 +770,8 @@ async def test_file_store_needs_a_workspace(tmp_path: Path) -> None:
         await FileMemoryStore('memory').read('main.md', max_chars=10)
     with pytest.raises(TypeError, match='takes a workspace backend'):
         FileMemoryStore('memory', workspace=LocalWorkspace('.'))  # pyright: ignore[reportArgumentType]
+    with pytest.warns(HarnessDeprecationWarning, match=r'workspace=LocalWorkspaceBackend\('):
+        FileMemoryStore(tmp_path)
     # A store with its own workspace ignores the one it is bound to.
     store = FileMemoryStore('.', workspace=LocalWorkspaceBackend(tmp_path))
     assert store.bind(Workspace(LocalWorkspaceBackend(tmp_path / 'elsewhere'))) is store

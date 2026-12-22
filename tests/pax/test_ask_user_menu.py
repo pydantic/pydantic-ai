@@ -40,6 +40,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import (
 )
 from pydantic_ai_pax.plugins import PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
+from pydantic_ai_pax.runtime.permissions import ApprovalHandler
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallStartedEvent
 from pydantic_ai_pax.ui.menus import question_menu
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
@@ -362,6 +363,44 @@ async def test_plugin_asks_nothing_without_a_terminal() -> None:
     """A session with no terminal, such as one the browser runs, gets no question tool from this plugin."""
     host: PluginHost[None] = PluginHost(name='ask_user', console=Console(file=io.StringIO()), settings={})
     assert load_plugin(AskUserPlugin, host).capabilities == ()
+
+
+async def test_an_unattended_session_offers_no_questions_but_still_asks_approvals() -> None:
+    """With `questions` off, as in a session nobody watches, the model can't ask, and held calls still reach you.
+
+    Not a VCR test: the model has to call a tool the plugin did not offer, which no recorded exchange does.
+    """
+    console = Console(file=io.StringIO(), force_terminal=True)
+    host: PluginHost[None] = PluginHost(name='ask_user', console=console, settings={'questions': False})
+    capabilities = load_plugin(AskUserPlugin, host).capabilities
+    assert [type(capability) for capability in capabilities] == [ApprovalHandler]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            assert 'ask_user_question' not in [tool.name for tool in info.function_tools]
+            return ModelResponse(parts=[ToolCallPart('ask_user_question', {'questions': [APPROACH.model_dump()]})])
+        return ModelResponse(parts=[TextPart('went with the default')])
+
+    result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=capabilities).run('go')
+    # The call fails, so the model carries on with its own choice instead of waiting.
+    assert result.output == 'went with the default'
+    [refused] = result.all_messages()[2].parts
+    assert isinstance(refused, ToolReturnPart)
+    assert refused.content == "Unknown tool name: 'ask_user_question'. No tools available."
+
+
+async def test_question_timeout_bounds_questions_only() -> None:
+    """`question_timeout_seconds` goes to `AskUser`, whose timeout tells the model nobody answered; approvals keep waiting.
+
+    Unit test: `AskUser`'s own tests run the timeout; this pins that the setting reaches it, and the transcript line.
+    """
+    console = Console(file=io.StringIO(), force_terminal=True)
+    host: PluginHost[None] = PluginHost(name='ask_user', console=console, settings={'question_timeout_seconds': 600})
+    capability, approvals = load_plugin(AskUserPlugin, host).capabilities
+    assert isinstance(capability, AskUser) and capability.timeout == 600
+    assert isinstance(approvals, ApprovalHandler)
+    timed_out = AskUserAnsweredEvent(request_id='r', response=AskUserResponse(cancelled=True), timed_out=True)
+    assert str(render_answer(timed_out)) == '● Nobody answered in time; the model chooses for itself'
 
 
 async def test_declining_reaches_the_model_through_the_plugin() -> None:
@@ -717,6 +756,16 @@ def test_pasted_shortcuts_are_literal_and_history_search_is_disabled() -> None:
     assert menu.custom.search is None
     menu.choose(Paste(text='first\nsecond'))
     assert menu.choose('enter') == 'first\nsecond'
+
+
+def test_enter_right_after_an_ignored_paste_picks_nothing() -> None:
+    """A message pasted into the terminal and sent, as a peer agent's delivery does, neither approves nor answers."""
+    menu = QuestionMenu(question=APPROACH, position=1, total=1)
+    assert menu.choose(Paste(text='a status update from another agent')) is None
+    assert menu.choose('enter') is None
+    assert not menu.editing_custom
+    # A deliberate Enter after that still picks the highlighted choice.
+    assert menu.choose('enter') == ('Refactor',)
 
 
 def test_typed_other_answer_wraps_at_word_boundaries() -> None:

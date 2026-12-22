@@ -25,6 +25,7 @@ __all__ = ['DEFAULT_MESSAGE', 'DEFAULT_QUESTION_MESSAGE', 'DenyUnanswered']
 
 DEFAULT_MESSAGE = 'No one was available to approve it, so it did not run.'
 DEFAULT_QUESTION_MESSAGE = 'No one is available to answer in this run; continue without the answer.'
+_ANSWERED_BY = 'deny_unanswered'
 
 
 @dataclass(kw_only=True)
@@ -36,8 +37,11 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
     so the run finishes instead of pausing on `DeferredToolRequests`. Any other deferred call
     stays deferred for its own handler. Without this capability nothing changes.
 
-    Emits nothing into telemetry.
+    Marks each result it gives with `answered_by='deny_unanswered'`, and records a
+    `deny_unanswered answered deferred calls` decision naming the calls it denied and answered.
     """
+
+    telemetry_namespace = 'deny_unanswered'
 
     # It contributes no toolsets or durable operations and its handler is deterministic, so `SubAgents` and
     # `DynamicWorkflow` can add it to a child run under durable execution.
@@ -69,8 +73,17 @@ class DenyUnanswered(AbstractCapability[AgentDepsT]):
         ]
         if not approvals and not questions:
             return None
+        ctx.instrumentation.record_decision(
+            'deny_unanswered answered deferred calls',
+            attributes={
+                'pydantic_ai.deny_unanswered.denied_tool_call_ids': list(approvals),
+                'pydantic_ai.deny_unanswered.answered_tool_call_ids': questions,
+            },
+        )
         return DeferredToolResults(
-            approvals=approvals, calls={tool_call_id: self.question_message for tool_call_id in questions}
+            approvals=approvals,
+            calls={tool_call_id: self.question_message for tool_call_id in questions},
+            answered_by=dict.fromkeys([*approvals, *questions], _ANSWERED_BY),
         )
 
 

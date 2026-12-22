@@ -564,10 +564,12 @@ class TestMyEngine(DurableEngineSuite):
       It may still record the operation's inputs and the failure; see
       [Secrets in tool arguments](overview.md#secrets-in-tool-arguments).
     - `'broken'`: your engine runs it and gets it wrong; `match` names the symptom, and `issue` the bug tracking it.
+      The cell's other checks still apply: `match` must account for every failure the cell's run shows, and one it
+      doesn't explain fails the cell, naming it.
 - If your engine runs tool calls one at a time, it runs a `BackgroundTools` call in the foreground: the result
   comes back inline, with no follow-up request, which fails the `BackgroundTools` case. There's no public way yet to
   declare that limit as `'limited'` ([#17432](https://github.com/pydantic/pydantic-ai/issues/17432)), so declare the
-  cell `'broken'`, with the symptom the suite reports as `match` and that issue as `issue`.
+  cell `'broken'`, with a `match` covering each failure the suite reports for it and that issue as `issue`.
 - A cell you don't list must be supported. Set `unlisted = 'pending'` to report a failing unlisted cell as an
   expected failure instead, so a case a new release adds doesn't fail your CI until you declare its support.
 - Set `recovery` to a [`Recovery('restart', ...)`][pydantic_ai.durable_exec.conformance.Recovery] if your engine retries a run by running it again from the start, rather

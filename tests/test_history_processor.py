@@ -2936,6 +2936,7 @@ async def test_reinject_system_prompt_replace_keeps_an_unchanged_prompt_in_place
         )
     else:
         assert second is first
+        # The client's own system prompt isn't the agent's, so it is removed.
         assert second.parts == snapshot(
             [
                 SystemPromptPart(
