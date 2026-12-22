@@ -52,6 +52,10 @@ _REASONING_EVENT = (
     'a UI event, not a system or developer message'
 )
 ROLE_SITES: dict[Site, str] = {
+    (CORE + '_system_voice.py', 'system_voice', SYSTEM_PART): (
+        'the typed constructor core renderers build system-voice text with: its content is a string literal or '
+        '`OperatorText` its caller vouched for, and each caller is listed here with its reason'
+    ),
     # The operator's own prompts and what core renders from capability parts by authority.
     (CORE + '_system_prompt.py', 'resolve_system_prompts', SYSTEM_PART): (
         "the agent's own static prompts and `@agent.system_prompt` functions: operator-authored"

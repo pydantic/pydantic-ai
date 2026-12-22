@@ -469,6 +469,11 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     When enabled, this setting passes `background=True` to the Responses API and opts into
     automatic polling for completion. If the response is still pending (`'queued'` or
     `'in_progress'`), the agent automatically polls for completion using `retrieve()`.
+
+    A polled background response carries no encrypted reasoning. If its reasoning also has
+    no summary, it goes back by ID for 5 minutes after the response completed, then without
+    item IDs and without that reasoning; see the
+    [Background mode section](../../models/openai.md#background-mode).
     """
 
     openai_transport: Literal['http', 'websocket']

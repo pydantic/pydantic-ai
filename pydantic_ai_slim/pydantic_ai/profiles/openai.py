@@ -9,6 +9,7 @@ from .._json_schema import (
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
+    definition_key as _definition_key,
     inline_objects,
     resolve_json_pointer,
     split_definitions,
@@ -764,6 +765,18 @@ class OpenAIModelProfile(ModelProfile, total=False):
     `OpenAIProvider(base_url=...)` keeps `'paths'` otherwise, as a proxy to OpenAI should.
     """
 
+    openai_responses_background_items_expire: bool
+    """Whether the API deletes a background response's stored items soon after it completes.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
+    sends it back by its ID for 5 minutes after the response completed, and after that sends
+    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    client. Turning it off drops the empty reasoning item and always sends the response's
+    other items by their IDs, which OpenAI rejects, so only do that for another server that
+    accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
+    """
+
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
 
@@ -1102,7 +1115,7 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         super().__init__(schema, strict=strict)
         self.root_ref = schema.get('$ref')
         if self.root_ref is not None:
-            root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
+            root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
             if isinstance(root_schema, bool):
                 if not root_schema:
@@ -1126,7 +1139,7 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # Because the following should never change the semantics of the schema we apply it unconditionally.
         if self.root_ref is not None:
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
+            root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
             assert not isinstance(root_schema, bool)
             result.update(root_schema or {})
@@ -1267,7 +1280,7 @@ class _GptOssInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
 
     def walk(self) -> JsonSchema:
         inlined = super().walk()
-        if any(resolve_json_pointer(inlined, ref) is None for ref in _refs(inlined)):
+        if any(resolve_json_pointer(inlined, ref, as_written=True) is None for ref in _refs(inlined)):
             return self.schema
         return inlined
 
