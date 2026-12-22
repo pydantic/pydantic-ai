@@ -3918,7 +3918,7 @@ def test_invalid_tool_name_hint_survives_pickling():
 async def test_tool_name_rejection_hint(
     allow_model_requests: None, make_model: Callable[[Handler], Model], body: dict[str, Any]
 ):
-    """A tool name a provider rejects gets a hint naming the tool; the error is otherwise the one main raises."""
+    """A tool name a provider rejects gets a hint naming the tool; the error is otherwise unchanged."""
     agent = Agent(make_model(_json(400, body)), tools=[Tool(lambda: 'ok', name='admin.tools.list')])
     with pytest.raises(ModelHTTPError) as exc_info:
         await agent.run('hello')
@@ -3980,7 +3980,7 @@ async def test_anthropic_tool_name_hint_may_name_tool_choice_filtered_tool(allow
 
 
 async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice."""
+    """A partly invalid `tool_choice` list warns once per request; resolving it twice warns twice."""
 
     body: dict[str, Any] = {
         'error': {
@@ -4008,7 +4008,7 @@ async def test_openai_chat_partial_invalid_tool_choice_warns_once(allow_model_re
 
 
 async def test_openai_responses_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice."""
+    """A partly invalid `tool_choice` list warns once per request; resolving it twice warns twice."""
 
     body: dict[str, Any] = {
         'error': {
@@ -4033,10 +4033,10 @@ async def test_openai_responses_partial_invalid_tool_choice_warns_once(allow_mod
 
 
 async def test_anthropic_partial_invalid_tool_choice_warns_from_one_location(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns from one location per request, as on main.
+    """A partly invalid `tool_choice` list warns from one location per request.
 
-    Anthropic resolves the choice several times per request on main too, always from its single declarations
-    site, so default filters show the warning once; a second resolution site would add a second location.
+    Anthropic resolves the choice several times per request, always from its single declarations site, so
+    default filters show the warning once; a second resolution site would add a second location.
     """
 
     body: dict[str, Any] = {

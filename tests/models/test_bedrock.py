@@ -360,7 +360,7 @@ async def test_bedrock_tool_name_outside_charset_hint(
 
 
 async def test_bedrock_partial_invalid_tool_choice_warns_once(allow_model_requests: None):
-    """A partly invalid `tool_choice` list warns once per request, as on main; resolving it twice warns twice.
+    """A partly invalid `tool_choice` list warns once per request; resolving it twice warns twice.
 
     A stub is required because a partly invalid list that the live API accepts cannot be recorded as a
     rejection; the rejection wording itself is pinned by `test_bedrock_tool_name_outside_charset_hint`.

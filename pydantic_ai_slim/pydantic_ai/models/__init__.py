@@ -450,7 +450,7 @@ class ModelRequestParameters:
     _telemetry_mcp_url_toolset_ids: Annotated[set[str], Field(exclude=True)] = field(
         default_factory=set[str], repr=False, compare=False
     )
-    """URL-derived local MCP toolset identities to mask in telemetry."""
+    """URL-derived local MCP toolset identities to mask in telemetry and in tool-name error hints."""
     _telemetry_mcp_url_tool_names: Annotated[set[str] | None, Field(exclude=True)] = field(
         default=None, repr=False, compare=False
     )

@@ -449,7 +449,7 @@ print([t.name for t in test_model.last_model_request_parameters.function_tools])
 
 _(This example is complete, it can be run "as is")_
 
-Some model APIs accept only letters, digits, `_` and `-` in a tool name, while an MCP server's names can carry other characters, like the dots in `admin.tools.list`. Pydantic AI sends tool names to the model as they are, so such a name fails with the provider's own 400. For OpenAI, Anthropic and Amazon Bedrock models over HTTP — and for OpenAI-compatible chat models whose 400 uses OpenAI's wording, unrecorded there — that error's hint names the tools it rejected and how to rename them — with `name=` where the tool is defined, with [`renamed()`](#renaming-tools), or by changing the [prefix](#prefixing-tool-names) that adds the characters.
+Some model APIs, including OpenAI, Anthropic and Amazon Bedrock, accept only letters, digits, `_` and `-` in a tool name, while MCP servers can use other characters, like the dots in `admin.tools.list`. Pydantic AI sends tool names as they are, so such a name fails with the provider's 400. The error's [`hint`][pydantic_ai.exceptions.ModelHTTPError.hint] names the rejected tools. Rename them with `name=` where they're defined, with [`renamed()`](#renaming-tools), or by changing the [prefix](#prefixing-tool-names) that adds the characters.
 
 ### Dynamic Tool Definitions {#preparing-tool-definitions}
 
