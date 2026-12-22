@@ -174,26 +174,36 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-async def test_a_copy_loaded_mid_run_keeps_its_claim_through_a_suspension() -> None:
-    """`on_deactivate` leaves a mid-run copy's claim held when a durable suspension ends the run, as `wrap_run` does."""
+async def test_a_copy_loaded_mid_run_keeps_its_claim_through_an_eviction() -> None:
+    """`on_deactivate` leaves a mid-run copy's claim held when the engine evicts the run by cancelling it.
+
+    Core doesn't deactivate on an engine's suspension error, but it does on the `CancelledError` an engine that
+    doesn't keep tasks across waits evicts a run with, which `Peers` can't tell from a terminal cancellation.
+    """
     net = InMemoryPeerNetwork()
     await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
+    started = asyncio.Event()
+    never = asyncio.Event()
 
-    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if not any(isinstance(message, ModelResponse) for message in messages):
-            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load')])
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id":"peers"}', tool_call_id='load')}
+            return
         # The request after the load claimed the mailbox before reaching the model.
-        raise _FakeSuspendError('parked waiting for external event')
+        started.set()
+        await never.wait()
+        yield 'unreachable'  # pragma: no cover
 
-    # Receive-only, as the suspension test above: the claim is what's under test.
+    # Receive-only, as the eviction test below: the claim is what's under test.
     peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
     agent = Agent(
-        FunctionModel(model, stream_function=_stream_fn(model)),
-        name='bob',
-        capabilities=[peers, _SuspendingDurability()],
+        FunctionModel(stream_function=stream), name='bob', capabilities=[peers, _HatchetLikeEvictingDurability()]
     )
-    with pytest.raises(_FakeSuspendError):
-        await agent.run('go', run_id='run-suspended')
+    task = asyncio.create_task(agent.run('go', run_id='run-evicted'))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
     blocked = await net.endpoint('bob').take('other-run', read_key='1')
     assert list(blocked.messages) == [] and blocked.claim_token is None
