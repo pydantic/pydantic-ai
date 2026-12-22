@@ -632,7 +632,8 @@ class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted for a `ToolReturn` whose `content` can't be decoded as returned by the tool. Loading
     # `ToolReturn.content` validates each sequence item as `UserContent`, which would turn a dict shaped like a file
     # part into that part; this keeps invalid items and whole non-sequence values (a mapping, `bytes` or `bytearray`,
-    # a single item) in the shape the plain run sees: rejected, unless a tool-execution hook repairs it. Workers
+    # a single item) in the shape the plain run sees: rejected, unless a tool-execution hook repairs it. A `set` still
+    # diverges, because JSON turns it into a list. Workers
     # predating this variant — and workers with the variant but without the whole-content payload — can't decode it,
     # so they can't replay or resume a run that recorded it; every other result keeps its existing shape.
     _content_field: ClassVar[str] = 'result'
@@ -658,7 +659,7 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
     if isinstance(content, bytes | bytearray):
         # JSON codecs represent bytes as text by default, so record their integer sequence and restore them below.
         recorded_content: list[_ContentItem] | _RawContent = _RawContent(
-            value=cast(list[int], list(content)), bytes_kind='bytes' if isinstance(content, bytes) else 'bytearray'
+            value=list(bytes(content)), bytes_kind='bytes' if isinstance(content, bytes) else 'bytearray'
         )
     elif isinstance(content, Sequence):
         recorded_content = [
