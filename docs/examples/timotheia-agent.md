@@ -27,4 +27,4 @@ python/uv-run -m pydantic_ai_examples.timotheia_agent
 ```
 
 ## Example Code
-```snippet {path="/examples/pydantic_ai_examples/timotheia_agent.py"}```
+```snippet {path="/examples/pydantic_ai_examples/timotheia_agent.py" run_agent="timotheia_agent"}```
