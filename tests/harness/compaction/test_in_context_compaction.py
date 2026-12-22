@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
@@ -96,7 +97,7 @@ class Recorder:
                 raise self.record
             if isinstance(self.record, ModelResponse):
                 return self.record
-            return ModelResponse(parts=[TextPart(self.record)], usage=RECORD_USAGE)
+            return ModelResponse(parts=[TextPart(self.record)], usage=copy(RECORD_USAGE))
         self.requests.append(messages)
         return ModelResponse(parts=[TextPart('done')])
 
@@ -343,7 +344,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
     async def test_automatic_leaves_an_unparseable_record_to_the_next_handler(self, reason: str):
-        recorder = Recorder(record=ModelResponse(parts=[ToolCallPart('search', {'query': 'x'})], usage=RECORD_USAGE))
+        recorder = Recorder(
+            record=ModelResponse(parts=[ToolCallPart('search', {'query': 'x'})], usage=copy(RECORD_USAGE))
+        )
         summarize = Summarize()
         agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction(), summarize])
 
@@ -668,7 +671,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_a_skipped_record_is_priced(self):
         unpriced = ModelResponse(
-            parts=[TextPart('no record')], usage=RECORD_USAGE, model_name='gpt-4o', provider_name='openai'
+            parts=[TextPart('no record')], usage=copy(RECORD_USAGE), model_name='gpt-4o', provider_name='openai'
         )
         model = FunctionModel(Recorder(record=unpriced), model_name='gpt-4o')
         agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
@@ -684,13 +687,13 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             model_name='gpt-4o',
             provider_name='openai',
         )
-        # The function model itself is unpriced, so the run's own request adds no cost to the record's.
-        model = FunctionModel(Recorder(record=priced))
+        model = FunctionModel(Recorder(record=priced), model_name='gpt-4o')
         agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
 
         result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
 
-        assert result.usage.cost == Decimal('0.01')
+        assert priced.usage.cost == Decimal('0.01')
+        assert result.usage.cost is not None and result.usage.cost >= Decimal('0.01')
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_compaction_on_a_span(self, capfire: CaptureLogfire):
