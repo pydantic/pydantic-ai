@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -80,8 +81,9 @@ class CapabilityState(Generic[StateT]):
 
     The value lives on the run, not on the capability instance, so concurrent runs of one agent never share it, and
     the capability doesn't need a [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] copy to hold it.
-    `for_run` itself can't read the state: the run holds a value for each capability instance, and can copy the
-    instance `for_run` returns, so a value set there wouldn't follow the copy the hooks run on. Set it up in
+    `for_run` itself shouldn't read the state, which emits a `UserWarning` and will raise a `UserError` in the next major
+    version: the run holds a value for each capability instance, and can copy the instance `for_run` returns, so a
+    value set there wouldn't follow the copy the hooks run on. Set it up in
     [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
     [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead.
     Declare it as a `ClassVar`, so it's never a dataclass field, a constructor parameter or part of an agent spec,
@@ -202,12 +204,14 @@ class CapabilityState(Generic[StateT]):
                 '`with_capability_state()` on a hand-built `RunContext` for testing.'
             )
         if _FOR_RUN_STORE.get() is store:
-            raise UserError(
-                f"`{self._label}` can't be used in `for_run`. Capability state lives on the run, held for each "
+            warnings.warn(
+                f"`{self._label}` shouldn't be used in `for_run`. Capability state lives on the run, held for each "
                 'capability instance, and the run can copy the instance `for_run` returns, such as when it merges '
                 "capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in "
                 '`before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the '
-                'instance it returns.'
+                'instance it returns. This will raise a `UserError` in the next major version.',
+                UserWarning,
+                stacklevel=2,
             )
         return store.get(capability, self)
 
@@ -437,7 +441,7 @@ _FOR_RUN_STORE: ContextVar[CapabilityStateValues | None] = ContextVar(
 
 @contextmanager
 def refusing_state_in_for_run(store: CapabilityStateValues | None) -> Generator[None]:
-    """Refuse `CapabilityState` of `store`, the run's values, to the `for_run` that runs inside this block.
+    """Warn when the `for_run` that runs inside this block uses `CapabilityState` of `store`, the run's values.
 
     The run holds a value for each capability instance, and can copy the instance `for_run` returns: `combine` merging
     capabilities with the same `id`, or `with_authority` lowering one. A value `for_run` set wouldn't follow the copy

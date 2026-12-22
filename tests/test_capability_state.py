@@ -305,7 +305,7 @@ async def test_a_for_run_copy_and_the_instance_it_was_made_from_share_state() ->
 
 @dataclass
 class StartsFromState(AbstractCapability[None]):
-    """A capability whose `for_run` computes a field from its state, which the run refuses."""
+    """A capability whose `for_run` computes a field from its state, which the run warns about."""
 
     @dataclass
     class Seed:
@@ -319,14 +319,14 @@ class StartsFromState(AbstractCapability[None]):
         return replace(self, start=self.seed(ctx).value)
 
 
-async def test_for_run_cant_read_or_change_state() -> None:
+async def test_for_run_warns_when_it_reads_or_changes_state() -> None:
     """The run can copy what `for_run` returns, and holds a value per instance, so the copy wouldn't see it."""
     agent = Agent(TestModel(), capabilities=[StartsFromState()], deps_type=type(None))
 
-    with pytest.raises(UserError) as exc_info:
+    with pytest.warns(UserWarning) as warned:
         await agent.run('hi')
-    assert str(exc_info.value) == snapshot(
-        "`StartsFromState.seed` can't be used in `for_run`. Capability state lives on the run, held for each capability instance, and the run can copy the instance `for_run` returns, such as when it merges capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in `before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the instance it returns."
+    assert [str(warning.message) for warning in warned] == snapshot(
+        ["`StartsFromState.seed` shouldn't be used in `for_run`. Capability state lives on the run, held for each capability instance, and the run can copy the instance `for_run` returns, such as when it merges capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in `before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the instance it returns. This will raise a `UserError` in the next major version."]
     )
 
 
