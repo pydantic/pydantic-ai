@@ -170,21 +170,23 @@ def describe_element(el: Element) -> str:
     return ' '.join(parts)
 
 
-def element_name(action: Action) -> str | None:
-    """The name a choice gives the element it acts on, as in `Click element 3`, or `None` for one that acts on none.
+def _name(el: Element) -> str:
+    """The name choices and the page state give an element, built from the snapshot's numbering, never page text."""
+    return f'element {el.id}'
 
-    It is built from the snapshot's own numbering, never from page text.
-    """
+
+def element_name(action: Action) -> str | None:
+    """The name a choice gives the element it acts on, as in `Click element 3`, or `None` for one that acts on none."""
     match action:
         case ClickAction(element=el) | TypeAction(element=el) | SelectAction(element=el):
-            return f'element {el.id}'
+            return _name(el)
         case _:
             return None
 
 
 def _element_choices(el: Element, limit: int) -> tuple[dict[str, str], dict[str, Action], str]:
     """The choices for one element, at most `limit` of them, with each key's action, and what the page says about it."""
-    name = f'element {el.id}'
+    name = _name(el)
     if not el.options:
         action: Action = TypeAction(element=el) if el.editable else ClickAction(element=el)
         key = f'type_{el.id}' if el.editable else f'click_{el.id}'
@@ -223,7 +225,7 @@ def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, str], d
         el_descriptions, el_actions, details = _element_choices(el, room - len(actions))
         descriptions.update(el_descriptions)
         actions.update(el_actions)
-        elements[f'element {el.id}'] = details
+        elements[_name(el)] = details
 
     if snapshot.typing:
         descriptions['press_enter'] = 'Press Enter to submit the active input field'
