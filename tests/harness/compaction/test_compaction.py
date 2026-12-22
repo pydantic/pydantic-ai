@@ -6276,12 +6276,16 @@ class TestSurvivingPartsArePinned:
 
         result = await compacted(SlidingWindowCompaction(keep_messages=1), history)
 
-        assert [part.content for message in result for part in message.parts if isinstance(part, _ModePart)] == [
-            'MODE=NEW'
+        # The note, the latest part in a request of its own, then the kept first user message and the tail.
+        assert [[type(part).__name__ for part in message.parts] for message in result] == [
+            ['CompactionPart'],
+            ['_ModePart'],
+            ['UserPromptPart'],
+            ['UserPromptPart'],
         ]
-        assert any(
-            isinstance(part, UserPromptPart) and part.content == 'start' for message in result for part in message.parts
-        )
+        assert [
+            part.content for message in result for part in message.parts if isinstance(part, _ModePart | UserPromptPart)
+        ] == ['MODE=NEW', 'start', 'go']
 
     async def test_a_memory_snapshot_stored_without_a_policy_is_still_kept(self) -> None:
         """A snapshot an earlier release stored has no `compaction_survival`, so core doesn't keep it, but the strategies do.
