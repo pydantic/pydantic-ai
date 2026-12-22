@@ -340,7 +340,7 @@ def test_builtins_left_on_under_freehand() -> None:
 
 def ping() -> str:
     """Answer pong."""
-    return 'pong'  # pragma: no cover - only offered to the model, which never calls it
+    return 'pong'  # pragma: no cover
 
 
 class Pinging(Plugin):

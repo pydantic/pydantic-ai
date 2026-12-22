@@ -727,7 +727,7 @@ class SessionPlugins(Generic[DepsT]):
         return frozenset(self._loaded)
 
     def sole_context(self) -> str | None:
-        """The loaded plugin, such as `freehand`, that holds off everything else shaping the context, or `None`."""
+        """The loaded plugin, such as `freehand`, under which code mode reads off, or `None`."""
         return next((name for name in self._loaded if self._factory(name) in SOLE_CONTEXT), None)
 
     def loaded(self, name: str) -> LoadedPlugin[DepsT] | None:
