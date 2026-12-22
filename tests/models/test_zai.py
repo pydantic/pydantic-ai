@@ -1087,28 +1087,23 @@ async def test_zai_tool_stream_streams_tool_call_arguments(
     assert events == expected_events
 
 
-async def test_zai_max_tokens_sent_as_max_tokens(allow_model_requests: None):
-    """A `max_tokens` setting reaches Z.AI as `max_tokens`, the only field its endpoint documents.
+async def test_zai_max_tokens_limits_output(
+    allow_model_requests: None, zai_api_key: str, request_capture: RequestCapture
+):
+    """The `max_tokens` setting goes out as `max_tokens`, the only output limit Z.AI honours.
 
-    Z.AI silently ignores `max_completion_tokens`, which the OpenAI chat schema prefers, so the
-    provider profile turns that preference off; otherwise the setting would go out unenforced.
-    This is not a VCR test because the default cassette matchers ignore the request body: a request
-    that sent `max_completion_tokens` would still replay against a recording.
+    Z.AI's chat completions endpoint silently ignores `max_completion_tokens`, so a request carrying it runs
+    to its natural end. The recorded response stops at the limit with `finish_reason='length'`.
     """
-    message = ChatCompletionMessage(role='assistant', content='Hello')
-    completion = chat.ChatCompletion.model_construct(
-        id='123',
-        choices=[Choice.model_construct(finish_reason='stop', index=0, message=message)],
-        created=1704067200,  # 2024-01-01
-        model='glm-4.5-flash',
-        object='chat.completion',
+    provider = ZaiProvider(api_key=zai_api_key, http_client=request_capture.client)
+    agent = Agent(
+        ZaiModel('glm-4.5-flash', provider=provider), model_settings=ModelSettings(max_tokens=8, thinking=False)
     )
-    client = MockOpenAI.create_mock(completion)
-    agent = Agent(ZaiModel('glm-4.5-flash', provider=ZaiProvider(openai_client=client)))
 
-    result = await agent.run('Hi', model_settings=ModelSettings(max_tokens=8))
+    result = await agent.run('Write a 150-word story about a lighthouse keeper.')
 
-    assert result.output == 'Hello'
-    kwargs = get_mock_chat_completion_kwargs(client)[-1]
-    assert kwargs['max_tokens'] == 8
-    assert 'max_completion_tokens' not in kwargs
+    body = request_capture.body('/chat/completions')
+    assert body['max_tokens'] == 8
+    assert 'max_completion_tokens' not in body
+    assert result.response.finish_reason == 'length'
+    assert result.usage.output_tokens == 8
