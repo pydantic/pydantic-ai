@@ -825,6 +825,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         model = _DurableUnitModel(recorder) if durable_unit else FunctionModel(recorder)
         agent = Agent(
             model,
+            deps_type=type(None),
             capabilities=[_GatewayCredential(), InContextCompaction()],
             model_settings={'extra_headers': {'X-Route': 'eu'}},
         )
