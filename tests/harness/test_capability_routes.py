@@ -176,6 +176,11 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
     ),
     ('SummarizingCompaction', 'vercel_ai'): _UI_COMPACTS,
     ('SummarizingCompaction', 'ag_ui'): _UI_COMPACTS,
+    ('Planning', 'background_tools'): (
+        "`Planning` states the store's plan before each model request, and each background plan tool changes the store "
+        'when it finishes, so whether two changes are stated apart or together depends on which requests they finish '
+        'between'
+    ),
     ('Freehand', 'background_tools'): (
         "`Freehand`'s per-turn status meter enqueues one request-scoped `FreehandMeterPart` per model request, so "
         "`background_tools`'s extra waiting request records one more meter part than native"

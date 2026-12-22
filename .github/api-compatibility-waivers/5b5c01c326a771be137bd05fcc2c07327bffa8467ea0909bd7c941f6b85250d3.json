@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Not a break: `Planning` no longer overrides `before_model_request`, as it states the plan from `get_state()` as a `PlanState` instead of recording a `PlanReminderPart` from that hook (#15934). The method is still there, inherited from `AbstractCapability`, and calling it returns the request context unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19434"
+}
