@@ -1323,15 +1323,17 @@ async def test_steering_held_before_the_first_request_waits_for_the_next_prompt(
 
 async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read_first(tmp_path: Path) -> None:
     """Steering shown as sent is never dropped: the next prompt's request has it first, in order, with its image,
-    and nothing reports it as not delivered (#19673)."""
+    and nothing reports it as not delivered (#19673). The approval reviewer's `typed_prompt` holds it too."""
     reached = anyio.Event()
     requests: list[list[ModelMessage]] = []
+    typed: list[object] = []
 
     async def hold_first(messages: list[ModelMessage]) -> list[ModelMessage]:
         if not reached.is_set():
             reached.set()
             await anyio.sleep_forever()
         requests.append(list(messages))
+        typed.append(shell.session.typed_prompt)
         return messages
 
     image = BinaryContent(b'png', media_type='image/png')
@@ -1350,6 +1352,7 @@ async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read
     await shell.session.prompt('next')
     prompts = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
     assert prompts[-3:] == ['unread', ['see this', image], 'next']
+    assert typed == [['unread', 'see this', image, 'next']]
     assert shell.session.unread_steering == [] and shell.session.steering_status() == ''
     await shell.close('exit')
     assert 'Steering not delivered' not in transcript.getvalue()

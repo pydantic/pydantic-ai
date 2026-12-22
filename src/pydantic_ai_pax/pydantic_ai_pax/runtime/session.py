@@ -3493,7 +3493,7 @@ class Session(Generic[DepsT, OutputT]):
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
-            carried = self._take_held_steering(prompt=bool(prompt_parts), pending=pending)
+            carried = self._take_held_steering(prompt_parts, pending=pending)
             self._accepting_steering = True
             self.unknown_outcome_calls = ()
             with session_context(self.summary.id), self._folder_authority():
@@ -3827,16 +3827,22 @@ class Session(Generic[DepsT, OutputT]):
             if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
         ]
 
-    def _take_held_steering(self, *, prompt: bool, pending: DeferredToolRequests | None) -> list[ModelRequest]:
+    def _take_held_steering(
+        self, prompt_parts: Sequence[UserPromptPart], *, pending: DeferredToolRequests | None
+    ) -> list[ModelRequest]:
         """The held steering this turn sends before its prompt, in the history, so it is no longer held.
 
         Each request keeps its images and steering metadata. A turn without a prompt sends none, and neither does one
-        resuming a pause for deferred tools, whose first request carries the calls' results.
+        resuming a pause for deferred tools, whose first request carries the calls' results. `typed_prompt` gets the
+        steering first, as `steer` adds accepted steering to it: the approval reviewer judges calls against it.
         """
-        if not prompt or pending is not None:
+        if not prompt_parts or pending is not None:
             return []
         held, self._held_steering = self._held_steering, []
         self.unread_steering = []
+        if held:
+            steering = [part for request in held for part in request.parts if isinstance(part, UserPromptPart)]
+            self.typed_prompt = _combined_prompt([*steering, *prompt_parts])
         return held
 
     def _drop_held_steering(self) -> None:
