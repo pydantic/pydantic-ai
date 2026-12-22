@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import pickle
 import re
 import threading
 import typing
@@ -6792,3 +6793,18 @@ def test_the_applications_node_hooks_keep_their_voice_through_a_lowered_wrapper_
 def test_a_lowered_wrapper_holds_what_the_capability_it_wraps_appends_from_a_node_hook() -> None:
     capability = WrapperCapability(_AppendsInARunHook('before_node_run'), id='plugin').with_authority('none')
     _assert_approval_held(_stored_request_parts(capability))
+
+def test_a_part_pickled_before_compaction_survival_loads_without_a_policy() -> None:
+    """A pickle stored before its kind declared `compaction_survival` has no policy, as a JSON-stored part without it."""
+    part = BoardPart(content='Two cards.', source=OperatorSource(), board='b', column=1)
+    state = dict(part.__dict__)
+    state.pop('compaction_survival')
+    old = BoardPart.__new__(BoardPart)
+    old.__dict__.update(state)
+    loaded = pickle.loads(pickle.dumps(old))
+    assert loaded.compaction_survival is None
+
+    dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode='json')
+    dumped[0]['parts'][0].pop('compaction_survival')
+    from_json = ModelMessagesTypeAdapter.validate_python(dumped)[0].parts[0]
+    assert from_json.compaction_survival is None

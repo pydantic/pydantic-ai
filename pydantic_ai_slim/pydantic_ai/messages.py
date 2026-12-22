@@ -6003,6 +6003,13 @@ class CapabilityPart:
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before its kind declared `compaction_survival` (or before the field existed) has no policy,
+        # as one loaded from JSON without it: don't let the class attribute stand in for the missing field.
+        if 'compaction_survival' not in state:
+            state = {**state, 'compaction_survival': None}
+        _utils.dataclass_setstate(self, state)
+
     def __post_init__(self) -> None:
         cls = type(self)
         if cls in (CapabilityPart, DataCapabilityPart, InstructionCapabilityPart):
