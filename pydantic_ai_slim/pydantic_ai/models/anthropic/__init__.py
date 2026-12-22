@@ -80,6 +80,9 @@ from ...output import StructuredOutputMode
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.anthropic import (
     _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
     AnthropicCodeExecutionToolVersion,
@@ -335,7 +338,7 @@ try:
     from ._response import (
         FINISH_REASON_MAP,
         compaction_provider_details,
-        is_schema_enforcement_failed,
+        discard_schema_enforcement_failed_parts,
         last_pass_input_tokens,
         map_usage,
         mark_continuation_context_input_tokens,
@@ -1317,9 +1320,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             profile = merge_profile(
                 profile,
                 AnthropicModelProfile(
-                    anthropic_max_strict_tools=20,
-                    anthropic_max_strict_optional_parameters=24,
-                    anthropic_max_strict_union_parameters=16,
+                    anthropic_max_strict_tools=_STANDARD_MAX_STRICT_TOOLS,
+                    anthropic_max_strict_optional_parameters=_STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+                    anthropic_max_strict_union_parameters=_STANDARD_MAX_STRICT_UNION_PARAMETERS,
                 ),
             )
         return profile
@@ -2797,15 +2800,6 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             return await count_tokens_via_bedrock(client, max_tokens=prepared.max_tokens, **params)
         return await client.beta.messages.count_tokens(**params)
 
-    def _discard_schema_enforcement_failed(
-        self, items: list[ModelResponsePart], raw_finish_reason: str | None
-    ) -> list[ModelResponsePart]:
-        """Discard every part of a `schema_enforcement_failed` response, per Anthropic's recovery guidance.
-
-        The `ModelResponse` stays in history (finish, usage, provider details); only its parts go.
-        """
-        return [] if is_schema_enforcement_failed(raw_finish_reason) else items
-
     def _process_response(  # noqa: C901
         self,
         response: BetaMessage,
@@ -2919,7 +2913,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     )
 
         raw_finish_reason = response.stop_reason
-        items = self._discard_schema_enforcement_failed(items, raw_finish_reason)
+        items = discard_schema_enforcement_failed_parts(items, raw_finish_reason)
         finish_reason = FINISH_REASON_MAP.get(raw_finish_reason) if raw_finish_reason else None
         model_response = ModelResponse(
             parts=items,

@@ -18,6 +18,11 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.anthropic import (
     _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     _INLINE_SYSTEM_PROMPT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _RAISED_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
     AnthropicComputerToolVersion,
     AnthropicModelProfile,
     anthropic_model_profile,
@@ -218,6 +223,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
         if bedrock_provider == 'anthropic':
             model_name = base_model_name
         profile = anthropic_model_profile(model_name)
+        raised_strict_schema_limits = model_name.startswith(_RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES)
         return merge_profile(
             AnthropicModelProfile(json_schema_transformer=AnthropicJsonSchemaTransformer),
             profile,
@@ -234,15 +240,15 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform
             # on AWS clients keep the standard limits, as does Bedrock Converse.
             AnthropicModelProfile(
-                anthropic_max_strict_tools=256
-                if model_name.startswith(('claude-opus-5-6', 'claude-sonnet-5-6'))
-                else 20,
+                anthropic_max_strict_tools=_RAISED_MAX_STRICT_TOOLS
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_TOOLS,
                 anthropic_max_strict_optional_parameters=None
-                if model_name.startswith(('claude-opus-5-6', 'claude-sonnet-5-6'))
-                else 24,
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
                 anthropic_max_strict_union_parameters=None
-                if model_name.startswith(('claude-opus-5-6', 'claude-sonnet-5-6'))
-                else 16,
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_UNION_PARAMETERS,
                 supports_inline_system_prompts=model_name.startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES),
                 supports_request_scoped_system_prompts=model_name.startswith(
                     _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES

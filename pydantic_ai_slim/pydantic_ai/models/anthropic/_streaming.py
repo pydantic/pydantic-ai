@@ -75,7 +75,7 @@ from ._native_tools import (
 from ._response import (
     FINISH_REASON_MAP,
     compaction_provider_details,
-    is_schema_enforcement_failed,
+    discard_schema_enforcement_failed_parts,
     last_pass_input_tokens,
     map_usage,
     refusal_details,
@@ -129,8 +129,10 @@ class AnthropicStreamedResponse(StreamedResponse):
 
     def get(self) -> ModelResponse:
         response = super().get()
-        if self.provider_details and is_schema_enforcement_failed(self.provider_details.get('finish_reason')):
-            response.parts = []
+        if self.provider_details:
+            response.parts = discard_schema_enforcement_failed_parts(
+                response.parts, self.provider_details.get('finish_reason')
+            )
         if self._thread_record is None:
             return response
         return self._thread_record.stamp(response, from_fallback_model=self._from_fallback_model)

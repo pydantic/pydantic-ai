@@ -546,7 +546,8 @@ COUNT_CASES = {
     'strict-tools-at-limit': CountCase([_LOOKUP] * 20, None, None),
     'strict-tools-over-limit': CountCase([_LOOKUP] * 21, None, '21 strict tools, over the limit of 20'),
     # Claude 5.6's raised limits, verified live on the Claude API (2026-12-21): 25 strict tools and 30 optional
-    # parameters accepted where Opus 5.5 is rejected; recursive schemas still rejected.
+    # parameters accepted where Opus 5.5 is rejected. Recursive schemas are still refused here: the API accepts a
+    # recursive strict schema but ends the response with `schema_enforcement_failed` (recorded).
     'raised-strict-tools-fit': CountCase([_LOOKUP] * 25, None, None, limits=(256, None, None)),
     'raised-strict-tools-over-limit': CountCase(
         [_LOOKUP] * 257, None, '257 strict tools, over the limit of 256', limits=(256, None, None)

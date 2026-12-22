@@ -75,6 +75,16 @@ The transformer then doesn't warn about a strict schema that may not be sent. It
 model, because `models/bedrock.py` cannot import from `models/anthropic/` without the `anthropic` SDK.
 """
 
+# The standard strict-schema limits, and the Claude 5.6 models whose raised limits `AnthropicProvider` sets on the
+# Claude API (verified live, 2026-12-21: 256 strict tools accepted, and no optional- or union-parameter limits).
+# The standard values are the single source for `anthropic_model_profile()`, the provider's non-5.6 values, the
+# per-client resets in `AnthropicModel`, and the fallbacks in `models._anthropic_schema_limits`.
+_STANDARD_MAX_STRICT_TOOLS = 20
+_STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS = 24
+_STANDARD_MAX_STRICT_UNION_PARAMETERS = 16
+_RAISED_MAX_STRICT_TOOLS = 256
+_RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES = ('claude-opus-5-6', 'claude-sonnet-5-6')
+
 AnthropicCodeExecutionToolVersion: TypeAlias = Literal['20250825', '20260120']
 """Concrete Anthropic code execution tool version to send for `CodeExecutionTool`."""
 
@@ -317,7 +327,9 @@ class AnthropicModelProfile(ModelProfile, total=False):
 
     On Claude Opus 5.6 and Sonnet 5.6 the Claude API applies no union-parameter limit; `AnthropicProvider`
     sets `None` for the 5.6 models, and `AnthropicModel` resets it to the standard value on the unverified
-    clients named under `anthropic_max_strict_tools`. Recursive schemas are rejected at any of these limits.
+    clients named under `anthropic_max_strict_tools`. Recursive schemas are refused before sending at any of these
+    limits: the API accepts a recursive strict schema but ends the response with `schema_enforcement_failed`
+    (recorded), so Pydantic AI still refuses it up front.
     """
 
     anthropic_supports_strict_tool_definition: bool
@@ -812,9 +824,9 @@ def anthropic_model_profile(model_name: str) -> ModelProfile | None:
         supports_forced_tool_choice=supports_forced_tool_choice,
         anthropic_binds_thinking_blocks=binds_thinking_blocks,
         anthropic_max_output_tokens=max_output_tokens,
-        anthropic_max_strict_tools=20,
-        anthropic_max_strict_optional_parameters=24,
-        anthropic_max_strict_union_parameters=16,
+        anthropic_max_strict_tools=_STANDARD_MAX_STRICT_TOOLS,
+        anthropic_max_strict_optional_parameters=_STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+        anthropic_max_strict_union_parameters=_STANDARD_MAX_STRICT_UNION_PARAMETERS,
         anthropic_rejects_max_tokens_beyond_context_window=rejects_max_tokens_beyond_context_window,
         supported_native_tools=supported_native_tools,
     )

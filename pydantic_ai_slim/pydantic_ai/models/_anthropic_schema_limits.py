@@ -24,18 +24,18 @@ from .._json_schema import DEFINITION_KEYS, JsonSchema, inline_objects, split_de
 from .._utils import is_str_dict
 from ..exceptions import ModelRequestRejectedError
 from ..output import StructuredOutputMode
-from ..profiles.anthropic import _COUNTING_STRICT_SCHEMAS  # pyright: ignore[reportPrivateUsage]
+from ..profiles.anthropic import (
+    _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+)
 from ..settings import ModelSettings
 from ..tools import ToolDefinition
 from . import Model, ModelRequestParameters
 
-MAX_STRICT_TOOLS = 20
-MAX_OPTIONAL_PARAMETERS = 24
-MAX_UNION_PARAMETERS = 16
-# Claude 5.6's raised limits, verified live on the Claude API (2026-12-21): 256 strict tools are accepted
-# where Opus 5.5 rejects over 20, and the optional-parameter and union-parameter limits don't apply
-# (`None` in the profile). Recursive schemas are still rejected. The limits a request is checked against
-# come from the model's profile; these constants are the standard values.
+# The limits a request is checked against come from the model's profile; the standard values imported
+# above are only the fallbacks for a profile that doesn't set them.
 
 _DOCS_URL = 'https://pydantic.dev/docs/ai/models/anthropic/#schema-complexity-limits'
 
@@ -58,13 +58,14 @@ def exceeded_limit(
     strict_tool_schemas: Sequence[JsonSchema],
     output_schema: JsonSchema | None,
     *,
-    max_strict_tools: int = MAX_STRICT_TOOLS,
-    max_optional_parameters: int | None = MAX_OPTIONAL_PARAMETERS,
-    max_union_parameters: int | None = MAX_UNION_PARAMETERS,
+    max_strict_tools: int = _STANDARD_MAX_STRICT_TOOLS,
+    max_optional_parameters: int | None = _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+    max_union_parameters: int | None = _STANDARD_MAX_STRICT_UNION_PARAMETERS,
 ) -> str | None:
     """Describe the first limit that these strict schemas, sent in one request, exceed, or `None` if they fit.
 
-    A `None` parameter limit means no limit. Recursive schemas are rejected at any limits.
+    A `None` parameter limit means no limit. Recursive schemas are refused at any limits: the API accepts a
+    recursive strict schema but ends the response with `schema_enforcement_failed` (recorded).
     """
     if (tools := len(strict_tool_schemas)) > max_strict_tools:
         return f'{tools} strict tools, over the limit of {max_strict_tools}'
@@ -97,9 +98,9 @@ def request_exceeded_limit(
     params: ModelRequestParameters,
     sent_strict_tools: Iterable[ToolDefinition],
     *,
-    max_strict_tools: int = MAX_STRICT_TOOLS,
-    max_optional_parameters: int | None = MAX_OPTIONAL_PARAMETERS,
-    max_union_parameters: int | None = MAX_UNION_PARAMETERS,
+    max_strict_tools: int = _STANDARD_MAX_STRICT_TOOLS,
+    max_optional_parameters: int | None = _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+    max_union_parameters: int | None = _STANDARD_MAX_STRICT_UNION_PARAMETERS,
 ) -> str | None:
     """`exceeded_limit` for a request: the tools it sends with `strict`, and its output schema in native mode."""
     output_object = params.output_object if params.output_mode == 'native' else None
@@ -139,9 +140,13 @@ def model_exceeded_limit(
     return request_exceeded_limit(
         params,
         strict_tools,
-        max_strict_tools=model.profile.get('anthropic_max_strict_tools', MAX_STRICT_TOOLS),
-        max_optional_parameters=model.profile.get('anthropic_max_strict_optional_parameters', MAX_OPTIONAL_PARAMETERS),
-        max_union_parameters=model.profile.get('anthropic_max_strict_union_parameters', MAX_UNION_PARAMETERS),
+        max_strict_tools=model.profile.get('anthropic_max_strict_tools', _STANDARD_MAX_STRICT_TOOLS),
+        max_optional_parameters=model.profile.get(
+            'anthropic_max_strict_optional_parameters', _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS
+        ),
+        max_union_parameters=model.profile.get(
+            'anthropic_max_strict_union_parameters', _STANDARD_MAX_STRICT_UNION_PARAMETERS
+        ),
     )
 
 
