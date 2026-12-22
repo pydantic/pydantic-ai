@@ -10,7 +10,15 @@ from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
 from ._file_descriptions import file_identity, recorded_file_descriptions
-from ._framing import DataTag, RegisteredTag, neutralize_json_tags, neutralize_tags, refuse_framework_tag, wrap as _wrap
+from ._framing import (
+    DataTag,
+    RegisteredTag,
+    _escape_prefix_slack,  # pyright: ignore[reportPrivateUsage]
+    neutralize_json_tags,
+    neutralize_tags,
+    refuse_framework_tag,
+    wrap as _wrap,
+)
 from .exceptions import UserError
 from .messages import (
     AudioUrl,
@@ -382,10 +390,18 @@ def _finished(
     part_max_chars: int | None,
 ) -> str:
     """The element for a part's `role`, `text` and `attributes`: its text escaped, and capped where `role` is."""
+    capped = part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none'
+    if capped:
+        # Escape only a prefix: the cut below keeps at most `part_max_chars` of the escaped text, and escaping
+        # never shrinks text, so the kept text comes from this prefix. The slack past the cap covers a tag or
+        # markup lookahead straddling it, which keeps the escaped prefix the same as escaping the whole text.
+        assert part_max_chars is not None
+        text = text[: part_max_chars + _escape_prefix_slack()]
     # Every framing tag, not only `tag`: a JSON spelling of another frame in the reader's prompt is no less one.
     text = neutralize_json_tags(_MARKUP_OPENER.sub('&lt;', text))
-    if part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none':
+    if capped:
         # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
+        assert part_max_chars is not None
         text = _cut(neutralize_tags(text), part_max_chars)
     return _wrap(tag, text, role=role, step=str(step), **attributes)
 

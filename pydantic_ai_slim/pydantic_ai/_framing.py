@@ -225,6 +225,14 @@ _json_data_tag_openers: re.Pattern[str] = _json_tag_openers(*_BUILTIN_TAGS)
 _VOICE_TAG_OPENERS: Final = _tag_openers(SYSTEM_TAG)
 
 
+def _escape_prefix_slack() -> int:  # pyright: ignore[reportUnusedFunction]
+    """How far past a cut an escaping pattern can look: the longest tag name, a closing slash, a boundary, and `![CDATA[`.
+
+    For escaping only the prefix a cut keeps: a `<` whose escaped form lands in the kept prefix can look this far past it.
+    """
+    return max((len(tag) for tag in (*_BUILTIN_TAGS, *_registered_tags)), default=0) + 10
+
+
 def register_tag(name: str) -> RegisteredTag:
     """Register `name` as a data tag, so `wrap` and `neutralize_tags` escape it.
 
