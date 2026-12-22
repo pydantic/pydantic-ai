@@ -328,17 +328,29 @@ async def test_custom_wizard_rechecks_the_sdk_before_writing(tmp_path: Path, mon
     context, _ = make_context(tmp_path)
     calls: list[str] = []
 
-    def missing_once(name: str) -> None:
+    def missing_at_save(name: str) -> None:
         calls.append(name)
-        if len(calls) == 1:
+        if len(calls) == 2:
             raise ValueError('Provider SDK missing')
 
-    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.check_installed', missing_once)
-    dialogs = ScriptedDialogs([Type(text='deployment'), Type(text='deployment'), Type(text='')])
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.check_installed', missing_at_save)
+    saved: list[str] = []
+    add_model = context.store.add_model
+
+    def recording_add_model(*, name: str, settings: dict[str, JsonValue] | None = None) -> None:
+        saved.append(name)
+        add_model(name=name, settings=settings)
+
+    monkeypatch.setattr(context.store, 'add_model', recording_add_model)
+    dialogs = ScriptedDialogs([Type(text='deployment'), Type(text=''), Type(text='deployment'), Type(text='')])
     assert await create_custom_model(context, dialogs, provider='openai') == 'openai:deployment'
     assert not dialogs.unused
-    retry = dialogs.asked[1]
+    # Round-one identity check, failed pre-save recheck, round-two identity check, passing recheck.
+    assert calls == ['openai:deployment'] * 4
+    retry = dialogs.asked[2]
     assert retry.kind == 'text' and 'Provider SDK missing' in retry.description
+    # The failed recheck saved nothing; only the second round wrote the model.
+    assert saved == ['openai:deployment']
     assert 'openai:deployment' in context.store.models()
 
 
