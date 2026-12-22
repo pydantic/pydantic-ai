@@ -843,4 +843,5 @@ def test_tool_return_private_tools_survive_serialization():
     assert _tool_return_with_raw_content(loaded_raw.result) == raw
 
     empty = ToolReturn(return_value='ok', tools=['secret_tool'])
-    assert b'_private_tools' not in JSON_CODEC.dump(CallToolResult, _record_tool_return(empty))
+    empty_payload = JSON_CODEC.dump(CallToolResult, _record_tool_return(empty))
+    assert '_private_tools' not in empty_payload['result']
