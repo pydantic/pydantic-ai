@@ -6,8 +6,8 @@ call holds it unchanged, with no file part in it, and no file is downloaded. Whe
 run from its record, the replayed run's messages are checked the same way.
 
 `TestDBOS`, `TestTemporal`, `TestPrefect`, `TestAWSLambda`, `TestAbsurd`, `TestPGTask` and `TestAzureDurableTask` run
-the scenario with the rest of the suite. Hatchet's is in `tests/durable_exec/test_hatchet.py`, with that engine's harness. Each pending
-engine's support table lists the cell.
+the scenario with the rest of the suite. Hatchet's is in `tests/durable_exec/test_hatchet.py`, with that engine's
+harness. Each pending engine's support table lists the cell.
 """
 
 from __future__ import annotations

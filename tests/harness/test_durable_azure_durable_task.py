@@ -37,6 +37,7 @@ from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 from .azure_durable_task.sdk import pb
 from .azure_durable_task.worker import InMemoryWorker, agent_orchestrator, registered_agent
 
+
 @dataclass
 class _Run:
     """An orchestration the suite started: the worker it runs on, and what it recorded."""

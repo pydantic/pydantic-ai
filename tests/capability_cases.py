@@ -213,9 +213,9 @@ class DurableSteps:
 
     The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
     `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD`, `DURABLE_PGTASK` and
-    `DURABLE_AZURE_DURABLE_TASK` fail when a case records anything else. The run's own model requests are left out, as every case makes one per call, one per
-    follow-up its calls' `follow_ups` counts, and one to answer. A case whose tools do no I/O through a durable unit
-    records nothing, which is checked too.
+    `DURABLE_AZURE_DURABLE_TASK` fail when a case records anything else. The run's own model requests are left out,
+    as every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case whose
+    tools do no I/O through a durable unit records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -243,8 +243,11 @@ class DurableSteps:
     `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
     `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
     azure_durable_task: tuple[str, ...] = ()
-    """Azure Durable Task activity names, without the `<agent name>__` prefix: pgtask's step names, escaped as an
-    activity name is, with each `-` doubled and any other character an activity name can't hold as `-x<hex>-`."""
+    """Azure Durable Task activity names, without the `<agent name>__` prefix, escaped as an activity name is, with each
+    `-` doubled and any other character an activity name can't hold as `-x<hex>-`.
+
+    Only activities are units: unlike pgtask's, they don't name the tool a toolset's call ran, and a patch or an
+    external event isn't an activity, so neither is listed."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
