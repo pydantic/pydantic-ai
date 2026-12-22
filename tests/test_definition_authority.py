@@ -1661,4 +1661,6 @@ async def test_a_tool_really_gone_behind_the_gate_is_still_refused() -> None:
         for part in tool_returns(result.all_messages())
         if isinstance(part.content, str) and 'flip' in part.content
     ]
-    assert any("has no tool 'flip'" in refusal for refusal in refusals)
+    assert refusals == snapshot(
+        ['flip ran', "The toolset has no tool 'flip'. Call one of the tools its catalog lists."]
+    )

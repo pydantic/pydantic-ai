@@ -442,7 +442,13 @@ async def ask_gate_catalog_patch(
     from ..durable_exec._patches import GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH, replay_patched
 
     gate = tool.toolset
-    if isinstance(gate, DefinitionGate) and gate._catalog_tools_not_withdrawn is None and tool_name in withdrawn:  # pyright: ignore[reportPrivateUsage]
+    if not isinstance(gate, DefinitionGate):
+        return
+    # Only a call the change affects: the named tool is in this step's catalog for this gate tool.
+    group = gate._groups.get(tool.tool_def.name)  # pyright: ignore[reportPrivateUsage]
+    if group is None or tool_name not in group.tools:
+        return
+    if gate._catalog_tools_not_withdrawn is None and tool_name in withdrawn:  # pyright: ignore[reportPrivateUsage]
         gate._catalog_tools_not_withdrawn = await replay_patched(  # pyright: ignore[reportPrivateUsage]
             ctx, GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH
         )

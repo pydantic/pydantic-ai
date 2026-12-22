@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from functools import partial
 
 from pydantic_ai import (
     Agent,
@@ -86,15 +87,18 @@ def ok_tool() -> str:
     return 'ok'
 
 
-def _gate_prepare(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+def _gate_prepare(gone: bool, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
     seen = _gate_responses_seen(ctx.messages)
     prepared: list[ToolDefinition] = []
     for tool_def in tool_defs:
         if tool_def.name == 'flip':
-            if seen in (2, 3):
+            if seen in (2, 3) or (gone and seen >= 4):
                 continue
             if seen >= 4:
                 tool_def = replace(tool_def, description_authority='none')
+        if gone and tool_def.name == 'ok_tool' and seen >= 4:
+            # The gate still offers a catalog at the returning step, just without `flip` in it.
+            tool_def = replace(tool_def, description_authority='none')
         prepared.append(tool_def)
     return prepared
 
@@ -128,13 +132,15 @@ def gate_withdrawn_agent(
     durability: AbstractCapability[None],
     *,
     batch: bool = False,
+    gone: bool = False,
     sibling: Callable[[], str] | None = None,
 ) -> Agent[None, str]:
     """An agent whose `flip` tool leaves while native, then comes back below `'operator'` behind its gate.
 
     With `batch`, the returning step calls `flip` twice through the gate beside `ok_tool` in one response,
     `ok_tool` first: pass a `sibling` that records a durable step of its own to pin where the patch marker
-    lands among the batch's steps.
+    lands among the batch's steps. With `gone`, `flip` never comes back: the gate's catalog at the returning
+    step lists only `ok_tool`, so naming `flip` through the gate is refused as absent and no marker is asked.
     """
     toolset = FunctionToolset[None](id='ext')
     toolset.add_function(flip, sequential=batch)
@@ -143,7 +149,7 @@ def gate_withdrawn_agent(
         FunctionModel(_gate_respond(batch)),
         name=name,
         deps_type=type(None),
-        toolsets=[toolset.prepared(_gate_prepare)],
+        toolsets=[toolset.prepared(partial(_gate_prepare, gone))],
         capabilities=[durability],
     )
 
