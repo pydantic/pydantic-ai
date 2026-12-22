@@ -1086,7 +1086,8 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
 preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and
 server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
-nothing.
+nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
+`claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the

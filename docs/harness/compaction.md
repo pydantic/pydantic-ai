@@ -547,7 +547,7 @@ With `model=None`, the summary request inherits allowlisted data-handling settin
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`, `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`, `google_model_armor_config`, `google_interactions_safety_settings`
 - **Request headers:** `extra_headers`
 
-Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and server-side conversation settings are not inherited, and a summarizer with its own `model` inherits nothing.
+Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and server-side conversation settings are not inherited, and a summarizer with its own `model` inherits nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited: `claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer agent's capabilities do not run on the summary call. `incremental=True` (the default) updates the newest existing summary as an anchor (see [below](#anchored-incremental-summarization-and-the-cross-model-bridge)). `keep_messages=0` still keeps the newest message, the request being answered.
 

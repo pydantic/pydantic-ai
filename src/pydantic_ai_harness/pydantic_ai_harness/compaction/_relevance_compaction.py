@@ -49,6 +49,7 @@ from pydantic_ai_harness.compaction._handler import (
     check_uncounted_usage,
     context_for_compaction,
     count_failed_nested_usage,
+    current_standing,
     declines_for_request_limit,
     handler_result,
     is_manual,
@@ -585,10 +586,13 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             part = self._note(ctx, head, removed, truncated=len(reduced))
         head = _without_compaction_records(head)
         tail = messages[tail_start:]
+        retained = [*head, *middle, *tail]
+        # An appended prompt reads as its latest statement, so a superseded or withdrawn one isn't sent again.
+        current = current_standing(standing, messages, retained)
         # Pins a removed step held go back after the part.
         compacted = reinject_pinned(
             messages,
-            [with_part(standing, part), *added, *head, *middle, *tail],
+            [with_part(current, part), *added, *retained],
             protected_tail=len(tail),
             insert_at=1 + len(added),
         )
