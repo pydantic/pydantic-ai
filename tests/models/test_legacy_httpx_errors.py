@@ -204,7 +204,10 @@ async def test_openai_legacy_client_gave_up_status_is_mapped(
             'google',
             marks=pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed'),
         ),
-        pytest.param('openai', marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')),
+        pytest.param(
+            'openai',
+            marks=pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed'),
+        ),
     ],
 )
 async def test_legacy_client_batch_status_error_is_mapped(allow_model_requests: None, provider: str) -> None:
