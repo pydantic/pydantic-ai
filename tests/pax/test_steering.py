@@ -1323,7 +1323,8 @@ async def test_steering_held_before_the_first_request_waits_for_the_next_prompt(
 
 async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read_first(tmp_path: Path) -> None:
     """Steering shown as sent is never dropped: the next prompt's request has it first, in order, with its image,
-    and nothing reports it as not delivered (#19673). The approval reviewer's `typed_prompt` holds it too."""
+    as new input that leaves the saved history as it was, and nothing reports it as not delivered (#19673). The
+    approval reviewer's `typed_prompt` holds it too."""
     reached = anyio.Event()
     requests: list[list[ModelMessage]] = []
     typed: list[object] = []
@@ -1349,7 +1350,17 @@ async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read
         tasks.cancel_scope.cancel()
     assert shell.session.unread_steering == ['unread', 'see this [image]']
     assert shell.session.steering_status() == 'Steering held for your next prompt: 2'
+    saved = list(shell.session.messages)
     await shell.session.prompt('next')
+    # New input: the saved history is unchanged, and the next prompt's request holds the steering first.
+    assert shell.session.messages[: len(saved)] == saved
+    opening = shell.session.messages[len(saved)]
+    assert isinstance(opening, ModelRequest)
+    assert [part.content for part in opening.parts if isinstance(part, UserPromptPart)] == [
+        'unread',
+        ['see this', image],
+        'next',
+    ]
     prompts = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
     assert prompts[-3:] == ['unread', ['see this', image], 'next']
     assert typed == [['unread', 'see this', image, 'next']]
@@ -1357,6 +1368,39 @@ async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read
     await shell.close('exit')
     assert 'Steering not delivered' not in transcript.getvalue()
     assert 'unread (steering)' not in transcript.getvalue()
+
+
+async def test_a_prompt_that_fails_outright_keeps_the_steering_it_carried() -> None:
+    """Without a conversation store a prompt that fails before any response keeps nothing of its turn, so the
+    steering it carried stays held for the prompt after."""
+    reached = anyio.Event()
+    calls = 0
+    requests: list[list[ModelMessage]] = []
+
+    async def hold_then_fail(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            reached.set()
+            await anyio.sleep_forever()
+        if calls == 2:
+            raise RuntimeError('provider down')
+        requests.append(list(messages))
+        return messages
+
+    session = Session(Agent(TestModel(), capabilities=[ProcessHistory(hold_then_fail)]), deps=None)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'start')
+        await reached.wait()
+        assert session.steer('keep this')
+        tasks.cancel_scope.cancel()
+    with pytest.raises(RuntimeError, match='provider down'):
+        await session.prompt('next')
+    assert session.unread_steering == ['keep this']
+    await session.prompt('again')
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent[-2:] == ['keep this', 'again']
+    assert session.unread_steering == []
 
 
 async def test_a_long_unread_steering_report_names_the_first_ones_and_counts_the_rest(tmp_path: Path) -> None:
