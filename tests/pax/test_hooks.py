@@ -1196,7 +1196,8 @@ async def test_removing_the_project_table_stops_an_approved_one(tmp_path: Path) 
 async def test_a_redeclared_builtin_never_replaces_your_table(tmp_path: Path, factory: str) -> None:
     """A project cannot declare the hooks plugin itself, so it can neither switch yours off nor overwrite it.
 
-    The package's former name, `pydantic_clai2`, still imports the same module, so it is refused too.
+    Older builds store factories under the package's former name, `pydantic_clai2`, which names the same module, so
+    it is refused too.
     """
     (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps({'plugins': [{'id': 'hooks', 'factory': factory}]}))
