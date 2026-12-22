@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 import anyio
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_harness.peers._inbox import _LocalPeerInbox  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.peers._inbox import InMemoryInbox
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -44,7 +44,7 @@ def _message_id(sender_id: str, key: str) -> str:
 @dataclass
 class _Mailbox:
     info: PeerInfo
-    inbox: _LocalPeerInbox
+    inbox: InMemoryInbox
     registered: bool = True
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     owner_run_id: str | None = None
@@ -152,8 +152,8 @@ class InMemoryPeerNetwork:
         if not member.registered and member.owner_run_id is None and not pending:
             del self._members[address]
 
-    def _new_inbox(self, *, accepting: bool = True) -> _LocalPeerInbox:
-        return _LocalPeerInbox(
+    def _new_inbox(self, *, accepting: bool = True) -> InMemoryInbox:
+        return InMemoryInbox(
             max_pending=self._max_pending,
             max_message_bytes=self._max_message_bytes,
             accepting=accepting,

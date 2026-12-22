@@ -1,5 +1,4 @@
 import importlib
-import re
 from typing import NoReturn
 
 import pytest

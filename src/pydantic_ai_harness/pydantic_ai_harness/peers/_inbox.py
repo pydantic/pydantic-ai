@@ -5,7 +5,7 @@ from __future__ import annotations
 from pydantic_ai_harness.peers._types import PeerDelivery, PeerMessage
 
 
-class _LocalPeerInbox:
+class InMemoryInbox:
     """One address's pending messages on an `InMemoryPeerNetwork`, which holds the mailbox lock around every call."""
 
     accepting: bool

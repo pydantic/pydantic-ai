@@ -314,6 +314,53 @@ async def test_withdrawn_calls_in_the_last_tenth_end_the_run_at_its_request_limi
     assert workflow.result_metadata['provider_health'] == {**cli.provider_health(), **failure}
 
 
+@pytest.mark.parametrize('safe_output_emitted', [False, True])
+async def test_withdrawn_calls_in_the_time_reserve_end_the_run_at_its_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, safe_output_emitted: bool
+) -> None:
+    """A model that keeps calling a withdrawn tool runs out of retries inside the time reserve: that is its time limit."""
+    sink = tmp_path / 'safeoutputs.jsonl'
+    monkeypatch.setenv('GH_AW_SAFE_OUTPUTS', str(sink))
+    monkeypatch.setattr(cli, 'run_timeout_secs', lambda: cli.RUN_TIME_RESERVE_SECS + 60)
+    offered: list[set[str]] = []
+
+    def probe() -> str:
+        return 'nothing new'
+
+    def submit_pull_request_review(message: str) -> str:
+        sink.write_text(json.dumps({'type': 'submit_pull_request_review', 'message': message}) + '\n')
+        return 'posted'
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool_def.name for tool_def in info.function_tools})
+        if len(offered) == 1:
+            # The reserve starts while this request is in flight. Not `monkeypatch`: it would restore
+            # the run's deadline after `WorkflowPolicy` clears it, leaking it into later tests.
+            cli.run_deadline = time.monotonic() + cli.RUN_TIME_RESERVE_SECS - 1
+            name = 'safeoutputs_submit_pull_request_review' if safe_output_emitted else 'safeoutputs_probe'
+            return ModelResponse(parts=[ToolCallPart(name, {'message': 'posted'} if safe_output_emitted else {})])
+        # `Task` was offered before the reserve, and is refused without running inside it.
+        return ModelResponse(parts=[ToolCallPart('Task', {'description': 'dig', 'prompt': 'dig deeper'})])
+
+    safe_outputs = FunctionToolset([probe, submit_pull_request_review]).prefixed('safeoutputs')
+    agent = workflow.build_agent()
+    with agent.override(model=streaming_model(respond)):
+        run = agent.run('Review', toolsets=[safe_outputs], usage_limits=UsageLimits(request_limit=400))
+        if safe_output_emitted:
+            assert (await run).output == 'Time limit reached after the safe output was emitted'
+        else:
+            # `wrap_run` can replace a failure only with a result, so the run fails with the original error.
+            with pytest.raises(ToolRetriesExceeded):
+                await run
+    assert 'Task' in offered[0]
+    assert offered[1] == {'safeoutputs_probe', 'safeoutputs_submit_pull_request_review'}
+    # The refused calls ran out of retries well before any deadline or request limit.
+    assert 2 < len(offered) < 11
+    failure: dict[str, object] = {} if safe_output_emitted else {'failure': {'kind': 'time_limit'}}
+    assert workflow.result_metadata['provider_health'] == {**cli.provider_health(), **failure}
+
+
 async def test_safe_output_past_its_limit_is_answered_and_no_longer_offered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
