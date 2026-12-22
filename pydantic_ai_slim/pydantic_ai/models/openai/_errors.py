@@ -4,7 +4,7 @@ from __future__ import annotations as _annotations
 
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx2
 from openai import (
@@ -20,7 +20,13 @@ from openai.types import responses
 from pydantic import BaseModel, ValidationError
 
 from ... import ModelAPIError, ModelHTTPError, _model_errors, _utils
-from ..._http import legacy_httpx
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `openai` lets through unwrapped too.
+# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
+from ..._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from ..._utils import is_str_dict as _is_str_dict
 from ...exceptions import (
     ModelConnectionError,
@@ -33,20 +39,6 @@ from .. import (
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
 )
 from .._transport_errors import transport_error_message
-
-# A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which `openai` lets through unwrapped too.
-# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
-if TYPE_CHECKING:
-    from httpx import (
-        HTTPStatusError as _LegacyHTTPStatusError,
-        TimeoutException as _LegacyTimeoutException,
-        TransportError as _LegacyTransportError,
-    )
-else:
-    # Without legacy `httpx` no error is one of its classes, so the `httpx2` ones, caught anyway, stand in.
-    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
-    _LegacyTransportError = legacy_httpx.TransportError if legacy_httpx is not None else httpx2.TransportError
-    _LegacyTimeoutException = legacy_httpx.TimeoutException if legacy_httpx is not None else httpx2.TimeoutException
 
 TRANSPORT_STATUS_ERRORS = (httpx2.HTTPStatusError, _LegacyHTTPStatusError)
 """A status a retrying transport gave up on, on an `httpx2` or a legacy `httpx` client, which `openai` doesn't wrap."""

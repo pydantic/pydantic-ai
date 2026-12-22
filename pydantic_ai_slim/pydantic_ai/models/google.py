@@ -17,7 +17,13 @@ from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
-from .._http import legacy_httpx
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google.genai` lets through unwrapped too.
+# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
+from .._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
 from ..exceptions import (
@@ -174,22 +180,6 @@ from . import _google_computer
 
 if TYPE_CHECKING:
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
-
-# A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which `google.genai` lets through unwrapped too.
-# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
-if TYPE_CHECKING:
-    from httpx import (
-        HTTPStatusError as _LegacyHTTPStatusError,
-        TimeoutException as _LegacyTimeoutException,
-        TransportError as _LegacyTransportError,
-    )
-else:
-    # google-genai 3 doesn't require legacy `httpx`. Without it no error is one of its classes, so the `httpx2` ones,
-    # caught anyway, stand in.
-    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
-    _LegacyTransportError = legacy_httpx.TransportError if legacy_httpx is not None else httpx2.TransportError
-    _LegacyTimeoutException = legacy_httpx.TimeoutException if legacy_httpx is not None else httpx2.TimeoutException
-
 
 _FILE_SEARCH_QUERY_PATTERN = re.compile(r'file_search\.query\(query=(["\'])((?:\\.|(?!\1)[^\\])*)\1\)')
 

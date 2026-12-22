@@ -13,6 +13,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Literal, NoReturn, cast
 
@@ -40,6 +41,7 @@ from pydantic_ai.capabilities import ModelFallback
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.batch import Batch, BatchRequest
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import UsageLimits
 
@@ -235,6 +237,37 @@ def _google(handler: Handler) -> Model:
     )
 
 
+def _legacy_google(handler: Handler) -> Model:
+    """`_google` on a deprecated legacy `httpx.AsyncClient`, whose errors `google.genai` lets through unwrapped."""
+    client = GoogleClient(
+        api_key='test',
+        http_options=HttpOptions(
+            base_url='http://localhost',
+            httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            retry_options=HttpRetryOptions(http_status_codes=[599]),
+        ),
+    )
+    return GoogleModel('gemini-2.5-flash', provider=GoogleProvider(client=client))
+
+
+def _legacy_openai_client(handler: Handler) -> AsyncOpenAI:
+    """An `openai` client on a deprecated legacy `httpx.AsyncClient`, which `openai` takes at runtime only."""
+    return AsyncOpenAI(
+        api_key='test',
+        base_url='http://localhost/v1',
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),  # pyright: ignore[reportArgumentType]
+    )
+
+
+def _legacy_openai(handler: Handler) -> Model:
+    return OpenAIChatModel('gpt-5.2', provider=OpenAIProvider(openai_client=_legacy_openai_client(handler)))
+
+
+def _legacy_openai_responses(handler: Handler) -> Model:
+    return OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=_legacy_openai_client(handler)))
+
+
 def _google_interactions(handler: Handler | httpx2.AsyncClient) -> Model:
     if isinstance(handler, httpx2.AsyncClient):
         return GoogleInteractionsModel(
@@ -331,6 +364,17 @@ class _ErrorBodyBreakingOff(httpx2.AsyncByteStream):
         raise (httpx2.RemoteProtocolError if self.kind == 'protocol' else httpx2.ReadTimeout)('failed')
 
 
+class _LegacyErrorBodyBreakingOff(httpx.AsyncByteStream):
+    """`_ErrorBodyBreakingOff` on a legacy `httpx.AsyncClient`, raising its own transport errors."""
+
+    def __init__(self, kind: Literal['protocol', 'timeout']) -> None:
+        self.kind = kind
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"error": {"mess'
+        raise (httpx.RemoteProtocolError if self.kind == 'protocol' else httpx.ReadTimeout)('failed')
+
+
 def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
     """A 503 whose body breaks off after its first chunk, as when a proxy cuts the connection.
 
@@ -339,6 +383,10 @@ def _error_body_breaking_off(kind: Literal['protocol', 'timeout']) -> Handler:
     """
 
     def handler(request: Any) -> Any:
+        if isinstance(request, httpx.Request):
+            return httpx.Response(
+                503, headers={'content-type': 'application/json'}, stream=_LegacyErrorBodyBreakingOff(kind)
+            )
         return httpx2.Response(503, headers={'content-type': 'application/json'}, stream=_ErrorBodyBreakingOff(kind))
 
     return handler
@@ -2727,6 +2775,61 @@ CASES.extend(
 )
 
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which these SDKs let through unwrapped as they do
+# `httpx2`'s: a status a retrying transport gave up on, and, on Google, a connection error or a timeout. On `openai`,
+# a legacy connection error is wrapped in its `APIConnectionError`, except while it reads a streamed error's body.
+CASES.extend(
+    [
+        *(
+            Case(
+                id=f'{name}-legacy-transport-gave-up-rate-limit{"-stream" if stream else ""}',
+                model=model,
+                handler=_gave_up(429, headers={'retry-after': '3'}),
+                categories={ModelHTTPError, ModelRateLimitError},
+                attrs={'status_code': 429, 'retry_after': 3.0},
+                stream=stream,
+            )
+            for name, model in [
+                ('google', _legacy_google),
+                ('openai', _legacy_openai),
+                ('openai-responses', _legacy_openai_responses),
+            ]
+            for stream in (False, True)
+        ),
+        *(
+            Case(
+                id=f'google-legacy-{kind}{"-stream" if stream else ""}',
+                model=_legacy_google,
+                handler=_raise(kind),
+                categories=categories,
+                attrs={'phase': phase},
+                stream=stream,
+            )
+            for kind, categories, phase in [
+                ('connect', {ModelConnectionError}, 'connect'),
+                ('timeout', {ModelConnectionError, ModelTimeoutError}, 'read'),
+            ]
+            for stream in (False, True)
+        ),
+        *(
+            Case(
+                id=f'{name}-legacy-stream-error-body-{kind}',
+                model=model,
+                handler=_error_body_breaking_off(kind),
+                categories=categories,
+                attrs={'phase': 'read', 'message': 'failed'},
+                stream=True,
+            )
+            for name, model in [('openai', _legacy_openai), ('openai-responses', _legacy_openai_responses)]
+            for kind, categories in [
+                ('protocol', {ModelConnectionError}),
+                ('timeout', {ModelConnectionError, ModelTimeoutError}),
+            ]
+        ),
+    ]
+)
+
+
 @pytest.mark.parametrize('case', CASES, ids=[case.id for case in CASES])
 async def test_http_provider_error_category(allow_model_requests: None, case: Case):
     agent = Agent(case.model(case.handler))
@@ -2742,6 +2845,70 @@ async def test_http_provider_error_category(allow_model_requests: None, case: Ca
     for attr, expected in case.attrs.items():
         assert getattr(exc, attr) == expected, attr
     assert (exc.__cause__ is not None) == case.has_cause
+
+
+_LEGACY_GOOGLE_ERRORS = [
+    pytest.param(_gave_up(429), ModelRateLimitError, httpx.HTTPStatusError, id='gave-up-rate-limit'),
+    pytest.param(_raise('connect'), ModelConnectionError, httpx.ConnectError, id='connect'),
+    pytest.param(_raise('timeout'), ModelTimeoutError, httpx.ReadTimeout, id='timeout'),
+]
+
+
+@pytest.mark.parametrize(('handler', 'expected', 'cause'), _LEGACY_GOOGLE_ERRORS)
+async def test_google_legacy_client_count_tokens_error_category(
+    allow_model_requests: None, handler: Handler, expected: type[ModelAPIError], cause: type[Exception]
+):
+    """`count_tokens` maps a legacy `httpx.AsyncClient`'s errors like a request does."""
+    with pytest.raises(ModelAPIError) as exc_info:
+        await _legacy_google(handler).count_tokens(
+            [ModelRequest.user_text_prompt('hello')], None, ModelRequestParameters()
+        )
+
+    assert isinstance(exc_info.value, expected)
+    assert isinstance(exc_info.value, ModelTimeoutError) == (expected is ModelTimeoutError)
+    assert isinstance(exc_info.value.__cause__, cause)
+
+
+class _LegacyBrokenOffStream(httpx.AsyncByteStream):
+    """An SSE body on a legacy `httpx.AsyncClient` whose connection breaks off after its first event."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunk = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Hel'}]}, 'index': 0}]}
+        yield f'data: {json.dumps(chunk)}\r\n\r\n'.encode()
+        raise httpx.ReadError('connection reset')
+
+
+async def test_google_legacy_client_error_mid_stream(allow_model_requests: None):
+    """A legacy transport error raised while the streamed body is read is mapped too, not only on opening it."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=_LegacyBrokenOffStream())
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        async with Agent(_legacy_google(handler)).run_stream('hello') as result:
+            await result.get_output()
+
+    assert isinstance(exc_info.value.__cause__, httpx.ReadError)
+
+
+@pytest.mark.parametrize('model', [_legacy_google, _legacy_openai_responses], ids=['google', 'openai-responses'])
+async def test_legacy_client_batch_status_error_category(allow_model_requests: None, model: Callable[[Handler], Model]):
+    """Checking on a batch maps a status a legacy client's retrying transport gave up on like a request does."""
+    batch_model = model(_gave_up(429))
+    request = BatchRequest(custom_id='item', messages=[ModelRequest.user_text_prompt('hello')])
+    batch = Batch(
+        id='batches/item',
+        model_name=batch_model.model_name,
+        provider_name=batch_model.system,
+        group=(await batch_model.batch_encode(request)).group,
+        status='in_progress',
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        request_count=1,
+    )
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await batch_model.batch_status(batch)
+
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
 _TRANSPORT_CLASSIFIED_MODELS: tuple[Callable[[Handler], Model], ...] = (
@@ -3025,6 +3192,15 @@ async def test_compaction_transport_gave_up_status_error_category(
     gave_up_error = await error(retrying_client(handler))
     assert isinstance(gave_up_error.__cause__, httpx2.HTTPStatusError)
     assert _error_summary(gave_up_error) == _error_summary(sdk_error)
+
+
+async def test_compaction_legacy_client_gave_up_status_error_category(allow_model_requests: None):
+    """Compaction maps a status a legacy client's retrying transport gave up on like a request does."""
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await _compact(_legacy_openai_responses(_gave_up(429, headers={'retry-after': '3'})))
+
+    assert exc_info.value.retry_after == 3.0
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
 
 
 @pytest.mark.parametrize(
