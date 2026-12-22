@@ -1535,7 +1535,7 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
 def test_pep695_recursive_type_alias_ctx():
-    from pydantic_ai._function_schema import is_call_ctx
+    from pydantic_ai._utils import is_call_ctx
 
     namespace: dict[str, Any] = {}
     exec('type Loop = Loop', namespace)
