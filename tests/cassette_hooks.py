@@ -100,6 +100,7 @@ ALLOWED_HEADERS = {
 SCRUBBED_JSON_FIELDS = ('access_token', 'id_token', 'refresh_token', 'safety_identifier')
 # OpenRouter error responses echo the id of the account whose key made the request. Requests keep `user_id`: Z.AI
 # takes the caller's own end-user id there.
+# `system_fingerprint` identifies the serving backend build behind a routed provider, so responses blank it too.
 SCRUBBED_RESPONSE_JSON_FIELDS = ('user_id', 'system_fingerprint')
 # ElevenLabs `GET /v1/convai/agents/{id}` carries the workspace owner's identity in `access_info`, and Fish Audio
 # agent/tool responses carry the recording account's `workspace_id` at top level and inside `tools[]`.
