@@ -8,9 +8,11 @@ run's `deps`, and the worker validates them back and rebuilds the `RunContext` f
 from __future__ import annotations
 
 import types
+from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, Union, cast, get_args, get_origin, get_type_hints
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 
@@ -99,7 +101,9 @@ class _JSONTransport(ParameterTransport[ParamsT, TaskInput], Generic[ParamsT, Wi
 
     def dump(self, params: ParamsT) -> TaskInput:
         wire, deps = self.to_wire(params)
-        payload = _sort_sets(self.wire_type, _adapter(self.wire_type).dump_python(wire, mode='json'))
+        dumped: dict[str, Any] = _adapter(self.wire_type).dump_python(wire, mode='json')
+        _stand_in_record_ids(dumped.get('messages', ()))
+        payload = _sort_sets(self.wire_type, dumped)
         # Tool definitions name their capability by its key too, so the run's synthetic keys are replaced there.
         if (ctx := _params_run_context(params)) is not None and (replacements := stable_capability_ids(ctx)):
             payload = _replace_capability_ids(payload, replacements)
@@ -141,6 +145,24 @@ def _sort_sets(wire_type: type[Any], payload: Any) -> JsonValue:
     if isinstance(parameters := payload.get('model_request_parameters'), dict):
         _sort_sets(ModelRequestParameters, parameters)
     return cast(JsonValue, payload)
+
+
+def _stand_in_record_ids(messages: Iterable[dict[str, Any]]) -> None:
+    """Replace each capability part's `record_id` in a model request's or compaction's dumped messages, in place.
+
+    A part that durable task code creates gets a random `record_id`, so a replay would dump the task's input with
+    another one, and Hatchet would find the input changed. Each id becomes a stand-in numbered in the order the ids
+    first appear, so parts that shared an id still do. The task only sends the messages to the model, which never sees
+    a `record_id`, and returns a `ModelResponse`, which holds no capability part, so a stand-in never comes back.
+    """
+    stand_ins: dict[str, str] = {}
+    for message in messages:
+        for part in message['parts']:
+            if part['part_kind'] == 'capability':
+                record_id: str = part['record_id']
+                if record_id not in stand_ins:
+                    stand_ins[record_id] = str(UUID(int=len(stand_ins)))
+                part['record_id'] = stand_ins[record_id]
 
 
 def _params_run_context(params: object) -> RunContext[Any] | None:

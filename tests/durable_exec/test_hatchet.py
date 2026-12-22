@@ -64,6 +64,7 @@ from pydantic_ai.durable_exec._utils import (
     streamed_before_failing,
 )
 from pydantic_ai.durable_exec.conformance import Support
+from pydantic_ai.messages import DataCapabilityPart, OperatorSource
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
@@ -123,6 +124,8 @@ with try_import() as imports_successful:
     from pydantic_ai.durable_exec._operation import (
         DynamicToolsetCallToolParams,
         ModelCancelSuspendedResponseParams,
+        ModelCompactMessagesParams,
+        ModelRequestParams,
         ToolsetCallToolParams,
     )
     from pydantic_ai.durable_exec.hatchet import (
@@ -784,6 +787,41 @@ def _build_dynamic_toolset_replay(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+@dataclass(kw_only=True)
+class _NotePart(DataCapabilityPart[str], namespace='test_hatchet', name='note', tag='note'):
+    """A part a capability enqueues from durable task code, which gets a fresh `record_id` each time the code runs."""
+
+
+def _build_enqueued_capability_part(hatchet: Hatchet) -> Scenario:
+    """A capability that enqueues a capability part before the run's first model request, which then calls a tool."""
+    calls: list[str] = []
+
+    class Noting(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            ctx.enqueue(_NotePart(content='a note', source=OperatorSource()))
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        notes = [part for message in messages for part in message.parts if isinstance(part, _NotePart)]
+        calls.append(f'model saw {len(notes)} note(s)')
+        returns = [part for part in messages[-1].parts if isinstance(part, ToolReturnPart)]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('double', {'x': 21})])
+        return ModelResponse(parts=[TextPart(f'double={returns[0].content}')])
+
+    async def double(x: int) -> int:
+        calls.append('double')
+        return x * 2
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(
+        FunctionModel(respond),
+        name='enqueued_capability_part',
+        toolsets=[FunctionToolset([double], id='tools')],
+        capabilities=[Noting(), durability],
+    )
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _build_mcp_app(hatchet: Hatchet) -> Scenario:
     """An MCP Apps tool, whose `tool_input` is built in its task."""
     durability = HatchetDurability[Any](hatchet)
@@ -1286,6 +1324,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
             for rebuilt in ('requires_approval', 'other_arguments')
         },
         'dynamic_toolset_replay': _build_dynamic_toolset_replay(hatchet),
+        'enqueued_capability_part': _build_enqueued_capability_part(hatchet),
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
@@ -1444,6 +1483,97 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
 
     assert replayed == first
     assert (app.calls.model_requests, app.calls.tools) == (requests, tools)
+
+
+async def test_replayed_durable_task_with_enqueued_capability_part_reuses_child_results(app: App):
+    """A replay of a run whose capability enqueued a part reuses its child tasks' results, though the part's
+    `record_id` is new each time the durable task code runs: a model request's task input carries a stand-in for it.
+
+    Not a VCR test: it pins what Hatchet compares on replay; the model is a `FunctionModel`.
+    """
+    scenario = app.scenarios['enqueued_capability_part']
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert scenario.calls == ['model saw 1 note(s)', 'double', 'model saw 1 note(s)']
+
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    after_last = max(entry.node_id for entry in log) + 1
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_enqueued_capability_part'] == first == {'output': 'double=42'}
+    # The replay ran neither the model nor the tool again.
+    assert scenario.calls == ['model saw 1 note(s)', 'double', 'model saw 1 note(s)']
+
+
+async def test_model_task_inputs_carry_stand_in_record_ids(app: App):
+    """A model request's and a compaction's task inputs carry each capability part's `record_id` as a stand-in.
+
+    The stand-ins are numbered in the order the ids first appear, so parts that shared an id still do, and the same
+    messages with other ids dump to the same input. A unit test: the replay test shows it for a model request.
+    """
+    transports = HatchetParameterTransports(_bound_durability(app, 'record_id_inputs'))
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+
+    note = _NotePart(content='a', source=OperatorSource())
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi'), note]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[_NotePart(content='b', source=OperatorSource()), dataclasses.replace(note)]),
+    ]
+    # The same history as a replay builds it, with new ids that the same parts share.
+    renewed_ids: dict[str, str] = {}
+    replayed = [
+        dataclasses.replace(
+            message,
+            parts=[
+                dataclasses.replace(
+                    part, record_id=renewed_ids.setdefault(part.record_id, f'renewed-{len(renewed_ids)}')
+                )
+                if isinstance(part, _NotePart)
+                else part
+                for part in message.parts
+            ],
+        )
+        for message in history
+    ]
+    assert replayed != history
+
+    def request_input(messages: list[ModelMessage]) -> Any:
+        return transports.model_request(ModelResponse).dump(
+            ModelRequestParams(
+                messages=messages,
+                model_settings=None,
+                model_request_parameters=ModelRequestParameters(),
+                run_context=ctx,
+            )
+        )
+
+    def compaction_input(messages: list[ModelMessage]) -> Any:
+        request_context = ModelRequestContext(
+            model=TestModel(), messages=messages, model_settings=None, model_request_parameters=ModelRequestParameters()
+        )
+        return transports.compact_messages().dump(
+            ModelCompactMessagesParams(request_context=request_context, instructions=None, run_context=ctx)
+        )
+
+    for dump in (request_input, compaction_input):
+        task_input = dump(history)
+        assert task_input == dump(replayed)
+        assert [
+            part.get('record_id') for message in task_input.params['messages'] for part in message['parts']
+        ] == [
+            None,
+            '00000000-0000-0000-0000-000000000000',
+            None,
+            '00000000-0000-0000-0000-000000000001',
+            '00000000-0000-0000-0000-000000000000',
+        ]
 
 
 async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
