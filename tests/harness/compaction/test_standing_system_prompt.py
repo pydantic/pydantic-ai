@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 
@@ -24,6 +25,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
+    RelevanceCompaction,
     ResetCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -238,9 +240,20 @@ async def test_a_variant_of_the_system_prompt_sent_in_one_request_isnt_committed
     assert sent and all(contents == [VARIANT] for contents in sent), sent
 
 
-async def _compact(history: list[ModelMessage], *, keep: int = 1, first: bool = False) -> list[ModelMessage]:
-    strategy = SlidingWindowCompaction(keep_messages=keep, preserve_first_user_message=first)
-    return await compact_now(strategy, history, model=TestModel())
+Strategy = Literal['sliding_window', 'summarizing', 'relevance']
+
+
+async def _compact(
+    history: list[ModelMessage], *, keep: int = 1, first: bool = False, strategy: Strategy = 'sliding_window'
+) -> list[ModelMessage]:
+    compaction: AbstractCapability[None]
+    if strategy == 'summarizing':
+        compaction = SummarizingCompaction(model=TestModel(), keep_messages=keep)
+    elif strategy == 'relevance':
+        compaction = RelevanceCompaction(TestModel(), target_tokens=1, keep_tokens=1)
+    else:
+        compaction = SlidingWindowCompaction(keep_messages=keep, preserve_first_user_message=first)
+    return await compact_now(compaction, history, model=TestModel())
 
 
 def _system_prompts(message: ModelMessage) -> list[SystemPromptPart]:
@@ -248,7 +261,9 @@ def _system_prompts(message: ModelMessage) -> list[SystemPromptPart]:
     return [part for part in message.parts if isinstance(part, SystemPromptPart)]
 
 
-async def _restored(opening: list[SystemPromptPart], later: list[ModelMessage] | None = None) -> list[SystemPromptPart]:
+async def _restored(
+    opening: list[SystemPromptPart], later: list[ModelMessage] | None = None, *, strategy: Strategy = 'sliding_window'
+) -> list[SystemPromptPart]:
     """The system prompt parts a compaction keeping only the last request puts back ahead of it."""
     history: list[ModelMessage] = [
         ModelRequest(parts=[*opening, UserPromptPart('first')]),
@@ -257,7 +272,7 @@ async def _restored(opening: list[SystemPromptPart], later: list[ModelMessage] |
         *([*later, ModelResponse(parts=[TextPart('ok')])] if later else []),
         ModelRequest(parts=[UserPromptPart('latest')]),
     ]
-    return _system_prompts((await _compact(history))[0])
+    return _system_prompts((await _compact(history, strategy=strategy))[0])
 
 
 async def test_a_prompt_for_one_request_isnt_restored():
@@ -274,16 +289,32 @@ async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_stays_in_t
     assert await _restored([standing, dynamic]) == [standing, dynamic]
 
 
-async def test_an_appended_prompt_is_restored_as_its_latest_statement():
+@pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
+async def test_an_appended_prompt_is_restored_as_its_latest_statement(strategy: Strategy):
     """A dynamic prompt appended to as it changes is put back as it now reads, an empty statement once withdrawn."""
     opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
     changed = SystemPromptPart('Use the production database.', context_id='system_prompt:db')
     withdrawn = SystemPromptPart('', context_id='system_prompt:db')
     one_off = SystemPromptPart('Use a scratch database.', context_id='system_prompt:db', scope='request')
 
-    assert await _restored([opening], [ModelRequest(parts=[changed, UserPromptPart('go')])]) == [changed]
-    assert await _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == [withdrawn]
-    assert await _restored([opening], [ModelRequest(parts=[one_off, UserPromptPart('go')])]) == [opening]
+    later = [ModelRequest(parts=[changed, UserPromptPart('go')])]
+    assert await _restored([opening], later, strategy=strategy) == [changed]
+    later = [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]
+    assert await _restored([opening], later, strategy=strategy) == [withdrawn]
+    later = [ModelRequest(parts=[one_off, UserPromptPart('go')])]
+    assert await _restored([opening], later, strategy=strategy) == [opening]
+
+
+async def test_relevance_compaction_doesnt_restore_a_superseded_appended_prompt():
+    """The step holding the latest statement is kept, being a user prompt's, so the opening is an empty statement.
+
+    Not the superseded or withdrawn opening text, which the model would otherwise be sent again.
+    """
+    opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
+    for latest in ('Use the production database.', ''):
+        later = [ModelRequest(parts=[SystemPromptPart(latest, context_id='system_prompt:db'), UserPromptPart('go')])]
+        restored = await _restored([opening], later, strategy='relevance')
+        assert [(part.content, part.context_id) for part in restored] == [('', 'system_prompt:db')]
 
 
 async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_after_a_compaction():
