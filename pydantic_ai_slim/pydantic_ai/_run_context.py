@@ -1992,9 +1992,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         code keeps running until its next `await`, where the cancellation is delivered — so the
         caller can still do cleanup, but its return value (e.g. a tool's result) is discarded
         whether or not it awaits. One exception: from a model-request hook under `run_stream()`,
-        `run(event_stream_handler=...)`, or `run_stream_events()`, the cancellation isn't
-        delivered at the hook's next `await` — the hook keeps running until the stream tears
-        down, although the model request is still stopped and the run still ends with
+        `run_stream_sync()`, `run(event_stream_handler=...)`, `run_stream_events()`, or streaming
+        a model-request node under `iter()`, the cancellation isn't delivered at the hook's next
+        `await` — the hook keeps running until the stream tears down, although the model is not
+        called and the run still ends with
         [`RunCancelled`][pydantic_ai.exceptions.RunCancelled]. A caller that returns without
         awaiting finishes normally, and
         the model request or tool call it would reach next in that task isn't dispatched. The run

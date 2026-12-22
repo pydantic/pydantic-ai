@@ -1388,18 +1388,19 @@ async def test_event_stream_handler_cancels_run():
     assert response.state == 'interrupted'
 
 
-@pytest.mark.parametrize('surface', ['run_stream', 'event_stream_handler', 'run_stream_events'])
+@pytest.mark.parametrize('surface', ['run_stream', 'event_stream_handler', 'run_stream_events', 'iter_node_stream'])
 async def test_streamed_request_hook_cancel_runs_past_next_await(
-    surface: Literal['run_stream', 'event_stream_handler', 'run_stream_events'],
+    surface: Literal['run_stream', 'event_stream_handler', 'run_stream_events', 'iter_node_stream'],
 ) -> None:
     """Pin the documented streamed behavior: a model-request hook that calls `ctx.cancel()` and
     then awaits keeps running past that `await` on the streamed surfaces, until the stream tears
-    down — although no model request is dispatched, and the run still ends with `RunCancelled`.
+    down — although the model is not called, and the run still ends with `RunCancelled`.
 
-    Delivering at the next `await` on these paths changed behavior that works on main, so this
-    behavior is documented rather than fixed (#16497)."""
+    Delivering at the next `await` on these paths would change existing behavior, so this
+    behavior is documented rather than changed (#16497)."""
 
-    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+    # Never entered: the hook cancels the run before any event reaches the handler.
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:  # pragma: no cover
         async for _event in events:
             pass
 
@@ -1415,16 +1416,13 @@ async def test_streamed_request_hook_cancel_runs_past_next_await(
             hook_log.append('ran after cancel await')
             return request_context
 
-    def call_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        model_calls.append('function')
-        return ModelResponse(parts=[TextPart('x')])
-
-    async def stream_model(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+    # Never called: `assert model_calls == []` below is the assertion this pins.
+    async def stream_model(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:  # pragma: no cover
         model_calls.append('stream')
         yield 'x'
 
     agent = Agent(
-        FunctionModel(call_model, stream_function=stream_model),
+        FunctionModel(stream_function=stream_model),
         deps_type=type(None),
         capabilities=[CancellingHook()],
     )
@@ -1432,13 +1430,52 @@ async def test_streamed_request_hook_cancel_runs_past_next_await(
     with pytest.raises(RunCancelled):
         if surface == 'run_stream':
             async with agent.run_stream('go') as result:
-                await result.get_output()
+                await result.get_output()  # pragma: no cover
         elif surface == 'event_stream_handler':
             await agent.run('go', event_stream_handler=handler)
-        else:
+        elif surface == 'run_stream_events':
             async with agent.run_stream_events('go') as events:
                 async for _event in events:
                     pass
+        else:
+            async with agent.iter('go') as run:
+                async for node in run:  # pragma: no branch
+                    if Agent.is_model_request_node(node):
+                        async with node.stream(run.ctx) as stream:
+                            async for _event in stream:
+                                pass
+
+    assert hook_log == ['ran after cancel await']
+    assert model_calls == []
+
+
+def test_streamed_request_hook_cancel_runs_past_next_await_run_stream_sync() -> None:
+    """The `run_stream_sync()` counterpart of `test_streamed_request_hook_cancel_runs_past_next_await` (#16497)."""
+    hook_log: list[str] = []
+    model_calls: list[str] = []
+
+    class CancellingHook(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.cancel()
+            await asyncio.sleep(0)
+            hook_log.append('ran after cancel await')
+            return request_context
+
+    # Never called: `assert model_calls == []` below is the assertion this pins.
+    async def stream_model(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:  # pragma: no cover
+        model_calls.append('stream')
+        yield 'x'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_model),
+        deps_type=type(None),
+        capabilities=[CancellingHook()],
+    )
+
+    with pytest.raises(RunCancelled), agent.run_stream_sync('go') as result:
+        result.get_output()
 
     assert hook_log == ['ran after cancel await']
     assert model_calls == []
