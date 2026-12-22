@@ -190,7 +190,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         self._saved_cwd_run: str | None = None
         self._allowed_commands = list(allowed_commands)
         self._denied_commands = list(denied_commands)
-        self._denied_operators = list(denied_operators)
+        # An empty entry is in every command, so it would be found first and mask the other operators.
+        self._denied_operators = [op for op in denied_operators if op]
         self._default_timeout = default_timeout
         self._max_output_chars = max_output_chars
         validate_file_limit(max_file_bytes, persistent=PERSISTENT_TOOL_NAME in tools)

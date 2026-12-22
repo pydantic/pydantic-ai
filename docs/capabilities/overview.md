@@ -282,7 +282,7 @@ Add `defer_loading=True` and the bundle becomes an [on-demand capability](on-dem
 
 ## Capability events
 
-Reusable capabilities can publish typed [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent]s for coordination and observability. Give an event family a stable namespace, define each payload as a dataclass, and emit it from an async capability hook or capability-contributed tool by awaiting [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]:
+Reusable capabilities can publish typed [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent]s for coordination and observability. Give an event family a stable namespace, define each payload as a dataclass, and emit it from an async capability hook, capability-contributed tool or the capability's [wrapper toolset](custom.md#toolset-wrapping) by awaiting [`ctx.emit()`][pydantic_ai.tools.RunContext.emit]:
 
 ```python {title="capability_events.py"}
 from dataclasses import dataclass

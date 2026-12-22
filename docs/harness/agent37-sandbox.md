@@ -9,8 +9,6 @@ Use an [Agent37](https://www.agent37.com/docs/) instance to keep project files a
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/agent37_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Install
 
 ```bash
@@ -60,7 +58,7 @@ Harness raises [`WorkspaceOutputLimitError`][pydantic_ai.workspaces.WorkspaceOut
 
 ## Security model
 
-Commands run with the Agent37 instance user's permissions. The working directory chooses where commands start. Bind saved refs to the application user who owns them before reattaching. Use `authority` and `path_authority` to label workspace content by origin. For network boundaries, see [what an Agent37 network policy covers](https://www.agent37.com/docs/agents-api/instance-network#what-a-policy-covers).
+Commands run with the Agent37 instance user's permissions. The working directory chooses where commands start. Bind saved refs to the application user who owns them before reattaching. Use `authority`, a level or a mapping of paths to levels, to label workspace content by origin. For network boundaries, see [what an Agent37 network policy covers](https://www.agent37.com/docs/agents-api/instance-network#what-a-policy-covers).
 
 ## Telemetry
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -43,10 +42,12 @@ from pydantic_ai._instrumentation import (
     redact_binary_content,
     root_conversation_attributes,
     run_metadata_span_attributes,
+    run_otel_messages,
     safe_to_json,
     serialize_any,
     tool_result_otel_value,
     track_top_level_conversation,
+    unowned_state_capability_ids,
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
@@ -136,31 +137,6 @@ def _default_settings() -> InstrumentationSettings:
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
     return InstrumentationSettings()
-
-
-def _run_otel_messages(
-    settings: InstrumentationSettings,
-    message_history: list[ModelMessage],
-    new_messages: list[ModelMessage],
-    mcp_url_ids: frozenset[str],
-) -> tuple[str, int]:
-    """The run's history as OTel messages JSON, and the index of the first entry from `new_messages`, which end it.
-
-    The index counts OTel entries, not `ModelMessage`s: a request makes one entry per role.
-    """
-    from pydantic_ai.models.instrumented import (
-        _DEFAULT_MESSAGES_TO_OTEL_MESSAGES,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    convert = settings.messages_to_otel_messages
-    if isinstance(convert, MethodType) and convert.__func__ is _DEFAULT_MESSAGES_TO_OTEL_MESSAGES:
-        # The built-in conversion converts each message on its own, so the history can be converted in two
-        # pieces, converting each message once.
-        old = convert(message_history[: len(message_history) - len(new_messages)], mcp_url_ids=mcp_url_ids)
-        return safe_to_json([*old, *convert(list(new_messages), mcp_url_ids=mcp_url_ids)]).decode(), len(old)
-    otel_messages = convert(list(message_history), mcp_url_ids=mcp_url_ids)
-    all_messages = safe_to_json(otel_messages).decode()
-    return all_messages, len(otel_messages) - len(convert(list(new_messages), mcp_url_ids=mcp_url_ids))
 
 
 @dataclass
@@ -482,7 +458,14 @@ class Instrumentation(AbstractCapability[Any]):
                 else None
             ),
         )
-        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
+        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_state_capability_ids(
+            message_history,
+            ctx.capabilities,
+            include_content=settings.include_content,
+            content_ids=[
+                capability_id for capability_id, capability in ctx.capabilities.items() if capability._id_is_content()
+            ],
+        )
 
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the
@@ -502,7 +485,7 @@ class Instrumentation(AbstractCapability[Any]):
                 len(message_history),
             )
             new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
-        all_messages, new_message_index = _run_otel_messages(settings, message_history, new_messages, history_ids)
+        all_messages, new_message_index = run_otel_messages(settings, message_history, new_messages, history_ids)
         attrs: dict[str, Any] = {
             'pydantic_ai.all_messages': all_messages,
             **settings.system_instructions_attributes(instruction_parts),

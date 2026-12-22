@@ -219,9 +219,13 @@ class BedrockModelProfile(ModelProfile, total=False):
     bedrock_send_back_thinking_parts: bool
     """Default: `False`."""
     bedrock_supports_prompt_caching: bool
-    """Default: `False`."""
+    """Whether the model accepts message-turn `cachePoint`s and `CachePoint` markers, and by default instruction
+    cache points too (see `bedrock_supports_instruction_caching`). Default: `False`."""
     bedrock_supports_tool_caching: bool
     """Default: `False`."""
+    bedrock_supports_instruction_caching: bool
+    """Whether the model accepts `cachePoint` blocks on system prompts / instruction parts, independent of
+    message-turn checkpoints. Default: follows `bedrock_supports_prompt_caching`."""
     bedrock_supported_media_kinds_in_tool_returns: frozenset[Literal['image', 'document', 'video']]
     """Default: `frozenset({'image'})`."""
     bedrock_tool_result_colocatable_content: frozenset[Literal['text', 'image', 'document', 'video']]
@@ -442,8 +446,27 @@ def bedrock_amazon_model_profile(model_name: str) -> ModelProfile | None:
     """Get the model profile for an Amazon model used via Bedrock."""
     profile = _strip_builtin_tools(amazon_model_profile(model_name))
     if model_name == 'ergo-1.0':
-        # Ergo accepts numeric and array bounds in native output schemas on Converse.
-        return merge_profile(profile, ModelProfile(supports_json_schema_output=True))
+        # Ergo accepts numeric and array bounds in native output schemas on Converse. Prompt caching covers the
+        # system prompt only. AWS documents checkpoints on `system` and `tools` and a 30-minute TTL
+        # (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html,
+        # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html). Live Converse
+        # calls on 2026-12-21 (https://github.com/pydantic/pydantic-ai/issues/19018):
+        # - `global.amazon.ergo-1.0` and `us.amazon.ergo-1.0` accept a system `cachePoint` without a `ttl`.
+        #   `usage` doesn't report the TTL; a read 9 minutes later still hit.
+        # - `global.amazon.ergo-1.0` rejects a system `ttl` of `'5m'` or `'1h'` ("Extended TTL prompt caching
+        #   is only supported for Anthropic models") and any `cachePoint` on tools ("This model doesn't
+        #   support the cachePoint field"). `us.amazon.ergo-1.0` wasn't called with either.
+        # Message checkpoints and `CachePoint` markers stay off: AWS doesn't list them for Ergo, and nobody
+        # has tried them.
+        return merge_profile(
+            profile,
+            ModelProfile(
+                supports_json_schema_output=True,
+                supports_cache=True,
+                default_cache_retention=timedelta(minutes=30),
+            ),
+            BedrockModelProfile(bedrock_supports_instruction_caching=True),
+        )
 
     if 'nova' in model_name:
         # Bedrock-specific overrides apply on top of the upstream Amazon profile.

@@ -16,7 +16,7 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Tracer
+from opentelemetry.trace import StatusCode, Tracer
 from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
@@ -24,6 +24,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentSpec,
+    CompactionSurvival,
     DeferredToolRequests,
     DeferredToolResults,
     ModelRetry,
@@ -31,7 +32,14 @@ from pydantic_ai import (
     ToolReturn,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, LocalWorkspace, ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    LocalWorkspace,
+    ToolSearch,
+)
 from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -440,7 +448,7 @@ async def test_snapshot_dispatch_failure_is_ignored_and_recorded() -> None:
     assert not _memory_contexts(result.all_messages())
     span = next(span for span in exporter.get_finished_spans() if span.name == 'memory.inject')
     assert span.attributes is not None
-    assert span.attributes['memory.exception_type'] == 'RuntimeError'
+    assert span.attributes['pydantic_ai.memory.exception_type'] == 'RuntimeError'
     assert operation in {name for name, _ in durability.calls}
 
 
@@ -1252,8 +1260,8 @@ class TestReadDeleteMemory:
 
         read_span = next(span for span in exporter.get_finished_spans() if span.name == 'memory.read')
         assert read_span.attributes is not None
-        assert read_span.attributes['memory.outcome'] == 'ok'
-        assert read_span.attributes['memory.chars'] == 0
+        assert read_span.attributes['pydantic_ai.memory.outcome'] == 'ok'
+        assert read_span.attributes['pydantic_ai.memory.chars'] == 0
 
         with pytest.raises(ModelRetry, match='no memory file'):
             await toolset.read_memory(_ctx(), 'missing')
@@ -1829,7 +1837,7 @@ class TestInjection:
             spans = [span for span in exporter.get_finished_spans() if span.name == 'memory.inject']
             exporter.clear()
             return [
-                (span.attributes['memory.appended'], span.attributes['memory.injected_chars'])
+                (span.attributes['pydantic_ai.memory.appended'], span.attributes['pydantic_ai.memory.injected_chars'])
                 for span in spans
                 if span.attributes is not None
             ]
@@ -2746,6 +2754,98 @@ class TestInjection:
         assert not any('- likes tea' in context for context in contexts)
         assert contexts[-1] == '<pyai:data kind="memory.snapshot">[memory is empty]</pyai:data>'
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('compaction', ['core', 'summarizing'])
+    async def test_every_compacted_request_carries_the_latest_snapshot(self, compaction: str) -> None:
+        """The snapshot survives every compaction, so each request has it, once, whichever capability compacted."""
+        store = InMemoryMemoryStore()
+        await _seed(store, 'main/MEMORY.md', '- likes tea')
+        sent: list[list[ModelMessage]] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(messages)
+            if len(sent) < 5:
+                return ModelResponse(parts=[ToolCallPart('lookup', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        @dataclass
+        class KeepLastTwo(AbstractCapability[None]):
+            """A compaction handler outside the harness, which knows nothing about the snapshot."""
+
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+                part = CompactionPart(content='Earlier turns.')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep_last_two'
+                )
+
+        compactor: AbstractCapability[None] = (
+            KeepLastTwo()
+            if compaction == 'core'
+            else SummarizingCompaction(model=TestModel(custom_output_text='Earlier turns.'), keep_messages=2)
+        )
+        agent = Agent(
+            FunctionModel(model),
+            deps_type=type(None),
+            capabilities=[CompactionThreshold(tokens=1), compactor, Memory(store=store)],
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'found'
+
+        result = await agent.run('what do I like?')
+
+        assert len(result.compactions) >= 3
+        assert [len(_memory_contexts(messages)) for messages in sent] == [1, 1, 1, 1, 1]
+        assert all('- likes tea' in _memory_contexts(messages)[0] for messages in sent)
+        # Each memory scope and capability keeps its own latest snapshot, not just the single latest one.
+        assert {part.compaction_survival for part in _snapshot_parts(result.all_messages())} == {
+            CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id'))
+        }
+
+    async def test_a_snapshot_stored_before_it_could_survive_compaction_loads_as_stored(self) -> None:
+        """A snapshot stored by an earlier release has no survival policy, and loading it doesn't add one.
+
+        So the stored history round-trips byte for byte, and a compaction that drops the snapshot doesn't add it again.
+        """
+        stored = (
+            b'[{"parts":[{"content":"hi","timestamp":"2026-01-01T00:00:00Z","part_kind":"user-prompt"},'
+            b'{"source":{"author":"agent in an earlier run","source_kind":"model"},"scope":"conversation",'
+            b'"capability_id":null,"metadata":null,"timestamp":"2026-01-01T00:00:00Z",'
+            b'"record_id":"0194c7a0-0000-7000-8000-000000000001",'
+            b'"rendering":{"voice":"data","tag":"memory","note":null,"attributes":[]},"kind":"memory.snapshot",'
+            b'"part_kind":"capability","content":"- likes tea","scope_hash":"a","memory_id":""}],'
+            b'"timestamp":"2026-01-01T00:00:00Z","instructions":null,"kind":"request","run_id":null,'
+            b'"conversation_id":null,"metadata":null,"state":"complete"}]'
+        )
+        history = ModelMessagesTypeAdapter.validate_json(stored)
+        snapshot_part = history[0].parts[1]
+        assert isinstance(snapshot_part, MemorySnapshotPart)
+        assert snapshot_part.compaction_survival is None
+        assert ModelMessagesTypeAdapter.dump_json(history) == stored
+
+        @dataclass
+        class KeepTheLastRequest(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                ctx.request_compaction()
+                return request_context
+
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult:
+                part = CompactionPart(content='Earlier turns.')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='keep_last'
+                )
+
+        history = [*history, ModelResponse(parts=[TextPart('Hello!')])]
+        result = await Agent(TestModel(), deps_type=type(None), capabilities=[KeepTheLastRequest()]).run(
+            'what do I like?', message_history=history
+        )
+
+        assert result.compactions
+        assert not _memory_contexts(result.all_messages())
+
     async def test_deferred_approval_resume_restores_a_snapshot_compaction_drops(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- likes tea')
@@ -3195,7 +3295,7 @@ class TestTelemetryAndComposition:
         assert captured == ['']
         span = next(span for span in exporter.get_finished_spans() if span.name == 'memory.inject')
         assert span.attributes is not None
-        assert span.attributes['memory.outcome'] == 'budget_exhausted'
+        assert span.attributes['pydantic_ai.memory.outcome'] == 'budget_exhausted'
 
     async def test_content_safe_injection_and_tool_spans(self) -> None:
         exporter = InMemorySpanExporter()
@@ -3211,6 +3311,13 @@ class TestTelemetryAndComposition:
                 return ModelResponse(
                     parts=[ToolCallPart('write_memory', {'content': 'content-secret'}, tool_call_id='secret-call')]
                 )
+            if calls == 2:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('search_memory', {'query': 'content-secret'}, tool_call_id='search-call'),
+                        ToolCallPart('delete_memory', {'file': 'notes-secret.md'}, tool_call_id='delete-call'),
+                    ]
+                )
             return ModelResponse(parts=[TextPart('done')])
 
         agent = Agent(
@@ -3221,12 +3328,23 @@ class TestTelemetryAndComposition:
         await agent.run('go')
 
         spans = [span for span in exporter.get_finished_spans() if span.name.startswith('memory.')]
-        assert {'memory.inject', 'memory.write'} <= {span.name for span in spans}
+        assert {'memory.inject', 'memory.write', 'memory.search', 'memory.delete'} <= {span.name for span in spans}
+        assert all(
+            {'pydantic_ai.memory.backend', 'pydantic_ai.memory.scope_hash', 'pydantic_ai.memory.outcome'}
+            <= set(span.attributes or {})
+            for span in spans
+        )
         rendered = repr([(span.name, span.attributes, span.events) for span in spans])
         assert 'tenant-secret' not in rendered
         assert 'content-secret' not in rendered
         assert 'MEMORY.md' not in rendered
+        assert 'notes-secret' not in rendered
         assert all(not span.events for span in spans)
+        assert {
+            (span.attributes['pydantic_ai.capability.id'], span.attributes['pydantic_ai.capability.namespace'])
+            for span in spans
+            if span.attributes
+        } == {('memory', 'memory')}
 
         exporter.clear()
         failing_agent = Agent(
@@ -3237,7 +3355,7 @@ class TestTelemetryAndComposition:
         await failing_agent.run('go')
         failed_injection = next(span for span in exporter.get_finished_spans() if span.name == 'memory.inject')
         assert failed_injection.attributes is not None
-        assert failed_injection.attributes['memory.exception_type'] == 'OSError'
+        assert failed_injection.attributes['pydantic_ai.memory.exception_type'] == 'OSError'
         assert not failed_injection.events
 
         exporter.clear()
@@ -3248,8 +3366,14 @@ class TestTelemetryAndComposition:
             )
         failed_read = next(span for span in exporter.get_finished_spans() if span.name == 'memory.read')
         assert failed_read.attributes is not None
-        assert failed_read.attributes['memory.exception_type'] == 'ModelRetry'
-        assert not failed_read.events
+        assert failed_read.attributes['pydantic_ai.memory.exception_type'] == 'ModelRetry'
+        assert failed_read.attributes['error.type'] == 'pydantic_ai.exceptions.ModelRetry'
+        assert failed_read.status.status_code == StatusCode.ERROR
+        # Without content, the error is recorded by its type only: the retry message names the file.
+        assert failed_read.status.description is None
+        assert [dict(event.attributes or {}) for event in failed_read.events] == [
+            {'exception.type': 'pydantic_ai.exceptions.ModelRetry', 'exception.escaped': 'False'}
+        ]
 
     async def test_tool_search_keeps_memory_tools_available(self) -> None:
         model = TestModel(call_tools=[])
@@ -3402,11 +3526,12 @@ class TestArtifactScanning:
         assert memory_file.content == '- prefers uv\n'
         assert self._flagged_spans(exporter) == [
             {
-                'artifact_scan.artifact': 'memory',
-                'artifact_scan.action': 'rejected_write',
-                'artifact_scan.threats': ('injection',),
-                'artifact_scan.patterns': ('ignore_instructions',),
-                'artifact_scan.findings': 1,
+                'pydantic_ai.capability.id': 'memory',
+                'pydantic_ai.capability.namespace': 'memory',
+                'pydantic_ai.memory.artifact_scan.action': 'rejected_write',
+                'pydantic_ai.memory.artifact_scan.threats': ('injection',),
+                'pydantic_ai.memory.artifact_scan.patterns': ('ignore_instructions',),
+                'pydantic_ai.memory.artifact_scan.findings': 1,
             }
         ]
 
@@ -3421,7 +3546,7 @@ class TestArtifactScanning:
             await toolset.write_memory(ctx, 'notes <!-- hidden -->', file='notes')
 
         assert [
-            (span.get('artifact_scan.source'), span.get('artifact_scan.excerpts'))
+            (span.get('pydantic_ai.memory.artifact_scan.source'), span.get('pydantic_ai.memory.artifact_scan.excerpts'))
             for span in self._flagged_spans(exporter)
         ] == [('memory:notes.md', ('<!--',))]
 
@@ -3445,8 +3570,10 @@ class TestArtifactScanning:
         assert 'notes.md' in snapshot
         inject = next(span for span in exporter.get_finished_spans() if span.name == 'memory.inject')
         assert inject.attributes is not None
-        assert inject.attributes['memory.main_withheld'] is True
-        assert [span['artifact_scan.action'] for span in self._flagged_spans(exporter)] == ['withheld']
+        assert inject.attributes['pydantic_ai.memory.main_withheld'] is True
+        assert [span['pydantic_ai.memory.artifact_scan.action'] for span in self._flagged_spans(exporter)] == [
+            'withheld'
+        ]
 
     async def test_clean_main_file_is_injected_unchanged(self) -> None:
         store = InMemoryMemoryStore()
@@ -3460,7 +3587,7 @@ class TestArtifactScanning:
         assert '- prefers uv' in _latest_memory_context(result.all_messages())
         inject = next(span for span in exporter.get_finished_spans() if span.name == 'memory.inject')
         assert inject.attributes is not None
-        assert inject.attributes['memory.main_withheld'] is False
+        assert inject.attributes['pydantic_ai.memory.main_withheld'] is False
 
     async def test_without_a_scanner_memory_is_not_scanned(self) -> None:
         store = InMemoryMemoryStore()
@@ -3474,7 +3601,7 @@ class TestArtifactScanning:
         assert _INJECTION in _latest_memory_context(result.all_messages())
         inject = next(span for span in exporter.get_finished_spans() if span.name == 'memory.inject')
         assert inject.attributes is not None
-        assert 'memory.main_withheld' not in inject.attributes
+        assert 'pydantic_ai.memory.main_withheld' not in inject.attributes
         assert self._flagged_spans(exporter) == []
 
     async def test_flagged_file_read_fails(self) -> None:
@@ -3507,7 +3634,9 @@ class TestArtifactScanning:
             'deploy.md': '[withheld: an artifact scan flagged this file]',
             'release.md': 'deploy with uv publish',
         }
-        assert [span['artifact_scan.action'] for span in self._flagged_spans(exporter)] == ['withheld']
+        assert [span['pydantic_ai.memory.artifact_scan.action'] for span in self._flagged_spans(exporter)] == [
+            'withheld'
+        ]
         stored = await capability.store.read('main/deploy.md', max_chars=1_000)
         assert stored is not None
         assert 'credentials' in stored.content

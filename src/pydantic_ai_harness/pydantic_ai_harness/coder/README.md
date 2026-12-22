@@ -3,8 +3,6 @@
 `Coder` gives a Pydantic AI agent tools and guidance for investigating, editing, and testing a codebase.
 It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/), [`Shell`](https://pydantic.dev/docs/ai/harness/shell/), [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/), [`Skills`](https://pydantic.dev/docs/ai/harness/skills/), [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), and the [context management](https://pydantic.dev/docs/ai/harness/compaction/) capabilities, so you can use it whole or take it apart. [Build your own coding agent in Python](https://pydantic.dev/docs/ai/guides/build-your-own-coding-agent/) takes it apart step by step and runs the result in a terminal, an editor, a web UI, and CI.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 > [!WARNING]
 > **`LocalWorkspace(root)` does not confine `Coder`'s shell.** With `capabilities=[LocalWorkspace(root), Coder()]`, only `Coder`'s file tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass `unrestricted_filesystem=True`). The `shell` tool is not confined to `root`: commands run unrestricted on your machine as you and can reach paths outside it. When you need confinement, use a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) to require approval or rules for `shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file tools scoped to `root`.
 
@@ -166,6 +164,12 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
+   `Coder`'s guidance keeps its sentences about instruction files at every workspace authority. When the workspace's
+   authority keeps instruction files out of the instructions (below `'operator'`, or with an `authority` mapping entry
+   at another level), a note follows the guidance saying so, as the block `capability:coder_instructions:instruction_files`.
+   A change of authority between runs of one conversation appends the new note, or its withdrawal, to the history as an
+   `InstructionDeltaPart` instead of rewriting the instructions. [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/)
+   describes which files each authority loads.
 5. [`Skills`](https://pydantic.dev/docs/ai/harness/skills/)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
    workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
    not; a missing folder is skipped, and when both define a name, `.agents` wins. Bundled-discovery limits
@@ -178,7 +182,9 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    so an oversized one is read once, counted, then skipped. An explicit `Skills` with the same capability ID replaces the
    bundled one. For a separate ID, pass `skills=False` to avoid overlapping discovery. Each skill's authority comes from
    its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
-   `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
+   `load_skill` instead of the catalog the model reads as your instructions. A skill at `'user'` is also listed in the
+   conversation, and its instructions arrive as framed data
+   ([Skills from the user's files](https://pydantic.dev/docs/ai/harness/skills/#skills-from-the-users-files)). Pass your own `Skills` as `skills=` to use it
    in this one's place, such as to add personal folders by absolute path (`~` is not expanded; for a local workspace,
    `str(Path.home() / '.agents/skills')`), or `skills=False` to leave it out.
 6. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True)`, so the agent can hand a self-contained
@@ -287,8 +293,8 @@ were already unrestricted.
 them immediately. Both end with a PID, an absolute output log path, and an absolute JSON status path (inside the workspace) whose
 `exit_code` is `null` while the command runs; foreground puts the last 16,000 bytes of output before them. Commands outlive the agent run, so servers keep running; there
 is no completion notification or automatic wake-up after a final response. The Shell page covers the
-supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` progress
-events a UI can subscribe to.
+supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent`, and
+`CommandFinishedEvent` progress events a UI can subscribe to.
 
 The default instructions tell the agent to finish long-running work before replying, polling until it is done or
 blocked. Servers the task needs may keep running; it stops the rest. Commands get only the environment
