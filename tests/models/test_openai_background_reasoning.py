@@ -12,7 +12,7 @@ the outgoing request with `request_capture`, which cassette replay alone does no
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -696,14 +696,16 @@ def _tool_call_and_return() -> tuple[ToolCallPart, ModelRequest]:
 @dataclass(frozen=True)
 class CompletedAtCase:
     id: str
-    completed_at: datetime | str | None
+    completed_at: Callable[[], datetime | str | None]
     expected_input: Any
 
 
+# `completed_at` is built when the test runs, not at collection: in a sharded CI run the
+# gap can pass the 5-minute cut, which would expire even the young rows.
 COMPLETED_AT_CASES = [
     CompletedAtCase(
         id='recent-datetime',
-        completed_at=datetime.now(UTC),
+        completed_at=lambda: datetime.now(UTC),
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -723,7 +725,7 @@ COMPLETED_AT_CASES = [
     ),
     CompletedAtCase(
         id='recent-string',
-        completed_at=datetime.now(UTC).isoformat(),
+        completed_at=lambda: datetime.now(UTC).isoformat(),
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -743,7 +745,7 @@ COMPLETED_AT_CASES = [
     ),
     CompletedAtCase(
         id='old-datetime',
-        completed_at=datetime.now(UTC) - timedelta(minutes=6),
+        completed_at=lambda: datetime.now(UTC) - timedelta(minutes=6),
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -756,7 +758,7 @@ COMPLETED_AT_CASES = [
     ),
     CompletedAtCase(
         id='old-string',
-        completed_at=(datetime.now(UTC) - timedelta(minutes=6)).isoformat(),
+        completed_at=lambda: (datetime.now(UTC) - timedelta(minutes=6)).isoformat(),
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -769,7 +771,7 @@ COMPLETED_AT_CASES = [
     ),
     CompletedAtCase(
         id='missing',
-        completed_at=None,
+        completed_at=lambda: None,
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -782,7 +784,7 @@ COMPLETED_AT_CASES = [
     ),
     CompletedAtCase(
         id='naive-datetime',
-        completed_at=datetime(2026, 12, 21, 19, 0),
+        completed_at=lambda: datetime(2026, 12, 21, 19, 0),
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -795,7 +797,7 @@ COMPLETED_AT_CASES = [
     ),
     CompletedAtCase(
         id='bogus-string',
-        completed_at='not-a-date',
+        completed_at=lambda: 'not-a-date',
         expected_input=snapshot(
             [
                 {'role': 'user', 'content': 'q'},
@@ -822,7 +824,7 @@ async def test_background_reasoning_completed_at_cutoff(case: CompletedAtCase, a
     call, tool_return = _tool_call_and_return()
     history = _history_with_empty_thinking(
         [_empty_thinking_part(), call, TextPart(content='done', id='msg_1', provider_name='openai')],
-        completed_at=case.completed_at,
+        completed_at=case.completed_at(),
     )
     history.insert(2, tool_return)
 
