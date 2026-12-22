@@ -10,6 +10,7 @@ import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, suppress
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -315,6 +316,83 @@ async def test_a_line_whose_session_left_the_terminal_drops_its_screen(user: int
     assert _output_text(parts).startswith('Exit code 0\n')
     with suppress(BlockingIOError):
         assert b'FULL' not in os.read(user, 65536)
+
+
+async def test_a_line_that_ends_before_its_screen_is_taken_still_shows_it(
+    user: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full-screen program that exits before the line takes the terminal is still shown on it."""
+    events: list[str] = []
+    ended = anyio.Event()
+
+    @asynccontextmanager
+    async def released() -> AsyncGenerator[bool]:
+        # The command ends, and its output drain gives up, before the editor steps aside.
+        await ended.wait()
+        events.append('editor off')
+        yield True
+        events.append('editor back')
+
+    # The leave arrives in a later chunk, still unread when the line takes the terminal.
+    command = "printf '\\033[?1049hFULL'; sleep 0.3; printf '\\033[?1049l'"
+    screen = bytearray()
+    drain = PtyRun.drain
+
+    async def drained(self: PtyRun) -> None:
+        await drain(self)
+        ended.set()
+
+    monkeypatch.setattr(PtyRun, 'drain', drained)
+    with _recorded_hold(events), anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=Path.cwd(),
+            line=BangLine(command, started=0.0),
+            released=released,
+        )
+    await _screen_shows(user, b'\x1b[?1049hFULL\x1b[?1049l', screen)
+    assert events == ['editor off', 'hold leave_screen=True', 'release', 'editor back']
+    _assert_interactive(parts, command, 'Exit code 0')
+
+
+async def test_a_password_prompt_that_ends_before_the_keys_free_never_takes_them(
+    terminal: tuple[int, int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keys freed only after a password-reading command has ended are not taken: there is nothing left to read."""
+    ended = anyio.Event()
+    drain = PtyRun.drain
+
+    async def drained(self: PtyRun) -> None:
+        await drain(self)
+        ended.set()
+
+    relay = Mock()
+    entered = anyio.Event()
+
+    @asynccontextmanager
+    async def released() -> AsyncGenerator[bool]:
+        # Another line holds the terminal until the command has ended and drained.
+        entered.set()
+        await ended.wait()
+        yield True
+
+    monkeypatch.setattr(PtyRun, 'drain', drained)
+    monkeypatch.setattr(PtyRun, 'keys_relayed', relay)
+    command = 'stty -echo; sleep 0.3; stty echo'
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        parts = await run_shell_command(
+            command,
+            console=Console(file=io.StringIO()),
+            interrupts=Interrupts(),
+            cwd=tmp_path,
+            line=BangLine(command, started=0.0),
+            released=released,
+        )
+    assert entered.is_set()
+    relay.assert_not_called()
+    assert _output_text(parts).startswith('Exit code 0\n')
 
 
 async def test_an_ended_line_stops_waiting_for_a_terminal_another_line_holds(user: int) -> None:

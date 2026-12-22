@@ -58,7 +58,6 @@ if TYPE_CHECKING:
 
 PACKAGES = (
     'pydantic-ai-pax',
-    'pydantic-clai2',
     'pydantic-ai-harness[coder,skills]',
     'pydantic-ai-slim[anthropic,google,mcp,openai]',
     'pydantic-graph',
@@ -290,16 +289,10 @@ class Update:
 
 
 def _requires(name: str, extras: set[str]) -> 'list[Requirement]':
-    """What the installed `name` requires with `extras`, or nothing when it is not installed.
-
-    The `pydantic-clai2` shim is installed only in its own environment.
-    """
+    """What the installed `name` requires with `extras`."""
     from packaging.requirements import Requirement
 
-    try:
-        requires = metadata.requires(name) or []
-    except metadata.PackageNotFoundError:
-        return []
+    requires = metadata.requires(name) or []
     active = {'', *extras}
     return [
         requirement
