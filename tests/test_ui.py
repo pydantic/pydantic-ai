@@ -95,6 +95,7 @@ from .conftest import (
     provider_part_state_view,
     try_import,
 )
+from .durable_exec.test_durable_unit_side_effects import JournalDurability
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
 from .workspace_fakes import ConnectOnlyWorkspaceCapability
 
@@ -2447,6 +2448,87 @@ async def test_reinject_system_prompt_replace_keeps_summary_added_to_head_on_fir
 
     result = await agent.run('Go', message_history=history, capabilities=[ReinjectSystemPrompt(replace_existing=True)])
 
+    assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Summary of previous conversation', 'Go'])
+
+
+async def test_reinject_system_prompt_replace_survives_a_durable_recovery():
+    """A recovery rebuilds the reinjector's per-run state from the journaled steps and replaces the history alike.
+
+    The parts the run started with and the head it put there are per-run capability state that only hooks read. The
+    request after the tool call, which runs in a durable unit, keeps the summary folded into the head only if the head
+    the first request left is still known, and the recovered run rebuilds it by running the hooks again.
+    """
+
+    @dataclass
+    class FoldIntoHead(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if ctx.run_step != 1:
+                return request_context
+            standing = [p for p in ctx.messages[0].parts if isinstance(p, SystemPromptPart)]
+            compacted: list[ModelMessage] = [
+                ModelRequest(parts=[*standing, SystemPromptPart('Summary of previous conversation')]),
+                ctx.messages[-1],
+            ]
+            ctx.messages[:] = compacted
+            request_context.messages = list(compacted)
+            return request_context
+
+    journal: dict[tuple[str, int], object] = {}
+    requests: list[list[ModelMessage]] = []
+    tool_runs: list[str] = []
+    crash = True
+    # One instance for both attempts, as a worker's agent would hold: the recovery mustn't see the first try's state.
+    reinject = ReinjectSystemPrompt[None](replace_existing=True)
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Client prompt'), UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello')]),
+    ]
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        requests.append(messages)
+        if not any(isinstance(part, ToolReturnPart) for m in messages for part in m.parts):
+            return ModelResponse(parts=[ToolCallPart('look', {}, tool_call_id='look-1')])
+        if crash:
+            raise RuntimeError('worker crashed')
+        return ModelResponse(parts=[TextPart('done')])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(respond),
+            name='reinject_system_prompt_journal',
+            deps_type=type(None),
+            system_prompt='Server prompt',
+            capabilities=[FoldIntoHead(), reinject, JournalDurability(journal)],
+        )
+
+        @agent.tool_plain
+        def look() -> str:
+            tool_runs.append('look')
+            return 'seen'
+
+        return agent
+
+    # The worker crashes on the request after the tool call, once the client's prompt was replaced on the first one.
+    with pytest.raises(RuntimeError, match='worker crashed'):
+        await build().run('Go', message_history=history)
+    assert [_contents(request) for request in requests] == snapshot(
+        [
+            ['Server prompt', 'Summary of previous conversation', 'Go'],
+            ['Server prompt', 'Summary of previous conversation', 'Go'],
+        ]
+    )
+
+    crash = False
+    result = await build().run('Go', message_history=history)
+
+    assert result.output == 'done'
+    # The recovery took the tool call and the first response from the journal: only the request that crashed was sent
+    # again, with the server's prompt once at the head, the summary kept and the client's prompt still gone.
+    assert tool_runs == ['look']
+    assert len(requests) == 3
+    assert _contents(requests[2]) == snapshot(['Server prompt', 'Summary of previous conversation', 'Go'])
     assert _contents(result.all_messages()) == snapshot(['Server prompt', 'Summary of previous conversation', 'Go'])
 
 
