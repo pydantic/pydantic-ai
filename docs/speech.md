@@ -30,6 +30,7 @@ Synchronous wrappers are also available via `generator.generate_sync(...)` and `
 | OpenAI | `openai:` | `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-12-15`, `tts-1`, `tts-1-hd` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`gpt-4o-mini-tts*`, `sse` default) or `input_characters` (`tts-1*`) |
 | ElevenLabs | `elevenlabs:` | `eleven_v3`, `eleven_flash_v2_5`, `eleven_turbo_v2_5`, `eleven_multilingual_v2` | Yes | Yes (word-level from character alignment) | `input_characters` (`character-cost` header, fallback `len(text)`) |
 | Google Gemini TTS | `google:`, `google-cloud:` | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`input_tokens`, `output_tokens`, `output_audio_tokens`) |
+| Fish Audio | `fishaudio:` | `s3-pro`, `s3-pro-free`, `drama-3`, `s2-pro`, `s1` | Yes | Yes (word-level alignment) | `usage.details['input_utf8_bytes']` (no `genai-prices` v2 byte unit yet) |
 
 Gateway routes `gateway/openai:<model>` and `gateway/google:<model>` are also supported. Unsupported provider prefixes raise `UserError` before credential lookup.
 
@@ -75,10 +76,11 @@ Provider-prefixed subclasses add native controls:
 - [`OpenAISpeechSettings`][pydantic_ai.speech.openai.OpenAISpeechSettings]: `openai_instructions`, `openai_stream_format` (`'sse'` default on `gpt-4o-mini-tts*` so token usage and `cost()` work out of the box; opt out with `'audio'` for raw bytes, which sets `usage.unmeasured_requests=1`).
 - [`ElevenLabsSpeechSettings`][pydantic_ai.speech.elevenlabs.ElevenLabsSpeechSettings]: `elevenlabs_output_format`, `elevenlabs_stability`, `elevenlabs_similarity_boost`, `elevenlabs_style`, `elevenlabs_use_speaker_boost`, `elevenlabs_previous_text`, `elevenlabs_next_text`, `elevenlabs_previous_request_ids`, `elevenlabs_next_request_ids`, `elevenlabs_seed`, `elevenlabs_apply_text_normalization`.
 - [`GoogleSpeechSettings`][pydantic_ai.speech.google.GoogleSpeechSettings]: `google_instructions`, `google_multi_speaker_voices`.
+- [`FishAudioSpeechSettings`][pydantic_ai.speech.fishaudio.FishAudioSpeechSettings]: `fishaudio_volume`, `fishaudio_temperature`, `fishaudio_top_p`, `fishaudio_latency`, `fishaudio_chunk_length`, `fishaudio_normalize`, `fishaudio_mp3_bitrate`, `fishaudio_opus_bitrate`, `fishaudio_pronunciation_dictionary`. Mandatory HTTP `model` header is always set from `model_name`.
 
 ## WAV Headers & PCM Conversion
 
-Streaming WAV endpoints (including OpenAI `tts-1` and `gpt-4o-mini-tts`) emit placeholder RIFF/data chunk sizes such as `0xFFFFFFFF` because total byte length is unknown when headers are sent. Batch `generate()` and `StreamedSpeechResult.get_result()` automatically patch those headers to match the actual buffer length so `wave.open()` and decoders report exact duration. For live streaming playback via `stream_audio()`, prefer `'pcm'` or `'mp3'`/`'opus'`.
+Streaming WAV endpoints (including OpenAI `tts-1` and `gpt-4o-mini-tts` and Fish Audio) emit placeholder RIFF/data chunk sizes such as `0xFFFFFFFF` because total byte length is unknown when headers are sent. Batch `generate()` and `StreamedSpeechResult.get_result()` automatically patch those headers to match the actual buffer length so `wave.open()` and decoders report exact duration. For live streaming playback via `stream_audio()`, prefer `'pcm'` or `'mp3'`/`'opus'`.
 
 [`SpeechResult.to_wav()`][pydantic_ai.speech.SpeechResult.to_wav] returns WAV audio as-is or wraps mono 16-bit PCM using `sample_rate`, and raises `UserError` for compressed formats.
 

@@ -16,6 +16,8 @@
 
 ::: pydantic_ai.speech.google
 
+::: pydantic_ai.speech.fishaudio
+
 ::: pydantic_ai.speech.test
 
 ::: pydantic_ai.speech.wrapper

@@ -29,5 +29,6 @@
   "openai:transcription": "openai:gpt-transcribe",
   "openai:speech": "openai:gpt-4o-mini-tts",
   "elevenlabs:speech": "elevenlabs:eleven_flash_v2_5",
-  "google:speech": "google:gemini-3.8-flash-tts"
+  "google:speech": "google:gemini-3.8-flash-tts",
+  "fishaudio:speech": "fishaudio:s3-pro"
 }

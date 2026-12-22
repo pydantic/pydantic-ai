@@ -1,0 +1,94 @@
+"""Tests for `FishAudioSpeechModel` with live-recorded VCR cassettes."""
+
+from __future__ import annotations
+
+import io
+import wave
+
+import pytest
+
+from pydantic_ai import SpeechGenerator
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.providers.fishaudio import FishAudioProvider
+from pydantic_ai.speech import SpeechAudioChunk, SpeechFinishEvent, SpeechTimestampEvent
+from pydantic_ai.speech.fishaudio import FishAudioSpeechModel
+
+from .conftest import RequestCapture
+
+pytestmark = [
+    pytest.mark.usefixtures('allow_model_requests'),
+    pytest.mark.anyio,
+]
+
+
+@pytest.mark.vcr
+async def test_fishaudio_generate_wav_repairs_header(fishaudio_api_key: str, request_capture: RequestCapture):
+    model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+    generator = SpeechGenerator(model)
+
+    result = await generator.generate('Hi.', settings={'output_format': 'wav'})
+
+    assert result.output_format == 'wav'
+    assert result.audio.media_type == 'audio/wav'
+    assert result.sample_rate == 44100
+    assert result.duration_seconds is not None and result.duration_seconds > 0
+    assert result.usage.details == {'input_utf8_bytes': len(b'Hi.')}
+    with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
+        assert wav.getframerate() == 44100
+        assert wav.getnframes() > 0
+
+    assert request_capture.headers[0]['model'] == 's3-pro'
+    assert request_capture.body('/v1/tts')['format'] == 'wav'
+
+
+@pytest.mark.vcr
+async def test_fishaudio_generate_with_timestamps(fishaudio_api_key: str, request_capture: RequestCapture):
+    model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+
+    result = await model.generate('Hi there.', settings={'output_format': 'mp3', 'timestamps': True})
+
+    assert result.output_format == 'mp3'
+    assert result.audio.media_type == 'audio/mpeg'
+    assert len(result.audio.data) > 0
+    assert [ts.text for ts in result.timestamps] == ['Hi', 'there']
+    assert result.provider_details is not None
+    assert 'alignment' in result.provider_details
+    assert request_capture.headers[0]['model'] == 's3-pro'
+
+
+@pytest.mark.vcr
+async def test_fishaudio_stream_with_timestamps(fishaudio_api_key: str, request_capture: RequestCapture):
+    model = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(api_key=fishaudio_api_key, http_client=request_capture.client),
+    )
+    generator = SpeechGenerator(model)
+
+    async with generator.generate_stream(
+        'Hi there.', settings={'output_format': 'mp3', 'timestamps': True}, retain_audio=True
+    ) as stream:
+        events = [event async for event in stream.stream_events()]
+        result = await stream.get_result()
+
+    assert any(isinstance(e, SpeechAudioChunk) for e in events)
+    assert any(isinstance(e, SpeechTimestampEvent) for e in events)
+    assert any(isinstance(e, SpeechFinishEvent) for e in events)
+    # Cumulative SSE segments must be deduplicated cleanly.
+    assert [ts.text for ts in result.timestamps] == ['Hi', 'there']
+    assert result.usage.details == {'input_utf8_bytes': len(b'Hi there.')}
+    assert request_capture.headers[0]['model'] == 's3-pro'
+
+
+async def test_fishaudio_validation_errors():
+    model = FishAudioSpeechModel('s3-pro', provider=FishAudioProvider(api_key='test-key'))
+
+    with pytest.raises(UserError, match='flac'):
+        await model.generate('Hi.', settings={'output_format': 'flac'})
+    with pytest.raises(UserError, match='model'):
+        await model.generate('Hi.', settings={'extra_headers': {'Model': 'drama-3'}})

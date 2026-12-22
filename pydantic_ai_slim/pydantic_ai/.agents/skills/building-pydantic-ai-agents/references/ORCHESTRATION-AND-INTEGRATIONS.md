@@ -311,7 +311,7 @@ result = generator.generate_sync('Hello world!', settings={'voice': 'alloy', 'ou
 part = result.to_speech_part()
 ```
 
-Built-in providers: `openai:`, `elevenlabs:`, `google:`, and `google-cloud:` (plus `gateway/openai:` and `gateway/google:`). Use `TestSpeechModel` with `generator.override(model=...)` in tests.
+Built-in providers: `openai:`, `elevenlabs:`, `google:`, `google-cloud:`, and `fishaudio:` (plus `gateway/openai:` and `gateway/google:`). Use `TestSpeechModel` with `generator.override(model=...)` in tests.
 
 ## Use LangChain Tools
 

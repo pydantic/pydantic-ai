@@ -78,6 +78,11 @@ KnownSpeechModelName = TypeAliasType(
         'google:gemini-3.1-flash-tts-preview',
         'google:gemini-2.5-flash-preview-tts',
         'google:gemini-2.5-pro-preview-tts',
+        'fishaudio:s3-pro',
+        'fishaudio:s3-pro-free',
+        'fishaudio:drama-3',
+        'fishaudio:s2-pro',
+        'fishaudio:s1',
     ],
 )
 """Known model names that can be used with the `model` parameter of [`SpeechGenerator`][pydantic_ai.speech.SpeechGenerator]."""
@@ -129,6 +134,14 @@ def infer_speech_model(
         from .google import GoogleSpeechModel
 
         return GoogleSpeechModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'fishaudio':
+        from ..providers.fishaudio import FishAudioProvider
+        from .fishaudio import FishAudioSpeechModel
+
+        provider = _require_provider(
+            provider_factory(provider_name), FishAudioProvider, 'FishAudioSpeechModel', 'fishaudio'
+        )
+        return FishAudioSpeechModel(model_name, provider=provider)
 
     raise UserError(f'Provider {provider_name!r} does not support speech generation.')
 
