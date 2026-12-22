@@ -18,6 +18,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    Final,
     Literal,
     NoReturn,
     Protocol,
@@ -2772,12 +2773,62 @@ def _is_ignored_result_meta_key(key: str) -> bool:
     return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
 
 
+_MCP_META_MAX_DEPTH: Final = 100
+"""Deepest server `_meta` value kept in the `mcp_result` record; deeper entries are dropped.
+
+History JSON validation recurses per nesting level, so an unbounded server `_meta` would make
+saved history fail to reload. The bound fails closed: the too-deep entry is dropped, not stored.
+"""
+
+
+def _meta_depth_exceeds(value: Any, limit: int) -> bool:
+    """Whether a JSON-shaped `_meta` value nests containers deeper than `limit` (iterative, so deep input is safe)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, (dict, list)):
+            if depth >= limit:
+                return True
+            container = cast('dict[Any, Any] | list[Any]', current)
+            children = container.values() if isinstance(container, dict) else container
+            stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _bounded_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """`meta` with entries nested deeper than `_MCP_META_MAX_DEPTH` dropped."""
+    return {key: value for key, value in meta.items() if not _meta_depth_exceeds(value, _MCP_META_MAX_DEPTH)}
+
+
+def _bounded_wire_block_meta(block: dict[str, Any]) -> dict[str, Any]:
+    """A user-only block in wire form with any too-deep `_meta` entries dropped from its `_meta` (and its resource's)."""
+
+    def bound(container: dict[str, Any]) -> dict[str, Any]:
+        container_meta = container.get('_meta')
+        if not _utils.is_str_dict(container_meta):
+            return container
+        bounded = _bounded_meta(container_meta)
+        if bounded:
+            return {**container, '_meta': bounded}
+        return {key: value for key, value in container.items() if key != '_meta'}
+
+    bounded_block = bound(block)
+    resource = bounded_block.get('resource')
+    if _utils.is_str_dict(resource):
+        bounded_block = {**bounded_block, 'resource': bound(resource)}
+    return bounded_block
+
+
 def _build_mcp_content_meta_wire(
     index: int, assistant_index: int, part: mcp_types.ContentBlock
 ) -> MCPContentMetaWire | None:
     """Build a JSON-native per-block `_meta` wire entry for an assistant-visible MCP block, if any `_meta` exists."""
-    meta = part.meta or None
-    resource_meta = part.resource.meta or None if isinstance(part, mcp_types.EmbeddedResource) else None
+    meta = _bounded_meta(part.meta) or None if part.meta else None
+    resource_meta = (
+        (_bounded_meta(part.resource.meta) or None)
+        if isinstance(part, mcp_types.EmbeddedResource) and part.resource.meta
+        else None
+    )
     if meta is None and resource_meta is None:
         return None
     entry: MCPContentMetaWire = {'index': index, 'assistant_index': assistant_index, 'type': part.type}
@@ -2865,7 +2916,9 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     return_value = _select_mcp_return_value(result, assistant_parts)
 
     wire: MCPResultMetadataWire = {}
-    if result.meta and (cleaned := {k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)}):
+    if result.meta and (
+        cleaned := _bounded_meta({k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)})
+    ):
         wire['meta'] = cleaned
 
     content_meta = [
@@ -2878,7 +2931,10 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
 
     if indexed_user:
         wire['user_content'] = [
-            MCPUserBlockWire(index=index, block=part.model_dump(mode='json', by_alias=True, exclude_none=True))
+            MCPUserBlockWire(
+                index=index,
+                block=_bounded_wire_block_meta(part.model_dump(mode='json', by_alias=True, exclude_none=True)),
+            )
             for index, part in indexed_user
         ]
 

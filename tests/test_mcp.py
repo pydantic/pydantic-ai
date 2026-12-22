@@ -5763,6 +5763,17 @@ def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
         )
 
     @server.tool()
+    async def deeply_nested_meta() -> FastMCPToolResult:
+        deep: dict[str, Any] = {}
+        cur = deep
+        for _ in range(195):
+            cur['a'] = {}
+            cur = cur['a']
+        return FastMCPToolResult(
+            content=[McpTextContent(type='text', text='ok')], meta={'deep': deep, 'shallow': 'kept'}
+        )
+
+    @server.tool()
     async def meta_shaped_like_ui_event() -> FastMCPToolResult:
         return FastMCPToolResult(
             content=[McpTextContent(type='text', text='ok')],
@@ -6266,6 +6277,25 @@ class TestMCPToolResultMetadata:
             )
         )
         assert parsed == MCPToolResultMetadata(user_content=(MCPUserContent(index=0, content='bare'),))
+
+    async def test_deeply_nested_meta_is_dropped_and_history_reloads(self, meta_server: FastMCP[None]) -> None:
+        """Server `_meta` nested too deep is dropped, so saved history still reloads (regression vs main)."""
+
+        def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='deeply_nested_meta', args={}, tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        toolset = MCPToolset(meta_server)
+        agent = Agent(FunctionModel(model_func), toolsets=[toolset])
+        async with agent:
+            result = await agent.run('Run it')
+
+        live_part = next(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
+        assert get_mcp_tool_result_metadata(live_part) == MCPToolResultMetadata(meta={'shallow': 'kept'})
+        reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        reloaded_part = next(iter_message_parts(reloaded, ModelRequest, ToolReturnPart))
+        assert get_mcp_tool_result_metadata(reloaded_part) == MCPToolResultMetadata(meta={'shallow': 'kept'})
 
     async def test_error_result_respects_audience_and_omits_meta(
         self, meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
