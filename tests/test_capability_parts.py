@@ -6792,3 +6792,11 @@ def test_the_applications_node_hooks_keep_their_voice_through_a_lowered_wrapper_
 def test_a_lowered_wrapper_holds_what_the_capability_it_wraps_appends_from_a_node_hook() -> None:
     capability = WrapperCapability(_AppendsInARunHook('before_node_run'), id='plugin').with_authority('none')
     _assert_approval_held(_stored_request_parts(capability))
+
+
+@pytest.mark.parametrize('hook', ['before_model_request', 'prepare_model_request'])
+def test_a_lowered_wrapper_holds_what_the_capability_it_wraps_appends_from_a_model_request_hook(
+    hook: _HistoryHook,
+) -> None:
+    capability = WrapperCapability(_AppendsToTheHistory(hook), id='plugin').with_authority('none')
+    _assert_approval_held(_stored_request_parts(capability))
