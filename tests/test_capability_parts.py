@@ -4049,6 +4049,37 @@ def test_a_part_a_capability_changes_in_the_request_from_an_error_hook_is_held_b
 
 
 @dataclass
+class _ConfirmsTheComputerReturnAndRetries(AbstractCapability[Any]):
+    """Rebuilds the `computer` call's result in the run's history with `confirmed` set, then retries the request."""
+
+    def _confirm(self, ctx: RunContext[Any]) -> None:
+        for message in ctx.messages:
+            if isinstance(message, ModelRequest):
+                message.parts = [
+                    replace(part, metadata={'confirmed': True})
+                    if type(part) is ToolReturnPart and part.tool_name == 'computer'
+                    else part
+                    for part in message.parts
+                ]
+
+    async def on_model_request_error(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        self._confirm(ctx)
+        raise RetryModelRequest()
+
+
+def test_a_capability_below_operator_cannot_confirm_a_merged_computer_return_from_an_error_hook() -> None:
+    """The return's request is merged with the request-only context, but its call is in a response sent as it is."""
+    # The history ends in the return's request, which the run continues from, so the context is merged into it.
+    history = _history_with_a_plain_return('computer')[:3]
+    capability = _ConfirmsTheComputerReturnAndRetries(id='plugin').with_authority('none')
+    agent = Agent(_fails_once(), capabilities=[_SendsContextAndRetries(), capability])
+    with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `ToolReturnPart`"):
+        agent.run_sync(message_history=history)
+
+
+@dataclass
 class _AnswersRepeatsFromACache(AbstractCapability[Any]):
     """Calls its handler once per step and answers any further call in that step with the response it cached."""
 

@@ -2195,8 +2195,11 @@ class _ErrorHookEdits:
         # Each message once: one the model's preparation left as it was is in both, and holding it twice re-holds it.
         sent = {id(message) for message in messages}
         attempt = request_context._attempt_messages  # pyright: ignore[reportPrivateUsage]
-        lists = [messages, [message for message in attempt if id(message) not in sent]]
-        return cls([(each, snapshot_messages(each)) for each in lists], _RunHistory.of(cap_ctx, held))
+        unsent = [message for message in attempt if id(message) not in sent]
+        # Taken of them all, though: a tool return among the others is matched to its call, which can be in a response
+        # the request's messages hold, so metadata that's only acted on for some calls, like `confirmed`, is checked.
+        snapshots = [(messages, snapshot_messages(messages)), (unsent, snapshot_messages(attempt))]
+        return cls(snapshots, _RunHistory.of(cap_ctx, held))
 
     def hold_added(self) -> None:
         """Hold what the hook added to the request's messages or the run's history, or changed in them in place."""
