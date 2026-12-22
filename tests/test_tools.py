@@ -5718,6 +5718,65 @@ def test_single_base_model_arg_tool_call_accepts_wrapped_input_with_defaults():
     assert received == [Payload(name='actual_name', value=42)]
 
 
+@pytest.mark.parametrize(
+    'args',
+    [
+        pytest.param('{"name": "Apollo", "when": "2026-11-03"}', id='unwrapped'),
+        pytest.param('{"launch": {"name": "Apollo", "when": "2026-11-03"}}', id='envelope'),
+    ],
+)
+def test_single_strict_model_arg_tool_call_validates_json_args_as_json(args: str):
+    """A single strict model parameter accepts JSON values in its JSON form, unwrapped or enveloped.
+
+    Tool-call arguments arrive as JSON, and a strict model takes a `date` from a string only when it
+    validates JSON, as the same model does next to a second parameter.
+    """
+
+    class Launch(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        name: str
+        when: datetime.date
+
+    received: list[Launch] = []
+
+    def model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='record', args=args, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def record(launch: Launch) -> str:
+        received.append(launch)
+        return 'ok'
+
+    result = Agent(FunctionModel(model), tools=[record]).run_sync('go')
+
+    assert result.output == 'done'
+    assert received == [Launch(name='Apollo', when=datetime.date(2026, 11, 3))]
+
+
+def test_single_strict_model_arg_json_validation_keeps_error_locations_and_python_mode():
+    """JSON-mode errors keep the model's own locations, and Python input still refuses a date string."""
+
+    class Launch(BaseModel):
+        model_config = ConfigDict(strict=True)
+
+        name: str
+        when: datetime.date
+
+    def record(launch: Launch) -> str:  # pragma: no cover
+        return launch.name
+
+    validator = Tool(record).function_schema.validator
+
+    with pytest.raises(ValidationError) as exc_info:
+        validator.validate_json('{"name": "Apollo", "when": "not-a-date"}')
+    assert [error['loc'] for error in exc_info.value.errors()] == [('when',)]
+
+    with pytest.raises(ValidationError):
+        validator.validate_python({'name': 'Apollo', 'when': '2026-11-03'})
+
+
 def test_tool_ctx_agent():
     """ctx.agent gives tools access to the running agent's properties."""
     agent = Agent('test', name='my_agent', output_type=int)
