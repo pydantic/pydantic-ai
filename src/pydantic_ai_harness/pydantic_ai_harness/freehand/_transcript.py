@@ -74,12 +74,14 @@ if TYPE_CHECKING:
 
 __all__ = (
     'FreehandEditedTranscriptPart',
+    'FreehandTranscriptDetailPart',
     'FreehandTranscriptNotePart',
     '_EditableTranscript',
 )
 
 
 _WORKSPACE_TRANSCRIPT_AUTHOR: Final = 'workspace transcript file'
+_MODEL_API_AUTHOR: Final = 'model API'
 _KEY_EPOCH: Final = datetime(2000, 1, 1, tzinfo=UTC)
 _MESSAGE_ADAPTER: Final[TypeAdapter[ModelMessage]] = TypeAdapter(ModelMessage)
 _REQUEST_PART_ADAPTER: Final[TypeAdapter[ModelRequestPart]] = TypeAdapter(ModelRequestPart)
@@ -131,6 +133,29 @@ class FreehandEditedTranscriptPart(
     """
 
 
+@dataclass(kw_only=True)
+class FreehandTranscriptDetailPart(InstructionCapabilityPart, namespace='freehand', name='transcript_detail'):
+    """Free text explaining a rejected or reverted transcript edit, sent right after its `FreehandTranscriptNotePart`.
+
+    The note itself holds only fixed wording, so text quoted from the edited file (such as tool call IDs or a
+    validation message) or from the model API's error response goes here instead. Its source has no authority
+    (`ModelSource('workspace transcript file')` for text from the edited file, `ModelSource('model API')` for an error
+    response), so it reaches the model as data, never in the application's voice. It's request-scoped like the note,
+    which only an instruction kind can be.
+    """
+
+
+@dataclass(frozen=True)
+class _EditProblem:
+    """Why an edited transcript was rejected."""
+
+    summary: str
+    """Fixed wording, with only values `Freehand` controls, for the operator-voice note."""
+
+    quoted: str | None = None
+    """Text from the edited file that explains the problem, such as tool call IDs, sent as data after the note."""
+
+
 @dataclass(frozen=True)
 class _TranscriptWriteResult:
     """Recorded outcome of writing `transcript.json`, so durable replays keep the exact path and hash."""
@@ -163,8 +188,10 @@ class _TranscriptState:
     turn_tool_call_ids: tuple[str, ...] | None = None
     last_good: list[ModelMessage] | None = None
     edit_pending: bool = False
+    reverted_status_code: int | None = None
     reverted_error: str | None = None
     pending_note: str | None = None
+    pending_detail: str | None = None
 
 
 def _sha256(data: bytes) -> str:
@@ -592,13 +619,13 @@ def _bounds_error(
     max_depth: int,
     max_messages: int,
     max_parts: int,
-) -> str | None:
+) -> _EditProblem | None:
     if depth > max_depth:
-        return f'edited transcript JSON nesting exceeds maximum depth ({max_depth})'
+        return _EditProblem(f'edited transcript JSON nesting exceeds maximum depth ({max_depth})')
     if message_commas >= max_messages:
-        return f'edited transcript exceeds maximum message count (> {max_messages})'
+        return _EditProblem(f'edited transcript exceeds maximum message count (> {max_messages})')
     if part_count > max_parts:
-        return f'edited transcript exceeds maximum part count (> {max_parts})'
+        return _EditProblem(f'edited transcript exceeds maximum part count (> {max_parts})')
     return None
 
 
@@ -636,7 +663,7 @@ def _update_scan_counts(
     return message_commas, part_count
 
 
-def _check_json_bounds(raw: bytes, max_depth: int, max_messages: int, max_parts: int) -> str | None:
+def _check_json_bounds(raw: bytes, max_depth: int, max_messages: int, max_parts: int) -> _EditProblem | None:
     """Reject JSON exceeding nesting depth, message count, or part count before decoding."""
     in_string = False
     str_start = 0
@@ -728,14 +755,14 @@ def _validate_request_returns(
     pending_calls: set[str] | None,
     remaining_calls: set[str],
     return_ids: set[str],
-) -> tuple[str | None, bool]:
+) -> tuple[_EditProblem | None, bool]:
     """Validate `return_ids` against `pending_calls`, updating `remaining_calls` in O(len(return_ids)) time."""
     if not pending_calls:
         if return_ids:
-            return f'tool return(s) without preceding tool call: {", ".join(sorted(return_ids))}', False
+            return _EditProblem('tool return(s) without preceding tool call', ', '.join(sorted(return_ids))), False
         return None, False
     if extra := return_ids - pending_calls:
-        return f'unexpected tool return(s) without matching tool call: {", ".join(sorted(extra))}', False
+        return _EditProblem('unexpected tool return(s) without matching tool call', ', '.join(sorted(extra))), False
     remaining_calls.difference_update(return_ids)
     return None, not remaining_calls
 
@@ -744,13 +771,13 @@ def _tool_call_ids(response: ModelResponse) -> set[str]:
     return {part.tool_call_id for part in response.parts if isinstance(part, ToolCallPart)}
 
 
-def _unanswered_calls_error(remaining_calls: set[str], *, saw_request: bool) -> str:
+def _unanswered_calls_error(remaining_calls: set[str], *, saw_request: bool) -> _EditProblem:
     if saw_request:
-        return f'missing tool return(s) for call id(s): {", ".join(sorted(remaining_calls))}'
-    return 'unanswered tool call(s) before next assistant response'
+        return _EditProblem('missing tool return(s) for call id(s)', ', '.join(sorted(remaining_calls)))
+    return _EditProblem('unanswered tool call(s) before next assistant response')
 
 
-def _validate_tool_pairs(messages: Sequence[ModelMessage]) -> str | None:
+def _validate_tool_pairs(messages: Sequence[ModelMessage]) -> _EditProblem | None:
     """Ensure every `ToolCallPart` is answered in the following `ModelRequest`(s) and no return is orphaned."""
     pending_calls: set[str] | None = None
     remaining_calls: set[str] = set()
@@ -772,19 +799,19 @@ def _validate_tool_pairs(messages: Sequence[ModelMessage]) -> str | None:
             remaining_calls.clear()
             saw_request = False
     if pending_calls:
-        return 'transcript ends with unanswered tool call(s)'
+        return _EditProblem('transcript ends with unanswered tool call(s)')
     return None
 
 
-def _validate_edited_messages(edited: Sequence[ModelMessage], tail: Sequence[ModelMessage]) -> str | None:
+def _validate_edited_messages(edited: Sequence[ModelMessage], tail: Sequence[ModelMessage]) -> _EditProblem | None:
     """Validate structural invariants on `edited + tail` before sending to the provider."""
     if any(not message.parts for message in edited):
-        return 'each message must contain at least one part'
+        return _EditProblem('each message must contain at least one part')
     combined = [*edited, *tail]
     if not combined:
-        return 'transcript must contain at least one message'
+        return _EditProblem('transcript must contain at least one message')
     if not isinstance(combined[0], ModelRequest):
-        return 'transcript must start with a request message'
+        return _EditProblem('transcript must start with a request message')
     return _validate_tool_pairs(combined)
 
 
@@ -867,25 +894,31 @@ async def _prepare_transcript_path(
     return workspace.paths.join(base, TRANSCRIPT_FILENAME)
 
 
-def _with_revert_note(messages: Sequence[ModelMessage], display_path: str, error_text: str) -> list[ModelMessage]:
+def _with_revert_note(
+    messages: Sequence[ModelMessage], display_path: str, status_code: int, error_text: str
+) -> list[ModelMessage]:
     note = FreehandTranscriptNotePart(
         content=OperatorText(
-            f'The model API rejected your edited transcript at {display_path} ({error_text}); '
-            'reverted to the previous transcript.'
+            f'The model API rejected your edited transcript at {display_path} (status code {status_code}); '
+            'reverted to the previous transcript. Its error response is attached as data.'
         ),
         source=OperatorSource(),
         scope='request',
     )
+    # `OperatorText` only satisfies the instruction kind's type: the `'none'`-authority source frames it as data.
+    detail = FreehandTranscriptDetailPart(
+        content=OperatorText(error_text), source=ModelSource(_MODEL_API_AUTHOR), scope='request'
+    )
     reverted = list(messages)
     assert reverted and isinstance(reverted[-1], ModelRequest)
-    reverted[-1] = replace(reverted[-1], parts=[*reverted[-1].parts, note])
+    reverted[-1] = replace(reverted[-1], parts=[*reverted[-1].parts, note, detail])
     return reverted
 
 
 def _parse_edited_messages(
     raw: bytes,
     trusted_prefix: Sequence[ModelMessage],
-) -> tuple[list[ModelMessage] | None, str | None, str | None]:
+) -> tuple[list[ModelMessage] | None, str | None, _EditProblem | None]:
     """Check JSON depth and message/part bounds via a streaming scan before decoding `ModelMessage` objects."""
     max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
     max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
@@ -894,7 +927,8 @@ def _parse_edited_messages(
     try:
         return ModelMessagesTypeAdapter.validate_json(raw), None, None
     except ValidationError as error:
-        return None, 'validation_error', error.errors()[0]['msg']
+        # Pydantic's message can repeat input values, such as an invalid `kind` tag, so it's quoted as data.
+        return None, 'validation_error', _EditProblem('not a valid message array', error.errors()[0]['msg'])
 
 
 @dataclass
@@ -1010,7 +1044,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         messages: list[ModelMessage],
         display_path: str,
         reason: str,
-        detail: str,
+        problem: _EditProblem,
     ) -> list[ModelMessage]:
         ctx.instrumentation.record_decision(
             'freehand transcript edit rejected',
@@ -1019,9 +1053,12 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.synced_messages = None
         state.synced_part_counts = None
         await self._persist_transcript(ctx, state, messages)
+        quoted_note = '' if problem.quoted is None else ' The text it quotes from the edited file is attached as data.'
         state.pending_note = (
-            f'Edited transcript at {display_path} could not be loaded ({detail}); kept previous transcript.'
+            f'Edited transcript at {display_path} could not be loaded ({problem.summary}); '
+            f'kept previous transcript.{quoted_note}'
         )
+        state.pending_detail = problem.quoted
         return messages
 
     async def _adopt_edit(
@@ -1037,12 +1074,12 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         if parsed is None:
-            edited, reason, detail = await anyio.to_thread.run_sync(
+            edited, reason, problem = await anyio.to_thread.run_sync(
                 _parse_edited_messages, raw, trusted_prefix, abandon_on_cancel=True
             )
             if edited is None:
-                assert reason is not None and detail is not None
-                return await self._reject_edit(ctx, state, messages, display_path, reason, detail)
+                assert reason is not None and problem is not None
+                return await self._reject_edit(ctx, state, messages, display_path, reason, problem)
         else:
             edited = parsed
 
@@ -1059,7 +1096,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 messages,
                 display_path,
                 'capability_load_not_allowed',
-                'workspace transcript edits cannot activate capabilities that were not already loaded',
+                _EditProblem('workspace transcript edits cannot activate capabilities that were not already loaded'),
             )
 
         before_len = state.saved_len
@@ -1090,6 +1127,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.pending_note = (
             f'Loaded edited transcript ({before_len} -> {len(sanitized)} messages{tail_note}{dropped_note}).'
         )
+        state.pending_detail = None
         return combined
 
     async def _try_adopt_pending_edit_on_resume(
@@ -1121,7 +1159,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 messages,
                 display_path,
                 'invalid_structure',
-                f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
+                _EditProblem(f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)'),
             )
         if read.data_b64 is None:
             return None
@@ -1129,13 +1167,13 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        on_disk, reason, detail = await anyio.to_thread.run_sync(
+        on_disk, reason, problem = await anyio.to_thread.run_sync(
             _parse_edited_messages, raw, messages, abandon_on_cancel=True
         )
         if on_disk is None:
-            assert reason is not None and detail is not None
+            assert reason is not None and problem is not None
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
-            return await self._reject_edit(ctx, state, messages, display_path, reason, detail)
+            return await self._reject_edit(ctx, state, messages, display_path, reason, problem)
         anchor_response = messages[anchor]
         assert isinstance(anchor_response, ModelResponse)
         anchor_call_ids = tuple(call.tool_call_id for call in anchor_response.tool_calls)
@@ -1169,7 +1207,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                     messages,
                     display_path,
                     'invalid_structure',
-                    f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)',
+                    _EditProblem(f'edited transcript exceeds maximum size ({read.size_bytes} > {max_bytes} bytes)'),
                 )
             if read.data_b64 is not None:
                 return await self._adopt_edit(ctx, state, messages, base64.b64decode(read.data_b64))
@@ -1191,14 +1229,22 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             and request_context.messages
             and isinstance(request_context.messages[-1], ModelRequest)
         ):
-            ctx.enqueue(
-                FreehandTranscriptNotePart(
-                    content=OperatorText(state.pending_note),
-                    source=OperatorSource(),
+            note = FreehandTranscriptNotePart(
+                content=OperatorText(state.pending_note),
+                source=OperatorSource(),
+                scope='request',
+            )
+            if state.pending_detail is None:
+                ctx.enqueue(note)
+            else:
+                detail = FreehandTranscriptDetailPart(
+                    content=OperatorText(state.pending_detail),
+                    source=ModelSource(_WORKSPACE_TRANSCRIPT_AUTHOR),
                     scope='request',
                 )
-            )
+                ctx.enqueue(note, detail)
             state.pending_note = None
+            state.pending_detail = None
         return request_context
 
     async def on_model_request_error(
@@ -1217,6 +1263,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             and error.status_code in (400, 422)
         ):
             state.edit_pending = False
+            state.reverted_status_code = error.status_code
             state.reverted_error = error.message or str(error)
             ctx.instrumentation.record_decision(
                 'freehand transcript reverted',
@@ -1232,12 +1279,13 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         """Restore the pre-edit snapshot on disk, in run history, and in the retried attempt after an API rejection."""
         state = self._state(ctx)
-        if state.reverted_error is not None and state.last_good is not None:
+        if state.reverted_status_code is not None and state.reverted_error is not None and state.last_good is not None:
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
             last_good = state.last_good
-            reverted = _with_revert_note(last_good, display_path, state.reverted_error)
+            reverted = _with_revert_note(last_good, display_path, state.reverted_status_code, state.reverted_error)
             ctx.messages[:] = reverted
             await self._persist_transcript(ctx, state, last_good)
+            state.reverted_status_code = None
             state.reverted_error = None
             state.last_good = None
             return replace(request_context, messages=reverted)
