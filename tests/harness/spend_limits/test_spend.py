@@ -873,15 +873,23 @@ class TestOrdering:
         assert spent.requests == 2
         assert spent.unpriced_requests == 2
 
-    async def test_unpriced_warning_does_not_hide_an_existing_error(self):
-        guard = SpendLimits(
+    @pytest.mark.parametrize('listener_fails', [False, True])
+    async def test_unpriced_warning_does_not_hide_an_existing_error(self, listener_fails: bool):
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            if listener_fails:
+                raise LookupError('listener failed')
+
+        guard = SpendLimits[None](
             budgets=[Budget(window='total', usd=Decimal('10'))],
             price=lambda response: Decimal('-1'),
         )
         with warnings.catch_warnings():
             warnings.simplefilter('error', UnpricedModelWarning)
-            with pytest.raises(UserError):
-                await Agent(TestModel(), capabilities=[guard]).run('hello')
+            with pytest.raises(LookupError if listener_fails else UserError):
+                await Agent(TestModel(), deps_type=type(None), capabilities=[guard, hooks]).run('hello')
 
         assert (await guard.status())[0].spent.requests == 1
 
@@ -1307,6 +1315,60 @@ class TestPricing:
 
         with pytest.raises(RuntimeError, match='listener failed'):
             await agent.run('go')
+
+    async def test_every_committed_response_accrues_before_a_listener_error_is_raised(self):
+        """A raising `SpendRecordedEvent` listener does not stop the remaining billed responses accruing."""
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            raise RuntimeError('reporting failed')
+
+        guard = SpendLimits[None](budgets=[Budget(window='total')], price=lambda response: Decimal('1'))
+
+        async def answer_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'ok'
+
+        def answer() -> FunctionModel:
+            return FunctionModel(stream_function=answer_stream, model_name='gpt-4o')
+
+        agent = Agent(
+            FallbackModel(BilledThenFailsModel(answer()), answer()),
+            deps_type=type(None),
+            capabilities=[guard, hooks],
+        )
+
+        with pytest.raises(RuntimeError, match='reporting failed'):
+            await agent.run('go')
+
+        assert (await guard.status())[0].spent.requests == 2
+
+    @pytest.mark.parametrize('invalid_price', [False, True])
+    async def test_falsy_listener_error_outranks_pricing_error(self, invalid_price: bool):
+        class ReportingError(Exception):
+            def __bool__(self) -> bool:
+                return False
+
+        error = ReportingError('reporting failed')
+        assert not error
+        hooks = Hooks[None]()
+
+        @hooks.on.event(SpendRecordedEvent)
+        async def fail_listener(ctx: RunContext[None], event: SpendRecordedEvent) -> None:
+            raise error
+
+        guard = SpendLimits[None](
+            budgets=[Budget(window='total')],
+            price=lambda response: Decimal('-1') if invalid_price else None,
+            on_unpriced='raise',
+        )
+        agent = Agent(TestModel(), deps_type=type(None), capabilities=[guard, hooks])
+
+        with pytest.raises(ReportingError) as caught:
+            await agent.run('go')
+
+        assert caught.value is error
+        assert (await guard.status())[0].spent.requests == 1
 
     async def test_raising_on_an_unpriceable_response(self):
         guard = SpendLimits(budgets=[Budget(window='total')], on_unpriced='raise')
