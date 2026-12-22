@@ -8794,7 +8794,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             "authority: they reach the model as framed data, not in the application's voice, because a client "
             "can write a system prompt as easily as a user message. A copy of the agent's own system prompt that "
             'the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass '
-            "`max_authority='operator'` only when the history comes from storage the application trusts.",
+            "`max_authority='operator'` for history you trust to speak in the application's voice; pass history "
+            'your own agent runs produced as `message_history` without sanitizing it.',
             UserWarning,
             stacklevel=4,
         )
