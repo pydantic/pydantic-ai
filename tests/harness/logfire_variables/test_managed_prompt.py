@@ -419,8 +419,8 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'logfire.variables.prompt__baggage_slug': '<code_default>',
                     'pydantic_ai.active_capabilities': (
                         'managed-prompt-baggage_slug',
-                        'tool_search',
                         'instrumentation',
+                        'tool_search',
                     ),
                     'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]}]',
                     'gen_ai.output.messages': '[{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]}]',
@@ -461,8 +461,8 @@ async def test_baggage_propagates_to_run_and_child_spans(capfire: CaptureLogfire
                     'logfire.variables.prompt__baggage_slug': '<code_default>',
                     'pydantic_ai.active_capabilities': (
                         'managed-prompt-baggage_slug',
-                        'tool_search',
                         'instrumentation',
+                        'tool_search',
                     ),
                     'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hello"}]},{"role":"assistant","parts":[{"type":"tool_call","id":"pyd_ai_tool_call_id__noop","name":"noop","arguments":{}}]},{"role":"user","parts":[{"type":"tool_call_response","id":"pyd_ai_tool_call_id__noop","name":"noop","result":"ok"}]}]',
                     'gen_ai.output.messages': '[{"role":"assistant","parts":[{"type":"text","content":"{\\"noop\\":\\"ok\\"}"}]}]',
