@@ -10,13 +10,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from itertools import takewhile
-from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeAlias, TypeGuard
 
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._history_data import render_relabeled_history_as_data
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
@@ -278,6 +278,16 @@ class Reminder(Generic[AgentDepsT]):
             self.tag = None
 
 
+@dataclass
+class _Fires:
+    """How many model requests a run has made, and how often each static reminder fired in it."""
+
+    requests: int = 0
+    counts: dict[int, int] = field(default_factory=dict[int, int])
+    """Fires so far, by `id(reminder)` rather than list index: a user callback that inserts or removes a reminder
+    mid-run must not shift another reminder onto a stale budget."""
+
+
 DynamicReminder = Callable[[RunContext[AgentDepsT]], 'str | GeneratedReminder | None']
 """A callable returning reminder text (or `None` to skip), evaluated every model request.
 
@@ -345,10 +355,10 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
     _: KW_ONLY
     id: str | None = 'system_reminders'
 
-    _request_count: int = field(default=0, init=False, repr=False, compare=False)
-    # Keyed by `id(reminder)`, not list index: a user callback that inserts or removes a
-    # reminder mid-run must not shift another reminder onto a stale budget.
-    _fire_counts: dict[int, int] = field(default_factory=dict[int, int], init=False, repr=False, compare=False)
+    # Only `before_model_request` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _fires: ClassVar[CapabilityState[_Fires]] = CapabilityState(_Fires)
+
     _dynamic_snapshot: tuple[DynamicReminder[AgentDepsT] | AsyncDynamicReminder[AgentDepsT], ...] = field(
         default=(), init=False, repr=False, compare=False
     )
@@ -375,14 +385,12 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SystemReminders[AgentDepsT]:
-        """Return a fresh per-run instance with reset counters (config preserved).
+        """Return a copy holding the run's snapshot of `dynamic_reminders`, which a durable worker's operation reads.
 
-        The clone resets `_request_count` and `_fire_counts`, so concurrent runs on the
-        same agent do not share fire state.
+        A copy for each registration also keeps an instance registered more than once counting each registration's
+        fires apart. The request count and fire counts themselves are per-run capability state.
         """
         clone = copy(self)
-        clone._request_count = 0
-        clone._fire_counts = {}
         clone._dynamic_snapshot = tuple(clone.dynamic_reminders)
         return clone
 
@@ -402,20 +410,21 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         # cadence slot (the counter advances after the guard, not before it).
         if not messages or not isinstance(messages[-1], ModelRequest):
             return request_context
-        self._request_count += 1
+        fires = self._fires(ctx)
+        fires.requests += 1
         # Select which reminders fire before mutating any state: `_eligible_static` is
         # pure, and `_collect_dynamic` can raise (a user callback, a model call). Fire
         # state and `on_fire` are committed only once the reminder is actually added, so
         # a raising dynamic reminder never leaves a static reminder's `max_fires` budget
         # spent or reports a fire that never reached the model.
-        fired = self._eligible_static(ctx)
-        dynamic_texts = await self._collect_dynamic(ctx)
+        fired = self._eligible_static(ctx, fires)
+        dynamic_texts = await self._collect_dynamic(ctx, fires.requests)
         reminders: list[str | _StaticText | GeneratedReminder] = [*(text for _, text in fired), *dynamic_texts]
         if not reminders:
             return request_context
         ctx.enqueue(*_reminder_parts(reminders))
         for key, _ in fired:
-            self._fire_counts[key] = self._fire_counts.get(key, 0) + 1
+            fires.counts[key] = fires.counts.get(key, 0) + 1
         for reminder in reminders:
             await ctx.emit(ReminderFiredEvent(text=_sent_text(reminder)))
         if self.on_fire is not None:
@@ -423,10 +432,10 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
                 self.on_fire(_on_fire_text(reminder))
         return request_context
 
-    def _eligible_static(self, ctx: RunContext[AgentDepsT]) -> list[tuple[int, _StaticText]]:
+    def _eligible_static(self, ctx: RunContext[AgentDepsT], fires: _Fires) -> list[tuple[int, _StaticText]]:
         """Static reminders whose cadence, trigger, and `max_fires` allow firing this request.
 
-        Returns `(id(reminder), rendered_text)` pairs. Pure: it reads `_fire_counts` but does
+        Returns `(id(reminder), rendered_text)` pairs. Pure: it reads `fires` but does
         not mutate it, so the caller commits fire state only after the reminders are injected.
         The `reminders` sequence is snapshotted so a `trigger` that mutates it mid-iteration
         cannot desync this pass.
@@ -436,7 +445,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         reminders = tuple(self.reminders)
         recorded = _lasting_reminder_texts(ctx.messages, reminders)
         for reminder in reminders:
-            if not _should_fire(reminder, self._request_count):
+            if not _should_fire(reminder, fires.requests):
                 continue
             if reminder.trigger is not None and not reminder.trigger(ctx):
                 continue
@@ -446,7 +455,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             # committed until after injection).
             if (
                 reminder.max_fires is not None
-                and self._fire_counts.get(key, 0) + pending.get(key, 0) >= reminder.max_fires
+                and fires.counts.get(key, 0) + pending.get(key, 0) >= reminder.max_fires
             ):
                 continue
             text = _render_content(reminder)
@@ -458,7 +467,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             eligible.append((key, _StaticText(text, reminder.scope, reminder.skip_unchanged)))
         return eligible
 
-    async def _collect_dynamic(self, ctx: RunContext[AgentDepsT]) -> list[str | GeneratedReminder]:
+    async def _collect_dynamic(self, ctx: RunContext[AgentDepsT], request_number: int) -> list[str | GeneratedReminder]:
         texts: list[str | GeneratedReminder] = []
         # Keep one stable snapshot for both iteration and durable index lookup. A callback may
         # mutate the public sequence while this request is in progress.
@@ -466,7 +475,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         for index, dynamic in enumerate(self._dynamic_snapshot):
             if not _is_builtin_llm_reminder(dynamic):
                 result = await _awaited(dynamic(ctx))
-            elif not dynamic._is_due(self._request_count):  # pyright: ignore[reportPrivateUsage]
+            elif not dynamic._is_due(request_number):  # pyright: ignore[reportPrivateUsage]
                 continue
             else:
                 try:

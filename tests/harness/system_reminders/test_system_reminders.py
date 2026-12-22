@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import operator
 import re
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from unittest.mock import MagicMock
@@ -82,14 +83,36 @@ pytestmark = [
 ]
 
 
+def _fresh_capability_state() -> Any:
+    """The capability state store of a hand-built `RunContext`, for a fake context to carry."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage()).with_capability_state()
+    return ctx._run_state  # pyright: ignore[reportPrivateUsage]
+
+
+_test_run_state: Any = None
+"""The capability state of the one run the hand-built contexts of the current test belong to."""
+
+
+@pytest.fixture(autouse=True)
+def _one_run_per_test() -> Iterator[None]:
+    """Give each test one run's capability state, which every `_ctx()` shares unless given another."""
+    global _test_run_state
+    _test_run_state = _fresh_capability_state()
+    yield
+    _test_run_state = None
+
+
 def _ctx(
     *,
     run_step: int = 1,
     messages: list[ModelMessage] | None = None,
     usage: RunUsage | None = None,
     usage_limits: UsageLimits | None = None,
+    run_state: Any = None,
 ) -> Any:
     ctx = MagicMock()
+    # The run's capability state, which the hook keeps its request and fire counts in: by default the test's one run.
+    ctx._run_state = run_state if run_state is not None else _test_run_state
     ctx.run_step = run_step
     ctx.messages = messages if messages is not None else []
     ctx.usage = usage if usage is not None else RunUsage()
@@ -108,6 +131,11 @@ def _ctx(
     ctx.enqueue = enqueue
     ctx.enqueued = []
     return ctx
+
+
+def _fires(cap: SystemReminders[None], ctx: Any | None = None) -> Any:
+    """`cap`'s request and fire counts in the test's run, or in `ctx`'s."""
+    return cap._fires(ctx or _ctx())  # pyright: ignore[reportPrivateUsage]
 
 
 def _make_request_context(messages: list[ModelMessage]) -> ModelRequestContext:
@@ -466,7 +494,7 @@ class TestMaxFires:
 
     async def test_callback_growing_reminders_does_not_raise(self) -> None:
         # A user callback that appends to the reminders list must not desync the fire counts:
-        # `_fire_counts` is a dict, so a newly appended reminder just starts at 0 rather than
+        # The fire counts are a dict, so a newly appended reminder just starts at 0 rather than
         # indexing past a once-sized list (which previously raised IndexError). The append
         # lands after this turn's eligibility snapshot, so the new reminder fires next turn.
         reminders: list[Reminder[None]] = [Reminder('first', tag=None)]
@@ -480,7 +508,7 @@ class TestMaxFires:
         assert _fired_text(await _run_before(cap, _fresh_request())) == 'first\n\nappended'
 
     async def test_fire_budget_follows_identity_across_removal(self) -> None:
-        # `_fire_counts` keys on reminder identity, not list index, so removing an earlier
+        # The fire counts key on reminder identity, not list index, so removing an earlier
         # reminder does not shift a survivor onto a stale budget slot.
         a = Reminder('a', interval=2, tag=None)  # does not fire on request 1
         b = Reminder('b', max_fires=1, tag=None)  # fires once on request 1
@@ -520,7 +548,7 @@ class TestMaxFires:
         )
         with pytest.raises(RuntimeError, match='dynamic down'):
             await _run_before(cap, _fresh_request())
-        assert cap._fire_counts == {}  # pyright: ignore[reportPrivateUsage]
+        assert _fires(cap).counts == {}
         assert fired == []
 
 
@@ -652,15 +680,15 @@ class TestInjectionMechanics:
         seen = await _run_before(cap, [prior])
         assert seen[-1] is prior
         # No ModelRequest tail: no cadence slot spent, and the fire budget and on_fire untouched.
-        assert cap._request_count == 0  # pyright: ignore[reportPrivateUsage]
-        assert cap._fire_counts == {}  # pyright: ignore[reportPrivateUsage]
+        assert _fires(cap).requests == 0
+        assert _fires(cap).counts == {}
         assert fired == []
 
     async def test_empty_message_list_is_a_noop(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', tag=None)])
         seen = await _run_before(cap, [])
         assert seen == []
-        assert cap._request_count == 0  # pyright: ignore[reportPrivateUsage]
+        assert _fires(cap).requests == 0
 
     def test_cache_ttl_is_deprecated(self) -> None:
         with pytest.warns(
@@ -692,29 +720,53 @@ class TestOnFire:
         assert seen_texts == ['d']
 
 
-# --- for_run isolation ---
+# --- Per-run state ---
 
 
-class TestForRun:
-    async def test_resets_counters_preserves_config(self) -> None:
+class TestPerRunState:
+    async def test_counters_live_on_the_run(self) -> None:
         cap = SystemReminders[None](reminders=[Reminder('r', max_fires=5, tag=None)])
         await _run_before(cap, _fresh_request())
-        assert cap._request_count == 1  # pyright: ignore[reportPrivateUsage]
-        assert cap._fire_counts == {id(cap.reminders[0]): 1}  # pyright: ignore[reportPrivateUsage]
+        assert _fires(cap).requests == 1
+        assert _fires(cap).counts == {id(cap.reminders[0]): 1}
 
+        # Another run of the same instance starts from fresh counts.
+        other_run = _ctx(run_state=_fresh_capability_state())
+        assert _fires(cap, other_run).requests == 0
+        assert _fires(cap, other_run).counts == {}
+
+    async def test_for_run_preserves_config(self) -> None:
+        cap = SystemReminders[None](reminders=[Reminder('r', tag=None)], dynamic_reminders=[lambda ctx: None])
         fresh = await cap.for_run(_ctx())
         assert fresh is not cap
-        assert fresh._request_count == 0  # pyright: ignore[reportPrivateUsage]
-        assert fresh._fire_counts == {}  # pyright: ignore[reportPrivateUsage]
         assert fresh.reminders is cap.reminders
+        assert fresh._dynamic_snapshot == cap.dynamic_reminders  # pyright: ignore[reportPrivateUsage]
 
     async def test_two_runs_independent(self) -> None:
-        cap = SystemReminders[None](reminders=[Reminder('r', tag=None)])
-        run1 = await cap.for_run(_ctx())
-        run2 = await cap.for_run(_ctx())
-        await _run_before(run1, _fresh_request())
-        assert run1._request_count == 1  # pyright: ignore[reportPrivateUsage]
-        assert run2._request_count == 0  # pyright: ignore[reportPrivateUsage]
+        # One instance, as an agent's would be, fires its `max_fires=1` reminder once in each run.
+        cap = SystemReminders[None](reminders=[Reminder('r', max_fires=1, tag=None)])
+        run1, run2 = _fresh_capability_state(), _fresh_capability_state()
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_state=run1))) == 'r'
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_state=run1))) is None
+        assert _fired_text(await _run_before(cap, _fresh_request(), ctx=_ctx(run_state=run2))) == 'r'
+
+    async def test_concurrent_agent_runs_keep_their_own_counts(self) -> None:
+        cap = SystemReminders[None](reminders=[Reminder('Stay on task.', max_fires=1, tag=None)])
+        agent: Agent[None, str] = Agent(TestModel(), deps_type=type(None), capabilities=[cap])
+
+        @agent.tool_plain
+        async def look() -> str:
+            # Let the other run take its first request before this one takes its second.
+            await asyncio.sleep(0)
+            return 'seen'
+
+        first, second = await asyncio.gather(agent.run('one'), agent.run('two'))
+
+        for result in (first, second):
+            fired = [
+                part for message in result.all_messages() for part in message.parts if isinstance(part, ReminderPart)
+            ]
+            assert [part.content for part in fired] == ['Stay on task.']
 
 
 # --- GoalReanchor ---
