@@ -16,7 +16,7 @@ from contextlib import (
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Generic, TypeAlias, TypeVar, cast
+from typing import Any, Generic, TypeAlias, TypeVar, cast
 
 from anyio import (
     CancelScope,
@@ -33,7 +33,7 @@ from prompt_toolkit import PromptSession
 from pydantic import ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai import AgentRunResult, AgentStreamEvent
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
@@ -3178,6 +3178,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         saved = {**self.context.account_settings(model), **self.context.store.model_settings(model)}
         if (
             override.effort is None
+            and not _agent_sets_reasoning(self.agent)
             and persistent_reasoning_on(model=self.context.settings_model(model), saved=saved)
             and self.context.store.first_notice('persistent-reasoning')
         ):
@@ -3312,6 +3313,16 @@ def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console)
         console.print(
             unknown_outcome_notice(session.unknown_outcome_calls), style=theme.color(theme.WARNING), markup=False
         )
+
+
+def _agent_sets_reasoning(agent: AbstractAgent[Any, Any]) -> bool:
+    """Whether a supplied agent's own settings may set the reasoning, which Pax's persistent reasoning default yields to."""
+    if isinstance(agent, StockAgent) or not isinstance(agent, Agent):
+        return False
+    own = agent.model_settings
+    return callable(own) or bool(
+        own and own.keys() & {'thinking', 'openai_reasoning_effort', 'openai_reasoning_deadline'}
+    )
 
 
 def _report_muted(text: str, console: Console) -> None:

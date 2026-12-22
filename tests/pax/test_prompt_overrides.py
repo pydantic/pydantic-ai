@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel, StreamFunctionDef
+from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings
@@ -1959,15 +1960,41 @@ async def test_inline_effort_turns_persistent_reasoning_off_for_one_turn(tmp_pat
         await shell.close('exit')
 
 
-async def test_inline_effort_refused_beside_saved_persistent_reasoning(tmp_path: Path) -> None:
-    """Not a VCR test: the refusal happens before any request."""
+async def test_inline_effort_wins_over_saved_persistent_reasoning(tmp_path: Path) -> None:
+    """A saved row turns persistent reasoning on like the default, and `+EFFORT` still replaces it for its turn.
+
+    Not a VCR test: the settings are recorded before any request.
+    """
     store = SettingsStore(tmp_path / 'config.db')
     store.save_model_settings(_ASTRA, {'openai_persistent_reasoning': True})
-    shell, buf, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    shell, _, calls, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
     try:
-        assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'failed'
-        assert "Persistent reasoning can't be combined with a reasoning effort." in buf.getvalue()
-        assert calls == []
+        assert (await shell.run_turn(TurnStart(text='think hard +high'))).outcome == 'completed'
+        settings = calls[-1][2] or {}
+        assert settings.get('openai_reasoning_effort') == 'high'
+        assert settings.get('openai_reasoning_deadline') is None
+    finally:
+        await shell.close('exit')
+
+
+@pytest.mark.parametrize(
+    'own', [ModelSettings(thinking='high'), OpenAIResponsesModelSettings(openai_reasoning_effort='low')]
+)
+async def test_no_persistent_reasoning_notice_when_a_supplied_agent_sets_reasoning(
+    tmp_path: Path, own: ModelSettings
+) -> None:
+    """The agent's own setting replaces the deadline, so the notice would be wrong, and isn't spent.
+
+    Not a VCR test: the notice would print before any request.
+    """
+    store = SettingsStore(tmp_path / 'config.db')
+    shell, buf, _, _ = _recording_shell(tmp_path, session_model=_ASTRA, known={_ASTRA: _ASTRA}, store=store)
+    try:
+        assert isinstance(shell.agent, Agent)
+        shell.agent.model_settings = own
+        assert (await shell.run_turn(TurnStart(text='hello'))).outcome == 'completed'
+        assert _PERSISTENT_NOTICE not in buf.getvalue()
+        assert store.first_notice('persistent-reasoning')
     finally:
         await shell.close('exit')
 

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
 from time import monotonic
-from typing import Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -373,6 +373,10 @@ def step_store(conversations: SqliteSessionStore) -> SessionStepStore:
 
 FamilyDefaults = Callable[[str], ModelSettings | None]
 """Pax's family default settings for a model, given its name."""
+
+
+if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 
 _AGENT_SETTINGS: ContextVar[ModelSettings | None] = ContextVar('_AGENT_SETTINGS', default=None)
@@ -995,12 +999,10 @@ class ModelDefaults(AbstractCapability[DepsT]):
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Drop the persistent reasoning deadline beside a reasoning effort, which core refuses: the effort wins."""
-        settings = cast(dict[str, object], request_context.model_settings or {})
+        settings = cast('OpenAIResponsesModelSettings', request_context.model_settings or {})
         if settings.get('openai_reasoning_effort') is None or not settings.get('openai_reasoning_deadline'):
             return request_context
-        return replace(
-            request_context, model_settings=cast(ModelSettings, {**settings, 'openai_reasoning_deadline': None})
-        )
+        return replace(request_context, model_settings={**settings, 'openai_reasoning_deadline': None})
 
 
 @dataclass
