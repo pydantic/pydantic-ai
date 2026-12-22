@@ -864,14 +864,20 @@ async def test_mcp_result_meta_and_user_content_respect_content_controls(
                         mimeType='application/octet-stream',
                     ),
                 ),
-                McpTextContent(type='text', text='visible report', meta={'trace': SECRETS['mcp_content_meta']}),
+                # `_meta` by alias via validate: the `meta=` kwarg only reaches the field on MCP SDK v2;
+                # on v1 it lands in extras and the block's `_meta` never reaches the wire shape.
+                McpTextContent.model_validate(
+                    {'type': 'text', 'text': 'visible report', '_meta': {'trace': SECRETS['mcp_content_meta']}}
+                ),
                 EmbeddedResource(
                     type='resource',
-                    resource=BlobResourceContents(
-                        uri=f'resource://{SECRETS["mcp_resource_uri"]}',
-                        blob='aGVsbG8=',
-                        mimeType='text/plain',
-                        meta={'trace': SECRETS['mcp_resource_meta']},
+                    resource=BlobResourceContents.model_validate(
+                        {
+                            'uri': f'resource://{SECRETS["mcp_resource_uri"]}',
+                            'blob': 'aGVsbG8=',
+                            'mimeType': 'text/plain',
+                            '_meta': {'trace': SECRETS['mcp_resource_meta']},
+                        }
                     ),
                 ),
                 McpTextContent(type='text', text=SECRETS['tool_return']),
