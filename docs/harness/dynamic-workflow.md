@@ -210,21 +210,21 @@ DynamicWorkflow(
 
 Now the model calls `check(task=...)`. Passing a bare agent is shorthand for wrapping it in a `WorkflowAgent` with no overrides.
 
-## Adding sub-agents mid-run: `reveal()`
+## Adding sub-agents mid-run: `reveal_permanently()`
 
-The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a reference to the `DynamicWorkflow` instance and call `reveal()`:
+The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a reference to the `DynamicWorkflow` instance and call `reveal_permanently()`:
 
 ```python
 workflow = DynamicWorkflow(agents=[reviewer])
 orchestrator = Agent('{{ openai:medium }}', capabilities=[workflow])
 
 # later, from the host or from another tool:
-workflow.reveal(fixer)
+workflow.reveal_permanently(fixer)
 ```
 
 The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a [capability part](../capabilities/custom.md#capability-parts) whose `agent_name` field names the sub-agent) containing its signature. The tool description stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the announcement, it is sent again.
 
-`reveal()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions raise `UserError` immediately.
+`reveal_permanently()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions raise `UserError` immediately.
 
 ## Loading it only when needed: `defer_loading`
 

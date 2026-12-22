@@ -527,7 +527,7 @@ Gotchas:
 - With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
   a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
   Temporal the script runs in workflow code, so the worker must be reachable on replay.
-- `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
+- `defer_loading=True` requires a stable `id`. `workflow.reveal_permanently(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
   without suspending first (no semaphore or other await before it), or it
