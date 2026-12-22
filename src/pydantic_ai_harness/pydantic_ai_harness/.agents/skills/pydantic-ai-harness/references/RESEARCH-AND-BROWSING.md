@@ -362,6 +362,8 @@ Gotchas:
   agents; `browser_use_telemetry=True` sends it. Set `ANONYMIZED_TELEMETRY=false` to also stop
   browser-use's process-wide PostHog client (which captures uncaught exceptions).
 
+Two on one agent share the default `id` `'browser_use'`: they become one when they agree and raise `UserError` when the agent is built if they differ. To keep two, give each its own `id` and wrap them in `PrefixTools`.
+
 ## PlaywrightBrowser
 
 The host model drives a stateful Chromium through 18 tools: `navigate`, `snapshot` (accessibility tree

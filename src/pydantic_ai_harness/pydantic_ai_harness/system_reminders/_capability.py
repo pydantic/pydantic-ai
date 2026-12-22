@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._history_data import render_relabeled_history_as_data
-from pydantic_ai._utils import is_str_dict
+from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.framing import register_tag, second_model_prompt, wrap
@@ -440,6 +440,27 @@ class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
 
     names: Sequence[str] | None = None
     """The names of the instructions to repeat (as in `@agent.instructions(name=...)`), or `None` for all."""
+
+    id: str | None = field(default='restate_changed_instructions', kw_only=True)
+    """Fixed, so two `RestateChangedInstructions` on one agent combine into one instead of each repeating the same text.
+
+    A run-level instance replaces the agent's. Pass a distinct `id` to keep them apart.
+    """
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `RestateChangedInstructions` sharing an id: they repeat every name any of them repeats.
+
+        `names=None` repeats all instructions, so it wins over a list rather than being read as unset, which would
+        narrow the combined one to the other's names. The merge's other state, such as the lowest authority ceiling, is
+        kept.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, RestateChangedInstructions)
+        names = [capability.names for capability in capabilities if isinstance(capability, RestateChangedInstructions)]
+        if any(entry is None for entry in names):
+            return replace_no_init(merged, names=None)
+        return merged
 
     def get_ordering(self) -> CapabilityOrdering:
         """Sit innermost so a capability that rewrites or redacts instructions runs before the copy is taken."""

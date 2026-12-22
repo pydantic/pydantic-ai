@@ -357,6 +357,10 @@ keep its tasks read-only or idempotent.
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.
 
+## Two of them
+
+`BrowserUse` declares the default `id` `'browser_use'`. Two on one agent that share it are one browser stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them could widen the egress one of them was given. To keep two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `browse_web`.
+
 ## Instructions
 
 The capability contributes short delegation guidance to the system prompt:

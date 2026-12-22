@@ -82,6 +82,8 @@ Gotchas: valid JSON and already-parsed dict args pass through untouched; repair 
 does not use the tool schema, so missing fields and wrong types still go through normal
 validation/retry. `Coder` already includes it.
 
+Two on one agent, such as one of your own beside `Coder`'s, share the default `id` `'repair_tool_arguments'` and combine into one; one passed to a run replaces the agent's.
+
 ## Guardrails
 
 `pydantic_ai_harness` exports everything in `pydantic_ai_harness.guardrails` except `detectors`: the four
@@ -780,6 +782,8 @@ delegation a durable engine runs as a tool activity (a named sub-agent under
 `TemporalDurability`) and a remote sub-agent run by a `SubAgentWorker` get no forwarded
 instance: give that child, or the worker's agent, its own `DenyUnanswered`.
 
+Two on one agent share the default `id` `'deny_unanswered'` and combine into one: the later custom `message` and `question_message` win; one passed to a run (as `SubAgents` and `DynamicWorkflow` pass the parent's to a child) replaces the agent's.
+
 ## SystemReminders
 
 By default, enqueues reminders at the tail of each model request as a request-scoped `SystemPromptPart`
@@ -863,6 +867,8 @@ repeats the current text of changed `on_change='append'` agent/run instructions 
 longer applies) at the tail of each request, as one request-scoped part, for smaller models that keep following an
 instruction's first value; frontier models don't need it, and it can't override static instructions that contradict
 the change.
+
+Two on one agent share the default `id` `'restate_changed_instructions'` and combine into one, repeating every name either lists, or every instruction when either leaves `names` unset; one passed to a run replaces the agent's.
 
 ## TrajectoryJudge
 
@@ -1121,6 +1127,8 @@ Budget remaining:
 - A run without `usage_limits=` still reports core's default `request_limit=50`; nothing is sent only with
   `UsageLimits(request_limit=None)`, no other limit and no `spend_limits`. No spans: the status is part of
   the recorded model request.
+
+Two on one agent share the default `id` `'report_remaining_budget'` and combine into one status per request, keeping a `spend_limits` only one passes; one passed to a run replaces the agent's.
 
 ## RefineOutput
 

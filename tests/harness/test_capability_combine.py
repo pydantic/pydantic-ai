@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import importlib
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,12 +32,18 @@ from pydantic_ai.capabilities.abstract import (
     leaf_capabilities,
 )
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import (
     CodeMode,
     Coder,
+    DenyUnanswered,
+    RepairToolArguments,
+    RepoContext,
     Researcher,
+    RestateChangedInstructions,
     SubAgent,
     SubAgents,
     SummarizingCompaction,
@@ -228,6 +235,82 @@ def test_system_reminders_keep_two_llm_reminders_whose_models_differ_only_in_set
     assert list(merged.dynamic_reminders) == [first, second]
 
 
+def test_restate_changed_instructions_repeat_every_name_either_lists() -> None:
+    """Two lists of names union, in the order they were first named; `None` winning is the case's own check.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = RestateChangedInstructions[None].combine(
+        [
+            RestateChangedInstructions[None](names=['plan', 'mode']),
+            RestateChangedInstructions[None](names=['mode', 'tone']),
+        ]
+    )
+
+    assert isinstance(merged, RestateChangedInstructions)
+    assert list(merged.names or ()) == ['plan', 'mode', 'tone']
+
+
+def test_deny_unanswered_keeps_the_later_custom_message_over_a_plain_one() -> None:
+    """The later custom text wins, and a later plain `DenyUnanswered()` doesn't put the default text back.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    merged = DenyUnanswered[None].combine(
+        [
+            DenyUnanswered[None](message='Nobody approved it.', question_message='Nobody can answer.'),
+            DenyUnanswered[None](message='No approver was on duty.'),
+            DenyUnanswered[None](),
+        ]
+    )
+
+    assert isinstance(merged, DenyUnanswered)
+    assert (merged.message, merged.question_message) == ('No approver was on duty.', 'Nobody can answer.')
+
+
+def test_deny_unanswered_keeps_the_default_messages_when_no_instance_changes_them() -> None:
+    """Two plain instances combine to one with the default texts.
+
+    Not a VCR test: `combine` makes no request.
+    """
+    plain = DenyUnanswered[None]()
+    merged = DenyUnanswered[None].combine([DenyUnanswered[None](), DenyUnanswered[None]()])
+
+    assert isinstance(merged, DenyUnanswered)
+    assert (merged.message, merged.question_message) == (plain.message, plain.question_message)
+
+
+@pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')
+async def test_repo_context_keeps_sniffing_custom_traversal_tools_after_combining(tmp_path: Path) -> None:
+    """Custom traversal tool names stated before a plain `RepoContext` still surface a nested file once combined.
+
+    The combined one is a copy of the later, plain instance, whose `__post_init__` decided not to sniff tool calls.
+    Not a VCR test: the model is a `FunctionModel` and the tool is local.
+    """
+    (tmp_path / 'sub').mkdir()
+    (tmp_path / 'sub' / 'AGENTS.md').write_text('NESTED BODY')
+    surfaced: list[bool] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            yield {0: DeltaToolCall(name='list_dir', json_args='{"path":"sub"}', tool_call_id='list')}
+        else:
+            surfaced.append('NESTED BODY' in str(messages))
+            yield 'done'
+
+    def list_dir(path: str) -> str:
+        return 'AGENTS.md'
+
+    custom = RepoContext[None](autoload_instructions=False, traversal_tool_names=frozenset({'list_dir'}))
+    plain = RepoContext[None](autoload_instructions=False)
+    agent = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), capabilities=[custom, plain], tools=[list_dir]
+    )
+    await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+    assert surfaced == [True]
+
+
 def _child(name: str) -> Agent[Any, str]:
     return Agent(TestModel(), name=name)
 
@@ -239,6 +322,20 @@ def test_coder_composes_with_plain_sub_agents() -> None:
     assert len(sub_agents) == 1
     assert sub_agents[0].include_self
     assert [entry.agent.name for entry in sub_agents[0].agents] == ['worker']
+
+
+def test_coder_composes_with_its_own_repo_context_and_repair_tool_arguments() -> None:
+    """A `RepoContext` and a `RepairToolArguments` of your own beside `Coder` combine with the ones it bundles.
+
+    Not a VCR test: combining makes no request.
+    """
+    tree = CombinedCapability([Coder[None](), RepoContext[None](filenames=('CLAUDE.md',)), RepairToolArguments[None]()])
+    combined = combine_duplicate_capabilities(tree, [tree.capabilities])
+    leaves = leaf_capabilities(combined)
+    counts = Counter(type(leaf).__name__ for leaf in leaves)
+    assert (counts['RepoContext'], counts['RepairToolArguments']) == (1, 1)
+    repo_context = next(leaf for leaf in leaves if isinstance(leaf, RepoContext))
+    assert list(repo_context.filenames) == ['AGENTS.md', 'CLAUDE.md']
 
 
 @pytest.mark.skipif(

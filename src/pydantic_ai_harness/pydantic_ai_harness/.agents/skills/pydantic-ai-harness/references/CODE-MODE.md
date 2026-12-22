@@ -376,6 +376,8 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[IPythonCodeMode()])
   `local` or `windows` but runs elsewhere; and a run or realtime session continuing a history that names
   a sandbox workspace, with no workspace capability or override.
 
+Two on one agent share the default `id` `'ipython_code_mode'`: they become one when they agree and raise `UserError` when the agent is built if they differ. To keep two, give each its own `id` and wrap them in `PrefixTools`.
+
 ## See also
 
 - https://pydantic.dev/docs/ai/harness/code-mode/
