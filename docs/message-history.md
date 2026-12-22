@@ -939,12 +939,16 @@ by its name and its alias too (`validate_by_name=True`, plus
 the [`typed_content`][pydantic_ai.messages.BaseToolReturnPart.typed_content] of a
 [typed tool part](tools-advanced.md#typed-tool-parts) reads the stored values.
 
-For a model you can't change, store the history with
-`ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)` — `all_messages_json()` takes no `by_alias`
-argument, so for a run result use
-`ModelMessagesTypeAdapter.dump_json(result.all_messages(), by_alias=True)`: the text stays the same, but a
-field that doesn't validate by its alias takes its default instead of the stored value. With no default,
-the part doesn't reload as that model — it stays a base part, and its `typed_content` is the stored mapping.
+History saved before you add `serialize_by_alias=True` already stores field names, and stays that way: a
+plain tool's result reloads with those names and dumps them again, so those earlier results keep sending
+the changed text. Name validation is what lets a typed part still load such history.
+
+For a model you can't change, dump with `by_alias=True`:
+`ModelMessagesTypeAdapter.dump_json(messages, by_alias=True)`, or
+`ModelMessagesTypeAdapter.dump_json(result.all_messages(), by_alias=True)` for a run result, since
+`all_messages_json()` takes no `by_alias` argument. The text stays the same. On a typed tool part, though,
+a field that doesn't validate by its alias reloads at its default instead of the stored value, and with no
+default the part stays a base part whose `typed_content` is the stored mapping.
 
 Only `serialize_by_alias=True` keeps the aliases in the [AG-UI adapter](ui/ag-ui.md)'s tool results;
 `by_alias=True` on a dump doesn't reach it. For a metadata model that validates only by its alias, either
