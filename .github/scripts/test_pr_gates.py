@@ -4353,6 +4353,28 @@ def test_many_changed_workflow_files_need_the_approval_instead_of_failing_the_ga
     assert bool(verdict.failures) is triggers
 
 
+@pytest.mark.parametrize(
+    ('status', 'patch', 'triggers'),
+    [
+        pytest.param('added', '@@ -0,0 +1 @@\n+{"against": "v2.83.0"}', False, id='added'),
+        pytest.param('removed', '@@ -1 +0,0 @@\n-{"against": "v2.83.0"}', False, id='removed'),
+        pytest.param('added', '@@ -0,0 +1 @@\n+exclude-newer = false', True, id='added-mentioning'),
+        pytest.param('added', None, True, id='added-without-patch'),
+    ],
+)
+def test_added_and_removed_files_past_the_compare_budget_are_judged_by_their_patch(
+    status: str, patch: str | None, triggers: bool
+) -> None:
+    """An added or removed file's patch holds every line, so it needs no comparison and no share of the budget."""
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [
+        ChangedFile(filename=f'.github/waivers/w{n}.json', status=status, patch=patch)
+        for n in range(review_gates.MAX_TEXT_COMPARES + 1)
+    ]
+    verdict = verdicts(github)['cooldown']
+    assert bool(verdict.failures) is triggers
+
+
 def test_a_branch_with_too_many_files_to_read_is_refused() -> None:
     pushes: list[review_gates.Push] = []
     after = HEAD

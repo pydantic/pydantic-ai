@@ -1024,7 +1024,8 @@ def _mentioning_paths(
     lines that mention the settings, each with the less indented lines above it, are compared at the merge base and at
     the head: a diff can leave a moved line as context, or move the lines around it, and GitHub sends none for a
     binary file, a pure rename or a very large diff. A renamed file holding such a line counts as changed: the line
-    moves between paths.
+    moves between paths. An added or removed file whose patch GitHub sent needs no comparison: its patch holds every
+    line, so it decides alone.
 
     Reading both ends costs two reads a file, so only `MAX_TEXT_COMPARES` files are compared. The rest, returned
     second, are not judged: the caller counts them as a change instead of failing the gate.
@@ -1039,6 +1040,10 @@ def _mentioning_paths(
         hit = file.patch is not None and any(
             line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines()
         )
+        if not hit and file.patch is not None and file.status in {'added', 'removed'}:
+            # The patch of an added or removed file holds every line of it, none as context, so a patch without a
+            # matching line already shows the file mentions no setting at either end.
+            continue
         if not hit and compared >= MAX_TEXT_COMPARES:
             skipped.append(file.filename)
             continue
