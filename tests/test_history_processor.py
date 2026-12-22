@@ -3228,12 +3228,16 @@ myapp = types.SimpleNamespace()
 
 {alias_definition}
 
+seen: list[int] = []
+
 
 def keep_recent(messages: History) -> History:
+    seen.append(len(messages))
     return messages[-5:]
 """)
     agent = Agent(function_model, capabilities=[ProcessHistory(mod.keep_recent)])
 
     result = await agent.run('Hello')
 
+    assert mod.seen == [1]
     assert result.output == 'Provider response'
