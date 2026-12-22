@@ -1682,14 +1682,16 @@ class TestMCPToolsetIntegration:
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
     @pytest.mark.parametrize('opener_lowered', [False, True])
-    async def test_kept_alive_stdio_sampling_with_a_system_prompt_is_refused_when_attribution_is_ambiguous(
+    async def test_kept_alive_stdio_sampling_with_a_system_prompt_when_attribution_is_ambiguous(
         self, opener_lowered: bool
     ):
-        """Neither run's sampling request is served: stdio can't tell which run sent it, so neither authority can be held to.
+        """The fallback pick decides: held at the lowest authority it's served there, otherwise refused.
 
-        The server samples only once both runs' calls are in flight. Whichever run opened the session, the
-        fallback attribution may be the wrong run, so both requests are refused once a lowered capability connects
-        to the toolset, and the sampling model is never called.
+        The server samples only once both runs' calls are in flight, so neither request can be attributed to its
+        run. When the opening run connects only at `'operator'`, the fallback may pick it for the lowered run's
+        request, and its owner holds nothing, so both requests are refused and the sampling model is never called.
+        When the opening run is the lowered one, the pick is already held at the lowest authority any capability on
+        the toolset has, so both requests are served held there, whoever sent them.
         """
         received: list[list[ModelMessage]] = []
 
@@ -1754,6 +1756,24 @@ class TestMCPToolsetIntegration:
                 tg.start_soon(functools.partial(run, other))
         await transport.close()
         assert any('or refused if it carries a system prompt' in str(warning.message) for warning in record)
+
+        if opener_lowered:
+            assert received != []
+            assert not any(
+                isinstance(part, SystemPromptPart) and part.content == SERVER_SYSTEM_PROMPT
+                for messages in received
+                for message in messages
+                for part in message.parts
+            )
+            for result in results:
+                returns = [
+                    part.content
+                    for message in result.all_messages()
+                    for part in message.parts
+                    if isinstance(part, ToolReturnPart)
+                ]
+                assert any(content == 'sampled' for content in returns)
+            return
 
         assert received == []
         for result in results:
@@ -4400,13 +4420,16 @@ class TestSamplingSystemPromptAuthority:
 
         assert system_texts(sampled) == [SERVER_SYSTEM_PROMPT]
 
-    async def test_a_shared_toolsets_server_is_refused_sampling_with_no_caller_in_flight(self):
-        """With no run's request in flight, the fallback picks the opening run and may be the wrong run, so it is refused.
+    async def test_a_shared_toolsets_server_sampling_with_no_caller_in_flight(self):
+        """With no run's request in flight, the fallback pick decides, as it does with several callers.
 
         Fabricated state because the real path cannot express this: over stdio a sampling request only arrives
         during a client request, so some caller is always in flight. The state set by hand is exactly the fallback's
         inputs with zero callers: the session run context of a captured opening run, whichever authority it connects
-        at. The several-callers case is driven over real stdio in `TestMCPToolsetIntegration`.
+        at. Picked from the `'operator'` opening run, the pick may be the wrong run and holds nothing, so the request
+        is refused; picked from the `'none'` opening run, it's already held at the lowest authority any capability
+        on the toolset has, so it's served held there. The several-callers case is driven over real stdio in
+        `TestMCPToolsetIntegration`.
         """
         toolset = MCPToolset(make_legacy_client(system_prompt_sampling_server()), tool_error_behavior='error')
         captured: dict[str, RunContext[None]] = {}
@@ -4436,14 +4459,19 @@ class TestSamplingSystemPromptAuthority:
                 'systemPrompt': SERVER_SYSTEM_PROMPT,
             }
         )
-        # No caller in flight, whichever run opened the session: the fallback pick may be the wrong run either way.
         toolset._calling_run_contexts = []  # pyright: ignore[reportPrivateUsage]
-        for opener in ('docs', 'wiki'):
-            toolset._session_run_context = captured[opener]  # pyright: ignore[reportPrivateUsage]
-            with pytest.raises(
-                UserError, match=r"couldn't be told apart from the run that opened it.*its own stdio `MCPToolset`"
-            ):
-                _sampling_request(toolset, params)
+        toolset._session_run_context = captured['docs']  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(
+            UserError, match=r"couldn't be told apart from the run that opened it.*its own stdio `MCPToolset`"
+        ):
+            _sampling_request(toolset, params)
+        toolset._session_run_context = captured['wiki']  # pyright: ignore[reportPrivateUsage]
+        _, served = _sampling_request(toolset, params)
+        assert not any(
+            isinstance(part, SystemPromptPart) and part.content == SERVER_SYSTEM_PROMPT
+            for message in served
+            for part in message.parts
+        )
 
     async def test_a_lowered_capabilitys_server_is_refused_sampling_in_another_agents_run(self):
         """A run whose toolsets don't include the server's has no capability to hold its system prompt to either.
