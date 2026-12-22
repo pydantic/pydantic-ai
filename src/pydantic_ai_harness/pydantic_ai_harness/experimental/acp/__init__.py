@@ -21,27 +21,40 @@ from pydantic_ai_harness.experimental.acp._presentation import (
     chain_presenters,
     default_coding_presenter,
 )
-from pydantic_ai_harness.experimental.acp._server import run_acp_stdio, run_acp_stdio_sync
+from pydantic_ai_harness.experimental.acp._server import (
+    ACPRouter,
+    create_acp_router,
+    run_acp_stdio,
+    run_acp_stdio_sync,
+)
 from pydantic_ai_harness.experimental.acp._session import ACPSession, ACPSessionConfig, McpServer
 from pydantic_ai_harness.experimental.acp._store import InMemorySessionStore, SessionStore, StoredSession
+from pydantic_ai_harness.experimental.acp._v2_adapter import PydanticAIACPv2Agent
+from pydantic_ai_harness.experimental.acp._v2_session import ACPv2Client, ACPv2Session, V2McpServer
 
 warn_experimental('acp')
 
 __all__ = [
     'ACPFileSystemToolset',
+    'ACPRouter',
     'ACPSession',
     'ACPSessionConfig',
     'ACPTerminalToolset',
+    'ACPv2Client',
+    'ACPv2Session',
     'InMemorySessionStore',
     'McpServer',
     'PydanticAIACPAgent',
+    'PydanticAIACPv2Agent',
     'SessionStore',
     'StoredSession',
     'ToolCallPermission',
     'ToolCallPresentation',
+    'V2McpServer',
     'acp_filesystem',
     'acp_terminal',
     'chain_presenters',
+    'create_acp_router',
     'default_coding_presenter',
     'default_permission_scope',
     'run_acp_stdio',

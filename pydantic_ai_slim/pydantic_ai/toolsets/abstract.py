@@ -3,14 +3,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Protocol, Self
 
 from pydantic_core import SchemaValidator
 
 from .._instructions import normalize_toolset_instruction_parts
 from .._run_context import AgentDepsT, RunContext
 from .._utils import gather
-from ..messages import InstructionPart
+from ..messages import Authority, InstructionPart
 from ..tools import ToolDefinition, ToolsPrepareFunc
 from ._instruction_collection import RELAYS, InstructionContribution, RelayedPart, Relays, make_contribution
 
@@ -92,6 +92,22 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
     - Calling the tools
 
     See [toolset docs](../toolsets.md) for more information.
+    """
+
+    _telemetry_internal: ClassVar[bool] = False
+    """Whether this is framework plumbing that the agent run span's `pydantic_ai.toolsets` leaves out.
+
+    Internal, in-tree only. A private class that doesn't set it is recorded under the public class it
+    extends, so only set it on a toolset the framework owns, like the one holding the agent's own tools.
+    """
+
+    _executes_tools: ClassVar[bool] = True
+    """Whether this toolset executes its tools itself, rather than leaving them to be run elsewhere.
+
+    Internal. A leaf toolset class that sets this to `False`, like `ExternalToolset`, can be contributed by
+    a capability added per-run when a durability capability is bound, as it needs no durable unit registered
+    when the agent is built. A wrapper that sets it, like `CapabilityOwnedToolset`, only vouches for itself:
+    the toolsets it wraps are still judged on their own.
     """
 
     @property
@@ -304,6 +320,14 @@ class AbstractToolset(ABC, Generic[AgentDepsT]):
     ) -> AbstractToolset[AgentDepsT]:
         """Run a visitor function on all "leaf" toolsets (i.e. those that implement their own tool listing and calling) and replace them in the hierarchy with the result of the function."""
         return visitor(self)
+
+    def _note_lowered_owner(self, authority: Authority) -> None:
+        """Record that a capability below `'operator'`, at `authority`, contributes this leaf toolset.
+
+        Called by `lower_definitions` on each leaf of such a capability's toolset. Most toolsets have no use for it;
+        `MCPToolset` keeps the lowest so it can refuse what it can't hold to that authority outside a run
+        or in a durable execution activity.
+        """
 
     def filtered(
         self, filter_func: Callable[[RunContext[AgentDepsT], ToolDefinition], bool | Awaitable[bool]]

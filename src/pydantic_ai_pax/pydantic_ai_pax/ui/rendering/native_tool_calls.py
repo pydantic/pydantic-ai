@@ -16,6 +16,10 @@ class NativeToolResultEvent(FunctionToolResultEvent):
     """A provider's native tool result, its content a short summary."""
 
 
+class NativeMCPToolCallEvent(FunctionToolCallEvent):
+    """A provider's native MCP server tool call, kept distinct for compact transcript grouping."""
+
+
 def native_call(part: NativeToolCallPart) -> ToolCallPart:
     """`part` as a function tool call: an MCP call as `server/tool` with the tool's arguments."""
     args = part.args_as_dict()
@@ -36,7 +40,10 @@ def native_result(part: NativeToolReturnPart) -> ToolReturnPart:
 def native_stream_event(event: AgentStreamEvent) -> FunctionToolCallEvent | NativeToolResultEvent | None:
     """A native call once its arguments finished streaming, or its result as it arrives."""
     if isinstance(event, PartEndEvent) and isinstance(event.part, NativeToolCallPart):
-        return FunctionToolCallEvent(native_call(event.part))
+        call = native_call(event.part)
+        if event.part.tool_name.startswith('mcp_server:'):
+            return NativeMCPToolCallEvent(call)
+        return FunctionToolCallEvent(call)
     if isinstance(event, PartStartEvent) and isinstance(event.part, NativeToolReturnPart):
         return NativeToolResultEvent(native_result(event.part))
     return None

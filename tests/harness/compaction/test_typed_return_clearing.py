@@ -8,7 +8,7 @@ import pytest
 from pydantic_core import to_jsonable_python
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -67,6 +67,7 @@ async def _read_repeatedly(
         FunctionModel(respond),
         capabilities=[
             FileSystem[object](content_hashes=False),
+            CompactionThreshold(tokens=1),
             *(capability if isinstance(capability, list) else [capability]),
         ],
     )
@@ -90,17 +91,12 @@ async def test_deduplicate_file_reads_clears_superseded_read_file(tmp_path: Path
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_clear_tool_results_clears_read_file_and_counts_from_it(tmp_path: Path) -> None:
-    requests = await _read_repeatedly(tmp_path, ClearToolResults[object](max_messages=4, keep_pairs=1), reads=3)
+    requests = await _read_repeatedly(tmp_path, ClearToolResults[object](keep_pairs=1), reads=3)
 
-    # The third request has two read pairs over five messages, so the older read is cleared.
+    # The third request has two read pairs, so the older read is cleared, and keeps its type.
     third = _returns(requests[2])
     assert [type(part) for part in third] == [ReadFileReturnPart, ReadFileReturnPart]
     assert [part.content for part in third] == ['[tool result cleared]', READ]
-
-    # Counting from that cleared read, the fourth request is still under `max_messages`, so the second
-    # read is kept rather than cleared one step later.
-    fourth = _returns(requests[3])
-    assert [part.content for part in fourth] == ['[tool result cleared]', READ, READ]
 
 
 async def _first_request(capability: AbstractCapability[object], history: list[ModelMessage]) -> list[ModelMessage]:
@@ -111,7 +107,9 @@ async def _first_request(capability: AbstractCapability[object], history: list[M
         requests.append(list(messages))
         return ModelResponse(parts=[TextPart('done')])
 
-    await Agent(FunctionModel(respond), capabilities=[capability]).run('Go on', message_history=history)
+    await Agent(FunctionModel(respond), capabilities=[CompactionThreshold(tokens=1), capability]).run(
+        'Go on', message_history=history
+    )
     return requests[0]
 
 
@@ -124,7 +122,7 @@ async def test_clear_tool_results_keeps_a_typed_result_even_when_the_placeholder
         ModelResponse(parts=[TextPart('Found it')]),
     ]
     # A placeholder that is valid `ToolSearchReturnContent` must still not replace the discovered tools.
-    capability = ClearToolResults[object](max_messages=1, keep_pairs=0, placeholder='{"discovered_tools": []}')
+    capability = ClearToolResults[object](keep_pairs=0, placeholder='{"discovered_tools": []}')
 
     [result] = _returns(await _first_request(capability, history))
     assert type(result) is ToolSearchReturnPart
@@ -147,8 +145,8 @@ async def test_clear_tool_results_does_not_count_from_a_typed_result_that_reads_
     ]
     assert isinstance(history[2].parts[0], ReadFileReturnPart)
 
-    # Seven messages with no clear so far exceed `max_messages=5`, so `read_b` is cleared.
-    returns = _returns(await _first_request(ClearToolResults[object](max_messages=5, keep_pairs=0), history))
+    # A typed result whose content reads like the placeholder isn't taken for a cleared one: `read_b` is cleared too.
+    returns = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
     assert [part.content for part in returns] == ['[tool result cleared]', '[tool result cleared]']
     assert [part.metadata for part in returns] == [
         None,
@@ -156,7 +154,7 @@ async def test_clear_tool_results_does_not_count_from_a_typed_result_that_reads_
     ]
 
 
-async def test_clear_tool_results_marks_cleared_results_alongside_their_metadata(tmp_path: Path) -> None:
+async def test_clear_tool_results_marks_cleared_results_alongside_their_metadata() -> None:
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Look things up')]),
         ModelResponse(
@@ -171,28 +169,13 @@ async def test_clear_tool_results_marks_cleared_results_alongside_their_metadata
         ModelResponse(parts=[TextPart('Looked up')]),
     ]
 
-    returns = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    returns = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
     assert [part.content for part in returns] == ['[tool result cleared]', '[tool result cleared]']
     # A `dict` gains the mark; other metadata is kept as it is.
     assert [part.metadata for part in returns] == [
         {'source': 'cache', 'pydantic-ai-harness.compaction.cleared-tool-result.v1': True},
         'note',
     ]
-
-    # The plain result with string metadata was cleared without the mark. Continued on its own, it still
-    # counts as the last clear: with `keep_pairs=0`, a count from the start of the history (seven
-    # messages) would clear the new read too.
-    unmarked = returns[1]
-    continued: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Look it up')]),
-        ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='str')]),
-        ModelRequest(parts=[unmarked]),
-        ModelResponse(parts=[TextPart('Looked up')]),
-    ]
-    requests = await _read_repeatedly(
-        tmp_path, ClearToolResults[object](max_messages=4, keep_pairs=0), reads=1, history=continued
-    )
-    assert [part.content for part in _returns(requests[1])] == ['[tool result cleared]', READ]
 
 
 async def test_clear_tool_results_keeps_a_typed_result_whose_metadata_cannot_be_marked() -> None:
@@ -211,49 +194,9 @@ async def test_clear_tool_results_keeps_a_typed_result_whose_metadata_cannot_be_
     assert isinstance(history[2].parts[0], ReadFileReturnPart)
 
     # Clearing it would leave nothing marking it as cleared, so it is left as it is.
-    [result] = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    [result] = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
     assert type(result) is ReadFileReturnPart
     assert (result.content, result.metadata) == (READ, 'from cache')
-
-
-@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-async def test_clear_tool_results_batches_around_a_typed_result_whose_metadata_cannot_be_marked(
-    tmp_path: Path,
-) -> None:
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Read the old file')]),
-        ModelResponse(parts=[ToolCallPart('read_file', {'path': 'old.txt'}, tool_call_id='old')]),
-        ModelRequest(
-            parts=[ToolReturnPart('read_file', 'old', tool_call_id='old', tool_kind=READ_FILE_KIND.id, metadata='note')]
-        ),
-        ModelResponse(parts=[TextPart('Read it')]),
-    ]
-    requests = await _read_repeatedly(
-        tmp_path, ClearToolResults[object](max_messages=4, keep_pairs=1), reads=3, history=history
-    )
-
-    # `old` is never cleared, as nothing could mark it. The third read request clears `read_1` (marked),
-    # and the fourth counts from that clear, so `read_2` is kept rather than cleared one step later.
-    assert [[part.content for part in _returns(request)] for request in requests[1:]] == [
-        ['old', READ],
-        ['old', '[tool result cleared]', READ],
-        ['old', '[tool result cleared]', READ, READ],
-    ]
-    assert all(type(part) is ReadFileReturnPart for part in _returns(requests[-1]))
-
-
-@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
-async def test_clear_tool_results_does_not_count_from_another_strategys_clears(tmp_path: Path) -> None:
-    capabilities: list[AbstractCapability[object]] = [
-        DeduplicateFileReads[object](file_key=_file_key),
-        ClearToolResults[object](max_messages=4, keep_pairs=1),
-    ]
-    requests = await _read_repeatedly(tmp_path, capabilities, reads=2)
-
-    # On the third request `DeduplicateFileReads` clears the superseded `read_1` first. That clear is not
-    # one of `ClearToolResults`', so its count still covers all five messages, and it clears `read_1` too.
-    third = _returns(requests[2])
-    assert [part.content for part in third] == ['[tool result cleared]', READ]
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
@@ -269,7 +212,11 @@ async def test_clear_tool_results_clears_a_failed_read(tmp_path: Path) -> None:
             return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'notes.txt'}, tool_call_id='notes')])
         return ModelResponse(parts=[TextPart('done')])
 
-    capabilities = [FileSystem[object](content_hashes=False), ClearToolResults[object](max_messages=4, keep_pairs=1)]
+    capabilities = [
+        FileSystem[object](content_hashes=False),
+        CompactionThreshold(tokens=1),
+        ClearToolResults[object](keep_pairs=1),
+    ]
     await Agent(FunctionModel(respond), capabilities=capabilities).run(
         'Read them', workspace=LocalWorkspaceBackend(tmp_path)
     )
@@ -304,7 +251,7 @@ async def test_clear_tool_results_clears_a_plain_return_carrying_the_read_file_k
     ]
     assert type(history[2].parts[0]) is ToolReturnPart
 
-    [result] = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    [result] = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
     assert type(result) is ToolReturnPart
     assert (result.content, result.tool_kind, result.outcome) == ('[tool result cleared]', READ_FILE_KIND.id, 'denied')
 
@@ -336,7 +283,7 @@ async def test_clear_tool_results_clears_typed_nested_returns_the_same_way_after
     if round_trip:
         history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
 
-    run_code, own = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    run_code, own = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
 
     if not round_trip:
         assert type(run_code.metadata['tool_returns']['1']) is ToolReturnPart
@@ -361,7 +308,7 @@ async def test_clearing_drops_a_nested_return_dicts_file_digests() -> None:
         ModelResponse(parts=[TextPart('Done')]),
     ]
 
-    [run_code] = _returns(await _first_request(ClearToolResults[object](max_messages=1, keep_pairs=0), history))
+    [run_code] = _returns(await _first_request(ClearToolResults[object](keep_pairs=0), history))
 
     assert run_code.metadata['tool_returns']['1'] == {
         'part_kind': 'tool-return',

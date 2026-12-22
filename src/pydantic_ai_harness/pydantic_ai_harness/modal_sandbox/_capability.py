@@ -13,13 +13,13 @@ from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_renamed
-from pydantic_ai_harness._workspace import with_authority
+from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_integer,
-    check_path_authority,
     check_provider,
     check_working_dir,
     reject_defer_loading,
+    workspace_authority,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.modal_sandbox._backend import (
@@ -186,6 +186,9 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
     idle_timeout: int | None = None
     """Seconds without activity after which Modal terminates a newly created sandbox; `None` never does."""
 
+    allow_internet_access: bool = True
+    """Whether a newly created sandbox can reach the network (Modal's `block_network` when `False`)."""
+
     working_dir: str | None = None
     """Absolute directory commands start in and relative paths resolve against; when `None`, `/root` on the
     default image, otherwise the image's own working directory."""
@@ -215,15 +218,18 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
     This flag and its warning go away in the stable harness release.
     """
 
-    authority: Authority = 'operator'
+    authority: Authority | Mapping[str, Authority] = 'operator'
     """The [authority][pydantic_ai.messages.Authority] of the sandbox's files: `'none'` for files nobody on the
     application's side wrote, such as a cloned third-party repository, and `'user'` for the user's own files.
-    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace]."""
+    Anything below `'operator'` wraps the workspace in an [`AuthorityWorkspace`][pydantic_ai.workspaces.AuthorityWorkspace].
+
+    It can also map paths to levels, such as `{'vendor': 'none'}`: `'.'` is the working directory (`'operator'`
+    when left out), and the most specific path wins, so a file beats its directory. Paths are sandbox paths: relative
+    ones resolve against the working directory, and `~` isn't expanded. See
+    [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
 
     path_authority: Mapping[str, Authority] | None = None
-    """Levels for some directories and files, overriding `authority` for the paths under them; the longest matching
-    path wins. Paths are sandbox paths: relative ones resolve against the working directory, and `~` isn't expanded.
-    See [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of]."""
+    """Deprecated: put these paths in the `authority` mapping instead."""
 
     _warned_no_tools: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether this instance has already warned that the run has no workspace tools."""
@@ -242,11 +248,12 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
+        allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
         warn_if_no_tools: bool = True,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
         workdir: str | None = None,
         client: modal.Client | None = None,
@@ -276,8 +283,10 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
                 f'seconds, got {sandbox_timeout!r}.'
             )
         check_integer('idle_timeout', idle_timeout, optional=True)
+        if type(allow_internet_access) is not bool:
+            raise UserError(f'allow_internet_access must be a bool, got {allow_internet_access!r}.')
         check_working_dir(working_dir)
-        check_path_authority(path_authority)
+        authority = workspace_authority('ModalSandbox', authority, path_authority, stacklevel=2)
         checked_desktop_size(desktop)
         self.id = id
         self.description = description
@@ -287,13 +296,14 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         self.create_app_if_missing = create_app_if_missing
         self.sandbox_timeout = sandbox_timeout
         self.idle_timeout = idle_timeout
+        self.allow_internet_access = allow_internet_access
         self.working_dir = working_dir
         self.env = env
         self.client = client
         self.desktop = desktop
         self.warn_if_no_tools = warn_if_no_tools
-        self.authority = authority
-        self.path_authority = path_authority
+        self.authority = authority  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.path_authority = None
         self._warned_no_tools = False
         self._sandbox_id_ref = _sandbox_id_ref(removed_arguments.get('sandbox_id'))
 
@@ -308,11 +318,12 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
+        allow_internet_access: bool = True,
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
         warn_if_no_tools: bool = True,
-        authority: Authority = 'operator',
+        authority: Authority | Mapping[str, Authority] = 'operator',
         path_authority: Mapping[str, Authority] | None = None,
         **kwargs: Any,
     ) -> ModalSandbox[Any]:
@@ -333,6 +344,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
             create_app_if_missing=create_app_if_missing,
             sandbox_timeout=sandbox_timeout,
             idle_timeout=idle_timeout,
+            allow_internet_access=allow_internet_access,
             working_dir=working_dir,
             env=env,
             desktop=desktop,
@@ -357,8 +369,8 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
         await terminate_sandbox(ref.id, client=self.client)
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
-        """The backend for this run, in an `AuthorityWorkspace` when `authority` or `path_authority` asks for one."""
-        return with_authority(self._run_backend(ctx, ref=ref), self.authority, self.path_authority)
+        """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
+        return authority_workspace(self._run_backend(ctx, ref=ref), self.authority)
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build a backend without performing Modal I/O."""
@@ -372,6 +384,7 @@ class ModalSandbox(AbstractCapability[AgentDepsT]):
             create_app_if_missing=self.create_app_if_missing,
             sandbox_timeout=self.sandbox_timeout,
             idle_timeout=self.idle_timeout,
+            allow_internet_access=self.allow_internet_access,
             working_dir=self.working_dir,
             env=self.env,
             client=self.client,

@@ -154,6 +154,17 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_page_content_loads_no_refused_url` and
   `test_another_contexts_document_is_passed_on_unchanged` in
   `tests/harness/playwright/test_playwright_chromium.py`.
+- Playwright's Chromium switches sit in its driver bundle
+  `driver/package/lib/coreBundle.js` as `disabledFeatures = [` with one quoted name
+  per line (comments between) up to `].filter(`, it appends a launch's own `args`
+  after its `--disable-features`, and Chromium keeps only the last
+  `--disable-features`. `Reporting` and `NetworkErrorLogging` are the feature names
+  that turn off Reporting API and NEL uploads. Verified 2026-12-12 against 1.61.0
+  through 1.66.0 and Chromium 159. Source:
+  <https://source.chromium.org/chromium/chromium/src/+/main:services/network/public/cpp/features.cc>.
+  Re-check: run `test_the_installed_bundle_lists_playwrights_features` and
+  `test_a_launched_browser_queues_no_report`, or grep the bundle for
+  `disabledFeatures = [`.
 """
 
 from __future__ import annotations
@@ -166,13 +177,14 @@ import sys
 import warnings
 from collections import deque
 from collections.abc import Awaitable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, TypeVar
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse
+from urllib.request import getproxies_environment
 
 import anyio
 from opentelemetry import trace
@@ -192,10 +204,13 @@ from pydantic_ai_harness._browser_egress import (
     refusal_reason,
     request_kind,
 )
+from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
+    import playwright  # only to find the driver bundle
+
     # `TargetClosedError` is not re-exported from `playwright.async_api`; see the module docstring.
     from playwright._impl._errors import TargetClosedError as TargetClosedError
     from playwright.async_api import (
@@ -219,6 +234,7 @@ if TYPE_CHECKING:
         BrowserContext as PlaywrightBrowserContext,
         Page as PlaywrightPage,
         Playwright as PlaywrightDriver,
+        ProxySettings,
         Request as PlaywrightRequest,
         Route as PlaywrightRoute,
         StorageState,
@@ -422,12 +438,51 @@ and hands the original only that copy. Like the original, it reports an error as
 promise.
 """
 
-_ENFORCED_POLICY_LAUNCH_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
-"""Chromium switches a browser the session launches gets under an enforced policy.
+_ENFORCED_POLICY_ARGS = ('--disable-blink-features=FedCm,SharedWorker,WebSocketStream',)
+"""Chromium switches a browser the session launches always gets under an enforced policy."""
 
-Not `--disable-features`: Playwright passes its own list under that switch, and Chromium
-keeps only the last one, so a second list would replace Playwright's.
-"""
+_PLAYWRIGHT_BUNDLE = anyio.Path(playwright.__file__).parent / 'driver' / 'package' / 'lib' / 'coreBundle.js'
+_PLAYWRIGHT_FEATURE = re.compile(r'"(\w+)",?')
+
+
+_FEATURE_SWITCHES: dict[anyio.Path, tuple[str, ...]] = {}
+"""The `--disable-features` switch read from each driver bundle, which cannot change within a process."""
+
+
+def _feature_switches(bundle: str) -> tuple[str, ...] | None:
+    """Playwright's `--disable-features` from its driver `bundle` plus Reporting and NEL, or `None` if not read exactly."""
+    listed, _, rest = bundle.partition('disabledFeatures = [')[2].partition(']')
+    lines = [line for raw in listed.splitlines() if (line := raw.strip()) and not line.startswith('//')]
+    matches = [_PLAYWRIGHT_FEATURE.fullmatch(line) for line in lines]
+    if not rest.startswith('.filter(') or not matches or not all(matches):
+        return None
+    features = ','.join(match.group(1) for match in matches if match)
+    return (f'--disable-features={features},Reporting,NetworkErrorLogging',)
+
+
+async def _enforced_policy_launch_args() -> tuple[str, ...]:
+    """Chromium switches a browser the session launches gets under an enforced policy.
+
+    Chromium keeps only the last `--disable-features`, so the one added here repeats the list in Playwright's
+    driver bundle before turning off the Reporting API and Network Error Logging, whose reports skip the route
+    guard. A bundle whose list isn't exactly one quoted name per line leaves Playwright's switch, and those
+    reports, in place, with a warning.
+    """
+    if (switches := _FEATURE_SWITCHES.get(_PLAYWRIGHT_BUNDLE)) is None:
+        try:
+            switches = _feature_switches(await _PLAYWRIGHT_BUNDLE.read_text('utf-8'))
+        except OSError:
+            switches = None
+        if switches is None:
+            warnings.warn(
+                f"Playwright's disabled features could not be read from {_PLAYWRIGHT_BUNDLE}, so the browser keeps "
+                'the Reporting API and Network Error Logging, whose reports skip the egress policy.',
+                stacklevel=2,
+            )
+            switches = ()
+        _FEATURE_SWITCHES[_PLAYWRIGHT_BUNDLE] = switches
+    return (*_ENFORCED_POLICY_ARGS, *switches)
+
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
 """Run in each dedicated script context, nested ones included, under an enforced policy.
@@ -1136,6 +1191,8 @@ class PlaywrightBrowserSession:
         self._pending_child_replies: dict[int, anyio.Event] = {}
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
+        self._proxy_stack = AsyncExitStack()
+        self._proxy: ProxySettings | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
         self._page_error_listeners: dict[_Page, Callable[[object], None]] = {}
@@ -1870,7 +1927,8 @@ class PlaywrightBrowserSession:
         and the sandbox is what keeps a compromised renderer inside the browser.
         A browser reached over `cdp_url` is already running, so its own
         configuration decides this. Under an enforced policy, a launched browser also
-        gets `_ENFORCED_POLICY_LAUNCH_ARGS`.
+        gets `_enforced_policy_launch_args`, and `_launch_proxy` decides what it
+        connects through.
         """
         if self._cdp_url is None and self._cdp_url_function is not None:
             endpoint = self._cdp_url_function()
@@ -1889,7 +1947,8 @@ class PlaywrightBrowserSession:
                 headless=self._headless,
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
-                args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
+                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
+                proxy=await self._launch_proxy(),
             )
         # Binary genuinely absent: raise a clear install hint, or fetch it when
         # opted in. A launch failure with the binary present (sandbox, missing
@@ -1904,6 +1963,42 @@ class PlaywrightBrowserSession:
             warnings.warn(self.launch_error, BrowserUnavailableWarning, stacklevel=2)
         return browser
 
+    async def _launch_proxy(self) -> ProxySettings | None:
+        """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
+
+        `None` without the address block, and when a proxy is already set: replacing it would cut off a host that
+        reaches the web only through it. A proxy is set when the `http_proxy`, `https_proxy` or `all_proxy` variable
+        is, or on macOS and Windows when the system settings hold an HTTP, HTTPS or SOCKS proxy. A `socks_proxy`
+        variable does not count, since Chromium ignores it. The system settings are read directly because
+        `urllib.request.getproxies` skips them whenever any `*_proxy` variable is set, `NO_PROXY` included.
+
+        A proxy set any other way, such as a PAC script, a Linux desktop setting, `socks_proxy` alone, or a SOCKS-only
+        macOS system setting under Python 3.11, isn't detected: the browser still connects through the local proxy,
+        so a host it can reach only through that proxy fails.
+
+        The proxy applies the private-address block to every address it dials, so a name that resolved to a public
+        address for the route guard cannot reach a private one when Chromium connects. `<-loopback>` is passed
+        explicitly, so loopback and link-local hosts go through the proxy whatever
+        `PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK` says.
+        """
+        if not self.policy.block_private_addresses:
+            return None
+        proxies = set(getproxies_environment()) & {'http', 'https', 'all'}
+        if sys.platform == 'darwin':
+            from urllib.request import getproxies_macosx_sysconf
+
+            proxies |= set(getproxies_macosx_sysconf()) & {'http', 'https', 'all', 'socks'}
+        elif sys.platform == 'win32':
+            from urllib.request import getproxies_registry
+
+            proxies |= set(getproxies_registry()) & {'http', 'https', 'all', 'socks'}
+        if proxies:
+            return None
+        if self._proxy is None:
+            port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+            self._proxy = {'server': f'socks5://127.0.0.1:{port}', 'bypass': '<-loopback>'}
+        return self._proxy
+
     async def _install_and_retry(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle | None:
         """Fetch Chromium and relaunch once.
 
@@ -1917,7 +2012,8 @@ class PlaywrightBrowserSession:
                 headless=self._headless,
                 chromium_sandbox=self._chromium_sandbox,
                 timeout=self._launch_timeout_ms,
-                args=_ENFORCED_POLICY_LAUNCH_ARGS if self.policy.enforced() else (),
+                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
+                proxy=await self._launch_proxy(),
             )
         self.launch_error = f'{_CHROMIUM_MISSING_MESSAGE}\nAuto-install failed:\n{install_output[-300:]}'
         return None
@@ -2172,7 +2268,7 @@ class PlaywrightBrowserSession:
         """Release everything the session started, without masking the run's own failure.
 
         Page-event tasks are cancelled first so none outlives the browser it acts
-        on. A `close()` failure still exits the driver, and when the run is
+        on. A `close()` failure still exits the driver and stops the proxy, and when the run is
         already unwinding the teardown error is dropped: the exception the caller
         is carrying is the one worth reporting.
 
@@ -2219,6 +2315,9 @@ class PlaywrightBrowserSession:
             except Exception:
                 if exc_type is None:
                     raise
+            finally:
+                self._proxy = None
+                await self._proxy_stack.aclose()
 
 
 async def _moved_through_history(page: _Page, traverse: Callable[[], Awaitable[object]]) -> bool:

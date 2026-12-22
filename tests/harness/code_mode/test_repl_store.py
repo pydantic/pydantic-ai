@@ -12,6 +12,8 @@ import anyio
 import pytest
 
 from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     ImageUrl,
     ModelMessage,
@@ -26,6 +28,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tool_manager import ToolManager
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeReplStore, CodeModeToolset
@@ -413,7 +416,9 @@ class TestCodeModeReplStore:
         capability = CodeMode[None](eager=True, repl_store=store)
         root = capability.get_wrapper_toolset(ReleasingToolset(tools=[Tool(stubborn)]))
         assert isinstance(root, CodeModeToolset)
-        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1')
+        ctx = RunContext[None](
+            deps=None, model=TestModel(), usage=RunUsage(), conversation_id='c1', _in_flight=InFlightRegistry([])
+        )
         async with root:
             ctx.tool_manager = await ToolManager(toolset=root).for_run_step(ctx)
             code = 'x = await stubborn()\nx\n'
@@ -425,7 +430,63 @@ class TestCodeModeReplStore:
             async for _ in capability.wrap_run_event_stream(ctx, stream=events()):
                 pass
             await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # A run closes its registry before its toolsets exit, which cancels the pump. Releasing the tool only once
+            # teardown gave up on it needs a hand-built run, so close the registry the way the run does.
+            await ctx.in_flight._aclose(raise_callback_errors=False)  # pyright: ignore[reportPrivateUsage]
 
         await asyncio.wait_for(finished.wait(), timeout=READINESS_WAIT_TIMEOUT)
         assert store.loads == ['c1']
         assert store.saves == []
+
+    async def test_a_pump_abandoned_but_finished_before_exit_is_saved(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A pump given up on after a late restart doesn't block the save once its tool has finished."""
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._eager.CANCEL_TIMEOUT_SECONDS', 0)
+        started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls: list[str] = []
+
+        async def stubborn() -> str:
+            calls.append('stubborn')
+            if len(calls) > 1:
+                return 'again'
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Swallow the cancellation and keep working until the test releases the tool.
+                await release.wait()
+            finished.set()
+            return 'late'
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                yield 'done'
+                return
+            args = json.dumps({'code': 'await stubborn()\nx = 1\nx', 'restart': True})
+            code_end = args.index(', "restart"')
+            yield {0: DeltaToolCall(name='run_code', json_args=args[:code_end])}
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            # The late restart discards the running pump, which ignores the cancellation and is abandoned.
+            yield {0: DeltaToolCall(json_args=args[code_end:])}
+
+        class ReleaseOnDispatch(AbstractCapability[None]):
+            """Lets the stubborn tool go once the streamed call is dispatched, after its pump was abandoned."""
+
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                if tool_def.name == 'run_code':
+                    release.set()
+                return args
+
+        store = MemoryReplStore()
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            deps_type=type(None),
+            capabilities=[CodeMode[None](eager=True, repl_store=store), ReleaseOnDispatch()],
+        )
+        agent.tool_plain(stubborn)
+
+        assert (await agent.run('go', conversation_id='c1')).output == 'done'
+        assert finished.is_set()
+        assert calls == ['stubborn', 'stubborn']
+        assert store.saves == [('c1', True)]

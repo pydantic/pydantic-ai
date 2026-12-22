@@ -13,7 +13,8 @@ judge_calls: list[str] = []
 def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     prompt = str(messages[-1].parts)
     judge_calls.append(prompt)
-    if 'judge_steered' in prompt:
+    # The judge's earlier steer, as the trajectory it is shown labels it.
+    if 'trajectory_judge.feedback' in prompt:
         return ModelResponse(parts=[ToolCallPart('final_result_AllGood', {})])
     return ModelResponse(parts=[ToolCallPart('final_result_Steer', {'message': 'Cite the file you read.'})])
 

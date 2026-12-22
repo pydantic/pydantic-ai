@@ -76,6 +76,8 @@ __all__ = (
     'FallbackPredicates',
     'has_no_actionable_output',
     'SpecModelError',
+    'SpecFallbackError',
+    'SPEC_FALLBACK_ERRORS',
     'spec_list',
     'spec_error_types',
     'FallbackChain',
@@ -182,11 +184,20 @@ SpecModelError = Literal[
 Every public `ModelAPIError` class, `ContentFilterError` and `OutputTokenLimitExceeded`.
 """
 
+SpecFallbackError = Literal[SpecModelError, 'UnsupportedSettingWarning']
+"""The exceptions an agent spec can name in a `ModelFallback`'s `fallback_on`: those `RetryOnModelErrors` takes, and
+`UnsupportedSettingWarning`."""
+
 _ExceptionT = TypeVar('_ExceptionT', bound=Exception)
 
 _SPEC_MODEL_ERRORS: dict[str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded]] = {
     name: getattr(_exceptions, name) for name in get_args(SpecModelError)
 }
+
+
+SPEC_FALLBACK_ERRORS: dict[
+    str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded | UnsupportedSettingWarning]
+] = {name: getattr(_exceptions, name) for name in get_args(SpecFallbackError)}
 
 
 def spec_list(value: object, *, owner: str, param: str) -> Sequence[object]:
@@ -272,8 +283,8 @@ class FallbackPredicates:
 
     The agent only raises `ContentFilterError` once a response is accepted, too late to fall back from or retry the
     error, so the exception type stands for any response with `finish_reason='content_filter'`, with or without
-    partial output, which the provider says to discard. Streamed responses skip it without a warning, unlike response
-    handlers: a stream's finish reason is only known once it has been streamed, so a streamed refusal is accepted.
+    partial output, which the provider says to discard. Streamed responses skip it, without a warning: a streamed
+    refusal is accepted, and only response handlers judge a streamed response.
     """
     output_token_limit: bool = False
     """Whether the predicates name `OutputTokenLimitExceeded`, so a response the output token limit cut off matches.
@@ -281,7 +292,7 @@ class FallbackPredicates:
     Like `content_filter`, the exception type stands for any response with `finish_reason='length'`, as the agent only
     raises the error once a response is accepted: one with no usable output, but also text that was cut off, which is
     otherwise the run's output, and the rare response with complete output, such as tool calls that all parse, that
-    still reached the limit. Streamed responses skip it without a warning, like refusals.
+    still reached the limit. Streamed responses skip it, without a warning, like refusals.
     """
     empty_error_response: bool = False
     """Whether the predicates name `ModelEmptyResponseError`, so an empty response the provider ended with an error matches.
@@ -380,12 +391,20 @@ class FallbackPredicates:
         else:
             self.exception_handlers.append(handler)
 
-    async def matches(self, value: Exception | ModelResponse) -> bool:
-        """Check if any handler matches `value`, an error or a response."""
-        if isinstance(value, ModelResponse) and (
-            (self.content_filter and value.finish_reason == 'content_filter')
-            or (self.output_token_limit and value.finish_reason == 'length')
-            or (self.empty_error_response and value.finish_reason == 'error' and has_no_actionable_output(value))
+    async def matches(self, value: Exception | ModelResponse, *, streamed: bool = False) -> bool:
+        """Check if any handler matches `value`, an error or a response.
+
+        A `streamed` response is only judged by the response handlers, as a streamed refusal, cut-off or empty
+        `finish_reason='error'` response is accepted (see `content_filter`).
+        """
+        if (
+            isinstance(value, ModelResponse)
+            and not streamed
+            and (
+                (self.content_filter and value.finish_reason == 'content_filter')
+                or (self.output_token_limit and value.finish_reason == 'length')
+                or (self.empty_error_response and value.finish_reason == 'error' and has_no_actionable_output(value))
+            )
         ):
             return True
         handlers = self.exception_handlers if isinstance(value, Exception) else self.response_handlers
@@ -497,9 +516,12 @@ class FallbackChain:
     rejected_responses: list[ModelResponse] = field(default_factory=list[ModelResponse])
     log: AttemptLog = field(default_factory=AttemptLog)
 
-    async def falls_back(self, failure: Exception | ModelResponse) -> bool:
-        """Whether `fallback_on` moves on from `failure`, an error or a response, noting it for the group if so."""
-        if not await self.predicates.matches(failure):
+    async def falls_back(self, failure: Exception | ModelResponse, *, streamed: bool = False) -> bool:
+        """Whether `fallback_on` moves on from `failure`, an error or a response, noting it for the group if so.
+
+        A `streamed` response is only judged by the response handlers.
+        """
+        if not await self.predicates.matches(failure, streamed=streamed):
             return False
         if isinstance(failure, Exception):
             self.exceptions.append(failure)

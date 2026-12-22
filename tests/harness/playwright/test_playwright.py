@@ -17,10 +17,12 @@ import inspect
 import json
 import socket
 import sys
+import urllib.request
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
 
@@ -32,8 +34,14 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Tracer
 from playwright._impl._errors import TargetClosedError
-from playwright.async_api import Error as PlaywrightError, StorageState, TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import (
+    Error as PlaywrightError,
+    ProxySettings,
+    StorageState,
+    TimeoutError as PlaywrightTimeoutError,
+)
 
+import pydantic_ai_harness
 import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
@@ -73,17 +81,37 @@ from pydantic_ai_harness.playwright import (
     RequestKind,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.conftest import IsStr
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LEGACY_WRAPPER_NOUNS,
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
+from tests.harness._socks_client import (
+    PUBLIC_ADDRESS,
+    dial_public_on_loopback,
+    name as socks_name,
+    rebind_after_first_lookup,
+    serve_echo,
+    socks_connect,
+)
 
 _STORAGE_STATE: StorageState = {'cookies': [{'name': 'session', 'value': 'abc', 'domain': 'example.com', 'path': '/'}]}
 
 _HISTORY_RESPONSE = object()
 
+_BLINK_SWITCH = '--disable-blink-features=FedCm,SharedWorker,WebSocketStream'
+
+_BUNDLE = """disabledFeatures = [
+      // A comment
+      "First",
+      "Second"
+    ].filter(Boolean);
+    enabledFeatures = () => [
+      "Enabled"
+    ].filter(Boolean);
+"""
 
 # --- Doubles for the Playwright API surface ---------------------------------
 
@@ -939,6 +967,7 @@ class _FakeChromium:
         self.no_defaults: list[bool | None] = []
         self.launch_timeouts: list[int] = []
         self.launch_args: list[list[str]] = []
+        self.proxies: list[ProxySettings | None] = []
         self.browser: _FakePlaywrightBrowser | None = None
         self.browsers: list[_FakePlaywrightBrowser] = []
 
@@ -953,11 +982,13 @@ class _FakeChromium:
         chromium_sandbox: bool = False,
         timeout: int | None = None,
         args: Sequence[str] | None = None,
+        proxy: ProxySettings | None = None,
     ) -> _FakePlaywrightBrowser:
         self.launched.append(headless)
         self.sandboxed.append(chromium_sandbox)
         self.launch_timeouts.append(timeout if timeout is not None else -1)
         self.launch_args.append(list(args or ()))
+        self.proxies.append(proxy)
         if self._launch_error is not None:
             raise self._launch_error
         self.browser = _FakePlaywrightBrowser(self._page, close_error=self._close_error)
@@ -4205,6 +4236,11 @@ def test_public_exports() -> None:
     assert DEFAULT_ALLOWLIST_REACH == frozenset({'navigation', 'data'})
     assert DEFAULT_RESOLVED_KINDS == frozenset(get_args(RequestKind))
     assert set(get_args(RequestKind)) == {'navigation', 'subframe', 'data', 'subresource'}
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS is DEFAULT_ACTION_TIMEOUT_MS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS is DEFAULT_MAX_CONTENT_TOKENS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS is DEFAULT_NAVIGATION_TIMEOUT_MS
+    assert pydantic_ai_harness.DEFAULT_ALLOWLIST_REACH is DEFAULT_ALLOWLIST_REACH
+    assert pydantic_ai_harness.DEFAULT_RESOLVED_KINDS is DEFAULT_RESOLVED_KINDS
 
 
 # --- Embedded frames --------------------------------------------------------
@@ -4925,22 +4961,53 @@ class TestEnforcedPolicyPageApis:
 
     @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['enforced', 'nothing-enforced'])
     async def test_launch_switches_follow_the_policy(
-        self, monkeypatch: pytest.MonkeyPatch, block_private_addresses: bool
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, block_private_addresses: bool
     ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
         cm = _install_fake_driver(monkeypatch, _FakePage())
         agent = Agent(
             TestModel(call_tools=['screenshot']),
             capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
         )
         await agent.run('screenshot the page')
-        switches: list[str] = (
-            ['--disable-blink-features=FedCm,SharedWorker,WebSocketStream'] if block_private_addresses else []
+        switches = [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        assert cm.driver.chromium.launch_args == [switches if block_private_addresses else []]
+
+    async def test_the_installed_bundle_lists_playwrights_features(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        await agent.run('screenshot the page')
+        features = IsStr(
+            regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,(\w+,)+Reporting,NetworkErrorLogging'
         )
-        assert cm.driver.chromium.launch_args == [switches]
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH, features]]
+
+    @pytest.mark.parametrize(
+        'bundle',
+        [
+            pytest.param('', id='empty'),
+            pytest.param('disabledFeatures = [].filter(Boolean)', id='no-list'),
+            pytest.param(_BUNDLE.replace('].filter', ']', 1), id='unbounded'),
+            pytest.param(_BUNDLE.replace('"Second"', 'process.env.X ? "Second" : ""'), id='expression'),
+            pytest.param(None, id='missing'),
+        ],
+    )
+    async def test_an_unreadable_bundle_keeps_playwrights_features(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None
+    ) -> None:
+        _use_bundle(monkeypatch, tmp_path, bundle)
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        with pytest.warns(UserWarning, match="Playwright's disabled features could not be read") as record:
+            await agent.run('screenshot the page')
+            await agent.run('screenshot the page')
+        assert len(record) == 1
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH], [_BLINK_SWITCH]]
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
         cm = _install_fake_driver(monkeypatch, _FakePage(), executable_missing=True)
 
         async def installed() -> None:
@@ -4951,7 +5018,164 @@ class TestEnforcedPolicyPageApis:
             TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(auto_install_chromium=True)]
         )
         await agent.run('screenshot the page')
-        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
+        assert cm.driver.chromium.launch_args == [
+            [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        ]
+        proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
+        assert cm.driver.chromium.proxies == [proxy]
+
+
+def _use_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None) -> None:
+    """Point the session at a Playwright driver bundle holding `bundle`, or at none."""
+    path = tmp_path / 'coreBundle.js'
+    if bundle is not None:
+        path.write_text(bundle)
+    monkeypatch.setattr(toolset_module, '_PLAYWRIGHT_BUNDLE', anyio.Path(path))
+
+
+class _AdmitsEverything(EgressPolicy):
+    """An override the route guard follows for every request."""
+
+    def refuse(self, request: EgressRequest) -> str | None:
+        return None
+
+
+class TestConnectionProxy:
+    """With the private-address block on, a launched Chromium connects through a proxy that checks what it dials."""
+
+    @pytest.mark.parametrize('variable', ['http_proxy', 'HTTPS_PROXY', 'all_proxy'])
+    async def test_a_launched_browser_keeps_a_proxy_that_is_already_set(
+        self, monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setenv(variable, 'http://proxy.example:3128')
+        async with PlaywrightBrowserSession() as session:
+            await session.ensure_page()
+        assert cm.driver.chromium.proxies == [None]
+
+    @pytest.mark.parametrize(
+        ('platform', 'reader', 'settings', 'environment'),
+        [
+            pytest.param(
+                'darwin', 'getproxies_macosx_sysconf', {'http': 'http://p:1'}, {'NO_PROXY': 'x'}, id='mac-no-proxy'
+            ),
+            pytest.param(
+                'win32', 'getproxies_registry', {'https': 'http://p:1'}, {'NO_PROXY': 'x'}, id='windows-no-proxy'
+            ),
+            pytest.param('darwin', 'getproxies_macosx_sysconf', {'socks': 'http://p:1'}, {}, id='mac-socks'),
+            pytest.param(
+                'win32', 'getproxies_registry', {'socks': 'http://p:1'}, {'socks_proxy': 'x'}, id='windows-socks'
+            ),
+        ],
+    )
+    async def test_a_proxy_in_the_system_settings_is_kept_whatever_other_variables_are_set(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        platform: str,
+        reader: str,
+        settings: dict[str, str],
+        environment: dict[str, str],
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setattr(sys, 'platform', platform)
+        monkeypatch.setattr(urllib.request, reader, lambda: settings, raising=False)
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
+        async with PlaywrightBrowserSession() as session:
+            await session.ensure_page()
+        assert cm.driver.chromium.proxies == [None]
+
+    async def test_a_socks_proxy_variable_alone_does_not_count_as_a_proxy_that_is_set(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setenv('socks_proxy', 'socks5://proxy.example:1080')
+        async with PlaywrightBrowserSession() as session:
+            await session.ensure_page()
+        assert cm.driver.chromium.proxies == [
+            {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
+        ]
+
+    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
+    async def test_a_launched_browser_gets_the_proxy_with_the_address_block(
+        self, monkeypatch: pytest.MonkeyPatch, block_private_addresses: bool
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(
+            TestModel(call_tools=['screenshot']),
+            capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
+        )
+        await agent.run('screenshot the page')
+        proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
+        assert cm.driver.chromium.proxies == ([proxy] if block_private_addresses else [None])
+
+    async def test_a_retried_launch_reuses_the_proxy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('no display'))
+        async with PlaywrightBrowserSession() as session:
+            for _ in range(2):
+                with pytest.raises(PlaywrightError, match='no display'):
+                    await session.ensure_page()
+        first, second = cm.driver.chromium.proxies
+        assert first is not None and first == second
+
+    @pytest.mark.parametrize(
+        ('policy', 'kind'),
+        [
+            pytest.param(_AdmitsEverything(), 'navigation', id='override-admits-it'),
+            pytest.param(EgressPolicy(resolved_kinds=frozenset({'navigation'})), 'subresource', id='kind-not-resolved'),
+        ],
+    )
+    async def test_the_proxy_refuses_a_private_address_the_route_guard_admits(
+        self, monkeypatch: pytest.MonkeyPatch, policy: EgressPolicy, kind: RequestKind
+    ) -> None:
+        """The proxy applies the private-address block alone, whatever the session's policy says about the request."""
+
+        async def loopback(host: str) -> tuple[str, ...]:
+            return ('127.0.0.1',)
+
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        monkeypatch.setattr(egress_module, 'getaddrinfo', loopback)
+        async with serve_echo() as echo:
+            async with PlaywrightBrowserSession(policy=policy) as session:
+                await session.ensure_page()
+                proxy = cm.driver.chromium.proxies[-1]
+                assert proxy is not None and 'server' in proxy
+                port = int(proxy['server'].rsplit(':', 1)[1])
+                admitted = await session.decide(EgressRequest(url=f'http://private.example:{echo.port}/', kind=kind))
+                _, writer, reply = await socks_connect(port, socks_name('private.example', echo.port))
+                writer.close()
+                await writer.wait_closed()
+            assert echo.connections == []
+        assert (admitted, reply[:2]) == (None, b'\x05\x02')
+
+    async def test_the_proxy_dials_what_the_guard_checked_and_closes_with_the_session(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The guard's lookup answers with a public address and every later one with loopback, as a rebinding name can.
+
+        The proxy dials the address the guard checked for the name it already looked up, and refuses a name whose
+        lookup answers with loopback. Ending the session closes the connection it relayed.
+        """
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        rebind_after_first_lookup(monkeypatch)
+        dialed = dial_public_on_loopback(monkeypatch)
+        async with serve_echo() as echo:
+            async with PlaywrightBrowserSession() as session:
+                await session.ensure_page()
+                proxy = cm.driver.chromium.proxies[-1]
+                assert proxy is not None and 'server' in proxy
+                port = int(proxy['server'].rsplit(':', 1)[1])
+                checked = await session.decide(
+                    EgressRequest(url=f'http://rebind.example:{echo.port}/', kind='navigation')
+                )
+                reader, writer, relayed = await socks_connect(port, socks_name('rebind.example', echo.port))
+                _, refused_writer, refused = await socks_connect(port, socks_name('private.example', echo.port))
+                refused_writer.close()
+                await refused_writer.wait_closed()
+            assert await reader.read() == b''
+            writer.close()
+            await writer.wait_closed()
+        assert (checked, relayed[:2], refused[:2], dialed) == (None, b'\x05\x00', b'\x05\x02', [PUBLIC_ADDRESS])
 
 
 class TestMessageRedaction:
@@ -5108,6 +5332,7 @@ class _HangingContextChromium(_FakeChromium):
         chromium_sandbox: bool = False,
         timeout: int | None = None,
         args: Sequence[str] | None = None,
+        proxy: ProxySettings | None = None,
     ) -> _FakePlaywrightBrowser:
         return _HangingContextBrowser(self._page)
 

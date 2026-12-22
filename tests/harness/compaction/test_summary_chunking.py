@@ -9,7 +9,8 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.exceptions import ModelContextWindowExceededError
+from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest, CompactionThreshold
+from pydantic_ai.exceptions import ModelContextWindowExceededError, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -20,17 +21,21 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
     estimate_token_count,
 )
+from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE
+from tests.harness.compaction._compact import handled
 
 try:
     from logfire.testing import CaptureLogfire
@@ -40,8 +45,11 @@ except ImportError:  # pragma: no cover
     logfire_installed = False
 
 
-_WINDOW = 2_000
-"""The summarizer's context window in these tests, far smaller than the histories they summarize."""
+_NOTE_TOKENS = len(HARNESS_HISTORY_NOTE) // 4
+"""What the note on reading the transcript, which every summary request's instructions carry, takes of a window."""
+
+_WINDOW = 2_300 + _NOTE_TOKENS
+"""The summarizer's context window in these tests, far smaller than the histories they summarize, with room for the note."""
 
 
 class _Summarizer:
@@ -81,7 +89,7 @@ def _reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 def _agent(compaction: SummarizingCompaction[None]) -> Agent[None, str]:
-    return Agent(FunctionModel(_reply), deps_type=type(None), capabilities=[compaction])
+    return Agent(FunctionModel(_reply), deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), compaction])
 
 
 def _turns(count: int, size: int = 1_200) -> list[ModelMessage]:
@@ -121,9 +129,7 @@ def _compaction(
     """A compaction that summarizes all of a history with *summarizer* when the next prompt is added."""
     return SummarizingCompaction(
         summarizer.model,
-        max_messages=2,
         keep_messages=1,
-        preserve_first_user_message=False,
         tool_return_max_chars=tool_return_max_chars,
         model_settings=model_settings,
         instructions=instructions,
@@ -135,8 +141,11 @@ def _compaction(
     )
 
 
-_TINY_WINDOW = 200
-"""A window that a handful of short turns overflows many times over, so the request bound is reached cheaply."""
+_TINY_WINDOW = 200 + _NOTE_TOKENS
+"""A window that a handful of short turns overflows many times over, so the request bound is reached cheaply.
+
+It holds the note on reading the transcript that every summary request's instructions carry, on top of 200 tokens.
+"""
 
 
 def _tiny_compaction(
@@ -145,10 +154,14 @@ def _tiny_compaction(
     tool_return_max_chars: int | None = 500,
     tokenizer: Callable[[str], int] | None = None,
 ) -> SummarizingCompaction[None]:
-    """A compaction with a bare prompt and instructions, leaving most of `_TINY_WINDOW` to the transcript."""
+    """A compaction with a bare prompt and instructions, leaving most of `_TINY_WINDOW` to the transcript.
+
+    The summary's reserve is the 50 tokens a quarter of 200 is, so the note doesn't grow it.
+    """
     return _compaction(
         summarizer,
         tool_return_max_chars=tool_return_max_chars,
+        model_settings=ModelSettings(max_tokens=50),
         tokenizer=tokenizer,
         summary_prompt='{messages}',
         instructions='Summarize.',
@@ -156,8 +169,8 @@ def _tiny_compaction(
 
 
 async def _compact_directly(compaction: SummarizingCompaction[None], history: list[ModelMessage]) -> list[ModelMessage]:
-    """Call `compact()` itself, as `compact_now()` and a `TieredCompaction` tier do, outside its own trigger."""
-    return await compaction.compact(history, RunContext(deps=None, model=FunctionModel(_reply), usage=RunUsage()))
+    """Call the `compact_history` hook itself, as a manual compaction does."""
+    return await handled(compaction, history)
 
 
 async def _assert_skipped_on_its_trigger(
@@ -193,7 +206,7 @@ class TestSummarizingCompaction:
 
         result = await agent.run('next', message_history=history)
 
-        assert len(summarizer.prompts) == snapshot(4)
+        assert len(summarizer.prompts) == snapshot(6)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
         assert all(tokens <= _WINDOW for tokens in summarizer.request_tokens)
 
@@ -219,7 +232,7 @@ class TestSummarizingCompaction:
         anchors = [
             re.findall(r'<previous-summary>\n(.*?)\n</previous-summary>', prompt) for prompt in summarizer.prompts
         ]
-        assert anchors == snapshot([[], ['summary 1'], ['summary 2'], ['summary 3']])
+        assert anchors == snapshot([[], ['summary 1'], ['summary 2'], ['summary 3'], ['summary 4'], ['summary 5']])
         # Every turn is summarized exactly once, oldest first.
         questions = [re.findall(r'question (\d+)', prompt) for prompt in summarizer.prompts]
         assert [int(index) for chunk in questions for index in chunk] == list(range(12))
@@ -249,7 +262,9 @@ class TestSummarizingCompaction:
         anchors = [
             re.findall(r'<previous-summary>\n(.*?)\n</previous-summary>', prompt) for prompt in summarizer.prompts
         ]
-        assert anchors == snapshot([['earlier summary'], ['summary 1'], ['summary 2'], ['summary 3']])
+        assert anchors == snapshot(
+            [['earlier summary'], ['summary 1'], ['summary 2'], ['summary 3'], ['summary 4'], ['summary 5']]
+        )
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_chunk_keeps_each_tool_call_with_its_return(self) -> None:
@@ -259,12 +274,12 @@ class TestSummarizingCompaction:
 
         await agent.run('next', message_history=history)
 
-        assert len(summarizer.prompts) == snapshot(5)
+        assert len(summarizer.prompts) == snapshot(7)
         for index in range(40):
-            [prompt] = [prompt for prompt in summarizer.prompts if f'name="tool_{index}"' in prompt]
-            assert prompt.count(f'name="tool_{index}"') == 2
-            assert f'<message role="tool_call" name="tool_{index}">' in prompt
-            assert f'<message role="tool_return" name="tool_{index}">' in prompt
+            [prompt] = [prompt for prompt in summarizer.prompts if f'tool="tool_{index}"' in prompt]
+            assert prompt.count(f'tool="tool_{index}"') == 2
+            assert re.search(rf'<summary_part role="tool_call" step="\d+" tool="tool_{index}"', prompt)
+            assert re.search(rf'<summary_part role="tool_return" step="\d+" tool="tool_{index}"', prompt)
 
     async def test_the_summary_budget_is_left_free_in_every_request(self) -> None:
         """The summarizer's `max_tokens` is reserved for the summary, so a larger one makes smaller chunks."""
@@ -279,7 +294,7 @@ class TestSummarizingCompaction:
         # The default reserve is a quarter of the window, at most 8,192 tokens.
         assert all(tokens <= _WINDOW - _WINDOW // 4 for tokens in default.request_tokens)
         assert all(tokens <= _WINDOW - 1_200 for tokens in reserved.request_tokens)
-        assert (len(default.prompts), len(reserved.prompts)) == snapshot((4, 12))
+        assert (len(default.prompts), len(reserved.prompts)) == snapshot((6, 12))
 
     async def test_a_summarizer_setting_reserve_on_the_capability_counts(self) -> None:
         history = _turns(12)
@@ -313,8 +328,8 @@ class TestSummarizingCompaction:
         assert all(tokens <= _WINDOW for tokens in summarizer.request_tokens)
         for index in range(3):
             # Each return is summarized, cut with the truncation marker rather than dropped.
-            [prompt] = [prompt for prompt in summarizer.prompts if f'name="tool_{index}"' in prompt]
-            assert re.search(rf'<message role="tool_return" name="tool_{index}">\ny+\[\.\.\.\]\n</message>', prompt)
+            [prompt] = [prompt for prompt in summarizer.prompts if f'tool="tool_{index}"' in prompt]
+            assert re.search(rf'tool="tool_{index}" [^>]*>y+ \[cut\]</summary_part>', prompt)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_history_that_fits_is_summarized_in_one_unchanged_request(self) -> None:
@@ -359,7 +374,7 @@ class TestSummarizingCompaction:
             await agent.run('next', message_history=history)
 
         spans = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
-        assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [4, None]
+        assert [span['attributes'].get('compaction.summary_calls') for span in spans] == [6, None]
 
     @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
     async def test_a_history_estimated_over_32_requests_fails_before_any_request(self, capfire: CaptureLogfire) -> None:
@@ -385,14 +400,12 @@ class TestSummarizingCompaction:
         """`FallbackCompaction` moves on to its next strategy when the summary would need more than 32 requests."""
         summarizer = _Summarizer(window=_TINY_WINDOW)
         history = _turns(40, size=600)
-        sliding = SlidingWindowCompaction[None](max_messages=4, keep_messages=4)
-        ctx = RunContext(deps=None, model=FunctionModel(_reply), usage=RunUsage())
-
-        compacted = await FallbackCompaction[None]([_tiny_compaction(summarizer), sliding]).compact(history, ctx)
+        sliding = SlidingWindowCompaction[None](keep_messages=4)
+        result = await handled(FallbackCompaction[None]([_tiny_compaction(summarizer), sliding]), history)
 
         assert summarizer.prompts == []
-        assert compacted == await sliding.compact(history, ctx)
-        assert len(compacted) < len(history)
+        assert result == await handled(sliding, history)
+        assert len(result) < len(history)
 
     async def test_a_return_over_32_requests_long_is_cut_rather_than_refused(self) -> None:
         """The bound counts a return as the request it's cut to fit, not its full length."""
@@ -405,8 +418,8 @@ class TestSummarizingCompaction:
 
         assert len(summarizer.prompts) == snapshot(3)
         assert all(tokens <= _TINY_WINDOW for tokens in summarizer.request_tokens)
-        [prompt] = [prompt for prompt in summarizer.prompts if 'name="tool_0"' in prompt]
-        assert re.search(r'<message role="tool_return" name="tool_0">\ny+\[\.\.\.\]\n</message>', prompt)
+        [prompt] = [prompt for prompt in summarizer.prompts if 'tool="tool_0"' in prompt]
+        assert re.search(r'tool="tool_0" [^>]*>y+ \[cut\]</summary_part>', prompt)
         assert _summary(result.all_messages()) == f'summary {len(summarizer.prompts)}'
 
     async def test_a_summary_never_takes_more_than_32_requests(self) -> None:
@@ -453,7 +466,7 @@ class TestSummarizingCompaction:
             requests.append(len(summarizer.prompts))
             ratios.append(sum(measured) / sum(len(prompt) for prompt in summarizer.prompts))
 
-        assert requests == snapshot([4, 10, 22])
+        assert requests == snapshot([5, 11, 23])
         assert all(ratio < 12 for ratio in ratios)
         assert ratios[-1] < 1.5 * ratios[0]
 
@@ -461,3 +474,32 @@ class TestSummarizingCompaction:
 def _ours_metadata() -> dict[str, object]:
     """The metadata marking a `CompactionPart` as a summary `SummarizingCompaction` wrote."""
     return {'pydantic-ai-harness.compaction.summary.v1': True}
+
+
+class _SpendingSummarizer(_Summarizer):
+    """A summarizer during whose first request the run it compacts for makes its last requests."""
+
+    def __init__(self, usage: RunUsage) -> None:
+        self.usage = usage
+        super().__init__()
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.usage.requests = 9
+        return super()._summarize(messages, info)
+
+
+async def test_each_chunk_is_checked_against_what_the_run_spent_meanwhile() -> None:
+    """A later chunk is checked against the run's usage as it is then, which may have moved since the summary started."""
+    usage = RunUsage()
+    summarizer = _SpendingSummarizer(usage)
+    model = TestModel()
+    ctx = RunContext[None](deps=None, model=model, usage=usage, usage_limits=UsageLimits(request_limit=10))
+    request = CompactionRequest(
+        reason='manual',
+        messages=_turns(12),
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    with pytest.raises(UsageLimitExceeded, match='request_limit'):
+        await _compaction(summarizer).compact_history(ctx, request)
+    assert len(summarizer.prompts) == 1

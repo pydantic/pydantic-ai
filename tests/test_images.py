@@ -70,7 +70,18 @@ from pydantic_ai.providers.cloudflare import CloudflareProvider
 from pydantic_ai.usage import RequestUsage
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, IsInt, IsStr, RequestCapture, TestEnv, gave_up_on, google_user_agents, try_import
+from .conftest import (
+    IsDatetime,
+    IsInt,
+    IsStr,
+    RequestCapture,
+    TestEnv,
+    caller_client_api_version,
+    gave_up_on,
+    google_genai_merges_user_agent_spellings,
+    google_user_agents,
+    try_import,
+)
 
 pytestmark = [
     pytest.mark.usefixtures('allow_model_requests'),
@@ -89,7 +100,13 @@ with try_import() as openai_imports_successful:
     from pydantic_ai.providers.openai import OpenAIProvider
 
 with try_import() as google_imports_successful:
+    from google.auth.exceptions import (
+        ReauthFailError as GoogleAuthReauthFailError,
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client as GoogleClient, errors as google_errors, types as google_types
+    from google.oauth2.credentials import Credentials as GoogleCredentials
 
     import pydantic_ai.images.google as google_images
     from pydantic_ai.images.google import (
@@ -1160,10 +1177,12 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
 ):
     """A user-agent in `extra_headers` replaces the one the user set on their own client, in any spelling.
 
-    A client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which no per-request header
-    can remove, so the caller's value goes on both. Without google-genai's label in front, h11 rejects the
-    surrounding whitespace, so it's stripped.
+    Before google-genai 3.4, a client given `User-Agent` sends google-genai's lowercase `user-agent` beside it, which
+    no per-request header can remove, so the caller's value goes on both. Without google-genai's label in front, h11
+    rejects the surrounding whitespace, so it's stripped.
     """
+    if client_header == 'User-Agent' and google_genai_merges_user_agent_spellings():
+        expected = ['google-genai per-request-app']
     requests: list[httpx2.Request] = []
 
     def handle_request(request: httpx2.Request) -> httpx2.Response:
@@ -1183,6 +1202,31 @@ async def test_google_image_generation_extra_headers_user_agent_replaces_user_bu
         await model.generate('a robot', settings={'extra_headers': extra_headers})
 
     assert google_user_agents(requests[0]) == expected
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+async def test_google_image_generation_caller_built_client_api_version():
+    """A client the caller built without a version generates on `v1beta`, as the provider's own does.
+
+    Not recorded: the claim is about the request path. See `caller_client_api_version`.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GOOGLE_IMAGE_RESPONSE)
+
+    async with _mock_google_provider(
+        handle_request,
+        build_provider=lambda http_options: GoogleProvider(
+            client=GoogleClient(api_key='test-api-key', http_options=http_options)
+        ),
+    ) as provider:
+        await GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider).generate('a robot')
+
+    assert [request.url.path for request in requests] == [
+        f'/{caller_client_api_version()}/models/gemini-2.5-flash-image:generateContent'
+    ]
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
@@ -2172,6 +2216,73 @@ async def test_google_image_generation_transport_error(
     assert type(exc_info.value) is expected
     assert exc_info.value.phase == phase
     assert isinstance(exc_info.value.__cause__, transport_error)
+
+
+def _google_refresh_from_transport() -> GoogleAuthRefreshError:
+    """A `RefreshError` wrapping a transport failure as its cause, as Compute Engine credentials raise it."""
+    try:
+        raise GoogleAuthTransportError('metadata server unreachable')
+    except GoogleAuthTransportError as transport_error:
+        try:
+            raise GoogleAuthRefreshError(transport_error) from transport_error
+        except GoogleAuthRefreshError as refresh_error:
+            return refresh_error
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
+@pytest.mark.parametrize(
+    ('make_error', 'expected'),
+    [
+        pytest.param(
+            lambda: GoogleAuthTransportError('token endpoint unreachable'), ModelConnectionError, id='transport'
+        ),
+        pytest.param(
+            lambda: GoogleAuthRefreshError('token endpoint unreachable', retryable=True),
+            ModelConnectionError,
+            id='refresh-retryable',
+        ),
+        pytest.param(_google_refresh_from_transport, ModelConnectionError, id='refresh-from-transport'),
+        pytest.param(lambda: GoogleAuthRefreshError('missing token file'), ModelAuthenticationError, id='refresh'),
+        pytest.param(
+            lambda: GoogleAuthReauthFailError('run `gcloud auth application-default login`'),
+            ModelAuthenticationError,
+            id='reauth',
+        ),
+    ],
+)
+async def test_google_image_generation_credential_refresh_error_is_wrapped(
+    make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
+    expected: type[ModelConnectionError | ModelAuthenticationError],
+):
+    """A failed credential refresh raises a `ModelAPIError`, not google-auth's own error (#17379).
+
+    A transport failure or a retryable `RefreshError` is a `ModelConnectionError`; a permanent
+    `RefreshError` is a `ModelAuthenticationError`. The error is built in the test, not at collection,
+    so the module collects without `google-auth`. `google.genai` refreshes credentials before sending,
+    so no request is made and there is nothing to record.
+    """
+    refresh_error = make_error()
+
+    class FailingCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise refresh_error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleImageGenerationModel('gemini-2.5-flash-image', provider=provider)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        await model.generate('tiny robot')
+
+    assert type(exc_info.value) is expected
+    assert exc_info.value.message == f'Failed to retrieve Google credentials (`{type(refresh_error).__name__}`)'
+    assert exc_info.value.__cause__ is refresh_error
 
 
 @pytest.mark.skipif(not google_imports_successful(), reason='Google Gen AI SDK not installed')
@@ -5667,3 +5778,18 @@ async def test_cloudflare_flux1_steps_sent_as_steps():
     body = json.loads(requests[0].content)
     assert body['steps'] == 8
     assert 'num_steps' not in body
+
+
+@pytest.mark.parametrize(
+    ('url', 'recorded'),
+    [
+        ('https://user:s3cret@proxy.example/v1/?key=abc', 'https://proxy.example/v1/?key=REDACTED-839e15dc'),
+        ('https://proxy.example/v1/', 'https://proxy.example/v1/'),
+    ],
+)
+def test_image_generation_result_records_provider_url_without_credentials(url: str, recorded: str):
+    """Unit test: the redaction is shared with `ModelResponse`, whose end-to-end run is covered in
+    `test_run_with_credential_in_base_url` in `tests/test_server_state.py`; no recording has a credential in its URL."""
+    image = GeneratedImage(content=BinaryImage(data=TINY_PNG, media_type='image/png'))
+    result = ImageGenerationResult([image], prompt='a', model_name='m', provider_name='p', provider_url=url)
+    assert result.provider_url == recorded

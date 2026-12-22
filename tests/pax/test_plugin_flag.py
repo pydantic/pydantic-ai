@@ -28,8 +28,16 @@ from pydantic_ai_pax.cli.self_update import Relaunch
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import AgentCapability, Plugin, PluginInfo, SessionEnd, SessionStart, loader
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.plugins import (
+    AgentCapability,
+    Plugin,
+    PluginInfo,
+    SessionEnd,
+    SessionStart,
+    SessionStartReason,
+    loader,
+)
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
@@ -107,7 +115,7 @@ def _shell(
     store: SettingsStore,
     *,
     project: ProjectSettings | None = None,
-    process: ClaiProcess[None] | None = None,
+    process: PaxProcess[None] | None = None,
     builtin: PluginSettings = PROBE,
 ) -> SessionRuntime[None, str]:
     return create_shell(
@@ -202,7 +210,7 @@ async def test_reload_keeps_the_launch(
     def rebuild(build: Callable[[], object]) -> object:
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, [*commands, '/exit'])
     store = SettingsStore(tmp_path / 'config.db')
     await app.chat(
@@ -314,7 +322,7 @@ def test_unknown_plugin_lists_the_available_ones(tmp_path: Path, run_cli: CliRun
     result = run_cli('--database', str(tmp_path / 'config.db'), '-x', 'sandbox', '-x', 'nope', cwd=tmp_path)
     assert result.returncode == 2
     assert 'Unknown plugin nope; available: ' in result.stderr
-    assert 'sandbox' in result.stderr.split('available: ')[1]
+    assert 'workspace' in result.stderr.split('available: ')[1].strip().split(', ')
 
 
 def test_plugins_reach_the_session(tmp_path: Path, run_cli: CliRunner, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -578,7 +586,7 @@ async def test_reload_under_agent_keeps_launch_and_enabled_plugins(
         reloads += 1
         return build()
 
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    monkeypatch.setattr(app, 'reload_pax', rebuild)
     inputs(monkeypatch, list[str | BaseException](commands))
     store = SettingsStore(tmp_path / 'config.db')
     store.save_plugin(PROBE)
@@ -743,9 +751,11 @@ async def test_headless_agent_loads_the_launched_plugin_only(
     loaded_names: list[str] = []
     real_load = loader.SessionPlugins.load
 
-    async def record_load(self: loader.SessionPlugins[None], name: str, *, fresh: bool = False) -> None:
+    async def record_load(
+        self: loader.SessionPlugins[None], name: str, *, reason: SessionStartReason, fresh: bool = False
+    ) -> None:
         loaded_names.append(name)
-        await real_load(self, name, fresh=fresh)
+        await real_load(self, name, fresh=fresh, reason=reason)
 
     monkeypatch.setattr(loader.SessionPlugins, 'load', record_load)
     model = TestModel(call_tools=[], custom_output_text='done')
@@ -923,9 +933,9 @@ def test_a_kept_plugin_never_takes_the_project_s_own_declaration(
         project=project,
         headless=True,
         load_plugins=load_plugins,
+        kept_plugins=frozenset({'probe'}),
         only_plugins=only_plugins,
     )
-    shell.loader.kept = frozenset({'probe'})
     expected = ([ENABLED.factory] if load_plugins else []) + ([PROBE.factory] if shipped else [])
     assert [entry.declaration.factory for entry in shell.loader.entries()] == expected
 
@@ -994,9 +1004,9 @@ async def test_a_plugin_enabled_elsewhere_stays_out_of_a_session_that_keeps_only
         project=ProjectSettings(),
         headless=True,
         load_plugins=False,
+        kept_plugins=frozenset({'web'}),
         process=first.process,
     )
-    own.loader.kept = frozenset({'web'})
     await first.loader.load_all()
     await own.loader.load_all()
     await first.loader.enable('probe')

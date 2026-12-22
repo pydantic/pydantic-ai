@@ -6,12 +6,15 @@ these records without the `mcp` extra.
 
 from __future__ import annotations
 
-from typing import Any, Final, Literal, NotRequired, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypeAlias, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from ._utils import is_list, is_str_dict
+
+if TYPE_CHECKING:
+    from .tools import ToolDefinition
 
 MCP_APP_METADATA_KEY: Final = 'mcp_app'
 """Key under which the MCP Apps record sits in `ToolReturnPart.metadata`."""
@@ -143,3 +146,12 @@ def _redact_wire_block(block: Any) -> Any:
             return {**block, 'resource': {key: value for key, value in resource.items() if key != 'blob'}}
         case _:
             return block
+
+
+def app_resource_uri(tool_def: ToolDefinition) -> str | None:
+    """Return the MCP Apps UI resource a tool renders with, from `_meta.ui.resourceUri` or the deprecated flat key."""
+    match (tool_def.metadata or {}).get('meta'):
+        case {'ui': {'resourceUri': str(uri)}} | {'ui/resourceUri': str(uri)}:
+            return uri
+        case _:
+            return None

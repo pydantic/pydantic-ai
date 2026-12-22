@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 import httpx2
@@ -101,6 +100,8 @@ _HTTPX_DEFAULT_TIMEOUT = httpx2.Timeout(5.0)
 class MistralProvider(Provider[Mistral]):
     """Provider for Mistral API."""
 
+    credential_env_vars = ('MISTRAL_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'mistral'
@@ -185,7 +186,7 @@ class MistralProvider(Provider[Mistral]):
             assert base_url is None, 'Cannot provide both `mistral_client` and `base_url`'
             self._client = mistral_client
         else:
-            api_key = api_key or os.getenv('MISTRAL_API_KEY')
+            api_key = api_key or self.credential_from_env()
 
             if not api_key:
                 raise UserError(

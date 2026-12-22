@@ -53,6 +53,7 @@ from pydantic_core import to_json
 from pydantic_ai import Agent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.conformance import CapabilityBuilder
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -1105,28 +1106,27 @@ Fixture = Callable[[Path], 'AbstractCapability[Any] | Sequence[AbstractCapabilit
 """Builds a configured capability, plus any it depends on (a workspace, say), in the test's `tmp_path`."""
 
 
-def as_capabilities(
-    built: AbstractCapability[Any] | Sequence[AbstractCapability[Any]],
-) -> list[AbstractCapability[Any]]:
-    """What a `Fixture` built, as a list."""
-    return [built] if isinstance(built, AbstractCapability) else list(built)
-
-
-async def build_calls(build: Fixture, directory: Path) -> list[AbstractCapability[Any]]:
+async def build_calls(build: CapabilityBuilder, directory: Path) -> list[AbstractCapability[None]]:
     """What a case's `calls` run against, built in a new `directory`.
 
-    Built off the event loop, as an app builds its agent: building can import a client library.
+    Built off the event loop, as an app builds its agent: building can import a client library. Only a scenario's
+    calls run against a toolset of the agent's own, so a case's build returns capabilities only.
     """
     directory.mkdir()
-    return as_capabilities(await anyio.to_thread.run_sync(build, directory))
+    built = await anyio.to_thread.run_sync(build, directory)
+    capabilities = [part for part in built if isinstance(part, AbstractCapability)]
+    assert len(capabilities) == len(built), 'the calls run against a toolset, which only a scenario may'
+    return capabilities
 
 
 @dataclass
 class OneCallPerResponse:
     """A model that makes `made` in order, one call per response, then answers; call `i` gets the ID `call_{i}`.
 
-    `prefix` goes before each tool name, as `prefix_tools()` renames them. With `wrap`, a call to a tool the model
-    isn't offered goes through what `wrap` returns, such as a route's dispatcher, and `wrapped` counts those. A run
+    `prefix` goes before each tool name, as `prefix_tools()` renames them. A call to a tool the model isn't offered
+    but finds in a gate tool's catalog, as a capability lowered below `'operator'` offers its tools, goes through that
+    gate tool, as a model reading the catalog would call it. With `wrap`, a call to a tool the model isn't offered
+    otherwise goes through what `wrap` returns, such as a route's dispatcher, and `wrapped` counts those. A run
     that streams its requests makes the calls from those, so by default a request that isn't streamed is a
     capability's own run on the run's model, such as `BrowserUse`'s browser agent, and gets the answer: `unstreamed`
     makes the calls from those too, for an agent whose runs don't stream, such as a sub-agent.
@@ -1144,7 +1144,10 @@ class OneCallPerResponse:
             return None
         name, args = self.made[step]
         name = f'{self.prefix}{name}'
-        if self.wrap is not None and name not in {tool.name for tool in info.function_tools}:
+        offered = {tool.name for tool in info.function_tools}
+        if name not in offered and (gate := _gate_tool_for(name, messages)) in offered:
+            name, args = gate, {'tool_name': name, 'args_json': json.dumps(args)}
+        elif self.wrap is not None and name not in offered:
             self.wrapped += 1
             name, args = self.wrap(name, args, info)
         return ToolCallPart(name, args, tool_call_id=f'call_{step}')
@@ -1162,6 +1165,31 @@ class OneCallPerResponse:
     @property
     def model(self) -> FunctionModel:
         return FunctionModel(self._respond, stream_function=self._stream)
+
+
+def _gate_tool_for(name: str, messages: list[ModelMessage]) -> str | None:
+    """The gate tool whose catalog, stated in `messages` as data, lists the tool `name`, if any."""
+    decoder = json.JSONDecoder()
+    for text in _request_texts(messages):
+        start = text.find('{"gate_tool"')
+        while start != -1:
+            catalog, end = decoder.raw_decode(text, start)
+            if any(tool['name'] == name for tool in catalog['tools']):
+                return catalog['gate_tool']
+            start = text.find('{"gate_tool"', end)
+    return None
+
+
+def _request_texts(messages: list[ModelMessage]) -> Iterator[str]:
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            content = getattr(part, 'content', None)
+            if isinstance(content, str):
+                yield content
+            elif _is_list(content):
+                yield from (item if isinstance(item, str) else getattr(item, 'content', '') for item in content)
 
 
 def build_capabilities(

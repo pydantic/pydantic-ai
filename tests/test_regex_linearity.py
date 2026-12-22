@@ -21,7 +21,15 @@ import pytest
 from inline_snapshot import snapshot
 
 import pydantic_ai
-from pydantic_ai._framing import _BUILTIN_TAGS, _VOICE_TAG_OPENERS, _lookalike_frame, _tag_openers  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._framing import (
+    _BUILTIN_TAGS,  # pyright: ignore[reportPrivateUsage]
+    _VOICE_TAG_OPENERS,  # pyright: ignore[reportPrivateUsage]
+    _cut_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
+    _json_tag_openers,  # pyright: ignore[reportPrivateUsage]
+    _lookalike_frame,  # pyright: ignore[reportPrivateUsage]
+    _marked_lookalike_frame,  # pyright: ignore[reportPrivateUsage]
+    _tag_openers,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai._griffe import _docstring_style_patterns  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._special_tokens import _JOINER_IN_TEXT, _SPECIAL_TOKEN_START, _TOKEN_TAIL_PREFIX  # pyright: ignore[reportPrivateUsage]
 
@@ -38,8 +46,11 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
         name: (compiled.pattern, compiled.flags)
         for name, compiled in {
             '_data_tag_openers': _tag_openers(*_BUILTIN_TAGS),
+            '_json_data_tag_openers': _json_tag_openers(*_BUILTIN_TAGS),
             '_VOICE_TAG_OPENERS': _VOICE_TAG_OPENERS,
             '_lookalike_frame': _lookalike_frame,
+            '_cut_lookalike_frame': _cut_lookalike_frame,
+            '_marked_lookalike_frame': _marked_lookalike_frame,
         }.items()
     },
     '_special_tokens': {
@@ -53,14 +64,22 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 }
 """The built-in tables the runtime calls below compile: `_griffe`'s docstring style patterns, and the patterns
 `_framing` and `_special_tokens` compile from their built-in tags and tokens, with the flags they compile them with.
-`_data_tag_openers` is compiled here from the built-in tags alone, as it is before any `register_tag` call."""
+`_data_tag_openers` and `_json_data_tag_openers` are compiled here from the built-in tags alone, as they are before any
+`register_tag` call."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
+    '_framing.py::_json_tag_openers': (
+        "an alternation of the escaped built-in tags, and of the user's `register_tag` tags, as JSON spells them",
+    ),
     '_framing.py::_lookalike_pattern': (
         'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
     ),
     '_framing.py::_tag_openers': (
         "an alternation of the escaped built-in tags, and of the user's `register_tag` tags",
+    ),
+    'durable_exec/conformance.py::DurableEngineSuite._assert_cell': (
+        "a refused cell's `Support.match`, from the engine's support table, searched in what its run raised",
+        "a broken cell's `Support.match`, from the engine's support table, searched in each break the cell shows",
     ),
     '_griffe.py::_infer_docstring_style': ('a `_docstring_style_patterns` entry, with each of its replacements',),
     '_special_tokens.py::_JOINER_IN_TEXT': ("an alternation built from the module's token table",),

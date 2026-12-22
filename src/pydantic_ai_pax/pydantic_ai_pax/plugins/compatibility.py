@@ -1,6 +1,6 @@
 """The compatibility matrix: plugins another plugin already includes, so the two never run together."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai_harness.ask_user import AskUser
@@ -13,6 +13,7 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.freehand import Freehand
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
@@ -32,8 +33,8 @@ HISTORY_COMPACTION: tuple[type[object], ...] = (
 )
 """Harness strategies that rewrite history the way the `compaction` plugin's chain does.
 
-`ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and works
-before the chain, so `coder` and `compaction` run together.
+`ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and answers
+after the chain, so `coder` and `compaction` run together.
 """
 
 COMPACTION_FACTORY = 'pydantic_ai_pax.builtin_plugins.compaction'
@@ -61,6 +62,14 @@ by factory, not id, so a user's own id for the same plugin, or a row saved from 
 catalog, matches too.
 """
 
+SOLE_CONTEXT: Mapping[str, Binds] = {'pydantic_ai_pax.builtin_plugins.freehand': Freehand}
+"""Factory of a plugin that, while it binds these, includes every other plugin whose `Plugin.shapes_context` holds.
+
+A plugin a launch keeps, such as `web` under `pax --web`, is left on, as is any declaration of a factory whose
+trusted (built-in, saved, or installed) declaration says it doesn't shape it. A drop-in file or a project's declaration
+is not imported to read its class, so otherwise it counts as shaping the context.
+"""
+
 AGENT_INCLUDED: Mapping[str, Binds] = {
     COMPACTION_FACTORY: (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction),
 }
@@ -72,7 +81,7 @@ YIELDS: Mapping[str, Binds] = {
 """Factory of a plugin, to the capability classes it drops when another loaded plugin factory already binds them.
 
 Used when two plugins still run together and only one optional capability overlaps (for example,
-`compaction`'s `search_history` yields to `coder`'s `session_recall` `ConversationSearch`).
+`compaction`'s `search_history` yields to `coder`'s `conversation_search` `ConversationSearch`).
 """
 
 
@@ -81,21 +90,24 @@ def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | N
     return next((name for name, included in includes.items() if factory in included), None)
 
 
-def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
-    """Whether any part of `capability` is a `kind`, visiting each part once."""
+def parts(capability: AbstractCapability[DepsT]) -> Iterator[AbstractCapability[DepsT]]:
+    """Every part of `capability`, itself included, each once."""
     pending, seen = [capability], set[int]()
     while pending:
         part = pending.pop()
         if id(part) in seen:
             continue
         seen.add(id(part))
-        if isinstance(part, kind):
-            return True
+        yield part
         # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
         if isinstance(part, WrapperCapability):
             pending.append(part.wrapped)
         part.apply(pending.append)
-    return False
+
+
+def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
+    """Whether any part of `capability` is a `kind`."""
+    return any(isinstance(part, kind) for part in parts(capability))
 
 
 def _yield_owner(

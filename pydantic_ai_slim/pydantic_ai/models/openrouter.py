@@ -428,14 +428,16 @@ class OpenRouterModelSettings(ModelSettings, total=False):
     openrouter_cache_instructions: OpenRouterCacheTTL
     """Whether to add `cache_control` to stable system instructions.
 
-    When enabled, supported downstream providers (Anthropic, Gemini) can cache stable
+    When enabled, supported downstream providers (Anthropic, Gemini, OpenAI GPT-5.6 and GPT-6) can cache stable
     system instructions and reduce costs. If dynamic instructions are present, the cache
     point is placed before them, matching Anthropic's static-prefix caching behavior.
     For Gemini models, this setting is ignored when dynamic instructions are present because
     OpenRouter normalizes system/developer messages into a single immutable `systemInstruction`.
+    For OpenAI GPT-5.6 and GPT-6 it is ignored in the same case, since only Anthropic routes split the
+    static prefix from the dynamic tail.
     Ignored for other downstream providers.
     If `True`, uses TTL='5m'. You can also specify '5m' or '1h' directly.
-    TTL is only included for Anthropic models; Gemini does not support explicit TTL.
+    TTL is only included for Anthropic models; Gemini and OpenAI do not support explicit TTL.
 
     See https://openrouter.ai/docs/guides/best-practices/prompt-caching for more information.
     """
@@ -443,13 +445,13 @@ class OpenRouterModelSettings(ModelSettings, total=False):
     openrouter_cache_messages: OpenRouterCacheTTL
     """Convenience setting to enable caching for the last message in the conversation.
 
-    On Anthropic routes, this adds `cache_control` to the last content block
+    On Anthropic and OpenAI GPT-5.6 and GPT-6 routes, this adds `cache_control` to the last content block
     in the final message (regardless of role), which is useful for Anthropic's prefix-based
     caching in multi-turn conversations. In tool-use flows, this may target a tool result
     message rather than a user message, which is correct for prefix caching.
     Ignored for downstream providers that do not support explicit cache control.
     If `True`, uses TTL='5m'. You can also specify '5m' or '1h' directly.
-    TTL is only included for Anthropic models; Gemini does not support explicit TTL.
+    TTL is only included for Anthropic models; Gemini and OpenAI do not support explicit TTL.
 
     On Gemini routes, OpenRouter uses only the last breakpoint across normal message
     content, and it goes on the closest user or assistant message
@@ -1079,7 +1081,7 @@ class OpenRouterModel(OpenAIChatModel):
         """Add `cache_control` to the last content part.
 
         Mirrors the Anthropic model's `_add_cache_control_to_last_param` behavior for
-        OpenRouter's Anthropic and Gemini providers. A `CachePoint` that opens a user message has
+        OpenRouter's Anthropic, Gemini and OpenAI GPT-5.6 and GPT-6 routes. A `CachePoint` that opens a user message has
         nothing in that message to attach to, so it goes on an empty placeholder part that
         `_move_leading_cache_controls` moves onto the previous user message once the whole
         request is mapped.
@@ -1825,12 +1827,12 @@ def _system_prefix_count(messages: Sequence[chat.ChatCompletionMessageParam]) ->
 def _place_system_messages_before_generation(messages: list[chat.ChatCompletionMessageParam]) -> None:
     """Move each mid-conversation `system` message past the user and tool messages that follow it.
 
-    On a route with `openrouter_system_messages_precede_generation`, OpenRouter keeps a `system` message only right
-    before an assistant turn or at the end of the request, and turns one anywhere else into user text. An instruction
-    governs the generation that follows it, which is the same one either way, so moving it costs nothing and keeps its
-    authority. Only user and tool messages are hopped over, so a later instruction never overtakes an earlier one. The
-    content-less `configuration_update` message is hopped over too, since it doesn't have to follow these rules. The
-    leading system messages are the system prompt and stay where they are. See
+    On a route with `openrouter_system_messages_precede_generation`, the message goes right before an assistant turn
+    or at the end of the request, the placement Anthropic's own API accepts. An instruction governs the generation
+    that follows it, which is the same one either way, so moving it costs nothing and keeps its authority. Only user
+    and tool messages are hopped over, so a later instruction never overtakes an earlier one. The content-less
+    `configuration_update` message is hopped over too, since it doesn't have to follow these rules. The leading
+    system messages are the system prompt and stay where they are. See
     `place_system_messages_before_generation` for `AnthropicModel`'s counterpart.
     """
     for index in range(len(messages) - 1, _system_prefix_count(messages) - 1, -1):

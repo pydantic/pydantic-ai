@@ -102,6 +102,14 @@ async def test_settings_shape_a_new_sandbox(
 
 
 @posix_only
+async def test_new_sandbox_lives_a_day_by_default(workspace_harness: WorkspaceHarness) -> None:
+    backend = RenderSandbox(client=workspace_harness.client).get_workspace(_ctx(), ref=None)
+    assert backend is not None
+    await backend.working_dir()
+    assert workspace_harness.create_calls['sb-1'].timeout_seconds == 86_400
+
+
+@posix_only
 async def test_backend_attaches_without_creating(workspace_harness: WorkspaceHarness) -> None:
     capability = RenderSandbox(client=workspace_harness.client, working_dir=str(workspace_harness.root))
     owned = workspace_harness.backend()

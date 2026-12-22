@@ -12,7 +12,7 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 
 _MAX_RETRY_AFTER = 60.0
-_REJECTED_RETRY_AFTER = 'clai2.rejected_retry_after'
+_REJECTED_RETRY_AFTER = 'pax.rejected_retry_after'
 
 
 def limit_retry_after(*, model: Model) -> None:

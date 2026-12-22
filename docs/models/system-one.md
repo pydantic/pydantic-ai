@@ -6,7 +6,7 @@ description: "Run Pydantic AI agents on any decision model behind the /v1/system
 
 A [decision model](decision.md) answers typed questions about a text, each with a probability or a distribution over the options, rather than writing text: the fast, one-look "System 1" judgement, next to a language model's step-by-step "System 2" reasoning. TypeSafe's Jev answers these questions over a `POST /v1/systemone` API, and other decision models are available over the same API, such as [Contrastive Language Models](https://huggingface.co/Contrastive-LM/CLM-v0.1-8B) (CLM) and [Laya](https://huggingface.co/convaiinnovations/laya), and [Ollama](#ollama) runs decision models locally over it.
 
-[`SystemOneModel`][pydantic_ai.models.system_one.SystemOneModel] is the Pydantic AI model class for any decision model behind this API, and a subclass of [`DecisionModel`][pydantic_ai.models.decision.DecisionModel], like [`TypeSafeModel`](typesafe.md). An agent built for one runs on the other by changing the model. All it needs is the API's URL, and its key if it has one.
+[`SystemOneModel`][pydantic_ai.models.system_one.SystemOneModel] is the Pydantic AI model class for any decision model behind this API, and a subclass of [`DecisionModel`][pydantic_ai.models.decision.DecisionModel], like [`TypeSafeModel`](typesafe.md). An agent built for one runs on the other by changing the model, as long as it sends no images: `SystemOneModel` accepts text only. All it needs is the API's URL, and its key if it has one.
 
 As with every model in Pydantic AI, the work is split in two:
 
@@ -142,7 +142,7 @@ print(result.output)
 Each model has limits of its own, such as how many options a pick-one can have or how long a text it reads, documented by whoever publishes it. They belong to the model, not to the client, so they go in the model's [profile](../api/profiles.md) as a [`DecisionModelProfile`][pydantic_ai.profiles.decision.DecisionModelProfile]:
 
 - `decision_max_choice_options`: a pick-one with more options is refused before a request is sent.
-- `decision_max_score_levels`: whole numbers with more levels are [asked as a pick-one](decision.md#what-each-field-type-does) instead of a rubric.
+- `decision_max_score_levels`: a [rubric](decision.md#what-each-field-type-does) with more levels is a `UserError` before any request is sent.
 - `decision_requires_instructions`: on by default, as the API requires `instructions` on every question, so a pick-one, a rubric, or a yes/no with described answers that has nothing else to ask is sent with `'Which of these applies?'`. Set it to `False` for a server that accepts a question without `instructions`.
 
 Set them with `profile=`. [Ollama](#ollama), for example, takes at most 26 options in a pick-one and 26 levels in a rubric:

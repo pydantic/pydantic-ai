@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -966,6 +967,49 @@ class TestCapabilityStore:
         assert store.list_all() == [good]
         assert [capability.get_instructions() for capability in store.load_active()] == ['V1']
 
+    @pytest.mark.parametrize('dangling', [False, True])
+    def test_failed_manifest_save_keeps_a_linked_previous_source_a_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dangling: bool
+    ) -> None:
+        # Restoring a `<name>.py` that links elsewhere puts the link back, not a copy of its target in the directory.
+        # A dangling link is put back too, rather than the new source being removed.
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        if dangling:
+            target.unlink()
+        real_replace = os.replace
+
+        def _boom(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst).name == 'manifest.json':
+                raise OSError('replace failed')
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, 'replace', _boom)
+        with pytest.raises(OSError, match='replace failed'):
+            store.write('marker', _marker_code('Bar', 'V2'))
+        assert (directory / 'marker.py').is_symlink()
+        assert (directory / 'marker.py').resolve() == target.resolve()
+        if dangling:
+            assert not (directory / 'marker.py').exists()
+        else:
+            assert 'V1' in target.read_text(encoding='utf-8')
+
+    def test_write_replaces_a_linked_source_without_changing_its_target(self, tmp_path: Path) -> None:
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        store.write('marker', _marker_code('Bar', 'V2'))
+        assert not (directory / 'marker.py').is_symlink()
+        assert 'V2' in (directory / 'marker.py').read_text(encoding='utf-8')
+        assert 'V1' in target.read_text(encoding='utf-8')
+
     def test_load_active_skips_entry_that_failed_validation(self, tmp_path: Path) -> None:
         # A getter with a wrong return type fails at authoring and must not be loaded into the next run.
         store = CapabilityStore(tmp_path)
@@ -1248,6 +1292,23 @@ class TestEndToEnd:
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
             await agent.run('go', workspace=backends[workspace])
 
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but authored code would run outside `bwrap`.
+        workspace: Workspace | None = None
+        if via == 'run':
+            agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            agent = Agent(
+                _authoring_model(tmp_path),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), CapabilityCreation(tmp_path / 'store')],
+            )
+        with pytest.raises(UserError, match='imports model-written Python into the agent process'):
+            await agent.run('go', workspace=workspace)
+        assert not (tmp_path / 'store').exists()
+        assert not (tmp_path / 'ran').exists()
+
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_a_store_directory_below_operator_authority(
         self, tmp_path: Path, authority: Authority
@@ -1281,7 +1342,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(tmp_path / 'vendor' / 'store'),
             ],
         )
@@ -1294,7 +1355,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, authority='none', path_authority={'store': 'operator'}),
+                LocalWorkspace(tmp_path, authority={'.': 'none', 'store': 'operator'}),
                 CapabilityCreation(tmp_path / 'store'),
             ],
         )
@@ -1307,7 +1368,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(tmp_path / 'store'),
             ],
         )
@@ -1322,7 +1383,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(Path(f'{tmp_path}/link/../store')),
             ],
         )
@@ -1341,7 +1402,7 @@ class TestEndToEnd:
         agent = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 CapabilityCreation(Path('store')),
             ],
         )
@@ -1349,21 +1410,23 @@ class TestEndToEnd:
             await agent.run('go')
         assert not (tmp_path / 'ran').exists()
 
-    async def test_store_directory_outside_the_workspace_must_be_named_in_path_authority(self, tmp_path: Path) -> None:
+    async def test_store_directory_outside_the_workspace_must_be_named_in_the_authority_mapping(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / 'workspace').mkdir()
         store = tmp_path / 'store'
         refused = Agent(
             _authoring_model(tmp_path),
             capabilities=[LocalWorkspace(tmp_path / 'workspace'), CapabilityCreation(store)],
         )
-        with pytest.raises(UserError, match='path_authority'):
+        with pytest.raises(UserError, match="in the workspace's `authority` mapping"):
             await refused.run('go')
         assert not (tmp_path / 'ran').exists()
 
         named = Agent(
             _authoring_model(tmp_path),
             capabilities=[
-                LocalWorkspace(tmp_path / 'workspace', path_authority={str(store): 'operator'}),
+                LocalWorkspace(tmp_path / 'workspace', authority={str(store): 'operator'}),
                 CapabilityCreation(store),
             ],
         )
@@ -1396,7 +1459,9 @@ class TestLoadActive:
         assert [type(capability).__name__ for capability in active] == ['Authored']
         assert (tmp_path / 'ran').exists()
 
-    async def test_store_directory_outside_the_workspace_must_be_named_in_path_authority(self, tmp_path: Path) -> None:
+    async def test_store_directory_outside_the_workspace_must_be_named_in_the_authority_mapping(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / 'workspace').mkdir()
         store = _stored_without_validation(tmp_path)
         creation = CapabilityCreation[None](store)
@@ -1405,9 +1470,59 @@ class TestLoadActive:
             await creation.load_active(backend)
         assert not (tmp_path / 'ran').exists()
 
-        named = AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={str(store): 'operator'})
+        named = AuthorityWorkspace(Workspace(backend), authority={str(store): 'operator'})
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
+
+    async def test_refuses_a_module_file_below_operator_authority(self, tmp_path: Path) -> None:
+        # The directory is the operator's, but the one file the code runs from isn't.
+        creation = CapabilityCreation[None](_stored_without_validation(tmp_path))
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority={'.': 'operator', 'store/authored.py': 'none'},
+        )
+        with pytest.raises(UserError, match=r"has `'none'` authority in the workspace\. Give the file, and any path"):
+            await creation.load_active(workspace)
+        assert not (tmp_path / 'ran').exists()
+
+    async def test_refuses_a_module_file_that_links_to_a_lower_path(self, tmp_path: Path) -> None:
+        store = _stored_without_validation(tmp_path)
+        (tmp_path / 'vendor').mkdir()
+        (store / 'authored.py').rename(tmp_path / 'vendor' / 'authored.py')
+        (store / 'authored.py').symlink_to(tmp_path / 'vendor' / 'authored.py')
+        creation = CapabilityCreation[None](store)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.': 'operator', 'vendor': 'none'}
+        )
+        with pytest.raises(UserError, match="has `'none'` authority"):
+            await creation.load_active(workspace)
+        assert not (tmp_path / 'ran').exists()
+
+    async def test_a_disabled_module_file_is_not_checked(self, tmp_path: Path) -> None:
+        # Only modules `load_active` would import are asked about: a disabled one can't run, so it doesn't refuse.
+        store = _stored_without_validation(tmp_path)
+        assert await anyio.to_thread.run_sync(CapabilityStore(store).disable, 'authored')
+        creation = CapabilityCreation[None](store)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)),
+            authority={'.': 'operator', 'store/authored.py': 'none'},
+        )
+        assert await creation.load_active(workspace) == []
+        assert not (tmp_path / 'ran').exists()
+
+    async def test_an_entry_outside_the_directory_is_still_skipped_not_refused(self, tmp_path: Path) -> None:
+        # The store refuses to import a module file outside `directory` itself, so the authority check leaves it be.
+        store = _stored_without_validation(tmp_path)
+        record = AuthoredCapability(name='outside', module_file='../outside.py', class_name='Authored')
+        manifest = (store / 'manifest.json').read_text(encoding='utf-8')
+        (store / 'manifest.json').write_text(
+            manifest.replace(']}', f', {record.model_dump_json()}]}}'), encoding='utf-8'
+        )
+        creation = CapabilityCreation[None](store)
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.': 'operator', 'outside.py': 'none'}
+        )
+        assert [type(capability).__name__ for capability in await creation.load_active(workspace)] == ['Authored']
 
 
 def _stored_without_validation(tmp_path: Path) -> Path:
