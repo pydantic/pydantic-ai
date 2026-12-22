@@ -42,6 +42,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     ProcessHistory,
+    WrapperCapability,
 )
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.exceptions import UserError
@@ -55,11 +56,14 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    StatePart,
     SystemPromptPart,
+    TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
@@ -3009,3 +3013,121 @@ async def test_dropping_a_clients_revoked_load_does_not_leave_its_tool_call_to_r
 
     assert 'open_case' not in _tool_returns(second.new_messages())
     assert code_unloaded_capability_ids(second.all_messages()) == {'refunds': False}
+
+
+def _stateful_refunds() -> Capability[object]:
+    """`refunds`, stating the open refund case once it's loaded."""
+    capability = _refunds()
+
+    @capability.state(key='refund_case', authority='operator')
+    def refund_case() -> str:
+        return 'open'
+
+    return capability
+
+
+def _state_records(messages: Sequence[ModelMessage]) -> list[tuple[str, str, bool]]:
+    return [
+        (part.key, str(part.content), part.withdrawn)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+
+
+def _state_texts(messages: Sequence[ModelMessage]) -> list[str]:
+    """The texts the model was sent about `refund_case`."""
+    return [
+        str(part.content)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart | SystemPromptPart) and 'state:refund_case' in str(part.content)
+    ]
+
+
+@pytest.mark.parametrize('tool', ['close_case', 'close_for_good'])
+async def test_unload_withdraws_the_capabilitys_state(tool: str) -> None:
+    """The keys an unloaded capability stated are withdrawn on the request the unload is recorded on, as its
+    instructions are, whether the model can load it again or not."""
+    script = Script(['load_capability', tool])
+    agent = Agent(FunctionModel(script), capabilities=[_stateful_refunds()])
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Was I refunded?')
+
+    messages = result.all_messages()
+    assert _state_records(messages) == [('refund_case', 'open', False), ('refund_case', '', True)]
+    close_request = messages[4]
+    assert isinstance(close_request, ModelRequest)
+    assert any(isinstance(part, StatePart) and part.withdrawn for part in close_request.parts)
+    assert StatePart.current(messages, 'refund_case') is None
+    [stated, withdrawn] = _state_texts(script.seen[-1])
+    assert 'open' in stated
+    assert 'This context has been withdrawn' in withdrawn
+
+
+async def test_a_compaction_after_an_unload_does_not_state_the_capabilitys_state_again() -> None:
+    """A key an unload withdrew stays withdrawn after a compaction, while one no capability stated is stated again."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Hi'), StatePart(key='note', content='A note.', source=UserSource())]),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ]
+    script = Script(['load_capability', 'close_case'], skip=1)
+    agent = Agent(FunctionModel(script), capabilities=[_stateful_refunds()])
+    _with_unloading_tool(agent)
+    first = await agent.run('Was I refunded?', message_history=history)
+    compacted = [*first.all_messages(), ModelResponse(parts=[CompactionPart(content='Summary.')])]
+
+    resumed = Script([], skip=sum(isinstance(message, ModelResponse) for message in compacted))
+    second = await Agent(FunctionModel(resumed), capabilities=[_stateful_refunds()]).run(
+        'Again?', message_history=compacted
+    )
+
+    assert [(key, withdrawn) for key, _, withdrawn in _state_records(second.new_messages())] == [('note', False)]
+    assert _state_texts(resumed.seen[-1]) == []
+    assert StatePart.current(second.all_messages(), 'refund_case') is None
+    assert StatePart.current(second.all_messages(), 'note') is not None
+
+
+async def test_loading_an_unloaded_capability_again_states_its_state_again() -> None:
+    """Loaded again, a capability states its keys again, in full."""
+    script = Script(['load_capability', 'close_case', 'open_case'])
+    agent = Agent(FunctionModel(script), capabilities=[_stateful_refunds()])
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Was I refunded?')
+
+    assert _state_records(result.all_messages()) == [
+        ('refund_case', 'open', False),
+        ('refund_case', '', True),
+        ('refund_case', 'open', False),
+    ]
+    current = StatePart.current(result.all_messages(), 'refund_case')
+    assert current is not None and current.content == 'open'
+
+
+@pytest.mark.parametrize('container', ['group', 'wrapper'])
+async def test_unloading_a_deferred_container_withdraws_the_state_inside_it(container: str) -> None:
+    """The keys a capability inside a deferred group or wrapper stated are withdrawn with the container, which is what's
+    unloaded."""
+    member = Capability[object](id='case')
+
+    @member.state(authority='operator')
+    def refund_case() -> str:
+        return 'open'
+
+    deferred: AbstractCapability[object] = (
+        CombinedCapability[object]([member], id='refunds', description='Refund tools.', defer_loading=True)
+        if container == 'group'
+        else WrapperCapability[object](member, id='refunds', description='Refund tools.', defer_loading=True)
+    )
+    script = Script(['load_capability', 'close_case'])
+    agent = Agent(FunctionModel(script), capabilities=[deferred])
+    _with_unloading_tool(agent)
+
+    result = await agent.run('Was I refunded?')
+
+    assert _state_records(result.all_messages()) == [('refund_case', 'open', False), ('refund_case', '', True)]
+    assert StatePart.current(result.all_messages(), 'refund_case') is None
