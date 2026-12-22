@@ -1128,10 +1128,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            # 3.11 runs four shards and 3.14 three. `fetch` skips a run that has not uploaded all of
-            # them, such as one whose last shard is still going.
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
-            if [[ "$python" == 3.14 ]]; then all_extras_shards=3; fi
+            # 3.11 and 3.14 run four shards. `fetch` skips a run that has not uploaded all of them,
+            # such as one whose fourth shard is still going.
+            if [[ "$python" == 3.11 || "$python" == 3.14 ]]; then all_extras_shards=4; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1169,9 +1168,10 @@ jobs:
   # `test` job's timeout budget with the three much lighter install shapes.
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
   # the last jobs to finish, so it gets four shards.
-  # 3.14 gets three, and the other versions two: 3.14 collects coverage and type-checks the docs
-  # examples, and as two shards its first shard kept losing its runner once `tests/test_examples.py`
-  # started, probably out of memory (#18659). The `run tests` step logs memory and disk to show it.
+  # 3.14 gets four too, and the other versions two: 3.14 collects coverage and type-checks the docs
+  # examples. As two shards its first shard kept losing its runner once `tests/test_examples.py`
+  # started, and as three its first shard still peaked at 14.6 of 16 GB plus 1.5 GB of swap (#18659).
+  # The `run tests` step logs memory and disk.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
@@ -1182,7 +1182,7 @@ jobs:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
         matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4)
-        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 3 || 2
+        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 4 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1205,7 +1205,7 @@ jobs:
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}, {"python-version": "3.14", "shard": 3}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}, {"python-version": "3.14", "shard": 3}, {"python-version": "3.14", "shard": 4}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
@@ -1221,7 +1221,7 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SPLITS: >-
         ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4)
-        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 3 || 2 }}
+        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 4 || 2 }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
         tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
@@ -1375,7 +1375,7 @@ jobs:
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
       # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
-      # shards (three on a harness-only change) and the 3.14 cells three (two on a harness-only
+      # shards (three on a harness-only change) and the 3.14 cells four (two on a harness-only
       # change); every test module runs in exactly one shard per version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
