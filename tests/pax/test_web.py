@@ -1873,7 +1873,7 @@ def test_plugins_turn_on_off_and_reload_from_the_browser(make_web: 'MakeWeb', tm
     assert web_.post('/api/plugins/sample/explode').status_code == 422
 
 
-def test_a_declared_settings_menu_opens_in_the_terminal(make_web: 'MakeWeb', tmp_path: Path) -> None:
+def test_the_menu_endpoint_sends_configure_to_the_terminal(make_web: 'MakeWeb', tmp_path: Path) -> None:
     web_ = make_web(Agent(TestModel()), extra=panel_plugins(tmp_path))
     with web_.client.websocket_connect(
         f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}

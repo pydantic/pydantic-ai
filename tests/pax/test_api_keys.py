@@ -20,6 +20,7 @@ from pydantic_ai_pax.ui.menus.key_picker import TypedKey
 from tests.pax.dialog_script import Answer, Asked, Back, Pick, Type, script_command_dialogs
 from tests.pax.menu_script import QUIET, make_context
 
+
 class Prompt:
     def __init__(self, *, values: list[str | BaseException]) -> None:
         self.values = iter(values)

@@ -7,7 +7,6 @@ import re
 import sys
 from collections.abc import Coroutine, Sequence
 from pathlib import Path
-from typing import cast
 
 import pytest
 from rich.console import Console
@@ -23,10 +22,12 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionStart
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
-from pydantic_ai_pax.plugins.menus import Dialogs, SettingsMenu
+from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import is_save_and_close
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu, open_plugins_menu
+from tests.pax.dialog_script import ScriptedDialogs
+
 
 def unstyled(text: str) -> str:
     return re.sub(r'\x1b\[[0-9;]*m', '', text)
@@ -74,7 +75,7 @@ def choose_the_tune_row(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand in for the terminal settings menu: choose `Tuned`'s only row, as a user would."""
 
     async def run_settings_menu(menu: SettingsMenu, runners: object = None) -> list[str]:
-        return [*await menu.actions['tune'](cast(Dialogs, None))]
+        return [*await menu.actions['tune'](ScriptedDialogs([]))]
 
     monkeypatch.setattr(dialogs, 'run_settings_menu', run_settings_menu)
 
@@ -633,7 +634,10 @@ async def test_enable_and_add_commands_open_the_settings_menu(tmp_path: Path, mo
 
 
 def test_overriding_configure_raises() -> None:
-    """Pax 1.0 no longer calls a `Plugin.configure()` override, which showed a terminal-only menu before."""
+    """Pax 1.0 no longer calls a `Plugin.configure()` override, which showed a terminal-only menu before.
+
+    Not a VCR test: the claim is the class-definition guard, which runs before any model request could.
+    """
 
     async def configure(self: Plugin) -> str:
         return 'custom'
