@@ -647,7 +647,7 @@ def _registered_capability_id(
     """The id `capability` is registered under in this run's `capabilities`, or a `UserError` if it isn't registered."""
     if isinstance(capability, str):
         capability_id = capability
-    elif capability.id in capabilities:
+    elif capability.id is not None and capability.id in capabilities:
         # By `id` rather than identity, so a per-run copy made by `for_run` still resolves.
         capability_id = capability.id
     else:

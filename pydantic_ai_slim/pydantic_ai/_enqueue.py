@@ -599,6 +599,8 @@ class PendingMessageQueue(list[PendingMessage]):
 
         With `host`, the load comes from `AgentRun.load_capability`, and is marked as the application's. It then
         cancels a queued unload instead, and is `False` for a capability history loaded at the last step boundary.
+        A load already queued, such as by a hook, becomes the application's, so it's applied as the application's own
+        load would be.
         """
         with self._lock:
             if self._closed:
@@ -608,7 +610,9 @@ class PendingMessageQueue(list[PendingMessage]):
                 return True
             if host and capability_id in self._loaded_at_boundary:
                 return False
-            if self._queued_record(capability_id, unload=False) is not None:
+            if (index := self._queued_record(capability_id, unload=False)) is not None:
+                if host:
+                    self._mark_host_record(index)
                 return False
             self._capability_loads.extend(records)
             if host:
@@ -634,13 +638,15 @@ class PendingMessageQueue(list[PendingMessage]):
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
         queued, or its unload is already queued. With `host`, the unload comes from `AgentRun.unload_capability`, and
-        is marked as the application's.
+        is marked as the application's, as is an unload already queued, such as by a hook.
         """
         with self._lock:
             if self._closed:
                 caller = 'AgentRun' if host else 'ctx'
                 raise UserError(f'`{caller}.unload_capability()` is not available because the agent run has ended.')
-            if self._queued_record(capability_id, unload=True) is not None:
+            if (index := self._queued_record(capability_id, unload=True)) is not None:
+                if host:
+                    self._mark_host_record(index)
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
                 # The load's reveal follows it, if it has one.
@@ -709,6 +715,11 @@ class PendingMessageQueue(list[PendingMessage]):
         """Pop the queued loads and unloads the application made, leaving the others queued."""
         with self._lock:
             return self._take_records(lambda record: id(record) in self._host_records)
+
+    def _mark_host_record(self, index: int) -> None:
+        """Mark the queued record at `index` as the application's. The caller holds the lock."""
+        record = self._capability_loads[index]
+        self._host_records[id(record)] = record
 
     def _forget_taken_host_records(self) -> None:
         """Forget the application's records no longer queued. The caller holds the lock."""
