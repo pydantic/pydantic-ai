@@ -463,7 +463,9 @@ class _UnknownTool(ModelRetry):
 _TOOL_WITHDRAWN_REFUSAL = "Tool {name!r} is no longer available, so it wasn't run."
 """What a call to a tool that history records as withdrawn gets back, in place of the tool's result."""
 
-_CAPABILITIES_CHANGED_REFUSAL = "The application changed the active capabilities, so this call wasn't run. Call it again."
+_CAPABILITIES_CHANGED_REFUSAL = (
+    "The application changed the active capabilities, so this call wasn't run. Call it again."
+)
 """What a call refused by `ToolManager._refuse_if_capabilities_changed` gets back, in place of the tool's result."""
 
 

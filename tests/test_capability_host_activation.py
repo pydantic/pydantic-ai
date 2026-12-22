@@ -117,9 +117,10 @@ def _records(messages: list[ModelMessage]) -> list[CapabilityLoadDeltaPart]:
 
 
 def _is_pause_record(message: ModelMessage) -> bool:
-    return isinstance(message, ModelRequest) and (message.metadata or {}).get('__pydantic_ai__', {}).get(
-        'deferred_pause'
-    ) is True
+    return (
+        isinstance(message, ModelRequest)
+        and (message.metadata or {}).get('__pydantic_ai__', {}).get('deferred_pause') is True
+    )
 
 
 def _returns(messages: list[ModelMessage]) -> dict[str, ToolReturnContent]:
@@ -685,16 +686,16 @@ async def test_errors() -> None:
     always_on = Capability[None](id='always', instructions='Always.')
     model = Model()
     async with _agent(model, guard, always_on).iter('Hello') as run:
-        with pytest.raises(UserError, match="No capability with id 'nope' is registered in this run."):
+        with pytest.raises(UserError, match=r"No capability with id 'nope' is registered in this run\."):
             run.load_capability('nope')
         with pytest.raises(UserError, match=r'Capability Guard\(id=None\) is not registered in this run\.'):
             run.unload_capability(Guard())
         with pytest.raises(
-            UserError, match="Capability 'always' is not deferred, so it is always active and can't be loaded."
+            UserError, match=r"Capability 'always' is not deferred, so it is always active and can't be loaded\."
         ):
             run.load_capability('always')
         with pytest.raises(
-            UserError, match="Capability 'always' is not deferred, so it is always active and can't be unloaded."
+            UserError, match=r"Capability 'always' is not deferred, so it is always active and can't be unloaded\."
         ):
             run.unload_capability(always_on)
         async for _ in run:
@@ -719,7 +720,10 @@ async def test_a_member_of_a_deferred_group_is_loaded_with_the_group() -> None:
     async with _agent(model, group).iter('Hello') as run:
         with pytest.raises(
             UserError,
-            match="Capability 'member' is part of deferred capability 'group' and loads with it. Load 'group' instead.",
+            match=(
+                r"Capability 'member' is part of deferred capability 'group' and loads with it\. "
+                r"Load 'group' instead\."
+            ),
         ):
             run.load_capability('member')
         assert run.load_capability('group') is True
