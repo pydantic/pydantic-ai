@@ -297,7 +297,7 @@ async def test_an_appended_prompt_is_restored_as_its_latest_statement(strategy: 
     withdrawn = SystemPromptPart('', context_id='system_prompt:db')
     one_off = SystemPromptPart('Use a scratch database.', context_id='system_prompt:db', scope='request')
 
-    later = [ModelRequest(parts=[changed, UserPromptPart('go')])]
+    later: list[ModelMessage] = [ModelRequest(parts=[changed, UserPromptPart('go')])]
     assert await _restored([opening], later, strategy=strategy) == [changed]
     later = [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]
     assert await _restored([opening], later, strategy=strategy) == [withdrawn]
@@ -312,7 +312,8 @@ async def test_relevance_compaction_doesnt_restore_a_superseded_appended_prompt(
     """
     opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
     for latest in ('Use the production database.', ''):
-        later = [ModelRequest(parts=[SystemPromptPart(latest, context_id='system_prompt:db'), UserPromptPart('go')])]
+        statement = SystemPromptPart(latest, context_id='system_prompt:db')
+        later: list[ModelMessage] = [ModelRequest(parts=[statement, UserPromptPart('go')])]
         restored = await _restored([opening], later, strategy='relevance')
         assert [(part.content, part.context_id) for part in restored] == [('', 'system_prompt:db')]
 
