@@ -1569,6 +1569,10 @@ class TestPlanState:
             plan('1. [ ] A', 'more of A', '(0/1 completed)'),
         ):
             assert after.render_change(before) == StatePart.render_change(after, before)
+        # A changed continuation line is part of its step, even when it looks like the progress line.
+        staging = plan('1. [ ] A', '(use staging)', '(0/1 completed)')
+        production = plan('1. [ ] A', '(use production)', '(0/1 completed)')
+        assert production.render_change(staging) == StatePart.render_change(production, staging)
         assert before.render_change(before) is None
 
     def test_histories_with_a_plan_reminder_still_load(self) -> None:

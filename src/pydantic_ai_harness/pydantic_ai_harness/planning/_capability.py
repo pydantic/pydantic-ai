@@ -71,18 +71,22 @@ class PlanState(StatePart, namespace='planning', description='Your task plan, as
         if len(before) != len(after):
             return super().render_change(previous)
         changes: list[str] = []
-        for old, new in zip(before, after, strict=True):
+        # The last line is the progress summary, which follows from the steps.
+        for old, new in zip(before[:-1], after[:-1], strict=True):
             if old == new:
                 continue
-            old_step, new_step = _STEP.fullmatch(old), _STEP.fullmatch(new)
-            if old_step is None or new_step is None:
-                if old.startswith('(') and new.startswith('('):
-                    continue  # The progress summary line, which follows from the steps.
+            if (change := _status_change(old, new)) is None:
                 return super().render_change(previous)
-            if old_step[1] != new_step[1] or old_step[3] != new_step[3]:
-                return super().render_change(previous)
-            changes.append(f'{new_step[1]}. {old_step[2]} -> {new_step[2]} {new_step[3]}')
+            changes.append(change)
         return '\n'.join([*changes, after[-1]]) if changes else None
+
+
+def _status_change(old: str, new: str) -> str | None:
+    """The changed step line `new` as `N. [old] -> [new] text` when only the step's status changed, else `None`."""
+    old_step, new_step = _STEP.fullmatch(old), _STEP.fullmatch(new)
+    if old_step is None or new_step is None or old_step[1] != new_step[1] or old_step[3] != new_step[3]:
+        return None
+    return f'{new_step[1]}. {old_step[2]} -> {new_step[2]} {new_step[3]}'
 
 
 @dataclass(kw_only=True)
