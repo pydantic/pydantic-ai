@@ -37,6 +37,50 @@ Default split:
 - `TestModel` when you want automatic valid outputs
 - `FunctionModel` when you need exact behavior for assertions, failures, or retries
 
+## Test a Parent Agent That Delegates to Other Agents
+
+`override` only replaces the model of the agent it is called on, so overriding the parent still sends the delegate's requests to the real provider. Keep each delegate reachable as an `Agent` (a module-level agent, or one passed in through `deps`) and override each one, giving the parent a `FunctionModel` that calls the delegating tool and each delegate a `TestModel` or `FunctionModel`.
+
+```python
+from pydantic_ai import (
+    Agent,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.test import TestModel
+
+researcher = Agent('openai:gpt-5.2', name='researcher')
+parent = Agent('openai:gpt-5.2', name='parent')
+
+
+@parent.tool
+async def research(ctx: RunContext, topic: str) -> str:
+    result = await researcher.run(f'Research: {topic}', usage=ctx.usage)
+    return result.output
+
+
+def parent_model(messages, info):
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('research', {'topic': 'cats'})])
+    # Second turn: repeat what the delegating tool returned
+    tool_return = next(p for p in messages[-1].parts if isinstance(p, ToolReturnPart))
+    return ModelResponse(parts=[TextPart(tool_return.content)])
+
+
+with (
+    parent.override(model=FunctionModel(parent_model)),
+    researcher.override(model=TestModel(custom_output_text='cats are great')),
+):
+    result = parent.run_sync('Tell me about cats')
+    assert result.output == 'cats are great'
+```
+
+Set `models.ALLOW_MODEL_REQUESTS = False` in the test suite so an agent you forgot to override fails loudly instead of calling a real model. See [Unit testing](https://pydantic.dev/docs/ai/guides/testing/).
+
 ## Debug a Failed Agent Run
 
 Use `capture_run_messages()` when the user needs the exact request/response history that led to a failure.
@@ -111,6 +155,8 @@ agent = Agent('openai:gpt-5.2', name='support_agent')
 ```
 
 When omitted, the name is inferred from the variable the agent is assigned to and falls back to `'agent'` when it can't be (e.g. agents kept in a list or dict). A stable name pays off most when several agents run in one app and you need to tell their traces apart.
+
+To see which capabilities and toolsets a run used, read its run span's `pydantic_ai.capabilities` and `pydantic_ai.toolsets` attributes, keyed by class. A capability's `active` field says whether it was in force, so whether the model loaded a deferred one; a capability holding others, such as Harness `Coder` or `Skills`, lists them in `members`. Each model request span lists that step's active capability ids in `pydantic_ai.active_capabilities`. See [Capabilities and toolsets](https://pydantic.dev/docs/ai/integrations/logfire/#capabilities-and-toolsets).
 
 Good uses:
 

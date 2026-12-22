@@ -2,8 +2,11 @@ from __future__ import annotations as _annotations
 
 import os
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import create_async_http_client
 from pydantic_ai.profiles import merge_profile
@@ -25,6 +28,8 @@ import httpx
 
 class CohereProvider(Provider[AsyncClientV2]):
     """Provider for Cohere API."""
+
+    credential_env_vars = ('CO_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -59,7 +64,7 @@ class CohereProvider(Provider[AsyncClientV2]):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         cohere_client: AsyncClientV2 | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -76,6 +81,7 @@ class CohereProvider(Provider[AsyncClientV2]):
                 client to use. If provided, `api_key`, `base_url` and `http_client` must be `None`.
             http_client: An existing `httpx.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         if cohere_client is not None:
             assert http_client is None, 'Cannot provide both `cohere_client` and `http_client`'
             assert api_key is None, 'Cannot provide both `cohere_client` and `api_key`'
@@ -83,7 +89,7 @@ class CohereProvider(Provider[AsyncClientV2]):
             self._client = cohere_client
             self._v1_client = None
         else:
-            api_key = api_key or os.getenv('CO_API_KEY')
+            api_key = api_key or self.credential_from_env()
             if not api_key:
                 raise UserError(
                     'Set the `CO_API_KEY` environment variable or pass it via `CohereProvider(api_key=...)`'

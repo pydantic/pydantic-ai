@@ -6,8 +6,7 @@ import { WorkersContext, elapsed, shortModel, state, useNow } from '../workers'
 import { ArrowUpIcon } from './icons'
 import { Transcript } from './Transcript'
 import { WorkerMark } from './WorkersTree'
-
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
+import { errorMessage } from '../format'
 
 interface Props {
   task: TaskEntry
@@ -32,7 +31,7 @@ export function WorkerView({ task, tasks, live, onOpen, onBack, onError }: Props
     let current = true
     api.task(task.id).then(
       (found) => current && setSaved(found.items),
-      (error: unknown) => current && onError(message(error)),
+      (error: unknown) => current && onError(errorMessage(error)),
     )
     return () => {
       current = false
@@ -43,7 +42,7 @@ export function WorkerView({ task, tasks, live, onOpen, onBack, onError }: Props
     try {
       await api.taskAction(task.id, action)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     }
   }
 
@@ -86,6 +85,7 @@ export function WorkerView({ task, tasks, live, onOpen, onBack, onError }: Props
       </div>
       <WorkersContext.Provider value={links}>
         <Transcript
+          key={task.id}
           entries={entries}
           running={!finished}
           empty={<div className="empty">{finished && saved === null ? 'Loading…' : 'Nothing yet.'}</div>}
@@ -139,7 +139,7 @@ function TaskBox({ task, onError }: { task: TaskEntry; onError: (message: string
         )
       }
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     } finally {
       setSending(false)
     }

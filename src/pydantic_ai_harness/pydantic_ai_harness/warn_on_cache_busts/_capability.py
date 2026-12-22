@@ -12,14 +12,13 @@ from __future__ import annotations
 import warnings
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 from pydantic_ai._cache_health import (
     MIN_MISSED_RATIO,
     MIN_MISSED_TOKENS,
     CacheCollapse,
     CacheHealthDetector,
-    CollapseReason,
     ConversationCacheMarkStore,
 )
 from pydantic_ai.capabilities import AbstractCapability
@@ -27,8 +26,13 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored
+from pydantic_ai_harness.warn_on_cache_busts._events import (
+    AlertingCollapseReason,
+    CacheBustDetectedEvent,
+    CacheNotEnabledEvent,
+)
 
-_WARN_ON: frozenset[CollapseReason] = frozenset({'unexpected', 'unknown'})
+_WARN_ON: frozenset[AlertingCollapseReason] = frozenset({'unexpected', 'unknown'})
 """The collapses the provider's retention window doesn't explain (see `CacheBustWarning.reason`)."""
 
 _SILENCE_HINT = (
@@ -83,7 +87,7 @@ class CacheBustWarning(UserWarning):
     `@pytest.mark.filterwarnings('ignore::pydantic_ai_harness.warn_on_cache_busts.CacheBustWarning')`.
     """
 
-    reason: Literal['unexpected', 'unknown']
+    reason: AlertingCollapseReason
     """How the collapse was classified: `'unexpected'` when it happened within the provider's cache
     retention window, `'unknown'` when the provider publishes no retention window.
 
@@ -102,7 +106,7 @@ class CacheBustWarning(UserWarning):
         self,
         message: str,
         *,
-        reason: Literal['unexpected', 'unknown'],
+        reason: AlertingCollapseReason,
         established_tokens: int,
         cache_read_tokens: int,
         missed_tokens: int,
@@ -184,7 +188,10 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
     so it never fires spuriously in tests that don't exercise caching. Separately, when a model that needs
     prompt caching configured on the request has none configured, a request long enough to cache emits a
     `CacheNotEnabledWarning`, once per conversation and model.
-    Silencing and dev/CI escalation both go through the stdlib `warnings` filters -- see `CacheBustWarning`.
+    Every alerting collapse also emits a `CacheBustDetectedEvent`, and every not-enabled case also emits a
+    `CacheNotEnabledEvent`, into the run's event stream; pass `warn=False` to rely on those events without
+    emitting Python warnings. Silencing and dev/CI escalation of Python warnings both go through the stdlib
+    `warnings` filters -- see `CacheBustWarning`.
     """
 
     # The deprecated arguments keep their original positions, so positional calls keep their meaning.
@@ -224,6 +231,14 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
 
     Keeps small partial misses on small prefixes out: together with the default `min_missed_ratio`
     this is the rule Claude Code uses for a prompt-cache miss.
+    """
+
+    warn: bool = True
+    """Emit Python `CacheBustWarning` and `CacheNotEnabledWarning` warnings via `warnings.warn`.
+
+    Set `False` in host applications (such as terminal UIs) that surface these signals through
+    `CacheBustDetectedEvent` and `CacheNotEnabledEvent` rather than Python warnings; setting `False`
+    only suppresses `warnings.warn` and still emits both events into the run's event stream.
     """
 
     _store: ConversationCacheMarkStore = field(
@@ -311,10 +326,42 @@ class WarnOnCacheBusts(AbstractCapability[AgentDepsT]):
         state.step += 1
         health = state.detector.observe(request_context, response)
         if health is not None and health.not_enabled:
-            warnings.warn(_not_enabled_warning(response, step=state.step), stacklevel=2)
+            await ctx.emit(_not_enabled_event(response, step=state.step))
+            if self.warn:
+                warnings.warn(_not_enabled_warning(response, step=state.step), stacklevel=2)
         elif health is not None and (collapse := health.collapse) is not None and collapse.alert:
-            warnings.warn(_bust_warning(collapse, step=state.step, run_id=state.detector.run_id), stacklevel=2)
+            await ctx.emit(_bust_event(collapse, response, step=state.step, run_id=state.detector.run_id))
+            if self.warn:
+                warnings.warn(_bust_warning(collapse, step=state.step, run_id=state.detector.run_id), stacklevel=2)
         return response
+
+
+def _not_enabled_event(response: ModelResponse, *, step: int) -> CacheNotEnabledEvent:
+    return CacheNotEnabledEvent(
+        step=step,
+        input_tokens=response.usage.input_tokens,
+        provider_name=response.provider_name,
+        model_name=response.model_name,
+    )
+
+
+def _bust_event(
+    collapse: CacheCollapse, response: ModelResponse, *, step: int, run_id: str | None
+) -> CacheBustDetectedEvent:
+    reason = collapse.reason
+    assert reason == 'unexpected' or reason == 'unknown'
+    return CacheBustDetectedEvent(
+        step=step,
+        reason=reason,
+        established_tokens=collapse.previous.established_tokens,
+        cache_read_tokens=collapse.cache_read_tokens,
+        missed_tokens=collapse.missed_tokens,
+        earlier_run=collapse.previous.run_id != run_id,
+        idle_seconds=collapse.idle.total_seconds(),
+        retention_seconds=collapse.retention.total_seconds() if collapse.retention is not None else None,
+        provider_name=response.provider_name,
+        model_name=response.model_name,
+    )
 
 
 def _not_enabled_warning(response: ModelResponse, *, step: int) -> CacheNotEnabledWarning:

@@ -323,7 +323,7 @@ class RealtimeModel(AbstractModel):
             self.model_id,
             model_settings,
             unsupported,
-            has_function_tools=bool(model_request_parameters.function_tools),
+            has_function_tools=bool(model_request_parameters.declared_function_tools),
             guarantees=_GUARANTEE_SETTINGS,
         )
 
@@ -588,6 +588,7 @@ KnownRealtimeModelName = TypeAliasType(
         'google:gemini-3.1-flash-live-preview',
         'google:gemini-3.8-live',
         'google:gemini-3.8-live-extended-thinking',
+        'google:gemini-4-live',
     ],
 )
 """Known realtime model identifiers, surfaced for autocomplete and pinned to provider aliases by a sync test."""

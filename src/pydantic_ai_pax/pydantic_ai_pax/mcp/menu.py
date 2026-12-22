@@ -6,14 +6,16 @@ subcommands through `MCPCommand.run`, asking what it needs through the dialogs i
 
 from collections.abc import Iterator, Mapping
 from functools import partial
+from pathlib import Path
 from typing import Literal
 
 from anyio import to_thread
 
+from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai_pax.mcp.command import MCPCommand
 from pydantic_ai_pax.mcp.runtime import ServerEntry, not_owned, sign_in
 from pydantic_ai_pax.mcp.settings import target
-from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Action, ActionFieldSource, Dialogs, FieldRow, Option, SettingsMenu
 
 ADD = 'add'
 TRUST = 'trust'
@@ -31,11 +33,8 @@ _SUMMARIES: dict[RowState, str] = {
 }
 
 
-class ServersSource:
-    """The servers `/mcp` lists, a row each with its state, then project-file trust and adding a server.
-
-    Every row is an action: none has a value to type.
-    """
+class ServersSource(ActionFieldSource):
+    """The servers `/mcp` lists, a row each with its state, then project-file trust and adding a server."""
 
     def __init__(self, command: MCPCommand) -> None:
         self._command = command
@@ -75,15 +74,6 @@ class ServersSource:
             states = {store.trust_state(path) for path in store.project_files()}
             return next((state for state in ('untrusted', 'changed') if state in states), 'trusted')
         return ''
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        return f'{row.label} has no value to set; choose it instead.'
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        raise ValueError(self.problem(row, raw))
-
-    def reset(self, row: FieldRow) -> str:
-        raise ValueError(self.problem(row, ''))
 
     def state(self, entry: ServerEntry) -> RowState:
         """The server's state, as `/mcp` shows it, or `sign-in` when it is on and its OAuth sign-in is missing."""
@@ -185,18 +175,25 @@ class ServersSource:
             try:
                 text = await self._command.run(['tools', name], dialogs=dialogs, editor=None)
             except Exception as exc:  # noqa: BLE001 -- a server that cannot connect says why, as `/mcp tools` would.
-                text = f'Could not list its tools: {str(exc) or type(exc).__name__}'
+                text = f'Could not list its tools: {redact_echoed_header_value(str(exc)) or type(exc).__name__}'
         await dialogs.choose(title=f'{name} {kind}', options=[Option(value='back', label='Back')], description=text)
 
     async def trust(self, dialogs: Dialogs) -> list[str]:
         """Trust this repository's MCP files, loading their servers, or revoke that trust, as `/mcp trust` does."""
         store = self._servers.store
 
-        def review() -> str:
-            files = (f'{path} ({store.trust_state(path)})\n{store.review(path)}' for path in store.project_files())
-            return '\n\n'.join(files)
+        def read() -> dict[Path, bytes | str]:
+            return {path: store.read(path) for path in store.project_files()}
 
-        files = await to_thread.run_sync(review)
+        def review() -> tuple[dict[Path, bytes | str], str]:
+            contents = read()
+            files = (
+                f'{path} ({store.trust_state(path)})\n{text.decode(errors="replace") if isinstance(text, bytes) else text}'
+                for path, text in contents.items()
+            )
+            return contents, '\n\n'.join(files)
+
+        reviewed, files = await to_thread.run_sync(review)
         picked = await dialogs.choose(
             title='Project MCP servers',
             options=[
@@ -209,12 +206,12 @@ class ServersSource:
             ],
             description=f'Review these files first: a stdio server runs a program on this computer.\n\n{files}',
         )
-        if picked is None:
-            return []
-        if picked == 'accept' and await to_thread.run_sync(review) != files:
-            # Trust covers the bytes on disk, which must be the ones the user just read.
+        if picked != 'accept':
+            return [] if picked is None else [await self._command.run(['trust', picked], dialogs=dialogs, editor=None)]
+        if await to_thread.run_sync(read) != reviewed:
+            # Trust covers the bytes the user just read, which must still be the ones on disk to load.
             return ['A project MCP file changed while you reviewed it; review it again.']
-        return [await self._command.run(['trust', picked], dialogs=dialogs, editor=None)]
+        return [await to_thread.run_sync(self._command.accept, reviewed)]
 
     async def add(self, dialogs: Dialogs) -> list[str]:
         """The `/mcp install` form."""

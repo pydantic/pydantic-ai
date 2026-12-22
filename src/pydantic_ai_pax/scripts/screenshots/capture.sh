@@ -31,7 +31,7 @@ images="$repo/src/pydantic_ai_pax/docs/images"
 tapes=("$@")
 if [ ${#tapes[@]} -eq 0 ]; then
   tapes=(resume model model-add accounts keys plugins set theme spinner system-prompt
-    ask-user shell code-mode rewind usage fork)
+    ask-user shell code-mode rewind usage fork diffs)
 fi
 # The real model renders `hero` and nothing else: the scripted tapes wait on `demo:tour`'s answers.
 if [ "$model" = demo:tour ]; then

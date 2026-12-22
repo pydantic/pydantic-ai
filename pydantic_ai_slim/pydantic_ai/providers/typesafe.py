@@ -4,9 +4,11 @@ import os
 from typing import overload
 
 import httpx2
+from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai._utils import secret_value
 from pydantic_ai.profiles.typesafe import typesafe_model_profile
 from pydantic_ai.providers import Provider, missing_api_key_error
 
@@ -22,6 +24,8 @@ except ImportError as _import_error:
 
 class TypeSafeProvider(Provider[AsyncTypeSafeClient]):
     """Provider for the [TypeSafe](https://typesafe.ai) API, which serves the Jev models."""
+
+    credential_env_vars = ('TYPESAFE_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -44,13 +48,17 @@ class TypeSafeProvider(Provider[AsyncTypeSafeClient]):
 
     @overload
     def __init__(
-        self, *, api_key: str | None = None, base_url: str | None = None, http_client: httpx2.AsyncClient | None = None
+        self,
+        *,
+        api_key: str | SecretStr | None = None,
+        base_url: str | None = None,
+        http_client: httpx2.AsyncClient | None = None,
     ) -> None: ...
 
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         typesafe_client: AsyncTypeSafeClient | None = None,
         http_client: httpx2.AsyncClient | None = None,
@@ -66,6 +74,7 @@ class TypeSafeProvider(Provider[AsyncTypeSafeClient]):
                 `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` to use for making HTTP requests.
         """
+        api_key = secret_value(api_key)
         if typesafe_client is not None:
             assert api_key is None, 'Cannot provide both `typesafe_client` and `api_key`'
             assert base_url is None, 'Cannot provide both `typesafe_client` and `base_url`'
@@ -75,7 +84,7 @@ class TypeSafeProvider(Provider[AsyncTypeSafeClient]):
             self._base_url = typesafe_client._config.base_url  # pyright: ignore[reportPrivateUsage]
             return
 
-        api_key = api_key or os.getenv('TYPESAFE_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key:
             raise missing_api_key_error(
                 'Set the `TYPESAFE_API_KEY` environment variable or pass it via `TypeSafeProvider(api_key=...)`'

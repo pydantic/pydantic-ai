@@ -5,8 +5,8 @@ the HTTP cassettes capture, so those can't record their traffic. These helpers r
 replay the actual JSON frames exchanged with the provider, letting cassette-backed tests exercise
 the *real* protocol offline:
 
-- OpenAI Realtime and Azure OpenAI connect through the OpenAI realtime module's `websockets`
-  reference; xAI uses its own module reference.
+- OpenAI Realtime, Azure OpenAI, xAI, GPT-Live, ElevenLabs Realtime and ElevenLabs Agents dial through
+  `pydantic_ai.realtime._websocket.RealtimeConnect`, which is patched there.
 - Gemini Live connects through the `google-genai` SDK, which itself uses `websockets` under
   `google.genai.live.ws_connect` (patched there). The SDK calls `.send`, `.recv(decode=False)`, and
   `.close` on the returned object, so the same raw-frame engine serves both providers.
@@ -42,6 +42,7 @@ from unittest import mock
 
 from pydantic_ai._utils import is_str_dict
 
+from ..cassette_hooks import scrub_vertex_project_in_text
 from ..conftest import try_import
 
 with try_import() as imports_successful:
@@ -272,12 +273,19 @@ def _scrub(value: Any) -> Any:
         value = _SECRET_RE.sub(_SECRET_PLACEHOLDER, value)
         for secret in _configured_secret_values():
             value = value.replace(secret, _SECRET_PLACEHOLDER)
-        return value
+        return scrub_vertex_project_in_text(value)
     if isinstance(value, dict):
-        return {
-            key: _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
-            for key, item in cast('dict[str, Any]', value).items()
-        }
+        scrubbed: dict[str, Any] = {}
+        for key, item in cast('dict[str, Any]', value).items():
+            item = _SECRET_PLACEHOLDER if key in _INTERNAL_CONFIG_KEYS else _scrub(item)
+            # A Google Cloud project id or number is often recognizable only next to its key.
+            if isinstance(item, str | int):
+                # The key can name a project too, so take both back from the scrubbed pair.
+                ((key, item),) = json.loads(scrub_vertex_project_in_text(json.dumps({key: item}))).items()
+            else:
+                key = scrub_vertex_project_in_text(key)
+            scrubbed[key] = item
+        return scrubbed
     if isinstance(value, list):
         return [_scrub(item) for item in cast('list[Any]', value)]
     return value
@@ -714,7 +722,7 @@ class RecordingWebSocket:
         self._cassette.interactions.append(
             CassetteClose(
                 code=close.code if close is not None else 1000,
-                reason=close.reason if close is not None else '',
+                reason=_scrub(close.reason) if close is not None else '',
                 ok=ok,
                 at=self._cassette.elapsed(),
             )
@@ -723,32 +731,10 @@ class RecordingWebSocket:
 
 def _connect_target(provider: ProviderName) -> tuple[Any, str]:
     """The module and attribute name of the `connect` callable to patch for `provider`."""
-    if provider == 'openai':
-        from pydantic_ai.realtime import openai as rt_openai
+    if provider != 'gemini':
+        from pydantic_ai.realtime import _websocket
 
-        return rt_openai.websockets, 'connect'
-    if provider == 'openai_live':
-        # GPT-Live is a separate protocol from the Realtime API, but it dials with the same
-        # `websockets` library, so the raw-frame engine serves it too.
-        from pydantic_ai.realtime import openai_live as rt_openai_live
-
-        return rt_openai_live.websockets, 'connect'
-    if provider == 'xai':
-        # xAI clones the OpenAI Realtime protocol and connects with the `websockets` library directly,
-        # so the same raw-frame engine serves it (patched at its own module reference).
-        from pydantic_ai.realtime import xai as rt_xai
-
-        return rt_xai.websockets, 'connect'
-    if provider == 'elevenlabs':
-        # Same raw-frame engine as xAI: an OpenAI-protocol clone dialed with the `websockets` library.
-        from pydantic_ai.realtime import elevenlabs as rt_elevenlabs
-
-        return rt_elevenlabs.websockets, 'connect'
-    if provider == 'elevenlabs_agents':
-        # ElevenLabs speaks its own agent protocol over the `websockets` library directly.
-        from pydantic_ai.realtime import elevenlabs_agents as rt_elevenlabs_agents
-
-        return rt_elevenlabs_agents.websockets, 'connect'
+        return _websocket, 'RealtimeConnect'
     from google.genai import live
 
     return live, 'ws_connect'

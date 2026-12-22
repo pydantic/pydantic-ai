@@ -1,0 +1,61 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.deepinfra.com/v1/openai/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "144"
+      content-type:
+      - application/json
+      host:
+      - api.deepinfra.com
+    body:
+      type: json
+      content:
+        model: Qwen/Qwen4-Max
+        stream: true
+        messages:
+        - role: user
+          content: Reply with exactly OK.
+        stream_options:
+          include_usage: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store
+      content-type:
+      - text/event-stream; charset=utf-8
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"service_tier":null,"id":"chatcmpl-RBlHscNbjDGHRm98VQowOXxB","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":null,"tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"","tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":null,"content":"","reasoning_content":"The","tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":null,"content":"","reasoning_content":" user asks","tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":null,"content":"","reasoning_content":" to reply with exactly \"OK","tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":null,"content":"OK","reasoning_content":"\".","tool_calls":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":null,"content":"","reasoning_content":"","tool_calls":null},"logprobs":null,"finish_reason":"stop"}],"usage":null}
+
+        data: {"service_tier":"default","id":"chatcmpl-38598bfc-6672-4ac0-9564-066de9268b3e","object":"chat.completion.chunk","created":1796908804,"model":"Qwen/Qwen4-Max","choices":[{"index":0,"delta":{"role":null,"content":"","reasoning_content":"","tool_calls":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":27,"total_tokens":40,"completion_tokens":13,"estimated_cost":0.000093271,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":null},"completion_tokens_details":{"reasoning_tokens":10}}}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-10T13:20:06.266924+00:00

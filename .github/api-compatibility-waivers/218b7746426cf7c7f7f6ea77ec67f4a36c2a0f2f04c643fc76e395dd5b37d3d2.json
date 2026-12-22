@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Pax 0.x, additive: `InputAction` gains `'question'` and `'queue'` so composer question focus and queue actions are configurable alongside `'send'`, `'steer'`, and `'newline'`. Every existing action stays supported.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16846"
+}

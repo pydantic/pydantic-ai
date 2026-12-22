@@ -22,7 +22,7 @@ import anyio
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from keyring.errors import KeyringError
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
@@ -34,16 +34,15 @@ from pydantic_ai_pax.builtin_plugins.logfire_destination import (
     remember,
     remembered,
 )
+from pydantic_ai_pax.builtin_plugins.settings_rows import read_only_row, server_instructions_row, toggle_row
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.logfire_oauth import DeviceAuth, LogfireSignIn, forget, status
 from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import SUBCOMMANDS, run_subcommand, warn_if_signed_out
-from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_subcommands, warn_if_signed_out
 
 KEY_NAME = 'LOGFIRE_API_KEY'
 """The conventional `/keys` label, matching the variable `LogfireMCP` reads, so other tools can share one key."""
@@ -84,6 +83,8 @@ class LogfireMCPSettings(BaseModel):
 class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
     """The settings menu and `/logfire` are there on load; the connection is chosen at session start, off the loop."""
 
+    credentials = (LogfireSignIn(resource=LogfireMCPSettings().url, read_only=True),)
+
     def __init__(self, host: PluginHost[None], settings: LogfireMCPSettings) -> None:
         super().__init__(host, settings)
         self.capability: LogfireMCP[None] | None = None
@@ -93,24 +94,18 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
         return (self._for_run,)
 
     def get_commands(self) -> Sequence[Command]:
-        async def command(args: list[str]) -> str:
-            return await _command(args, settings=self.settings)
-
-        return (
-            Command(
-                name='logfire',
-                description='Sign in to Logfire for its MCP tools through the browser, sign out, or show the sign-in '
-                '(/logfire login|logout|status).',
-                handler=command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
-            ),
-            Command(
-                name='logfire_mcp',
-                description='The old name of /logfire.',
-                handler=command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
-            ),
+        handlers = {**sign_in_subcommands(_sign_in(self.settings)), 'logout': _logout}
+        usage = 'Usage: /logfire [login | logout | status] (settings and keys: /plugins configure logfire_mcp)'
+        command = Command.subcommands(
+            'logfire',
+            'Sign in to Logfire for its MCP tools through the browser, sign out, or show the sign-in '
+            '(/logfire login|logout|status).',
+            handlers,
+            default='status',
+            usage=usage,
+            during_turn=True,
         )
+        return (command, replace(command, name='logfire_mcp', description='The old name of /logfire.'))
 
     def settings_menu(self) -> SettingsMenu:
         source = LogfireMCPSource(self.host)
@@ -118,11 +113,11 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             source=source, actions={'key': partial(_pick_key, source=source), URL: partial(_pick_url, source=source)}
         )
 
-    async def configure(self) -> str:
+    async def _configure(self) -> str:
         # Only the terminal menu has a moment it opens, so only it switches to the Logfire last set up; see `_seed`.
         source = LogfireMCPSource(self.host)
         seeded = await anyio.to_thread.run_sync(_seed, source) if self.host.console.is_terminal else None
-        shown = await super().configure()
+        shown = await super()._configure()
         if seeded is None:
             return shown
         return seeded if shown == f'{source.title}: nothing changed.' else f'{seeded}\n{shown}'
@@ -136,18 +131,19 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             await warn_if_signed_out(_sign_in(self.settings), self.host.console)
         if missing is not None:
             # Loading anyway keeps the settings menu available; each run fails closed until the key is saved.
-            self.host.console.print(
-                f'Logfire has no credential: {missing} is not in /keys. {SETUP}',
-                style=theme.color(theme.WARNING),
-                markup=False,
-            )
+            self.host.warn(f'Logfire has no credential: {missing} is not in /keys. {SETUP}')
 
     async def _for_run(self, ctx: RunContext[None]) -> LogfireMCP[None] | None:
         capability = self.capability
         if capability is not None and capability.client is not None:
-            # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
-            signed_in = await anyio.to_thread.run_sync(_sign_in(self.settings).signed_in, abandon_on_cancel=True)
-            return capability if signed_in else None
+            if not await anyio.to_thread.run_sync(_key_available, abandon_on_cancel=True):
+                # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
+                return capability if await is_signed_in(_sign_in(self.settings)) else None
+            # A key saved since the session started takes precedence for this run; deleting it goes back to the
+            # browser sign-in.
+            capability, _ = await anyio.to_thread.run_sync(
+                partial(_capability, settings=self.settings), abandon_on_cancel=True
+            )
         if capability is None or not isinstance(capability.auth, SavedKey):
             return capability
         # Resolved here, not by `LogfireMCP`: a run would not set up its per-run toolset nested in this factory's.
@@ -187,6 +183,11 @@ def _capability(*, settings: LogfireMCPSettings) -> tuple[LogfireMCP[None], str 
     return build(auth=SavedKey(name=name, setup=SETUP)), None if name in saved else name
 
 
+def _key_available() -> bool:
+    """Whether `LOGFIRE_API_KEY` is set or saved in `/keys`, which `_capability` prefers to the browser sign-in."""
+    return bool(os.environ.get(KEY_NAME)) or KEY_NAME in load_keys()
+
+
 def _oauth_client(*, settings: LogfireMCPSettings) -> Client[StreamableHttpTransport]:
     """The stored device-flow sign-in, refreshed as needed; `/logfire login` makes one."""
     auth = DeviceAuth(resource=settings.url, read_only=settings.read_only)
@@ -194,24 +195,17 @@ def _oauth_client(*, settings: LogfireMCPSettings) -> Client[StreamableHttpTrans
     return Client(transport)
 
 
-async def _command(args: list[str], *, settings: LogfireMCPSettings) -> str:
-    """`login` signs in (or up) now, `status` says whether runs can use it, `logout` forgets every sign-in."""
-    if args == ['logout']:
-        try:
-            forgotten = await anyio.to_thread.run_sync(forget, abandon_on_cancel=True)
-        except (KeyringError, OSError) as exc:
-            raise ValueError(
-                f'Could not delete the saved Logfire browser sign-in ({type(exc).__name__}); run /logfire logout to retry.'
-            ) from None
-        if forgotten:
-            return 'Forgot the Logfire browser sign-in. Keys in /keys are kept.'
-        return 'There was no Logfire browser sign-in to forget.'
-    message = await run_subcommand(_sign_in(settings), args)
-    if message is None:
+async def _logout() -> str:
+    """Forget every saved Logfire browser sign-in."""
+    try:
+        forgotten = await anyio.to_thread.run_sync(forget, abandon_on_cancel=True)
+    except (KeyringError, OSError) as exc:
         raise ValueError(
-            'Usage: /logfire [login | logout | status] (settings and keys: /plugins configure logfire_mcp)'
-        )
-    return message
+            f'Could not delete the saved Logfire browser sign-in ({type(exc).__name__}); run /logfire logout to retry.'
+        ) from None
+    if forgotten:
+        return 'Forgot the Logfire browser sign-in. Keys in /keys are kept.'
+    return 'There was no Logfire browser sign-in to forget.'
 
 
 _KEY = FieldRow(
@@ -250,53 +244,30 @@ _ROWS = (
         default=LOGFIRE_US_MCP_URL,
         choice_labels={region.mcp_url: name for name, region in REGIONS.items()},
     ),
-    FieldRow(
-        key='read_only',
-        label='Tools',
-        description="Read-only keeps the agent from changing Logfire resources. The key's scopes still apply.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'read-only', 'false': 'read and write'},
-        allow_custom=False,
+    read_only_row("Read-only keeps the agent from changing Logfire resources. The key's scopes still apply."),
+    server_instructions_row(
+        "Whether the server's instructions, query guidance, and the current UTC time reach the agent."
     ),
-    FieldRow(
-        key='include_instructions',
-        label='Server instructions',
-        description="Whether the server's instructions, query guidance, and the current UTC time reach the agent.",
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'forwarded', 'false': 'left out'},
-        allow_custom=False,
-    ),
-    FieldRow(
-        key='oauth',
+    toggle_row(
+        'oauth',
         label='Browser sign-in',
         description=(
             'Sign in, or sign up, through the browser when no API key is chosen, set, or saved. /logfire login '
             'shows a link and a code that also work from another device. Tokens stay in the OS keyring.'
         ),
-        default='true',
-        choices=('true', 'false'),
-        choice_labels={'true': 'when there is no key', 'false': 'off'},
-        allow_custom=False,
+        labels=('when there is no key', 'off'),
     ),
 )
-_FLAGS = ('read_only', 'include_instructions', 'oauth')
 
 
-class LogfireMCPSource:
+class LogfireMCPSource(ModelFieldSource[LogfireMCPSettings]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'Logfire'
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Every edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> LogfireMCPSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(LogfireMCPSettings)
+        super().__init__(host, LogfireMCPSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with the key marked when it is gone from `/keys`."""
@@ -310,43 +281,9 @@ class LogfireMCPSource:
 
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
-        settings = self.settings
         if row.key == 'key':
-            return settings.key.name if settings.key else _KEY.default
-        value: object = getattr(settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self.save(LogfireMCPSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: LogfireMCPSettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
-
-    def _updated(self, row: FieldRow, raw: str) -> LogfireMCPSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if row.key in _FLAGS and raw in ('true', 'false'):
-            value = raw == 'true'
-        data[row.key] = value
-        return LogfireMCPSettings.model_validate(data)
+            return self.settings.key.name if self.settings.key else _KEY.default
+        return super().current(row)
 
 
 def _key_note(key: KeyReference | None) -> str:

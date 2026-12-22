@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Harness 0.x: `AbsurdDurability.engine_spec` now wraps the `'dynamic'` toolset kind with the `'enter-never'` lifecycle, so a `DynamicToolset`'s tool calls, a `DynamicCapability`'s included, are checkpointed as steps instead of running again on every attempt (#13346). The PR's compatibility warning covers tasks in flight.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16814"
+}

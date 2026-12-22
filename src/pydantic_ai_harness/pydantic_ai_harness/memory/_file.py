@@ -186,6 +186,9 @@ class FileMemoryStore:
     def _confined(real_root: str, real_target: str, path: str) -> str:
         if not real_target.startswith(real_root.rstrip('/') + '/'):
             raise MemoryPathEscapeError(f'memory path {path!r} resolves outside the store directory')
+        # A symlink inside the store could lead into another namespace's files, which listings don't follow either.
+        if real_target != posixpath.join(real_root, path):
+            raise MemoryPathEscapeError(f'memory path {path!r} goes through a symlink in the store directory')
         return real_target
 
     @staticmethod
@@ -205,7 +208,7 @@ class FileMemoryStore:
             return []
         try:
             return [_Receipt(**item) for item in json.loads(raw)]
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):  # also integers past the digit limit, and deeply nested JSON
             # Invalid receipts cannot establish idempotency; start a fresh journal.
             logger.warning('Invalid FileMemoryStore operation receipts; starting with an empty journal')
             return []
@@ -429,7 +432,7 @@ class FileMemoryStore:
             try:
                 target = self._confined(root, await workspace.realpath(self._target(root, path)), path)
             except ValueError:
-                # A listed file that links outside the store directory is not read.
+                # A listed file reached through a symlink is not read.
                 continue
             content = await self._content(workspace, target)
             if content is None:

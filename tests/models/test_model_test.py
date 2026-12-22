@@ -166,7 +166,7 @@ async def test_delta_part_without_native_profile_still_raises() -> None:
     messages: list[Any] = [
         ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=['hidden'])]),
     ]
-    with pytest.raises(UserError, match=r'Call `model.prepare_messages\(messages\)` first'):
+    with pytest.raises(UserError, match=r'call `model.prepare_messages\(messages\)` first'):
         await model.request(messages, None, ModelRequestParameters())
 
 
@@ -749,7 +749,24 @@ def test_falsy_const_tool_args() -> None:
     assert calls == snapshot([{'empty': '', 'flag': False, 'zero': 0}])
 
 
-def test_json_pointer_ref_tool_args() -> None:
+@pytest.mark.parametrize(
+    'name,ref,expected',
+    [
+        pytest.param(
+            'from',
+            '#/properties/from',
+            snapshot([{'from': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}]),
+            id='plain',
+        ),
+        pytest.param(
+            'from address',
+            '#/properties/from%20address',
+            snapshot([{'from address': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}]),
+            id='percent-encoded',
+        ),
+    ],
+)
+def test_json_pointer_ref_tool_args(name: str, ref: str, expected: list[dict[str, dict[str, str]]]) -> None:
     """A local JSON-pointer `$ref` is followed like a `$defs` one when generating tool arguments.
 
     The MCP TypeScript SDK sends this shape for a zod v3 tool `{ from: Address, to: Address }`: the reused
@@ -773,14 +790,202 @@ def test_json_pointer_ref_tool_args() -> None:
         description=None,
         json_schema={
             'type': 'object',
-            'properties': {'from': address, 'to': {'$ref': '#/properties/from'}},
-            'required': ['from', 'to'],
+            'properties': {name: address, 'to': {'$ref': ref}},
+            'required': [name, 'to'],
             'additionalProperties': False,
         },
     )
 
     Agent(TestModel(), tools=[tool]).run_sync('hello')
-    assert calls == snapshot([{'from': {'street': 'a', 'city': 'a'}, 'to': {'street': 'a', 'city': 'a'}}])
+    assert calls == expected
+
+
+@pytest.mark.parametrize(
+    'schema,expected',
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'$ref': '#/$defs/Pet'}},
+                'required': ['v'],
+                '$defs': {
+                    'Pet': {
+                        'properties': {'petType': {'type': 'string'}},
+                        'required': ['petType'],
+                        'discriminator': {'propertyName': 'petType'},
+                        'oneOf': [{'$ref': '#/$defs/Cat'}],
+                    },
+                    'Cat': {
+                        'allOf': [
+                            {'$ref': '#/$defs/Pet'},
+                            {'type': 'object', 'properties': {'meow': {'type': 'boolean'}}},
+                        ]
+                    },
+                },
+            },
+            snapshot({'v': {'petType': 'a'}}),
+            id='subtype-merges-parent-reached-by-ref',
+        ),
+        pytest.param(
+            {
+                '$ref': '#/$defs/A',
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'p': {'type': 'integer'}},
+                        'required': ['p'],
+                        'anyOf': [{'allOf': [{'$ref': '#/$defs/A'}]}],
+                    }
+                },
+            },
+            snapshot({'p': 0}),
+            id='self-referencing-any-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'allOf': [{'$ref': '#/$defs/A'}]}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-self-requiring-definition',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {
+                        'type': 'object',
+                        'properties': {'n': {'$ref': '#/$defs/missing'}},
+                        'required': ['n'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-dangling-ref',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-member-into-unknown-type',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/%41'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'A': {'type': 'object', 'properties': {'p': {'type': 'integer'}}, 'required': ['p']},
+                },
+            },
+            snapshot({'v': {'p': 0}}),
+            id='encoded-member-resolves',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'tags': {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True, 'minItems': 1},
+                    'v': {'allOf': [{'$ref': '#/$defs/%41'}]},
+                },
+                'required': ['tags', 'v'],
+                '$defs': {'A': {'type': 'file'}},
+            },
+            snapshot({'tags': ['a'], 'v': 'b'}),
+            id='seed-restored-before-fallback',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%FFb'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a%FFb': {
+                        'type': 'array',
+                        'items': {'allOf': [{'$ref': '#/%24defs/a%FFb'}]},
+                        'minItems': 1,
+                    }
+                },
+            },
+            snapshot({'v': ['a']}),
+            id='encoded-cycle',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'a b': {
+                        'type': 'object',
+                        'properties': {'p': {'allOf': [{'$ref': '#/$defs/a%20b'}]}},
+                        'required': ['p'],
+                    }
+                },
+            },
+            snapshot({'v': 'a'}),
+            id='encoded-self-referencing-all-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'allOf': [{'$ref': '#/$defs/Base'}],
+                'properties': {
+                    'child': {'$ref': '#/$defs/Base'},
+                    'other': {'allOf': [{'$ref': '#/$defs/Base'}]},
+                },
+                'required': ['child', 'other'],
+                '$defs': {
+                    'Base': {
+                        'type': 'object',
+                        'properties': {'id': {'type': 'integer'}},
+                        'required': ['id'],
+                    }
+                },
+            },
+            snapshot({'id': 0, 'child': {'id': 0}, 'other': {'id': 0}}),
+            id='definition-merged-and-referenced',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'v': {'allOf': [{'$ref': '#/$defs/B'}]}},
+                'required': ['v'],
+                '$defs': {
+                    'B': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}, 'required': ['x']}]}
+                },
+            },
+            snapshot({'v': {'x': 'a'}}),
+            id='nested-all-of-in-definition',
+        ),
+    ],
+)
+def test_json_schema_test_data_output(schema: JsonSchema, expected: dict[str, Any]) -> None:
+    """Generated values for schemas that complete on `main` stay what `main` generates, unless a decoded `$ref` resolves.
+
+    A `$ref` that resolves only once its `%XX` escapes are decoded can lead into a cycle, a dangling `$ref` or a
+    definition that cannot generate. Generation then reads every `$ref` as written, which is `main`'s reading, so
+    these schemas keep `main`'s values: an `allOf` member whose `$ref` `main` could not resolve is skipped, and a
+    subtype that merges a parent reached by `$ref` keeps the parent's properties. Where the decoded reading
+    generates, the member merges.
+
+    Unit test: generation is exercised directly, since no recorded request is involved and a tool run would only add the agent loop around the same call.
+    """
+    assert _JsonSchemaTestData(schema).generate() == expected
 
 
 def test_list_form_items_tool_args() -> None:

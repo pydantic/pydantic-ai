@@ -7,8 +7,6 @@ what stays in history.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_output_limits/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Tool Output Limits: reduce large tool results once, when they arrive
@@ -129,7 +127,7 @@ the fallback runs.
 ### Per-tool overrides and filtering
 
 `per_tool` replaces the global band list for named tools (file reads to `head`, logs to
-`tail`); `tool_filter` (a `ToolSelector`) scopes which tools the capability touches at all.
+`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all. `tool_filter` is its deprecated name and still works, with a warning.
 
 ```python
 from pydantic_ai import Agent
@@ -146,7 +144,7 @@ agent = Agent(
                 'read_file': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.head))],
                 'run_shell': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.tail))],
             },
-            tool_filter=['read_file', 'run_shell', 'search'],
+            tools=['read_file', 'run_shell', 'search'],
         )
     ],
 )
@@ -339,6 +337,12 @@ sandbox the files live in the sandbox. The handle is the file's absolute path, s
 such as `FileSystem`'s `read_file` can open it too.
 `read_tool_result` only opens handles inside the store's directory.
 
+With a `LocalWorkspace`, or a `LocalWorkspaceBackend` passed as `workspace=`,
+`.pydantic-ai-harness/` is made owner-only (`0700`) and each spill file the store creates is `0600`, except a file
+already at the key, which keeps its mode, and the target of a link planted there, which gets the umask mode.
+An existing directory is made owner-only. One that another user owns is refused, and the result is
+handled by the spill's fallback. The store also refuses it when reading.
+
 To keep spills in a different workspace than the run's, pass a backend:
 
 ```python
@@ -368,8 +372,8 @@ spill marker then names that tool as it is called in the run, with the spill's p
 ```
 
 Reading a spill back with `read_file` does not spill it again. Other `read_file` calls, and
-`search_files` and `grep` calls, are reduced as usual: they bound how many lines match, not how
-long a line is.
+`search_files` and `grep` calls, are reduced as usual: `FileSystem` bounds how many lines they
+show and, with `max_line_chars`, how long each line is, but not the size of the whole result.
 
 `WorkspaceOverflowStore(workspace=...)`, `LocalFileOverflowStore` and other `OverflowStore`s keep spills where
 `FileSystem` cannot see them, so with those `read_tool_result` stays.
@@ -453,6 +457,31 @@ again on recovery, so a custom `OverflowStore` should treat a repeated `write` o
 overwrite. And a custom `summarize` callable runs directly rather than as a durable operation,
 since arbitrary callables cannot be reconstructed on the worker side, so it may be called again on
 replay.
+
+## Telemetry
+
+When a run is instrumented, a reduced return is recorded on the call's `execute_tool` span, so a
+query on one attribute answers "which tool's output is spilled most often". It opens no span of
+its own: the tool call is already spanned, and the reduction happens inside it.
+
+| Attribute | Value |
+|---|---|
+| `pydantic_ai.tool_output_limits.action` | the action that produced the result, after any `then` fallback: `truncate`, `spill`, or `summarize` |
+| `pydantic_ai.tool_output_limits.original_size` | the measured size of the return, the number its band was matched on |
+| `pydantic_ai.tool_output_limits.reduced_size` | the size of what the model gets instead, in the same unit; absent when the tokenizer can't measure the replacement |
+| `pydantic_ai.tool_output_limits.size_unit` | `chars`, `tokens` (with `over_tokens=True`), or `bytes` for a binary return |
+| `pydantic_ai.tool_output_limits.fallback_from` | the band's own action, `spill`, `summarize`, or `truncate`, when it could not run; absent otherwise |
+
+A `ToolReturn`'s text `content` is reduced on its own, so its reduction is recorded under
+`pydantic_ai.tool_output_limits.content.*` with the same names. Nothing is recorded when no band
+applies, a `Passthrough()` band keeps the return, or a `Truncate` finds the text already fits.
+A fallback is recorded even when it cut nothing; the failed action's error is logged or warned.
+When no fallback produces a result, the return is unchanged and only `fallback_from` is recorded.
+
+A `Summarize` action without its own `summarize` callable makes an extra model call through a
+nested agent named `tool_output_limits`. It has its own `invoke_agent` and model spans only when agents
+are instrumented globally, with `Agent.instrument_all()`; an `Instrumentation` capability on your
+agent does not reach it.
 
 ## Edge cases
 

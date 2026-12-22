@@ -51,6 +51,10 @@ async def test_read_only_workspace_forwards_reads_and_refuses_run_and_writes() -
         await workspace.make_dir('new-dir')
     with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
         await workspace.remove('data.txt')
+    with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
+        await workspace.move('data.txt', 'moved.txt')
+    with pytest.raises(WorkspaceReadOnlyError, match='read-only'):
+        await workspace.copy('data.txt', 'copied.txt')
 
     assert backend.files == {'/workspace/data.txt': b'original'}
 

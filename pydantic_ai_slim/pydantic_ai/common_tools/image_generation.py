@@ -57,6 +57,8 @@ __all__ = (
 _IMAGE_ONLY_MODELS: dict[str, str] = {
     'gpt-image-2.6-flare': 'openai-responses:gpt-5.5',
     'gpt-image-2.6-sunburst': 'openai-responses:gpt-5.5',
+    'gpt-image-2.5-flare': 'openai-responses:gpt-5.5',
+    'gpt-image-2.5-sunburst': 'openai-responses:gpt-5.5',
     'gpt-image-2': 'openai-responses:gpt-5.5',
     'gpt-image-1.5': 'openai-responses:gpt-5.5',
     'gpt-image-1': 'openai-responses:gpt-5.4',

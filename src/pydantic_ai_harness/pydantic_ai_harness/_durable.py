@@ -1,4 +1,6 @@
-"""Durable-execution helpers: carry a tool's `ModelRetry` out of a durable operation as data, and detect a durable run.
+"""Durable-execution helpers: carry a tool's `ModelRetry` out of a durable operation as data.
+
+To adapt to how a durable engine runs a capability's code, read `ctx.durability` instead.
 
 A capability routes a tool's I/O through a `durable_operation` so that durable execution records
 the result instead of repeating the I/O on recovery. What a durable operation records is what it
@@ -9,16 +11,14 @@ To carry more control-flow exceptions than `ModelRetry`, see `guardrails._shared
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
+from typing import TypeVar
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
-from pydantic_ai.tools import RunContext
-
-if TYPE_CHECKING:
-    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 T = TypeVar('T')
 
@@ -50,42 +50,25 @@ def raise_retry(result: T | RetryRequest) -> T:
     return result
 
 
-@runtime_checkable
-class _Durability(Protocol):
-    """The part of the durable-execution capabilities' shared base this check needs."""
-
-    in_durable_context: bool
+_unit_scope: ContextVar[str | None] = ContextVar('_unit_scope', default=None)
 
 
-@runtime_checkable
-class _DurabilityEngine(_Durability, Protocol):
-    """A durable-execution capability with the spec of the engine it runs on."""
-
-    engine_spec: DurabilityEngineSpec
-
-
-def _is_durable_container(capability: object) -> bool:
-    return (
-        any(base.__module__.startswith('pydantic_ai.durable_exec') for base in type(capability).__mro__)
-        and isinstance(capability, _Durability)
-        and capability.in_durable_context
-    )
+def scoped_step_name(name: str) -> str:
+    """`name`, scoped to the concurrent unit running now, if any, so its occurrences are counted apart from others'."""
+    scope = _unit_scope.get()
+    return name if scope is None else f'{name}.unit-{scope}'
 
 
-# `_monty_exec.in_temporal_workflow` asks Temporal directly, because only Temporal needs Monty
-# called through a portal. This one covers every engine.
-def in_durable_context(ctx: RunContext[Any]) -> bool:
-    """Whether this run executes inside a durable workflow or flow, without importing the optional extras."""
-    return any(_is_durable_container(capability) for capability in ctx.capabilities.values())
+async def run_in_unit_scope(key: str, body: Callable[[], Awaitable[T]]) -> T:
+    """Run `body` with the step names it uses scoped under `key`, within the unit it runs in, if any.
 
-
-def durable_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
-    """The engine spec of the durable workflow or flow this run executes in, or `None` outside one."""
-    return next(
-        (
-            capability.engine_spec
-            for capability in ctx.capabilities.values()
-            if isinstance(capability, _DurabilityEngine) and _is_durable_container(capability)
-        ),
-        None,
-    )
+    For an engine that identifies a step by its name and occurrence, so concurrent units can't read each other's
+    recorded results on recovery (https://github.com/pydantic/pydantic-ai/issues/14500). The scope is a hash of the
+    keys, so it holds only characters the engines accept and two units' scopes don't collide.
+    """
+    outer = _unit_scope.get()
+    token = _unit_scope.set(hashlib.sha256(f'{outer}/{key}'.encode()).hexdigest()[:16])
+    try:
+        return await body()
+    finally:
+        _unit_scope.reset(token)

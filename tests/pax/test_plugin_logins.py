@@ -19,7 +19,7 @@ from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.models import login_names
+from pydantic_ai_pax.models import SignInCancelled, login_names
 from pydantic_ai_pax.plugins import Plugin, PluginHost, PluginLogin, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 
@@ -60,18 +60,26 @@ async def test_a_plugin_login_saves_its_models_only_once_it_succeeds(tmp_path: P
     async def refused() -> str:
         raise UserError('Sign-in refused.')
 
+    async def cancelled() -> str:
+        return SignInCancelled('Sign-in cancelled.')
+
     store = SettingsStore(tmp_path / 'config.db')
     plugins = {
         login.name: login
         for login in (
             PluginLogin(name='claude', handler=signed_in, models=('claude-test:a', 'claude-test:b')),
             PluginLogin(name='refused', handler=refused, models=('claude-test:c',)),
+            PluginLogin(name='cancelled', handler=cancelled, models=('claude-test:d',)),
         )
     }
     codex = CodexAuth(Console(file=io.StringIO()))
     with pytest.raises(UserError, match='refused'):
         await login_command(['refused'], codex=codex, plugins=plugins, store=store)
+    cancelled_message = await login_command(['cancelled'], codex=codex, plugins=plugins, store=store)
+    assert cancelled_message == 'Sign-in cancelled.'
+    assert isinstance(cancelled_message, SignInCancelled)
     assert store.models() == []
+    assert store.accounts() == []
     assert await login_command(['claude'], codex=codex, plugins=plugins, store=store) == 'Signed in.'
     assert store.models() == ['claude-test:a', 'claude-test:b']
 
@@ -102,7 +110,7 @@ async def test_loader_merges_logins_and_the_later_plugin_wins(tmp_path: Path) ->
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     logins = loader.logins()
