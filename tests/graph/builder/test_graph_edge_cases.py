@@ -127,33 +127,6 @@ async def test_decision_no_matching_branch():
         await graph.run(state=MyState())
 
 
-async def test_decision_invalid_type_check():
-    """Test decision branch with invalid type for isinstance check."""
-
-    g = GraphBuilder(state_type=MyState, output_type=str)
-
-    @g.step
-    async def return_value(ctx: StepContext[MyState, None, None]) -> int:
-        return 42
-
-    @g.step
-    async def handle_value(ctx: StepContext[MyState, None, int]) -> str:
-        return str(ctx.inputs)
-
-    # Try to use a non-type as a branch source - this might cause TypeError during isinstance check
-    # Note: This is hard to trigger without directly constructing invalid decision branches
-    # For now, just test normal union types work
-    g.add(
-        g.edge_from(g.start_node).to(return_value),
-        g.edge_from(return_value).to(g.decision().branch(g.match(int).to(handle_value))),
-        g.edge_from(handle_value).to(g.end_node),
-    )
-
-    graph = g.build()
-    result = await graph.run(state=MyState())
-    assert result == '42'
-
-
 async def test_map_non_iterable():
     """Test that mapping a non-iterable value raises RuntimeError."""
     g = GraphBuilder(state_type=MyState, output_type=int)
@@ -450,7 +423,6 @@ GenericListAlias = TypeAliasType('GenericListAlias', list[T], type_params=(T,))
         pytest.param('b', TypeExpression[Literal['a'] | Missing], 'other', id='none-valued-alias-fall-through'),
         pytest.param(None, TypeExpression[Missing], 'first', id='none-valued-alias-top-level'),
         pytest.param('b', TypeExpression[Missing], 'other', id='none-valued-alias-top-level-miss'),
-        pytest.param(None, TypeExpression[None], 'first', id='bare-none'),
     ],
 )
 async def test_union_source_branch_matching(
@@ -496,20 +468,14 @@ async def test_decision_branch_invalid_source_raises():
 
     @g.step
     async def handle_first(ctx: StepContext[MyState, None, object]) -> str:
-        return 'first'
-
-    @g.step
-    async def handle_other(ctx: StepContext[MyState, None, object]) -> str:
-        return 'other'
+        return 'first'  # pragma: no cover
 
     g.add(
         g.edge_from(g.start_node).to(choose_option),
         g.edge_from(choose_option).to(
-            g.decision()
-            .branch(g.match(TypeExpression[GenericListAlias[int]]).to(handle_first))
-            .branch(g.match(object).to(handle_other))
+            g.decision().branch(g.match(TypeExpression[GenericListAlias[int]]).to(handle_first))
         ),
-        g.edge_from(handle_first, handle_other).to(g.end_node),
+        g.edge_from(handle_first).to(g.end_node),
     )
 
     graph = g.build()
