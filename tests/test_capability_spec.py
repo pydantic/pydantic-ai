@@ -2231,7 +2231,10 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Service Tier',
                             'type': 'string',
                         },
-                        'extra_body': {'title': 'Extra Body'},
+                        'extra_body': {
+                            'anyOf': [{'additionalProperties': True, 'type': 'object'}, {'type': 'null'}],
+                            'title': 'Extra Body',
+                        },
                     },
                     'title': 'ModelSettings',
                     'type': 'object',
