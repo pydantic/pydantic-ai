@@ -774,9 +774,13 @@ def _map_usage(response: ChatCompletionOutput | ChatCompletionStreamOutput) -> u
     # Set the field only when it's a real count: `UsageBase.__eq__` compares `__dict__` keys, so assigning `None`
     # would also make usage without cache data unequal to a `RequestUsage` that never set the field.
     details = getattr(response_usage, 'prompt_tokens_details', None)
-    if isinstance(
-        cached_tokens := details.get('cached_tokens') if _utils.is_str_dict(details) else None,
-        int,
-    ) and not isinstance(cached_tokens, bool):
+    if (
+        isinstance(
+            cached_tokens := details.get('cached_tokens') if _utils.is_str_dict(details) else None,
+            int,
+        )
+        and not isinstance(cached_tokens, bool)
+        and cached_tokens >= 0
+    ):
         request_usage.cache_read_tokens = cached_tokens
     return request_usage
