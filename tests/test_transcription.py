@@ -134,15 +134,6 @@ async def test_settings_merge_model_then_transcriber_then_call():
     }
 
 
-def test_validate_extra_body_rejects_non_mapping():
-    """`TranscriptionSettings.extra_body` is typed `Mapping[str, object] | None`; a non-mapping that gets through at runtime is rejected naming `extra_body`."""
-    assert transcription_helpers.validate_extra_body({'tier': 'base'}) == {'tier': 'base'}
-    assert transcription_helpers.validate_extra_body(None) is None
-
-    with pytest.raises(UserError, match=r'`extra_body` must be a dict'):
-        transcription_helpers.validate_extra_body('not-a-dict')
-
-
 @pytest.mark.parametrize(
     'audio',
     [

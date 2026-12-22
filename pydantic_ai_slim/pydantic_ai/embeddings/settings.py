@@ -60,7 +60,7 @@ class EmbeddingSettings(TypedDict, total=False):
     """
 
     extra_body: Mapping[str, object] | None
-    """Extra body to send to the model.
+    """Extra body to send to the model. `None` is the same as omitting it.
 
     Supported by:
 
