@@ -1220,7 +1220,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         must be deterministic: read values from the run's `deps`, or fetch them through a
         [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
         I/O directly. A capability that
-        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded,
+        and its keys are withdrawn while it isn't, as after it's unloaded.
         Capabilities are asked first to last, so when two state the same key, the later one's value is the one
         recorded.
 
