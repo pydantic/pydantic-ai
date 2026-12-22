@@ -3292,9 +3292,10 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         results in `messages` name the toolset.
         """
         messages = self._trim_before_compaction(messages)
-        # `Model.prepare_messages` fits the IDs first, and this pass then changes nothing. A request it didn't
-        # prepare, like the continuation of a suspended response or a direct `Model.request`, is fitted here.
-        messages = _fit_tool_call_ids(messages, self.profile)
+        # `Model.prepare_messages` fits the IDs and drops the reasoning first, and these passes then change nothing.
+        # A request it didn't prepare, like the continuation of a suspended response or a direct `Model.request`, is
+        # fitted here.
+        messages = self._without_carried_thinking(_fit_tool_call_ids(messages, self.profile))
         declared_tools = self._tool_choice_declarations(model_settings, model_request_parameters)[0]
         sent_native_computer = self._sent_native_computer(model_settings, model_request_parameters)
         map_context = _MapMessagesContext(
