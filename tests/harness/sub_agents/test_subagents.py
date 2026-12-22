@@ -958,7 +958,7 @@ class TestRunControls:
         # Each child counts its usage separately for its own budget, but the parent's limit applies while it runs,
         # counting what both are spending: the parent's request and five of theirs, not 50 each.
         worker_a, worker_b = _endless_worker('a'), _endless_worker('b')
-        parent: Agent[object, str] = Agent(
+        parent = Agent(
             _delegate_in_parallel('a', 'b'),
             capabilities=[
                 SubAgents(
@@ -980,7 +980,7 @@ class TestRunControls:
         # so each counts the other's: together they send the five requests the parent's limit leaves, not six.
         sent: list[str] = []
         worker_a, worker_b = _endless_worker('a', sent=sent), _endless_worker('b', sent=sent)
-        parent: Agent[object, str] = Agent(
+        parent = Agent(
             _delegate_in_parallel('a', 'b'),
             capabilities=[
                 SubAgents(
@@ -999,7 +999,7 @@ class TestRunControls:
 
     async def test_child_with_no_request_limit_of_its_own_stops_at_the_parent_limit(self) -> None:
         # A budget without a `request_limit` reserves no request, so none of the child's own is taken off the check.
-        parent: Agent[object, str] = Agent(
+        parent = Agent(
             _delegate_then_finish('worker'),
             capabilities=[
                 SubAgents(
@@ -1025,7 +1025,7 @@ class TestRunControls:
             name='middle',
             capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
         )
-        parent: Agent[object, str] = Agent(
+        parent = Agent(
             _delegate_then_finish('middle'),
             capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=50))])],
         )
@@ -1043,7 +1043,7 @@ class TestRunControls:
             name='middle',
             capabilities=[SubAgents(agents=[SubAgent(leaf, usage_limits=UsageLimits(request_limit=50))])],
         )
-        parent: Agent[object, str] = Agent(
+        parent = Agent(
             _delegate_then_finish('middle'),
             capabilities=[SubAgents(agents=[SubAgent(middle, usage_limits=UsageLimits(request_limit=3))])],
         )
