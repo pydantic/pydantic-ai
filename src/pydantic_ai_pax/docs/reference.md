@@ -6,7 +6,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 
 - [Quick reference](#quick-reference): [commands](#commands), [command-line options](#command-line-options), [settings](#settings), [environment variables](#environment-variables-at-a-glance), [files](#files)
 - [Getting started](#getting-started): [Start chatting](#start-chatting), [File access and safety](#file-access-and-safety), [Startup](#startup), [Updating](#updating), [Environment variables](#environment-variables), [Settings and commands](#settings-and-commands), [Project settings](#project-settings)
-- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai-and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
+- [Models and accounts](#models-and-accounts): [Models and their settings](#models-and-their-settings), [Codex authentication](#codex-authentication), [GitHub Copilot subscriptions](#github-copilot-subscriptions), [OpenAI- and Anthropic-compatible servers](#openai--and-anthropic-compatible-servers), [openrouter connection](#openrouter-connection), [Saved API keys](#saved-api-keys), [Usage and cost](#usage-and-cost)
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system-prompt](#your-instructions-system-prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
@@ -147,7 +147,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
+| `sessions.accept_messages` | `true` | User-only: let other local processes, such as `pax sessions send` or another agent, and the web UI's orchestrator message your live sessions. Their messages reach the model as a named peer's words, never as yours. |
 | `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
@@ -540,8 +540,8 @@ PAX_BLEEDING_URL=https://github.com/<you>/pydantic-ai/releases/download/clai2-bl
 To try a local checkout, build the same files and serve them over HTTP:
 
 ```bash
-src/pydantic_ai_pax/scripts/build_bleeding.sh /tmp/clai2-bleeding
-python -m http.server --directory /tmp/clai2-bleeding 8000 &
+src/pydantic_ai_pax/scripts/build_bleeding.sh /tmp/pax-bleeding
+python -m http.server --directory /tmp/pax-bleeding 8000 &
 PAX_BLEEDING_URL=http://localhost:8000 pax
 ```
 
@@ -1726,7 +1726,9 @@ them as environment variables.
 
 When saved keys exist, a compatible server's token prompt and OpenRouter's **Use or enter API key** flow
 show a searchable list of names. Choose one, enter a different key privately, or
-choose **No API key** for a compatible server. Esc closes the picker without connecting. Browser
+choose **No API key** for a compatible server. When `/keys` is empty, a compatible server still
+offers **Enter an API key** and **No API key**, and names the entry a typed key is saved as.
+Esc closes the picker without connecting. Browser
 login flows are unchanged. Select keys only for endpoints you trust.
 
 Named keys use the existing credential backend, separate from provider logins and
@@ -1961,7 +1963,7 @@ request already sent. Older queued entries keep their after-turn timing: Enter n
 opens a menu or waits for them. The line below the draft shows checkpoint status without
 replacing the model footer. **Steering at next checkpoint** counts accepted messages still
 waiting for the next model request. **Steering delivered** counts those the turn's run included in its history,
-which is not an acknowledgement from the provider; it stays until the next turn starts. If the run stops first, **Not delivered** tells
+which is not an acknowledgement from the provider; it clears after 5 seconds, or when the turn ends. If the run stops first, **Not delivered** tells
 you to recall and retry. A draft the run does not take, because it has already ended
 while the turn finishes or is not accepting steering, is queued once after any older
 entries to run when the turn ends, and the footer says why (`Run was ending; queued to
@@ -2246,6 +2248,7 @@ system shell instead of starting an agent turn:
 > !git status
 $ git status
 Shell command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 ...
 Done (0.1s)
 ```
@@ -2256,17 +2259,21 @@ available. It runs in the session's directory. Stdout and stderr are captured
 separately and displayed as they arrive. Pax reports `Done` or the exit code
 with the elapsed time.
 
+The prompt stays usable while the command runs. A row above it shows the command, its time, and
+its latest output. Ctrl+B moves the command to the background, where its row shows an ID such as `sh1`:
+`/tasks stop sh1` stops it, and its last output lines print when it ends. A `!` line typed during a turn
+starts at once and runs as in the background, so Esc and Ctrl+C still stop the turn.
+
 When Pax runs on a terminal on macOS or Linux, the command runs on a
-pseudo-terminal of its own, as it would in your shell. What you type while it
-runs goes to it and, as in a shell, is echoed into its output, so prompts such as
-`read`, `rm -i`, or a `sudo` password work.
+pseudo-terminal of its own, as it would in your shell. What you type goes to Pax, except at a
+password prompt such as `sudo`'s while the command is in the foreground; start a command that asks you anything else, such as `rm -i`, with `!!`.
 Programs see a terminal: Pax sets `PAGER` and `GIT_PAGER` to `cat` so `git log`
 prints instead of paging, and drops colours and other terminal control sequences
 from the transcript. Elsewhere, such as on Windows or with input piped into Pax,
 the command's stdout and stderr are pipes and it reads the terminal's input
 directly.
 
-Ctrl+C interrupts the
+Esc or Ctrl+C interrupts the
 command and returns to the prompt. On POSIX the command runs in its own session,
 so Pax forwards the Ctrl+C to its process group, and 0.25 seconds later (as
 `subprocess.run` waits) kills whatever is still running there, including
@@ -2277,8 +2284,9 @@ after the shell exits. On Windows the console
 delivers the Ctrl+C, and `taskkill` then ends the command's process tree. As at other times, a second Ctrl+C within two seconds exits
 Pax. The command, stdout, stderr, and completion status are saved in the
 conversation for the model's next turn, including partial output from interrupted
-commands. Each stream retains up to 100,000 characters, with a truncation notice
-when it exceeds that limit; all output continues streaming to the terminal.
+commands. Each stream is cut at 100,000 characters for the model. The transcript
+marks the cut, with `[stdout past 100,000 characters is shown, not sent to the model]`
+or the same for `stderr`, and keeps showing the output after it.
 Running a command does not request a model reply. This context survives
 `/resume` without re-running the command; `/new` starts without it. Do not use `!`
 for output you do not want saved or shared with the model.
@@ -2292,6 +2300,7 @@ or the editor `!git commit` opens, gets the terminal to itself:
 > !nano .env
 $ nano .env
 Shell command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 Full-screen command: only its exit status is saved
 Done (12.4s)
 ```
@@ -2335,6 +2344,7 @@ agent's commands run, not on this machine:
 > !git status
 $ git status
 Runs in the Daytona sandbox; command and output saved for the next prompt
+Exit status included; stdout and stderr cut at 100,000 characters each
 ...
 Done (0.8s)
 ```
@@ -2343,7 +2353,9 @@ It runs with the sandbox's shell in the sandbox's copy of the checkout, with the
 with `request_env`. The output shows once the command exits, not as it arrives, and the command gets no
 input from you. Ctrl+C stops it. If the sandbox fails the command, or was deleted, Pax says so; the line
 never runs on this machine instead. `!!` needs this terminal, so in a sandbox Pax refuses it and saves
-nothing. The command, output, and status are saved for the next prompt as on this machine.
+nothing. The command, output, and status are saved for the next prompt as on this machine. The transcript
+shows the output as saved: a stream past 100,000 characters ends with `[Output truncated after 100000 characters]`,
+and the rest is not shown.
 
 With [bubblewrap](#bubblewrap-workspace-bubblewrap) on, a `!` line runs the same way in the bubblewrap wrapper,
 in the folder the agent's commands run in and with their environment, which holds back LLM API keys.
@@ -2916,9 +2928,11 @@ function inside one harness `CodeMode` `run_code` tool, `shell` included. Other
 tools that run a program passed as a string, such as a workflow plugin, stay
 native as `CodeMode` keeps them by default.
 
-`run_code` is a persistent Python sandbox with isolated environment variables,
-the host clock (through `datetime`), and no network. The model writes one snippet that calls many tools, and Pax runs it while the model
-is still writing.
+By default, `run_code` runs in [Monty](https://github.com/pydantic/monty), a sandboxed Python interpreter that keeps
+its state between calls, with isolated environment variables, the host clock (through `datetime`), and no network.
+Its `pathlib` can also reach a local workspace folder, within the limits described below. The tools a snippet calls,
+`shell` included, run where they would outside code mode and follow `/permissions`. The model writes one snippet that
+calls many tools, and Pax runs it while the model is still writing.
 
 To run `run_code` in a persistent local IPython kernel instead of Monty, install
 Pax with the `ipython` extra (`uv tool install 'pydantic-ai-pax[ipython]'`),
@@ -3111,7 +3125,8 @@ text and the remembered question preference never approve a tool. A custom text 
 same tool on the same command, the same file, or, for a tool that is not read-only, the same arguments, without asking for the rest of the conversation, and **Deny** tells
 the model the call did not run, with the reason you type, if any. The web UI's orchestrator reports a workspace
 session's approvals, of tool calls and plans, to you as waiting for your answer, and its `session_answer` returns
-a message saying only you can give them. The web UI shows the mode as a chip by the
+a message saying only you can give them. The session's model reads the orchestrator's answers to its other
+questions as the orchestrator's, never as yours. The web UI shows the mode as a chip by the
 prompt box and changes it there too. A change applies from the next tool call, also during a turn, except
 that code mode's sandbox keeps the folder as the turn mounted it until the next prompt.
 
@@ -3304,7 +3319,10 @@ It uses harness's `FallbackCompaction` with
 (the `reset` strategy works differently: [below](#resetting-the-conversation)).
 It protects the most recent 50,000 tokens (`protected_tokens`) from summarising and
 truncation, counted as the provider reported them, thinking included. `coder`'s own tool-result clearing is separate: above 70% of the window it
-empties tool results older than its last three tool calls; past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+empties tool results older than its last three tool calls once that frees at least a quarter of the
+history, or the history passes 90% of the window. If there's too little to clear, `coder` waits.
+It doesn't trigger a summary before the threshold you set with `/auto-compact`.
+Past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
 before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
@@ -3725,7 +3743,7 @@ Pax loads custom agents from disk, in Claude Markdown (`*.md`) or Codex TOML
 **Agent folders**. The list saves each change immediately; no JSON editing is
 needed. `R` on the row restores the built-in `["agents"]`. These folders contain sub-agent definitions, not files for code search.
 
-- **Add directory path** (`a`) accepts one local directory. An unprefixed
+- **Add directory path** accepts one local directory. An unprefixed
   directory name is saved as a path, so entering `agents` here means
   `./agents`, not the folder-name shortcut below.
 - The list is saved once for all projects. A relative path such as
@@ -3733,14 +3751,13 @@ needed. `R` on the row restores the built-in `["agents"]`. These folders contain
   repository can keep its own copy; it is saved even if the current project
   lacks it, and projects without it skip it. Absolute and `~/...` paths name
   one fixed directory for every project, so they must exist when you add them.
-- **Browse local directories** (`b`) includes hidden folders. Type to filter,
-  Enter to open a folder, Left to go to its parent, and **Use this directory**
-  to select it. The choice is saved as an absolute path, used in every project;
-  type a relative path with **Add directory path** to follow each project
-  instead. Ctrl+L opens the full current path for viewing or navigation.
-- Enter on an entry opens its actions. `e` edits its current value; `d` removes
-  it from the search without deleting files. Esc cancels an edit or returns to
-  the previous menu; **Save & close** returns with changes already saved.
+- **Browse local directories** includes hidden folders. Pick a folder to open it, **..** to go to its
+  parent, and **Use this directory** to select it. The choice is saved as an absolute path, used in every
+  project; type a relative path with **Add directory path** to follow each project instead. **Go to path**
+  shows the full current path, for viewing or navigation.
+- Choosing an entry opens its actions: edit it, replace it by browsing, or remove it from the search
+  without deleting files. Esc cancels an edit or returns to the previous menu; **Save & close** returns
+  with changes already saved.
 - Duplicate entries are rejected, as are absolute and `~/...` paths that are
   missing, files, or unreadable. Existing saved entries stay editable and
   removable even if their directory no longer exists.
@@ -4019,6 +4036,11 @@ takes it, and again after `/resume`.
 A line-mode or headless session, and every session while the user-only
 `sessions.accept_messages` is off, refuses messages. Any process running as you can send one,
 as it can type into your terminal. Outside `full`, the agent asks before running it from its shell.
+
+The web UI's orchestrator gives the sessions it runs in workspaces their prompts the same way, from
+the peer `orchestrator`: `session_start` and `session_send` start a turn or reach the running one as
+`started` and `queued` do. Its prompts don't title a session, and the session's web page doesn't
+show them yet; its terminal does.
 
 `pax sessions prune --older-than DAYS` deletes the step checkpoints, events and tool effects of runs,
 delegated ones included, that finished more than DAYS ago, from the `sessions.db` beside the settings
@@ -5297,7 +5319,7 @@ Kitty 0.47+), or `/plugins disable terminal_status` to turn them all off. See
 
 The built-in `herdr` plugin is enabled by default inside a [herdr](https://herdr.dev)
 pane. It reports Pax's state, session reference, model/token metadata, and
-conversation title under the agent name `pax` (`clai2` before this release),
+conversation title under the agent name `pax`,
 and lets herdr reopen the conversation after a herdr restart. It renames only
 unnamed single-pane tabs (where the tab label still matches its tab number) and
 restores the original label while it owns the tab; custom-named tabs keep their
@@ -5411,7 +5433,7 @@ out, and a root that opened before Git answered is tagged then, with a second
 `Pax session opened` log), and `false` turns the tag off. Choose **User tag** in
 `/plugins configure observability`, or set `user_tag` in the plugin settings.
 Everything Pax records itself (session roots, UI records, and plugin load
-failures) uses the `pax` instrumentation scope (`clai2` before this release).
+failures) uses the `pax` instrumentation scope.
 
 Prompts, responses, tool arguments/results, and binary content such as image
 attachments are left out by default, so a Logfire token, even one set up for
@@ -5468,7 +5490,7 @@ variables), which the plugin's Logfire instance then reads
 with instead of `LOGFIRE_API_KEY`. Nothing reads them unless a capability asks the
 instance for one, so the key is only used then. A missing key is reported, and
 the SDK falls back to `LOGFIRE_API_KEY` as if none were chosen. Pax's own agent
-is named `pax` (`clai2` before this release), so its runs are `invoke_agent pax` spans and Logfire Agent
+is named `pax`, so its runs are `invoke_agent pax` spans and Logfire Agent
 Control can address it by that name. `ui_events` (default `true`; set `false` to opt out) adds spans and logs in the
 `pax` scope for UI interactions: menus, slash commands, `/set`, plugin actions,
 `/keys`, prompt submissions, steering, interrupts, completions, and session start,
@@ -5488,8 +5510,9 @@ Choose **Logfire project** in the settings menu (`/plugins configure observabili
    at, or its MCP URL (`https://logfire.example.com/mcp`); see
    [Which Logfire](../PLUGINS.md#which-logfire). Enter chooses; Esc cancels and changes
    nothing.
-2. Sign in, or sign up, in the browser. Pax prints the link too, so it works over SSH.
-3. Pick one of the projects you can write to (`/` to search, Enter to use it).
+2. Sign in, or sign up, in the browser. The waiting screen shows the link too, so it works over SSH; Esc
+   there cancels the sign-in and changes nothing.
+3. Pick one of the projects you can write to; Enter uses it, and a list of more than eight has a search.
 
 Pax then creates a write token for that project, saves it in `/keys` as
 `LOGFIRE_TOKEN_<ORG>_<PROJECT>`, and points the plugin's `token` at it; the plugin
