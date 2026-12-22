@@ -54,8 +54,6 @@ from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.menus.plugin_menu import PluginMenu
 
-pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
-
 FANCY = """
 from pydantic import BaseModel
 from pydantic_ai_pax.plugins import Plugin, PluginHost
@@ -77,10 +75,6 @@ class Fancy(Plugin[Settings]):
         super().__init__(host, settings)
         SEEN.append(settings.model_dump())
         host.console.print(f'mode={settings.mode} color={settings.color}')
-
-    async def configure(self) -> str:
-        self.host.save_settings(self.settings.model_copy(update={'color': 'green'}))
-        return 'saved'
 """
 
 
@@ -381,7 +375,9 @@ async def test_saving_writes_tags_and_keeps_ignored_values(tmp_path: Path) -> No
     harness = Harness(tmp_path)
     harness.fancy('{"mode": "fancy", "color": "red"}', '{"mode": ["fancy-mode"]}')
     await harness.loader.load_all()
-    assert await harness.loader.configure('fancy') == 'saved'
+    [entry] = harness.loader.entries()
+    assert entry.loaded is not None
+    await harness.loader.save_settings('fancy', entry.loaded.plugin.settings.model_copy(update={'color': 'green'}))
     # This build could not judge `mode`, so it wrote the saved value back, still tagged.
     assert harness.store.plugins()[0].settings == {'mode': 'fancy', 'color': 'green'}
     assert tags(harness.store, 'fancy') == {'mode': ['fancy-mode']}

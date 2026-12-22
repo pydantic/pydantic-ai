@@ -2,14 +2,26 @@
 
 import importlib
 import re
-import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Generic,
+    Literal,
+    Never,
+    Protocol,
+    Self,
+    TypeVar,
+    cast,
+    final,
+    get_args,
+    get_origin,
+)
 from uuid import uuid4
 
 from anyio import to_thread
@@ -17,12 +29,11 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter
 from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
-from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
+from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, CompactionRunResult
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
@@ -58,7 +69,7 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key  # pyright: ignore[reportDeprecated]
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key, save_key
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
@@ -170,7 +181,6 @@ __all__ = (
     'is_signed_in',
     'load_plugin',
     'prepare_plugin',
-    'prompt_api_key',
     'read_line',
     'resolve_key',
     'run_subcommand',
@@ -429,7 +439,7 @@ class PluginInfo:
     provides: str = ''
     """What it contributes while loaded, such as `2 commands, 1 capability`."""
     has_menu: bool = False
-    """Whether it has a settings menu: a declared one (`settings_menu`), or its own `configure`, which runs in the terminal."""
+    """Whether it has a settings menu, which it declares with `settings_menu`."""
     settings_menu: bool = False
     """Whether it declares its settings menu, which `PluginCatalog.edit_settings` can edit from anywhere."""
     settings_model: type[BaseModel] | None = None
@@ -1863,14 +1873,6 @@ class Plugin(Generic[SettingsT, DepsT]):
             _validate_requires(cls.settings_type, cls.requires)
         if 'credentials' in vars(cls):
             _validate_credentials(cls)
-        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
-        if 'configure' in vars(cls):
-            warnings.warn(
-                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
-                'declare the menu with `settings_menu()` instead.',
-                PydanticAIDeprecationWarning,
-                stacklevel=2,
-            )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1958,14 +1960,13 @@ class Plugin(Generic[SettingsT, DepsT]):
         """
         return None
 
+    @final
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        It shows `settings_menu` and returns what changed. Overriding it is deprecated: declare the menu instead.
+        It shows `settings_menu` and returns what changed. Pax never calls a subclass's override: declare the menu
+        with `settings_menu` instead.
         """
-        return await self._configure()
-
-    async def _configure(self) -> str:
         menu = self.settings_menu()
         if menu is None:
             raise NotImplementedError(f'{type(self).__name__} has no settings menu.')
@@ -2058,7 +2059,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
     'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
-    'prompt_api_key': ('pydantic_ai_pax.config.api_keys', 'prompt_api_key'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),

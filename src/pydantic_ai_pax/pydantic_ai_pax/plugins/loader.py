@@ -1645,9 +1645,10 @@ class SessionPlugins(Generic[DepsT]):
         """Open the plugin's settings menu, then load it again if its saved settings changed."""
         _requested('configure', name)
         async with self._settings_open(name) as loaded:
-            if not _has_configure(loaded.plugin, loaded.plugin.settings_menu() is not None):
+            if loaded.plugin.settings_menu() is None:
                 raise ValueError(f'Plugin {name} has no settings menu; replace its declaration with /plugins add.')
-            return await loaded.plugin.configure()
+            # The base method: Pax ignores a subclass's override, which plugins could define before 1.0.
+            return await Plugin.configure(loaded.plugin)
 
     @asynccontextmanager
     async def _settings_open(self, name: str, *, locked: bool = False) -> AsyncGenerator[LoadedPlugin[DepsT]]:
@@ -1743,14 +1744,14 @@ class SessionPlugins(Generic[DepsT]):
         async with self._settings_open(name) as loaded:
             menu = loaded.plugin.settings_menu()
             if menu is None:
-                raise ValueError(f'Plugin {name} declares no settings menu; /plugins configure {name} opens its own.')
+                raise ValueError(f'Plugin {name} declares no settings menu.')
             _requested('configure', name)
             return await edit(menu)
 
     def configurable(self, name: str) -> bool:
-        """Whether the plugin is loaded and offers a settings menu, declared or by overriding `configure`."""
+        """Whether the plugin is loaded and declares a settings menu."""
         loaded = self._entry(name).loaded
-        return loaded is not None and _has_configure(loaded.plugin, loaded.plugin.settings_menu() is not None)
+        return loaded is not None and loaded.plugin.settings_menu() is not None
 
     async def _configure_new(self, name: str, message: str) -> str:
         """After enable or add, open a newly loaded plugin's settings menu, if it has one."""
@@ -1985,11 +1986,6 @@ def _check_not_included(entry: PluginEntry[DepsT]) -> None:
         raise ValueError(f'{entry.name} is included in {entry.included_in}; disable {entry.included_in} to use it.')
 
 
-def _has_configure(plugin: Plugin[BaseModel, DepsT], declared: bool) -> bool:
-    """Whether `plugin` offers a settings menu: `declared` by `settings_menu`, or by overriding `configure`."""
-    return declared or type(plugin).configure is not Plugin.configure
-
-
 def _has_render(plugin: Plugin[BaseModel, DepsT]) -> bool:
     """Whether `plugin` overrides `render`."""
     return type(plugin).render is not Plugin.render
@@ -2017,7 +2013,7 @@ def _info(entry: PluginEntry[DepsT], *, yielded_to: str | None = None) -> Plugin
         error=entry.error,
         notice=entry.ignored,
         provides=plugin_summary(loaded) if loaded is not None else '',
-        has_menu=loaded is not None and _has_configure(loaded.plugin, declared),
+        has_menu=declared,
         settings_menu=declared,
         settings_model=None if settings is None else model,
         settings=settings,
