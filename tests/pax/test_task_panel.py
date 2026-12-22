@@ -11,6 +11,7 @@ from typing import Literal
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from pydantic_ai_harness.background_tools import RunningCalls
 from pydantic_ai_harness.sub_agents import DelegationTaskEvent
@@ -192,14 +193,15 @@ async def test_panel_rows_and_hint_for_foreground_and_backgrounded_tools() -> No
             assert 'Ctrl+B' in rows[0] and 'run_command' in rows[0]
             assert '/tasks' not in rows[0]
 
-            # Two foreground tools, no tasks: shows generic Ctrl+B hint once both pass the delay.
+            # Two foreground tools, no tasks: one live progress row per tool plus a generic Ctrl+B hint row.
             async with live_tools(('call5678efgh', 'run_code'), calls=calls):
                 ui.rows('*')
                 now[0] += TOOL_HINT_DELAY
                 rows2 = ui.rows('*')
-                assert len(rows2) == 1
-                assert 'Ctrl+B' in rows2[0] and 'background' in rows2[0]
-                assert 'run_command' not in rows2[0]
+                assert len(rows2) == 3
+                assert 'run_command' in rows2[0] and 'run_code' in rows2[1]
+                assert 'Ctrl+B' in rows2[-1] and 'background' in rows2[-1]
+                assert 'run_command' not in rows2[-1]
 
             # Backgrounded tool shows a status row; when no foreground work remains, Ctrl+B hint disappears.
             assert ui.promote() == 'Moved `run_command` to background.'
@@ -253,6 +255,31 @@ async def test_panel_hint_waits_for_delay_threshold_without_blocking_ctrl_b() ->
             # Pressing Ctrl+B itself works immediately even before `TOOL_HINT_DELAY` elapses.
             assert ui.promote() == 'Moved `run_command` to background.'
             assert [c.call_id for c in calls.live() if c.backgrounded] == ['call_fast_1']
+
+
+async def test_background_tool_panel_row_counts_total_elapsed_without_mutating_state() -> None:
+    """Backgrounded tool rows count total run time (foreground + background) and never mutate tracking during paint."""
+    now = [100.0]
+    calls = RunningCalls()
+    ui, _ = tasks_with(calls, clock=lambda: now[0])
+    async with live_tools(('call1234abcd', 'shell'), calls=calls):
+        # First seen in the foreground at t=100, backgrounded after 2m (t=220), painted 1m later (t=280) -> 3m total.
+        ui.rows('*')
+        now[0] = 220.0
+        assert ui.promote() == 'Moved `shell` to background.'
+        now[0] = 280.0
+        rows = ui.rows('*')
+        assert [Text.from_ansi(row).plain for row in rows] == ['* shell [call1234] 3m · background']
+
+    # Painting a call that was backgrounded directly on `RunningCalls` omits elapsed time and creates no record.
+    calls2 = RunningCalls()
+    ui2, _ = tasks_with(calls2, clock=lambda: now[0])
+    async with live_tools(('call9999zzzz', 'grep'), calls=calls2):
+        [call] = calls2.live()
+        assert calls2.background(call)
+        rows2 = ui2.rows('*')
+        assert [Text.from_ansi(row).plain for row in rows2] == ['* grep [call9999] · background']
+        assert not ui2.is_tool('call9999zzzz')
 
 
 def test_panel_surfaces_stuck_undelivered_reports_without_flashing_normal_ones() -> None:

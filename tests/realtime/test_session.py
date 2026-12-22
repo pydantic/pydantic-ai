@@ -9852,6 +9852,42 @@ async def test_agent_realtime_session_approved_tool_that_raises_records_who_appr
     assert [(part.outcome, part.answered_by) for part in returns] == [('failed', 'alice')]
 
 
+async def test_agent_realtime_session_approved_tool_cut_off_records_who_approved_it() -> None:
+    """The interrupted return of an approved call the provider cancelled while it ran names its approver.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+    started = asyncio.Event()
+
+    @agent.tool_plain(requires_approval=True)
+    async def pay() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return 'never'  # pragma: no cover
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    class _CancelsOnceStarted(FakeRealtimeConnection):
+        async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+            yield ToolCall(tool_call_id='tc', tool_name='pay', args='{}')
+            await started.wait()
+            yield ToolCallCancelled(tool_call_ids=['tc'])
+
+    conn = _CancelsOnceStarted([])
+    async with agent.realtime(
+        FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+    ).session() as session:
+        _ = [e async for e in session]
+        history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('interrupted', 'alice')]
+
+
 async def test_agent_realtime_session_shows_a_token_handler_wait() -> None:
     """A session waiting on a token handler's answer yields the wait's start and end, as a streamed run does."""
     agent = Agent()
