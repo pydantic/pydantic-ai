@@ -41,6 +41,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
+from pydantic_ai_harness.timers._timers import bind_timer_run
 from pydantic_graph import End
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
@@ -899,7 +900,7 @@ async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
             return ModelResponse(parts=[ToolCallPart('schedule_timer', args, tool_call_id='schedule')])
         return ModelResponse(parts=[TextPart(f'request {len(requests)}')])
 
-    timers = Timers[None](min_delay_seconds=0, defer_loading=True, description='Wake-up timers.')
+    timers = Timers(min_delay_seconds=0, defer_loading=True, description='Wake-up timers.')
     result = await Agent(_streaming_model(respond), capabilities=[timers]).run('go')
 
     fired = [
@@ -911,6 +912,37 @@ async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
     ]
     assert [part.content for part in fired] == ['check']
     assert result.output == 'request 4'
+
+
+async def test_a_wakeup_a_bound_run_no_longer_takes_waits_for_the_next_run() -> None:
+    """A run still bound after it stopped taking messages leaves the wake-up pending, and the host is woken."""
+    woken: list[str | None] = []
+    taken: list[str] = []
+    registry = TimerRegistry(on_wakeup=woken.append)
+    async with registry.opened():
+        with bind_timer_run(
+            registry,
+            conversation_id=None,
+            enqueue=lambda part, priority: None,
+            dequeue=lambda enqueue_id: False,
+            track=lambda record: None,
+        ):
+            registry.schedule(prompt='check', delay_seconds=0)
+            with anyio.fail_after(5):
+                while registry.has_active():
+                    await anyio.lowlevel.checkpoint()
+        assert woken == [None]
+        # The next run to bind takes it.
+        with bind_timer_run(
+            registry,
+            conversation_id=None,
+            enqueue=lambda part, priority: taken.append(part.content) or 'enqueued',
+            dequeue=lambda enqueue_id: False,
+            track=lambda record: None,
+        ):
+            pass
+
+    assert taken == ['check']
 
 
 async def test_zero_delay_timer_delivers_during_active_run() -> None:
