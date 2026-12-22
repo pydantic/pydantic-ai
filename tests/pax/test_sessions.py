@@ -78,8 +78,8 @@ from pydantic_ai_pax.runtime.session import (
 )
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
-from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
+from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.rendering.status import Status
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.step_persistence._histories import CountingMediaStore, lookup_twice
@@ -439,9 +439,11 @@ async def test_cancellation_persists_and_live_session_resumes_as_a_fork(tmp_path
     assert loaded.summary.owner_pid is None
 
 
-@pytest.mark.parametrize('outcome', ['running', 'completed'])
+@pytest.mark.parametrize(
+    ('outcome', 'saved_as'), [('running', 'cancelled'), ('completed', 'cancelled'), ('failed', 'failed')]
+)
 async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str, saved_as: str
 ) -> None:
     """#19353: Esc lands once the store's thread committed a turn's save, so the session must keep that revision.
 
@@ -461,15 +463,23 @@ async def test_esc_while_a_turn_save_commits_keeps_the_conversation_saveable(
             pressed.wait()
         return saved
 
+    def fail(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise RuntimeError('the model failed')
+
     monkeypatch.setattr(SqliteSessionStore, '_save', esc_once_committed)
-    session = saved_session(tmp_path)
+    session = Session(
+        Agent(FunctionModel(fail) if outcome == 'failed' else TestModel()),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+        workspace=tmp_path,
+    )
     assert session.conversations is not None
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         assert not await interrupts.run(session.prompt('hello'))
     assert 'Could not save cancelled turn' not in caplog.text
     loaded = await session.conversations.get(conversation_id=session.summary.id)
     assert loaded.summary.revision == session.summary.revision
-    assert loaded.summary.outcome == 'cancelled'
+    assert loaded.summary.outcome == saved_as
     await session.commit_messages([*session.messages, ModelRequest(parts=[UserPromptPart('next')])])
     loaded = await session.conversations.get(conversation_id=session.summary.id)
     assert loaded.messages == session.messages
