@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -211,6 +212,8 @@ from pydantic_ai import ExternalToolset, FunctionToolset
 from pydantic_ai.capabilities import CapabilityState, ProcessEventStream, ResolveModelId, SelectModel, Toolset
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
+from pydantic_ai.toolsets._definition_authority import GateWording
+from pydantic_ai.toolsets._definition_gate import gate_tool_name
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 
 from .._inline_snapshot import snapshot
@@ -1282,6 +1285,35 @@ wrapper_relay_agent = Agent(
     ],
 )
 _relay_crash_armed = threading.Event()
+# Lowered with the container, the MCP server's tools are offered through a gate tool, and their catalog is stated in the
+# container's block. It's built from the tool list the workflow already asks for, so even a workflow recorded before the
+# relay states it. Its tools are listed by name, sorted, as the catalog lists them.
+_RELAY_CHILD_CATALOG = {
+    'gate_tool': gate_tool_name('relay_child', GateWording()),
+    'toolset': 'relay_child',
+    'tools': [
+        'celsius_to_fahrenheit',
+        'get_audio_resource',
+        'get_audio_resource_link',
+        'get_dict',
+        'get_error',
+        'get_image',
+        'get_image_resource',
+        'get_image_resource_link',
+        'get_multiple_items',
+        'get_none',
+        'get_product_name',
+        'get_product_name_link',
+        'get_unstructured_dict',
+        'get_weather_forecast',
+    ],
+}
+
+
+def _relay_catalog(content: str | None) -> dict[str, object]:
+    """The catalog `content` states, which has to be the whole of it, with its tools listed by name."""
+    catalog = json.loads(content or '')
+    return {**catalog, 'tools': [tool['name'] for tool in catalog['tools']]}
 
 
 @DBOS.workflow()
@@ -1302,7 +1334,7 @@ async def _wrapper_relay_workflow() -> list[str | None]:
 async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
     allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
 ) -> None:
-    """Only a workflow with the patch marker states the lowered blocks of a container under a wrapper.
+    """Only a workflow with the patch marker states the lowered instructions of a container under a wrapper.
 
     Resolving them asks the MCP server for its instructions in a step a workflow recorded before doesn't have.
     Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
@@ -1337,14 +1369,18 @@ async def test_dbos_wrapper_relays_lowered_instructions_behind_a_patch(
         )
     ]
     assert 'wrapper_relay_agent__model.request' in steps
+    [statement] = statements
     if patch == 'patched':
-        assert any(statement and 'Be a helpful assistant.' in statement for statement in statements)
+        instructions, _, catalog = (statement or '').partition('\n\n')
+        assert instructions == 'Be a helpful assistant.'
+        assert _relay_catalog(catalog) == _RELAY_CHILD_CATALOG
         assert relay_steps == [
             'DBOS.patch-pydantic_ai:wrapper_relays_lowered_instructions',
             'wrapper_relay_agent__mcp_server__relay_mcp.get_instructions',
         ]
     else:
-        assert statements == []
+        assert 'Be a helpful assistant.' not in (statement or '')
+        assert _relay_catalog(statement) == _RELAY_CHILD_CATALOG
         assert relay_steps == []
 
 
@@ -1370,7 +1406,9 @@ async def test_dbos_workflow_recorded_before_the_wrapper_relay_recovers(
     recorded = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
 
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == []
+    [statement] = await handle.get_result()
+    assert 'Be a helpful assistant.' not in (statement or '')
+    assert _relay_catalog(statement) == _RELAY_CHILD_CATALOG
     assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == recorded
 
 
@@ -9406,6 +9444,7 @@ async def test_dbos_mcp_server_keeps_one_session_per_workflow(dbos: DBOS, deprec
     assert counts == snapshot({'handshake': 1, 'tools/list': 1, 'tools/call': 2})
     # The workflow closed the session it held; nothing keeps the server connected between runs.
     assert not toolset.is_running
+    assert not toolset.client.is_connected()
 
 
 def _call_gate_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

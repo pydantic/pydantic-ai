@@ -200,11 +200,7 @@ class NestedCallSegment:
 
     capability_id: str | None
     content: str | Sequence[_messages.UserContent]
-    """The called tool's `ToolReturn.content`.
-
-    A called tool that runs other tools in turn returns its own `NestedCallContent` here, which `owned_segments`
-    recurses into.
-    """
+    """The called tool's `ToolReturn.content`."""
 
 
 class NestedCallContent(list[_messages.UserContent]):
@@ -231,29 +227,20 @@ class NestedCallContent(list[_messages.UserContent]):
         return self == NestedCallContent(self.segments)
 
     def owned_segments(self) -> Iterator[tuple[tuple[str | None, ...], str | Sequence[_messages.UserContent]]]:
-        """Each called tool's content, after the run ids of the capabilities it passed through, innermost first.
+        """Each called tool's content, after the run id of the capability that contributed the tool, if any.
 
         Content edited in place is one segment, after the run id of every capability that contributed to it, in the
         order the content came, so the edit is held to each of them. Only a capability at `'none'` frames the content
         as data, so the note on the result names the first of them at `'none'`.
         """
         if not self.matches_segments():
-            unedited = NestedCallContent(self.segments).owned_segments()
             contributors = dict.fromkeys(
-                capability_id
-                for capability_ids, _ in unedited
-                for capability_id in capability_ids
-                if capability_id is not None
+                segment.capability_id for segment in self.segments if segment.capability_id is not None
             )
             yield tuple(contributors), list(self)
             return
         for segment in self.segments:
-            capability_id, content = segment.capability_id, segment.content
-            if isinstance(content, NestedCallContent):
-                for capability_ids, nested_content in content.owned_segments():
-                    yield (*capability_ids, capability_id), nested_content
-            else:
-                yield (capability_id,), content
+            yield (segment.capability_id,), segment.content
 
 
 def tool_user_parts(
@@ -272,8 +259,7 @@ def tool_user_parts(
     parts: list[_messages.ModelRequestPart] = []
     for run in _nested_content_runs(tool_manager, content):
         if isinstance(run, list):
-            # A lone segment keeps the shape its tool returned, such as a bridged tool's `str`; several join a list.
-            joined = run[0] if len(run) == 1 else list(chain.from_iterable(_user_content_items(each) for each in run))
+            joined = list(chain.from_iterable(_user_content_items(each) for each in run))
             run = _messages.UserPromptPart(content=joined)
         parts.append(_within_capability_ceiling(tool_manager, run, capability_id))
     return parts
@@ -935,7 +921,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         """Raise if running `calls` would exceed `tool_calls_limit`, before any of them runs, else reserve them.
 
         The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
-        this one) have reserved but not finished.
+        this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
         """
         if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
             return
@@ -945,9 +931,15 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.tool_call_reservation.release_calls(calls)
         projected_usage = deepcopy(usage)
         # usage-attribution: a deepcopy, projected forward to check a limit before the calls run
-        projected_usage.tool_calls += reserved_tool_calls(usage) + len(calls)
+        projected_usage.tool_calls += reserved_tool_calls(usage) + sum(self._limit_weight(call) for call in calls)
         self.ctx.deps.usage_limits.check_before_tool_call(projected_usage)
+        # Only the calls themselves are held: a gate call's gated call is reserved once it starts.
         self.tool_call_reservation.hold(calls)
+
+    def _limit_weight(self, call: _messages.ToolCallPart) -> int:
+        """How many calls `call` counts as against `tool_calls_limit`: a gate call also runs the call it names."""
+        tool = (self.tool_manager.tools or {}).get(call.tool_name)
+        return 2 if tool is not None and gate_group_of(tool) is not None else 1
 
     async def run(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
         """Run the configured strategy, then apply retry-wins and resolve deferred calls."""

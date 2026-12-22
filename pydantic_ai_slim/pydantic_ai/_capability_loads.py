@@ -207,8 +207,8 @@ def keep_tool_discoveries(
     A discovery is lost when *original*'s post-compaction window records it and *compacted*'s doesn't, whether
     it was a local `search_tools` exchange, a provider's native search result or a tool's `ToolReturn(tools=...)`.
     The reveal names the lost tools in the order they were discovered. A tool a capability load revealed is left
-    to that load: it is recorded with it, or unloaded with it. A no-op when nothing was lost, including on its
-    own result.
+    to that load: it is recorded with it, or unloaded with it. A lost tool an earlier reveal recorded as `'private'`
+    is recorded so again, so no client is sent its name. A no-op when nothing was lost, including on its own result.
     """
     # Every reveal counts, a plain tool's cache-safe addition included: each records what the model was shown.
     # Tools the run no longer registers aren't filtered out, as adapters drop names a request doesn't declare.
@@ -217,7 +217,16 @@ def keep_tool_discoveries(
     lost = [name for name in discovered_tool_names_in_order(original) if name not in after and name not in by_loads]
     if not lost:
         return compacted
-    return [*compacted[:index], ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=lost)]), *compacted[index:]]
+    private = {
+        name
+        for message in post_compaction_window(original)
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part._private_tools  # pyright: ignore[reportPrivateUsage]
+    }
+    reveal = ToolAvailabilityDeltaPart(tools_added=lost, _private_tools=[name for name in lost if name in private])
+    return [*compacted[:index], ModelRequest(parts=[reveal]), *compacted[index:]]
 
 
 def keep_loaded_state(
@@ -428,7 +437,7 @@ def _created_order(part: CapabilityPart) -> tuple[datetime, str]:
     return timestamp, part.record_id
 
 
-def _surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
+def surviving_parts(messages: Sequence[ModelMessage]) -> list[CapabilityPart]:
     """The latest part per key of each capability part kind with `compaction_survival`, in the order they were found.
 
     Only the parts in the post-compaction window of *messages* count: one before it is no longer seen by the model.
@@ -467,10 +476,10 @@ def keep_surviving_parts(
     """
     window = post_compaction_window(compacted)
     kept = {part.record_id for message in window for part in message.parts if isinstance(part, CapabilityPart)}
-    newest = {part._compaction_survival_key(): part for part in _surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
+    newest = {part._compaction_survival_key(): part for part in surviving_parts([*window, *upcoming])}  # pyright: ignore[reportPrivateUsage]
     dropped = [
         part
-        for part in _surviving_parts(original)
+        for part in surviving_parts(original)
         if part.record_id not in kept
         and not (
             (superseding := newest.get(part._compaction_survival_key())) is not None  # pyright: ignore[reportPrivateUsage]

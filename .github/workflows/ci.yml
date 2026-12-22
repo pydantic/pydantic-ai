@@ -179,7 +179,7 @@ jobs:
           # `uv.lock`, `tests/conftest.py`, ...) are outside them and still run everything.
           is_clai2() {
             case "$1" in
-              src/pydantic_ai_pax/*|src/pydantic_clai2/*|tests/pax/*) ;;
+              src/pydantic_ai_pax/*|tests/pax/*) ;;
               *) return 1 ;;
             esac
           }
@@ -389,6 +389,7 @@ jobs:
           .github/scripts/test_douwebot_usage_limit.py
           .github/scripts/test_douwebot_opencode_run.py
           .github/scripts/test_douwebot_opencode_result.py
+          .github/scripts/test_douwebot_secret_guard.py
           .github/scripts/test_pr_review_checks.py
           .github/scripts/test_run_pr_review_check.py
           .github/scripts/test_publish_pr_review_checks.py
@@ -790,7 +791,8 @@ jobs:
   # Documentation examples are runtime-checked on one representative Python version. A
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
-  # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests.
+  # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests,
+  # so this job also runs the root tests that check the docs pages themselves (#18929).
   # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
@@ -836,6 +838,10 @@ jobs:
           tests/test_examples.py
           tests/test_docs_parity.py
           tests/test_docs_navigation.py
+          tests/test_docs_comparison_counts.py
+          tests/test_docs_model_aliases.py
+          tests/test_docs_skip_reasons.py
+          tests/test_skill_references.py
           tests/harness/test_docs_installation.py
           tests/harness/test_docs_parity.py
           tests/harness/test_doc_snippets.py
@@ -1164,7 +1170,10 @@ jobs:
   # the last jobs to finish, so it gets four shards to the other versions' two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
-  # 20 and up to 23 minutes, the slowest of such a pull request.
+  # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
+  # root of `tests/` that read the Harness source or its bundled skills, which such a change can
+  # break and no other job on its route runs (#18929). They only read files, so once per version is
+  # enough.
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
@@ -1206,7 +1215,11 @@ jobs:
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
       SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
-      TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
+      TEST_PATHS: >-
+        ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
+        tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
+        tests/test_download_guard.py tests/test_skill_references.py'
+        || 'tests/harness tests/pax') || '' }}
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-all-extras-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-all-extras.json
       # Rebenchmark after https://github.com/cbornet/blockbuster/pull/61 is released in a
@@ -3194,7 +3207,6 @@ jobs:
           "$smoke_dir/bin/pai" --help
           "$smoke_dir/bin/clai" --help
           "$smoke_dir/bin/pax" --help
-          "$smoke_dir/bin/clai2" --help
           "$smoke_dir/bin/python" -I src/pydantic_ai_pax/scripts/check_web_assets.py src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - name: Inspect package version

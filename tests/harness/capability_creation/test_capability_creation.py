@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -966,6 +967,49 @@ class TestCapabilityStore:
         assert store.list_all() == [good]
         assert [capability.get_instructions() for capability in store.load_active()] == ['V1']
 
+    @pytest.mark.parametrize('dangling', [False, True])
+    def test_failed_manifest_save_keeps_a_linked_previous_source_a_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dangling: bool
+    ) -> None:
+        # Restoring a `<name>.py` that links elsewhere puts the link back, not a copy of its target in the directory.
+        # A dangling link is put back too, rather than the new source being removed.
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        if dangling:
+            target.unlink()
+        real_replace = os.replace
+
+        def _boom(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst).name == 'manifest.json':
+                raise OSError('replace failed')
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, 'replace', _boom)
+        with pytest.raises(OSError, match='replace failed'):
+            store.write('marker', _marker_code('Bar', 'V2'))
+        assert (directory / 'marker.py').is_symlink()
+        assert (directory / 'marker.py').resolve() == target.resolve()
+        if dangling:
+            assert not (directory / 'marker.py').exists()
+        else:
+            assert 'V1' in target.read_text(encoding='utf-8')
+
+    def test_write_replaces_a_linked_source_without_changing_its_target(self, tmp_path: Path) -> None:
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        store.write('marker', _marker_code('Bar', 'V2'))
+        assert not (directory / 'marker.py').is_symlink()
+        assert 'V2' in (directory / 'marker.py').read_text(encoding='utf-8')
+        assert 'V1' in target.read_text(encoding='utf-8')
+
     def test_load_active_skips_entry_that_failed_validation(self, tmp_path: Path) -> None:
         # A getter with a wrong return type fails at authoring and must not be loaded into the next run.
         store = CapabilityStore(tmp_path)
@@ -1247,6 +1291,23 @@ class TestEndToEnd:
         agent = Agent(TestModel(), capabilities=[CapabilityCreation(directory=tmp_path)])
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
             await agent.run('go', workspace=backends[workspace])
+
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but authored code would run outside `bwrap`.
+        workspace: Workspace | None = None
+        if via == 'run':
+            agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            agent = Agent(
+                _authoring_model(tmp_path),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), CapabilityCreation(tmp_path / 'store')],
+            )
+        with pytest.raises(UserError, match='imports model-written Python into the agent process'):
+            await agent.run('go', workspace=workspace)
+        assert not (tmp_path / 'store').exists()
+        assert not (tmp_path / 'ran').exists()
 
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_a_store_directory_below_operator_authority(

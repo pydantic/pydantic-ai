@@ -9572,6 +9572,85 @@ async def test_session_enqueue_empty_call_is_noop() -> None:
         assert session.enqueue() is None
 
 
+async def test_session_enqueue_failed_send_loses_only_its_own_message() -> None:
+    """A message leaves the queue only as its own send is attempted, so a failed send doesn't take the others along.
+
+    Not a VCR test: a recording can't make one send of a drain fail and leave the next to succeed.
+    """
+
+    class _FailsFirstSend(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+        failed = False
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            if not self.failed:
+                self.failed = True
+                raise ConnectionResetError('link dropped')
+            await super().send_input(content)
+
+    conn = _FailsFirstSend([])
+    agent: Agent[None, str] = Agent()
+    still_queued: list[str] = []
+
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            enqueue_ids: dict[str, str] = {}
+            for text in ('one', 'two', 'three'):
+                enqueue_id = session.enqueue(text)
+                assert enqueue_id is not None
+                enqueue_ids[text] = enqueue_id
+            await _until(lambda: conn.failed)
+            # Let the other drains the enqueues started finish too.
+            await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+            still_queued = [text for text, enqueue_id in enqueue_ids.items() if session.dequeue(enqueue_id)]
+
+    sent = [item for item in conn.sent if isinstance(item, str)]
+    # The message whose send failed is gone; each of the others was delivered by a later drain or is still queued.
+    assert 'one' not in sent and 'one' not in still_queued
+    assert sorted(sent + still_queued) == ['three', 'two']
+
+
+async def test_session_enqueue_change_while_an_earlier_message_sends_is_respected() -> None:
+    """A drain skips a message dequeued, or given another priority, while an earlier one of its own was sending.
+
+    Not a VCR test: a recording can't hold a send open while the application changes the queue.
+    """
+
+    class _HoldsFirstSend(BlockingRealtimeConnection):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.sending = asyncio.Event()
+            self.release = asyncio.Event()
+            self.senders: dict[str, object] = {}
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            # Only the queued texts are sent here, each by the drain that took it.
+            self.senders[str(content)] = asyncio.current_task()
+            if not self.sending.is_set():
+                self.sending.set()
+                await self.release.wait()
+            await super().send_input(content)
+
+    conn = _HoldsFirstSend()
+    agent: Agent[None, str] = Agent()
+
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        enqueue_ids: dict[str, str] = {}
+        for text in ('one', 'two', 'three'):
+            enqueue_id = session.enqueue(text)
+            assert enqueue_id is not None
+            enqueue_ids[text] = enqueue_id
+        await _until(conn.sending.is_set)
+        assert session.dequeue(enqueue_ids['two'])
+        assert session.set_enqueue_priority(enqueue_ids['three'], 'when_idle')
+        conn.release.set()
+        await asyncio.gather(*session._background_tasks, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+
+        # 'two' was dequeued, and 'three' went out later, from the `when_idle` drain its new priority started.
+        assert [item for item in conn.sent if isinstance(item, str)] == ['one', 'three']
+        assert conn.senders['three'] is not conn.senders['one']
+
+
 async def test_session_enqueue_after_close_raises() -> None:
     agent: Agent[None, str] = Agent()
     async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([]))).session() as session:
@@ -10304,6 +10383,73 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
     assert result.part.outcome == 'denied'
     assert result.part.answered_by == 'alice'
     assert 'denied' in str(result.part.content).lower()
+
+
+async def test_agent_realtime_session_approved_tool_that_raises_records_who_approved_it() -> None:
+    """The failed return of an approved call that raised names its approver, as a successful one does.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(requires_approval=True)
+    def pay() -> str:
+        raise ValueError('boom')
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='pay', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    with pytest.raises(ValueError, match='boom'):
+        async with agent.realtime(
+            FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+        ).session() as session:
+            try:
+                _ = [e async for e in session]
+            finally:
+                history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('failed', 'alice')]
+
+
+async def test_agent_realtime_session_approved_tool_cut_off_records_who_approved_it() -> None:
+    """The interrupted return of an approved call the provider cancelled while it ran names its approver.
+
+    Not a VCR test: who answered a call is session-side bookkeeping on the recorded return, which no provider exchange
+    shows.
+    """
+    agent: Agent[None, str] = Agent()
+    started = asyncio.Event()
+
+    @agent.tool_plain(requires_approval=True)
+    async def pay() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return 'never'  # pragma: no cover
+
+    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+        ids = [call.tool_call_id for call in requests.approvals]
+        return DeferredToolResults(approvals=dict.fromkeys(ids, True), answered_by=dict.fromkeys(ids, 'alice'))
+
+    class _CancelsOnceStarted(FakeRealtimeConnection):
+        async def codec_events(self) -> AsyncIterator[RealtimeCodecEvent]:
+            yield ToolCall(tool_call_id='tc', tool_name='pay', args='{}')
+            await started.wait()
+            yield ToolCallCancelled(tool_call_ids=['tc'])
+
+    conn = _CancelsOnceStarted([])
+    async with agent.realtime(
+        FakeRealtimeModel(conn), capabilities=[HandleDeferredToolCalls(handler=approve)]
+    ).session() as session:
+        _ = [e async for e in session]
+        history = session.all_messages()
+
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.outcome, part.answered_by) for part in returns] == [('interrupted', 'alice')]
 
 
 async def test_agent_realtime_session_shows_a_token_handler_wait() -> None:
@@ -13764,17 +13910,14 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
     async def runner(name: str, args: dict[str, Any], call_id: str) -> str:
         return 'done'
 
-    session = RealtimeSession(
-        BlockingRealtimeConnection(
-            [
-                ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
-                SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
-            ],
-            after_input=True,
-        ),
-        runner,
-        usage_limits=UsageLimits(request_limit=1),
+    conn = BlockingRealtimeConnection(
+        [
+            ToolCall(tool_call_id='c1', tool_name='noop', args='{}', response_usage_follows=True),
+            SessionUsage(usage=RequestUsage(input_tokens=1), finish_reason='tool_call'),
+        ],
+        after_input=True,
     )
+    session = RealtimeSession(conn, runner, usage_limits=UsageLimits(request_limit=1))
     with pytest.raises(UsageLimitExceeded):
         async with session:
             await session.send('Go.')
@@ -13782,8 +13925,55 @@ async def test_wait_for_reply_returns_when_a_tool_result_trips_the_request_limit
             with anyio.fail_after(_LIVENESS_TIMEOUT):
                 await session.wait_for_reply()
             await events
+    # The tool returned, so history records what it returned, as a standard run does, and no failure is sent for it.
     returns = [part for message in session.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
-    assert [part.outcome for part in returns] == ['failed']
+    assert [(part.content, part.outcome) for part in returns] == [('done', 'success')]
+    assert not any(isinstance(item, ToolResult) for item in conn.sent)
+
+
+async def test_a_tool_result_lost_to_a_dropped_link_is_recorded_as_returned() -> None:
+    """A tool that returned isn't recorded as failed because the link dropped as its result went out."""
+
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain
+    def charge_card() -> str:
+        return 'charged, receipt 123'
+
+    class _DropsOnResult(BlockingRealtimeConnection):
+        transport_errors = (ConnectionResetError,)
+
+        def __init__(self, events: list[RealtimeCodecEvent]) -> None:
+            super().__init__(events)
+            self.unanswered: list[str] = []
+
+        async def send_input(self, content: RealtimeInput) -> None:
+            # The tool's result is the only input this session sends.
+            await super().send_input(content)
+            raise ConnectionResetError('link dropped')
+
+        def _tool_call_unanswered(self, tool_call_id: str) -> None:
+            self.unanswered.append(tool_call_id)
+
+    conn = _DropsOnResult([ToolCall(tool_call_id='c1', tool_name='charge_card', args='{}'), ResponseDone()])
+    history: list[ModelMessage] = []
+    events: list[RealtimeEvent] = []
+    with pytest.raises(RealtimeError, match='failed while sending'):
+        async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+            try:
+                async for event in session:
+                    events.append(event)
+            finally:
+                history = session.all_messages()
+    returns = [part for message in history for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome) for part in returns] == [('charged, receipt 123', 'success')]
+    # The application gets the result event, as for any return, before the error.
+    assert [event.part for event in events if isinstance(event, FunctionToolResultEvent)] == returns
+    # Only the tool's own result was tried: no failure was sent after it.
+    assert [item for item in conn.sent if isinstance(item, ToolResult)] == [
+        ToolResult(tool_call_id='c1', output='charged, receipt 123')
+    ]
+    assert conn.unanswered == ['c1']
 
 
 # --- context window ----------------------------------------------------------------------------

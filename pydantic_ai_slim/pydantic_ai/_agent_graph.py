@@ -207,6 +207,7 @@ from ._usage_reservations import RequestReservation
 from .conversation import Conversation
 from .exceptions import RequestLimitApproachingWarning, ToolRetryError
 from .messages import (
+    _AFTER_MODEL_REQUEST_SKIPPED_KEY,  # pyright: ignore[reportPrivateUsage]
     _DEFERRED_PAUSE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
@@ -235,6 +236,7 @@ from .models._continuation import (
     resumed_response,
 )
 from .models._request_timeout import enforce_request_deadline, start_request_deadline, without_carried_deadline
+from .models._tool_choice import is_explicit_forcing, is_forcing, resolve_tool_choice
 from .models._unwrap import unwrap_model
 from .models.wrapper import serving_wrapper_scope
 from .output import OutputDataT, OutputSpec, PendingModelResponse, StructuredOutputMode, is_output_tool_part
@@ -256,7 +258,7 @@ from .toolsets._deferred_capability_loader import (
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
-from .toolsets._definition_gate import gate_catalogs
+from .toolsets._definition_gate import gate_catalogs, gate_group_of
 from .toolsets._instruction_collection import collect_toolset_instructions
 from .toolsets.abstract import AbstractToolset, ToolsetTool
 from .toolsets.combined import CombinedToolset
@@ -338,13 +340,16 @@ _AGENT_GRAPH_SLEEP: ContextVar[AgentGraphSleepFunc | None] = ContextVar(
 
 
 @contextmanager
-def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
+def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc, *, replace: bool = True) -> Generator[None]:
     """Set a custom async sleep function for agent graph delays.
 
     By default, the agent graph uses `anyio.sleep` when it needs to wait during
     a run. A durability capability registers its engine's durable sleep here for
     its runs, from `BaseDurabilityCapability.durable_sleep`, so that delays survive
     workflow replays and don't waste activity time.
+
+    With `replace=False`, a sleeper already registered for this context, for example with
+    `Agent.using_sleep`, is left in place.
 
     Example:
     ```python
@@ -358,6 +363,9 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         ...
     ```
     """
+    if not replace and _AGENT_GRAPH_SLEEP.get() is not None:
+        yield
+        return
     token = _AGENT_GRAPH_SLEEP.set(sleep_func)
     try:
         yield
@@ -365,13 +373,18 @@ def set_agent_graph_sleep(sleep_func: AgentGraphSleepFunc) -> Generator[None]:
         _AGENT_GRAPH_SLEEP.reset(token)
 
 
-async def _agent_graph_sleep(delay: float) -> None:
-    """Sleep using the registered agent graph sleep function, or anyio.sleep."""
+async def _agent_graph_sleep(delay: float, *, skip_unrecorded_default: bool = False) -> None:
+    """Use the registered sleeper, or use AnyIO unless an unrecorded default wait can be skipped."""
     sleep_func = _AGENT_GRAPH_SLEEP.get()
     if sleep_func is not None:
         await sleep_func(delay)
-    else:
-        await anyio.sleep(max(delay, 0))
+        return
+    if skip_unrecorded_default:
+        from .durable_exec._patches import default_sleep_records_timer
+
+        if not default_sleep_records_timer():
+            return
+    await anyio.sleep(max(delay, 0))
 
 
 DepsT = TypeVar('DepsT')
@@ -429,6 +442,23 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
     """Apply captured task-context values to the current task."""
     for var, value in changes:
         var.set(value)
+
+
+def _mark_after_model_request_skipped(response: _messages.ModelResponse) -> None:
+    """Record that `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    metadata = dict(response.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {
+        **(namespace if is_str_dict(namespace) else {}),
+        _AFTER_MODEL_REQUEST_SKIPPED_KEY: True,
+    }
+    response.metadata = metadata
+
+
+def _after_model_request_skipped(response: _messages.ModelResponse) -> bool:
+    """Whether `response` was kept without `after_model_request` seeing it. See `_AFTER_MODEL_REQUEST_SKIPPED_KEY`."""
+    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    return is_str_dict(namespace) and namespace.get(_AFTER_MODEL_REQUEST_SKIPPED_KEY) is True
 
 
 _CANCEL_DELIVERY_PASSES = 8
@@ -503,6 +533,9 @@ def _interrupted_stream_response(
     """
     detached = isinstance(stream_error, GeneratorExit) and partial.state == 'suspended'
     response = replace(partial, state='suspended' if detached else 'interrupted')
+    if not detached:
+        # The run stopped before `after_model_request` saw it, so a run resumed from it must not act on it.
+        _mark_after_model_request_skipped(response)
     fill_response_cost(response)
     return response
 
@@ -1653,6 +1686,14 @@ class GraphAgentState:
     """Internal: the default output mode each model's first request this run resolved to, keyed by model ID.
 
     See `_keep_default_output_mode`."""
+    unforced_tool_choice_models: set[tuple[type[models.Model], str]] = dataclasses.field(
+        default_factory=set[tuple[type[models.Model], str]]
+    )
+    """Internal: the class and ID of the models that rejected a forced `tool_choice` Pydantic AI resolved itself this run.
+
+    The class tells apart models of the same ID that speak different APIs, like Chat Completions and Responses.
+
+    Their requests leave it unforced from then on; see `_unforce_tool_choice`."""
     compactions: list[_messages.CompactionRecord] = dataclasses.field(default_factory=list[_messages.CompactionRecord])
     """The compactions this run kept, in order; see [`AgentRunResult.compactions`][pydantic_ai.agent.AgentRunResult.compactions]."""
     compaction_requests: CompactionRequests = dataclasses.field(default_factory=CompactionRequests)
@@ -2198,6 +2239,12 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         if response.tool_calls:
             await _record_unloads_before_resumed_calls(ctx)
         response, run_context = await self._adopt_resumed_response(ctx, messages, index)
+        if _after_model_request_skipped(response):
+            # The run stopped before the response reached `after_model_request` (see
+            # `_AFTER_MODEL_REQUEST_SKIPPED_KEY`), so the hooks never passed a verdict on it. `_repair_interrupted_tail`
+            # already closed out the tool calls of one that made any, so this one is text: keep it for its history and
+            # billing only, and send a request after it instead of taking it as output unchecked.
+            return await self._new_request_node(ctx, messages, run_context)
         if response.tool_calls:
             # Pending tool calls must be processed before any new ModelRequest, regardless
             # of instructions.  Instructions will be applied by ModelRequestNode.run() on
@@ -2292,6 +2339,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
                 'Tool call results were provided, but the message history does not contain any unprocessed tool calls.'
             )
 
+        _check_results_can_answer(last_model_response)
+
         last_model_response = replace(last_model_response)
         messages[response_index] = last_model_response
 
@@ -2334,6 +2383,20 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         )
 
     __repr__ = dataclasses_no_defaults_repr
+
+
+def _check_results_can_answer(response: _messages.ModelResponse) -> None:
+    """Raise if `deferred_tool_results` are given to resume from a response `after_model_request` never saw.
+
+    The run stopped before it returned `DeferredToolRequests` for that response, so there is nothing to answer. Any
+    results raise, even empty ones or ones for other calls: resuming with them would act on the response unchecked.
+    """
+    if _after_model_request_skipped(response):
+        raise exceptions.UserError(
+            'Tool call results were provided for a response that was cut off before its checks ran, so its '
+            'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
+            'new prompt, instead.'
+        )
 
 
 def _with_system_prompt_statements(
@@ -2415,18 +2478,18 @@ def _repair_interrupted_tail(
     A trailing request interrupted during tool execution means the last response's still-unanswered
     calls will never be executed. A response that was itself cut off (e.g. a cancelled stream), or that
     the run stopped before acting on (e.g. one that crossed a token or cost usage limit), and is followed
-    by a new prompt won't have its calls executed either. Both get synthesized returns. A
-    'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`) is left alone:
-    its response's open calls may still receive `deferred_tool_results`.
+    by a new prompt won't have its calls executed either. Nor will a response the run stopped before
+    `after_model_request` saw, new prompt or not: the hooks never passed a verdict on it. All of these get
+    synthesized returns. A 'complete' trailing request (e.g. from a run that ended in `DeferredToolRequests`)
+    is left alone: its response's open calls may still receive `deferred_tool_results`.
     """
     if not messages:
         return messages
     last_message = messages[-1]
     if (isinstance(last_message, _messages.ModelRequest) and last_message.state == 'interrupted') or (
-        has_new_prompt
-        and isinstance(last_message, _messages.ModelResponse)
-        and last_message.state == 'interrupted'
+        isinstance(last_message, _messages.ModelResponse)
         and last_message.tool_calls
+        and ((has_new_prompt and last_message.state == 'interrupted') or _after_model_request_skipped(last_message))
     ):
         return _repair_dangling_tool_calls(messages, repair_last_response=True)
     return messages
@@ -3170,6 +3233,55 @@ def _switch_to_tool_output(
         # Tool Output isn't valid for this request either, e.g. on a model that doesn't support tools.
         return False
     state.default_output_modes[model.model_id] = 'tool'
+    return True
+
+
+def _tool_choice_route(model: models.Model) -> tuple[type[models.Model], str]:
+    """The class and ID of the model serving `model`, which is what a rejection of a forced `tool_choice` is about."""
+    return type(unwrap_model(model)), model.model_id
+
+
+def _with_unforced_tool_choice(
+    state: GraphAgentState, model: models.Model, params: models.ModelRequestParameters
+) -> models.ModelRequestParameters:
+    """`params`, with the forced `tool_choice` Pydantic AI resolved itself left unforced if the run found `model` rejects it."""
+    if _tool_choice_route(model) not in state.unforced_tool_choice_models:
+        return params
+    return replace(params, _unforced_tool_choice=True)
+
+
+def _forces_tool_choice_itself(request_context: ModelRequestContext) -> bool:
+    """Whether the attempt sends a forced `tool_choice` that Pydantic AI resolved itself, to a model that can reject it.
+
+    That's a choice such as an output tool's, rather than one the user's `tool_choice` asks for, to a model that raises
+    `ModelFeatureUnsupportedError` when the provider rejects it (see `_unforce_tool_choice`).
+    """
+    if not unwrap_model(request_context.model)._classifies_rejected_tool_choice() or is_explicit_forcing(  # pyright: ignore[reportPrivateUsage]
+        request_context.model_settings
+    ):
+        return False
+    with suppress_unsupported_setting_warnings():
+        settings, params = request_context.model.prepare_request(
+            request_context.model_settings, request_context.model_request_parameters
+        )
+    return not params._unforced_tool_choice and is_forcing(resolve_tool_choice(settings, params))  # pyright: ignore[reportPrivateUsage]
+
+
+def _unforce_tool_choice(state: GraphAgentState, request_context: ModelRequestContext, error: Exception) -> bool:
+    """Whether to attempt the request again with `tool_choice='auto'`, as the run now keeps for its model.
+
+    An API that only accepts `'auto'` rejects a forced `tool_choice` (`ModelFeatureUnsupportedError` for its
+    `tool_choice`). When Pydantic AI forced it itself, such as to call an output tool because the output type rules
+    out text, the run sends it unforced for the rest of its requests to the model (see `_with_unforced_tool_choice`),
+    so a request is attempted again this way at most once. A forcing `tool_choice` the user set stays an error.
+    """
+    if (
+        not isinstance(error, exceptions.ModelFeatureUnsupportedError)
+        or error.feature != 'tool_choice'
+        or not _forces_tool_choice_itself(request_context)
+    ):
+        return False
+    state.unforced_tool_choice_models.add(_tool_choice_route(request_context.model))
     return True
 
 
@@ -4945,7 +5057,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         response = state.over_limit_response
         if response is not None and response is state.response:
-            self._append_response(ctx, replace(response, state='interrupted'), record_usage=False)
+            interrupted = replace(response, state='interrupted')
+            # The limit stopped the request before `after_model_request` saw the response.
+            _mark_after_model_request_skipped(interrupted)
+            self._append_response(ctx, interrupted, record_usage=False)
 
     async def _request_attempts(
         self,
@@ -6255,7 +6370,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         self._inferred_output_params = _inferred_output_params(request_context.model_request_parameters)
         # Per attempt, since the default output mode a request keeps is that of the model serving it.
         model_request_parameters = models._with_framing_announcement(  # pyright: ignore[reportPrivateUsage]
-            _keep_default_output_mode(ctx.state, model, model_settings, request_context.model_request_parameters),
+            _with_unforced_tool_choice(
+                ctx.state,
+                model,
+                _keep_default_output_mode(ctx.state, model, model_settings, request_context.model_request_parameters),
+            ),
             model_settings,
         )
         request_context.model_request_parameters = model_request_parameters
@@ -6690,10 +6809,17 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         run_context: RunContext[DepsT],
         request_context: ModelRequestContext,
     ) -> bool:
-        """Whether a hook, or a switch to Tool Output (see `_switch_to_tool_output`), can act on a failure to open."""
-        return ctx.deps.root_capability._handles_model_request_error(  # pyright: ignore[reportPrivateUsage]
-            run_context, request_context
-        ) or _can_switch_to_tool_output(request_context, self._inferred_output_params)
+        """Whether a hook, or a switch to Tool Output or an unforced `tool_choice`, can act on a failure to open.
+
+        See `_switch_to_tool_output` and `_unforce_tool_choice`.
+        """
+        return (
+            ctx.deps.root_capability._handles_model_request_error(  # pyright: ignore[reportPrivateUsage]
+                run_context, request_context
+            )
+            or _can_switch_to_tool_output(request_context, self._inferred_output_params)
+            or _forces_tool_choice_itself(request_context)
+        )
 
     async def _start_next_attempt(
         self,
@@ -6850,6 +6976,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         try:
             if _switch_to_tool_output(ctx.state, request_context, self._inferred_output_params, error):
                 # Before the hooks, so `ModelFallback` only moves on once the same model also failed in Tool Output.
+                raise exceptions.RetryModelRequest()
+            if _unforce_tool_choice(ctx.state, request_context, error):
                 raise exceptions.RetryModelRequest()
             if not root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
                 raise error
@@ -8398,7 +8526,7 @@ def _record_tool_population_changes(
 
     announced = [name for name in introduced if name not in discovered or name in removed] + returned
     if (announced or departed) and requests:
-        _record_tool_availability_delta(ctx, announced, departed, messages, requests)
+        _record_tool_availability_delta(ctx, announced, departed, messages, requests, tools=parameters.function_tools)
     return replace(parameters, introduced_tool_names=set(introduced)) if introduced else parameters
 
 
@@ -8495,9 +8623,16 @@ def _record_tool_availability_delta(
     departed: list[str],
     messages: list[_messages.ModelMessage],
     requests: Sequence[_messages.ModelRequest],
+    *,
+    tools: Sequence[ToolDefinition],
 ) -> None:
-    """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools."""
-    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed)
+    """Append a `ToolAvailabilityDeltaPart` adding `announced` and removing `departed` to `requests`, emit its event and reveal the added tools.
+
+    The part records which announced `tools` are `'private'`, so no client is sent them, even where a UI adapter has
+    only the history to go by.
+    """
+    private = [tool.name for tool in tools if tool.name in announced and tool.ui_visibility == 'private']
+    delta = _messages.ToolAvailabilityDeltaPart(tools_added=announced, tools_removed=departed, _private_tools=private)
     targets = list(requests)
     window = _messages.post_compaction_window(messages)
     if not any(message is target for message in window for target in targets):
@@ -8909,7 +9044,28 @@ class OutputToolsFirstToolset(CombinedToolset[DepsT]):
         # Only a `RunContext` built outside an agent run has no submitter.
         if (submitter := ctx._live_output_submitter) is not None:  # pyright: ignore[reportPrivateUsage]  # pragma: no branch
             submitter.record_prepared_tool_defs([tool.tool_def for tool in output_tools.values()])
-        return self._merge_tools([output_tools, await toolset.get_tools(ctx)])
+        tools = await toolset.get_tools(ctx)
+        _refuse_gated_output_tool_names(output_tools, tools, toolset)
+        return self._merge_tools([output_tools, tools])
+
+
+def _refuse_gated_output_tool_names(
+    output_tools: dict[str, ToolsetTool[DepsT]], tools: dict[str, ToolsetTool[DepsT]], toolset: AbstractToolset[DepsT]
+) -> None:
+    """Refuse a tool offered through a definition gate that is named like an output tool, as a native one is refused.
+
+    The gate offers its tools under the gate tool's name, so merging the output tools with `tools` doesn't see theirs,
+    while every policy keyed on a tool's name would match both.
+    """
+    for tool in tools.values():
+        if (group := gate_group_of(tool)) is None:
+            continue
+        if clash := next((name for name in group.tools if name in output_tools), None):
+            label = group.tools[clash].toolset.label
+            raise exceptions.UserError(
+                f'{label[0].upper()}{label[1:]} defines a tool whose name conflicts with existing tool from '
+                f'{output_tools[clash].toolset.label}: {clash!r}. {toolset.tool_name_conflict_hint}'
+            )
 
 
 @dataclasses.dataclass

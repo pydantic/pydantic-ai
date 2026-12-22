@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import json
 import warnings
+from collections.abc import Callable
 
 import httpx2
 import pytest
@@ -16,6 +17,7 @@ from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.tools import ToolDefinition
 
+from ..._inline_snapshot import snapshot
 from ...cassette_utils import sse_event
 from ...conftest import RequestCapture, try_import
 
@@ -28,8 +30,10 @@ with try_import() as imports_successful:
         _strict_schema_warning as strict_schema_warning,  # pyright: ignore[reportPrivateUsage]
     )
     from pydantic_ai.providers.anthropic import (
+        AnthropicJsonSchemaTransformer,
         AnthropicProvider,
         _removed_keywords,  # pyright: ignore[reportPrivateUsage]
+        _restore_literal_types,  # pyright: ignore[reportPrivateUsage]
     )
 
 pytestmark = [
@@ -388,7 +392,7 @@ def test_non_constraint_keywords_do_not_warn(schema: JsonSchema, expected_warnin
     """Keywords that annotate a schema aren't constraints, but an argument named `default` keeps its constraints.
 
     A `oneOf` the SDK rewrites as an `anyOf` of the same members keeps what it says, and a `type` it drops beside a
-    literal `enum` or `const` restricts no more than the literals do.
+    literal `enum` or `const` leaves the user nothing to change.
 
     Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
     """
@@ -673,13 +677,225 @@ def test_removed_keywords_compares_each_list_item_once(monkeypatch: pytest.Monke
     [
         pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['a']}, set[str](), id='type-dropped-beside-enum'),
         pytest.param({'type': 'string', 'const': 'a'}, {'const': 'a'}, set[str](), id='type-dropped-beside-const'),
+        pytest.param(
+            {'type': 'string', 'enum': ['a'], 'anyOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'anyOf': [{'type': 'string'}]},
+            set[str](),
+            id='type-dropped-beside-enum-and-any-of',
+        ),
         pytest.param({'type': 'string', 'enum': ['a']}, {'enum': ['b']}, {'enum'}, id='enum-changed'),
         pytest.param({'type': 'string', 'pattern': '^a$'}, {'description': 'x'}, {'type', 'pattern'}, id='no-literal'),
     ],
 )
 def test_removed_keywords_type_beside_literals(before: JsonValue, after: JsonValue, expected: set[str]):
-    """The SDK from 2.x drops a `type` beside a primitive `enum` or `const`, which keeps the value restricted.
+    """A `type` the SDK drops beside a primitive `enum` or `const` isn't reported: 1.x drops it beside an `anyOf`, and
+    2.x everywhere.
+
+    Unit (not VCR): runs on the locked SDK too, whose `transform_schema()` keeps the `type` elsewhere.
+    """
+    assert _removed_keywords(before, after, 'schema') == expected
+
+
+@pytest.mark.parametrize(
+    ('before', 'after', 'expected'),
+    [
+        pytest.param(
+            {'type': 'string', 'enum': ['1', '2']},
+            {'enum': ['1', '2']},
+            {'type': 'string', 'enum': ['1', '2']},
+            id='beside-enum',
+        ),
+        pytest.param(
+            {'type': 'string', 'const': 'a'}, {'const': 'a'}, {'const': 'a', 'type': 'string'}, id='beside-const'
+        ),
+        pytest.param(
+            {'properties': {'x': {'anyOf': [{'type': 'string', 'enum': ['a']}, {'type': 'null'}]}}},
+            {'properties': {'x': {'anyOf': [{'enum': ['a']}, {'type': 'null'}]}}},
+            {'properties': {'x': {'anyOf': [{'enum': ['a'], 'type': 'string'}, {'type': 'null'}]}}},
+            id='nested',
+        ),
+        pytest.param(
+            {'oneOf': [{'type': 'string', 'enum': ['a']}, {'type': 'integer', 'enum': [1]}]},
+            {'anyOf': [{'enum': ['a']}, {'enum': [1]}]},
+            {'anyOf': [{'enum': ['a'], 'type': 'string'}, {'enum': [1], 'type': 'integer'}]},
+            id='one-of-as-any-of',
+        ),
+        pytest.param(
+            {'type': 'string', 'enum': ['a'], 'anyOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'anyOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'anyOf': [{'type': 'string'}]},
+            id='beside-any-of',
+        ),
+        pytest.param(
+            {'type': 'string', 'enum': ['a'], 'allOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'allOf': [{'type': 'string'}]},
+            {'enum': ['a'], 'allOf': [{'type': 'string'}]},
+            id='beside-all-of',
+        ),
+        pytest.param({'enum': ['a', 1]}, {'enum': ['a', 1]}, {'enum': ['a', 1]}, id='untyped'),
+        pytest.param(
+            {'properties': {'oneOf': {'type': 'string', 'enum': ['1']}, 'type': {'type': 'string', 'enum': ['2']}}},
+            {'properties': {'oneOf': {'enum': ['1']}, 'type': {'enum': ['2']}}},
+            {'properties': {'oneOf': {'enum': ['1'], 'type': 'string'}, 'type': {'enum': ['2'], 'type': 'string'}}},
+            id='property-names',
+        ),
+        pytest.param(
+            {'type': None, 'enum': ['1', '2']},
+            {'enum': ['1', '2']},
+            {'enum': ['1', '2']},
+            id='type-none',
+        ),
+        pytest.param(
+            {'type': 'object', 'enum': ['1']},
+            {'enum': ['1']},
+            {'enum': ['1']},
+            id='type-object',
+        ),
+        pytest.param(
+            {'type': 'array', 'enum': ['1']},
+            {'enum': ['1']},
+            {'enum': ['1']},
+            id='type-array',
+        ),
+        pytest.param(
+            {'anyOf': None, 'oneOf': [{'type': 'string', 'enum': ['a']}]},
+            {'anyOf': [{'enum': ['a']}]},
+            {'anyOf': [{'enum': ['a'], 'type': 'string'}]},
+            id='one-of-with-any-of-none',
+        ),
+        pytest.param(
+            {'anyOf': [{'enum': ['a']}], 'oneOf': [{'type': 'integer', 'enum': [1]}]},
+            {'anyOf': [{'enum': ['a']}]},
+            {'anyOf': [{'enum': ['a']}]},
+            id='one-of-beside-any-of-list',
+        ),
+        pytest.param(
+            {'type': ['string', 'null'], 'enum': ['1', None]},
+            {'enum': ['1', None]},
+            {'enum': ['1', None]},
+            id='list-type',
+        ),
+        pytest.param(
+            {'type': 'null', 'const': None},
+            {'const': None},
+            {'const': None, 'type': 'null'},
+            id='const-null',
+        ),
+        pytest.param(
+            {'type': 'number', 'const': 0.5},
+            {'const': 0.5},
+            {'const': 0.5, 'type': 'number'},
+            id='number',
+        ),
+        pytest.param(
+            {'type': 'boolean', 'const': True},
+            {'const': True},
+            {'const': True, 'type': 'boolean'},
+            id='boolean',
+        ),
+    ],
+)
+def test_restore_literal_types(before: JsonValue, after: JsonValue, expected: JsonValue):
+    """The `type` SDK 2.x drops beside an `enum` or `const` goes back where 1.x keeps it.
 
     Unit (not VCR): runs on the locked SDK too, whose `transform_schema()` keeps the `type`.
     """
-    assert _removed_keywords(before, after, 'schema') == expected
+    _restore_literal_types(before, after)
+    assert after == expected
+
+
+def _drop_literal_types(node: JsonValue) -> JsonValue:
+    """Recursively strip `type` beside `enum`/`const`, simulating `anthropic` 2.x `transform_schema()`."""
+    if isinstance(node, dict):
+        result: dict[str, JsonValue] = {key: _drop_literal_types(value) for key, value in node.items()}
+        if 'enum' in result or 'const' in result:
+            result.pop('type', None)
+        return result
+    if isinstance(node, list):
+        return [_drop_literal_types(item) for item in node]
+    return node
+
+
+def _simulate_sdk_2x_transform_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_transform_schema(schema: JsonSchema) -> dict[str, JsonValue]:
+        transformed = transform_schema(schema)
+        dropped = _drop_literal_types(transformed)
+        assert isinstance(dropped, dict)
+        return dropped
+
+    monkeypatch.setattr('anthropic.transform_schema', fake_transform_schema)
+
+
+def test_walk_restores_literal_types_under_simulated_sdk_2x(monkeypatch: pytest.MonkeyPatch):
+    """`AnthropicJsonSchemaTransformer.walk()` invokes `_restore_literal_types` when `transform_schema()` drops `type`.
+
+    Unit (not VCR): simulates SDK 2.x's literal-type drop on the locked 1.x SDK so the call site is guarded on both.
+    """
+    _simulate_sdk_2x_transform_schema(monkeypatch)
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]},
+            'kind': {'type': 'string', 'const': 'a'},
+        },
+        'required': ['device_class', 'kind'],
+    }
+    transformed = AnthropicJsonSchemaTransformer(schema, strict=True).walk()
+    assert transformed == snapshot(
+        {
+            'type': 'object',
+            'properties': {
+                'device_class': {'anyOf': [{'enum': ['1', '2', '3'], 'type': 'string'}, {'type': 'null'}]},
+                'kind': {'enum': ['a'], 'type': 'string'},
+            },
+            'additionalProperties': False,
+            'required': ['device_class', 'kind'],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    'client_factory',
+    [
+        pytest.param(lambda: AsyncAnthropic(api_key='test'), id='plain'),
+        pytest.param(lambda: AsyncAnthropicBedrock(api_key='x', aws_region='us-east-1'), id='bedrock'),
+        pytest.param(
+            lambda: AsyncAnthropicVertex(project_id='p', region='us-east5', access_token='x'),
+            id='vertex',
+        ),
+    ],
+)
+def test_prepare_request_preserves_literal_type_under_simulated_sdk_2x(
+    monkeypatch: pytest.MonkeyPatch,
+    client_factory: Callable[[], AsyncAnthropic | AsyncAnthropicBedrock | AsyncAnthropicVertex],
+):
+    """`AnthropicModel.prepare_request()` preserves `type` beside `enum` in strict tools and `NativeOutput` across clients.
+
+    Unit (not VCR): simulates SDK 2.x's literal-type drop on the locked 1.x SDK.
+    """
+    _simulate_sdk_2x_transform_schema(monkeypatch)
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=client_factory()))
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'device_class': {'anyOf': [{'type': 'string', 'enum': ['1', '2', '3']}, {'type': 'null'}]}},
+        'required': ['device_class'],
+    }
+    prepared = _prepare(
+        model,
+        ModelRequestParameters(
+            function_tools=[_lookup('classify', True, schema)],
+            output_mode='native',
+            output_object=OutputObjectDefinition(json_schema=schema, strict=True),
+        ),
+    )
+    assert prepared.output_object is not None
+    expected_schema = snapshot(
+        {
+            'type': 'object',
+            'properties': {'device_class': {'anyOf': [{'enum': ['1', '2', '3'], 'type': 'string'}, {'type': 'null'}]}},
+            'additionalProperties': False,
+            'required': ['device_class'],
+        }
+    )
+    assert prepared.function_tools[0].parameters_json_schema == expected_schema
+    assert prepared.output_object.json_schema == expected_schema
