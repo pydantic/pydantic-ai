@@ -1776,6 +1776,134 @@ async def test_assertions_diff_keeps_compact_marks_for_same_order(sample_report_
 """)
 
 
+def _repeated_case(
+    base: ReportCase,
+    name: str,
+    source_case_name: str,
+    *,
+    assertions: dict[str, bool],
+    score: float | None = None,
+    label: str | None = None,
+    metric: float | None = None,
+    task_duration: float | None = None,
+    total_duration: float | None = None,
+) -> ReportCase:
+    score_source = base.scores['score1'].source
+    label_source = base.labels['label1'].source
+    return replace(
+        _assertion_case(base, **assertions),
+        name=name,
+        source_case_name=source_case_name,
+        scores={'score1': EvaluationResult(name='score1', value=score, reason=None, source=score_source)}
+        if score is not None
+        else {},
+        labels={'label1': EvaluationResult(name='label1', value=label, reason=None, source=label_source)}
+        if label is not None
+        else {},
+        metrics={'accuracy': metric} if metric is not None else {},
+        task_duration=base.task_duration if task_duration is None else task_duration,
+        total_duration=base.total_duration if total_duration is None else total_duration,
+    )
+
+
+def _averages_rows(output: str) -> str:
+    lines = output.splitlines()
+    start = next(i for i, line in enumerate(lines) if 'Averages' in line)
+    return '\n'.join(lines[start : start + 2])
+
+
+async def test_diff_averages_match_summary_for_repeated_cases(sample_report_case: ReportCase):
+    """A report compared with itself shows the summary's assertion average, whatever each case's assertion count."""
+    passing_one = [_repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True}) for i in (1, 2)]
+    failing_three = [
+        _repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False, 'two': False, 'three': False})
+        for i in (1, 2)
+    ]
+    passing_three = [
+        _repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True, 'two': True, 'three': True})
+        for i in (1, 2)
+    ]
+    failing_one = [_repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False}) for i in (1, 2)]
+    for cases in ([*passing_one, *failing_three], [*passing_three, *failing_one]):
+        report = EvaluationReport(cases=cases, name='test_report')
+        averages = report.averages()
+        assert averages is not None and averages.assertions == 0.5
+        assert _averages_rows(report.render(width=200, include_durations=False, baseline=report)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
+
+
+async def test_diff_averages_weight_filtered_baseline_by_original_case(sample_report_case: ReportCase):
+    """The baseline side is filtered to the new report's cases first, then weighted by original case like the new side."""
+    passing = [_repeated_case(sample_report_case, f'A [{i}/2]', 'A', assertions={'one': True}) for i in (1, 2)]
+    failing = [
+        _repeated_case(sample_report_case, f'B [{i}/2]', 'B', assertions={'one': False, 'two': False, 'three': False})
+        for i in (1, 2)
+    ]
+    removed = [_repeated_case(sample_report_case, f'C [{i}/2]', 'C', assertions={'one': True}) for i in (1, 2)]
+    baseline = EvaluationReport(cases=[*passing, *failing, *removed], name='baseline_report')
+    report = EvaluationReport(cases=[*passing, *failing], name='test_report')
+
+    # Filtered to A and B on both sides: each original case weighs the same, so both sides show 50%.
+    # Flat counting over the filtered cases would show 25%; including the removed case C would show 66.7% on the baseline side.
+    assert _averages_rows(report.render(width=200, include_durations=False, baseline=baseline)) == snapshot("""\
+│ Averages │ 50.0% ✔    │
+└──────────┴────────────┘\
+""")
+
+
+async def test_diff_averages_match_summary_for_scores_labels_metrics_and_durations(sample_report_case: ReportCase):
+    """With unequal group sizes, the diff's score, label, metric and duration averages match the summary's."""
+    cases = [
+        *(
+            _repeated_case(
+                sample_report_case,
+                f'A [{i}/2]',
+                'A',
+                assertions={'one': True},
+                score=0.0,
+                label='x',
+                metric=0.0,
+                task_duration=0.0,
+                total_duration=0.0,
+            )
+            for i in (1, 2)
+        ),
+        _repeated_case(
+            sample_report_case,
+            'B [1/1]',
+            'B',
+            assertions={'one': True},
+            score=9.0,
+            label='y',
+            metric=9.0,
+            task_duration=9.0,
+            total_duration=9.0,
+        ),
+    ]
+    report = EvaluationReport(cases=cases, name='test_report')
+    averages = report.averages()
+    assert averages is not None
+    assert averages.scores == {'score1': 4.5}
+    assert averages.labels == {'label1': {'x': 0.5, 'y': 0.5}}
+    assert averages.metrics == {'accuracy': 4.5}
+    assert averages.task_duration == 4.5
+
+    assert _averages_rows(report.render(width=200, baseline=report)) == snapshot("""\
+│ Averages │ score1: 4.50  │ label1: {'x': 0.5, 'y': 0.5} │ accuracy: 4.50  │ 100.0% ✔   │     4.5s │
+└──────────┴───────────────┴──────────────────────────────┴─────────────────┴────────────┴──────────┘\
+""")
+
+
+async def test_diff_table_has_no_averages_row_when_the_baseline_side_is_empty(sample_report_case: ReportCase):
+    """A diff with no matching baseline cases renders no Averages row (the helper returns `None` for an empty list)."""
+    report = EvaluationReport(cases=[sample_report_case], name='test_report')
+    baseline = EvaluationReport(cases=[replace(sample_report_case, name='other_case')], name='baseline_report')
+
+    assert 'Averages' not in report.render(width=200, baseline=baseline)
+
+
 async def test_assertions_diff_names_assertions_dropped_by_the_new_run(sample_report_case: ReportCase):
     """A run that loses all its assertions still names each lost assertion, like any other membership change."""
     baseline_case = _assertion_case(sample_report_case, NoSecretLeak=True, Polite=False)

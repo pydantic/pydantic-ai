@@ -24,10 +24,13 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
     TextContent,
+    TextPart,
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -40,6 +43,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
+from pydantic_ai_pax.ui.rendering.history import render_history
 from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
 from pydantic_ai_pax.ui.rendering.tool_output import BackgroundCompletionInfo
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -536,3 +540,46 @@ async def test_a_turn_end_drops_completions_no_renderer_took() -> None:
     ui.clear_turn_tracking()
     assert ui.consume_completion_info(enqueue_id) is None
     await ui.aclose_tools()
+
+
+@pytest.mark.parametrize('transcript', ['compact', 'full'])
+async def test_resumed_history_replays_background_handoff_and_completion(
+    transcript: Literal['compact', 'full'],
+) -> None:
+    """A restored conversation shows a backgrounded call's receipt as a handoff and its saved result as a completion row."""
+    surface, console = _surface_console()
+    renderer_cls = CompactStreamRenderer if transcript == 'compact' else StreamRenderer
+    renderer = renderer_cls(console, stop_loading=lambda: None, smooth=False)
+    source = ToolResultSource(tool_name='shell', tool_call_id='c1')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('run tests')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('read_file', {'path': 'a.py'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(parts=[ToolReturnPart('read_file', 'contents', tool_call_id='c1')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('shell', {'command': 'make missing'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(parts=[ToolReturnPart('shell', 'no such file', tool_call_id='c1', outcome='failed')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('shell', {'command': 'make test'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(parts=[ToolReturnPart('shell', 'running in background', tool_call_id='c1')], run_id='a'),
+        ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo again'}, tool_call_id='c1')], run_id='a'),
+        ModelRequest(parts=[ToolReturnPart('shell', 'again', tool_call_id='c1')], run_id='a'),
+        ModelResponse(parts=[TextPart('continuing')], run_id='a'),
+        ModelRequest(
+            parts=[
+                BackgroundToolResultPart(tool_name='shell', tool_call_id='c1', content='passed', source=source),
+                BackgroundToolResultPart(tool_name='shell', tool_call_id='c9', content='orphan', source=source),
+            ],
+            run_id='b',
+        ),
+        ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo fg'}, tool_call_id='c1')], run_id='b'),
+        ModelRequest(parts=[ToolReturnPart('shell', 'fg', tool_call_id='c1')], run_id='b'),
+        ModelResponse(parts=[TextPart('done')], run_id='b'),
+    ]
+    await render_history(messages, console=console, renderer=renderer)
+
+    if transcript == 'compact':
+        surface.toggle_details()
+    joined = '\n'.join(_plain_rows(surface))
+    handoff = joined.index('moved to background · /tasks to inspect')
+    assert joined.count('moved to background · /tasks to inspect') == 1
+    assert joined.index('make test') < handoff < joined.index('echo again')
+    assert joined.count('finished in background') == 2
+    assert 'no such file' in joined

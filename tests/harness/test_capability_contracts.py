@@ -783,7 +783,7 @@ def test_pending_calls_backfill() -> None:
     no PR raises it.
     """
     pending = sorted(name for name, exempt in DECLARES_CALLS.exempt.items() if exempt.reason.startswith(PENDING_CALLS))
-    assert len(pending) == 7, pending
+    assert len(pending) == 6, pending
 
 
 def test_effective_authority_reads_an_instruction_delta_from_its_source() -> None:

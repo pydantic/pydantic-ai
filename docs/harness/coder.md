@@ -12,8 +12,6 @@ goal: >-
 `Coder` gives a Pydantic AI agent tools and guidance for investigating, editing, and testing a codebase.
 It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](filesystem.md), [`Shell`](shell.md), [`RepoContext`](repo-context.md), [`Skills`](skills.md), [`SubAgents`](subagents.md), and the [context management](compaction.md) capabilities, so you can use it whole or take it apart. [Build your own coding agent in Python](../build-coding-agent.md) takes it apart step by step and runs the result in a terminal, an editor, a web UI, and CI.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! warning "`LocalWorkspace(root)` does not confine `Coder`'s shell"
     With `capabilities=[LocalWorkspace(root), Coder()]`, only `Coder`'s file tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass `unrestricted_filesystem=True`). The `shell` tool is not confined to `root`: commands run unrestricted on your machine as you and can reach paths outside it. When you need confinement, use a [sandbox workspace](../workspace.md#supported-workspaces) for isolation, add [`Permissions`](permissions.md) to require approval or rules for `shell` calls, or compose [`FileSystem`](filesystem.md) without [`Shell`](shell.md) to limit the agent to file tools scoped to `root`.
 
@@ -201,7 +199,7 @@ Then capabilities that shape the run without adding tools:
 
 7. A private [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) at 70% of the
    model's context window, or of 200,000 tokens when the model's window is unknown, and
-   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`()`, the only capability it compacts with: a summarizer bound next to `Coder` keeps its own threshold.
+   [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold. To avoid rewriting the prompt cache for a few results, it waits until clearing old results frees at least a quarter of the history's estimated tokens. Past 90% of the window it clears whatever it can, using 200,000 tokens when the model's window is unknown, as the threshold does. A summarizer next to `Coder` keeps its own threshold, even when `ClearToolResults` declines.
 8. A private [`ToolOutputLimits`](tool-output-limits.md) specialization that spills any tool result over 64,000 characters
    to a file in the run's workspace, under `.pydantic-ai-harness/tool-output/`. The model gets a marker naming the
    file and a preview of its start and end, and reads the rest with `read_file` and searches it with `grep`; the marker
@@ -298,8 +296,8 @@ were already unrestricted.
 them immediately. Both end with a PID, an absolute output log path, and an absolute JSON status path (inside the workspace) whose
 `exit_code` is `null` while the command runs; foreground puts the last 16,000 bytes of output before them. Commands outlive the agent run, so servers keep running; there
 is no completion notification or automatic wake-up after a final response. The Shell page covers the
-supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` progress
-events a UI can subscribe to.
+supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, `CommandProgressEvent`, and
+`CommandFinishedEvent` progress events a UI can subscribe to.
 
 The default instructions tell the agent to finish long-running work before replying, polling until it is done or
 blocked. Servers the task needs may keep running; it stops the rest. Commands get only the environment
@@ -459,14 +457,14 @@ the model should plan around its budget.
 
 | | `Coder()` | Pax | Why `Coder` differs |
 |---|---|---|---|
-| Compaction | `ClearToolResults()`, at 70% of the window | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
+| Compaction | `ClearToolResults(min_clear_fraction=0.25)`, at 70% of the window | adds `FallbackCompaction` over `SummarizingCompaction` then `SlidingWindowCompaction`, at 85% of the window | Summaries are model requests a library shouldn't spend unasked. |
 | `unrestricted_filesystem` | `False` | `True` | Pax runs on your machine for you; `Coder` also runs in sandboxes and servers. |
 | `agent_folders` | `None` | `agents`, in the project's and your home's `.agents`, `.claude` and `.codex` | Delegates a repository defines load only when you opt in. |
 | `task_control` | `None` | `TaskControl()` | Background tasks add tools and need a host to steer them. |
 | `DetectLoops` | `DetectLoops(repeated_call_threshold=None)` | `Coder(detect_loops=False)`, plus `DetectLoops(action='nudge', stream_channels=('thinking',))` from its `detect_loops` plugin | Rerunning tests after an edit repeats a call without looping, so `Coder` flags only calls whose results don't change. |
 | Strict mode | off for `Coder`'s tools | off for every tool and output tool that leaves it unset | `Coder` leaves tools bound next to it alone. |
 
-To compact like Pax, bind the chain before `Coder`. The first compaction handler to answer a request wins, and `Coder`'s own `ClearToolResults` answers whenever it has old tool results to clear, so a chain listed after it runs only where it declines:
+To compact like Pax, bind the chain before `Coder`. Only `Coder`'s `ClearToolResults` serves its private 70% threshold. At a threshold both can serve, the first handler to compact wins. If you list the chain after `Coder`, it runs only when `ClearToolResults` declines:
 
 ```python
 from pydantic_ai import Agent

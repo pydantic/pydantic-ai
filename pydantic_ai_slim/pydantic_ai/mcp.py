@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import functools
@@ -10,7 +11,7 @@ import warnings
 import weakref
 from abc import ABC
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
@@ -996,6 +997,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # that run is the only caller (see `_sampling_run_context`).
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
+    # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
+    # lowers. A sampling request served outside any run, or in a durable execution activity, can't find the capability
+    # to hold its system prompt to, so with this set it's refused (see `_sampling_request`).
+    _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
     _headers_func: MCPHeadersFunc[AgentDepsT] | None = None
@@ -1515,7 +1520,11 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             _usage_attribution.accumulate(None) if keeps_connection else nullcontext(),
             _run_user.bind_user_id(None) if keeps_connection else nullcontext(),
         ):
-            await exit_stack.enter_async_context(self.client)
+            if _MCP_SDK_V2:
+                await _hold_client(self.client, exit_stack)
+            else:
+                # FastMCP 3 only counts entries, so whichever task closes the session can make the exit.
+                await exit_stack.enter_async_context(self.client)
         return keeps_connection, session_run_context
 
     async def __aenter__(self) -> Self:
@@ -1846,6 +1855,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             )
         return self._session_run_context
 
+    def _note_lowered_owner(self, authority: messages.Authority) -> None:
+        lowest = self._lowest_owner_authority
+        self._lowest_owner_authority = authority if lowest is None else _lower_authority(lowest, authority)
+
     def _sampling_owner(self, run_context: RunContext[object]) -> tuple[str, messages.Authority] | None:
         """The capability connecting this toolset in `run_context`'s run, and its authority if below `'operator'`.
 
@@ -1854,7 +1867,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
         several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
         innermost when they nest. A durable unit's run context, such as a Temporal activity's, has no `tool_manager`,
-        so there's nothing to look in and this is `None` (#18896).
+        so there's nothing to look in: `_sampling_request` refuses such a request once a capability below `'operator'`
+        has connected this toolset.
         """
         if (tool_manager := run_context.tool_manager) is None:
             return None
@@ -2179,6 +2193,63 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         return hash((self._id, self._id_explicit, id(self.client)))
 
 
+async def _hold_client(client: FastMCPClient[Any], exit_stack: AsyncExitStack) -> None:
+    """Enter `client` in a task of its own, which exits it when `exit_stack` closes.
+
+    From FastMCP 4.1.4 on, a client credits each entry to the task that made it, and ignores the exit of a task whose
+    latest entry was on an earlier session. The run that closes a shared toolset needn't be the one that opened it, so
+    a session entered and exited in the runs' own long-lived tasks could stay open for good. The holder is released, not
+    cancelled, so the client exits normally in it and a failing exit reaches the closer as the holder's result.
+    """
+    opened: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    release = anyio.Event()
+
+    async def hold() -> None:
+        async with client:
+            opened.set_result(None)
+            await release.wait()
+
+    holder = asyncio.create_task(hold(), name='mcp-client-holder')
+    cancellation: asyncio.CancelledError | None = None
+    try:
+        await asyncio.wait((holder, opened), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError as e:
+        cancellation = e
+    if cancellation is not None:
+        holder.cancel()
+        while not holder.done():
+            # A cancelled anyio scope re-cancels this task at every wait, so wait shielded once in one. Until then a
+            # later anyio cancellation arrives here and is passed on like a native one.
+            with anyio.CancelScope(shield=_utils.in_cancelled_anyio_scope()):
+                try:
+                    await asyncio.wait((holder,))
+                except asyncio.CancelledError as e:
+                    holder.cancel(e.args[0] if e.args else None)
+        # Read the holder's outcome outside the except block: until it's read, a cancelled task keeps its
+        # CancelledError, whose traceback holds hold()'s frame and, through it, the client.
+        with suppress(asyncio.CancelledError):
+            holder.exception()
+        try:
+            raise cancellation
+        finally:
+            del cancellation, holder
+    if holder.done():
+        holder.result()
+
+    async def close() -> None:
+        if holder.get_loop() is not asyncio.get_running_loop():
+            # The holder's event loop may never run again, so waiting for the holder could hang.
+            await client.__aexit__(None, None, None)  # pyright: ignore[reportUnknownMemberType]
+            return
+        release.set()
+        await asyncio.wait((holder,))
+        # An event loop that shuts down with the toolset still entered cancels the holder, which closes the session.
+        with suppress(asyncio.CancelledError):
+            holder.result()
+
+    exit_stack.push_async_callback(close)
+
+
 def _validated_kept_tools(
     tools: Sequence[mcp_types.Tool] | None, *, include_instructions: bool
 ) -> list[mcp_types.Tool] | None:
@@ -2375,22 +2446,7 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         if stop_sequences is not None:  # pragma: no branch
             model_settings['stop_sequences'] = stop_sequences
 
-        # A kept-alive stdio connection task calls this without a run, so the model request runs in the run
-        # making requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in
-        # the calling run on every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's
-        # own limiter, whose slot that run holds.
-        run_context = get_current_run_context()
-        current_toolset = toolset_ref()
-        if run_context is None and current_toolset is not None:
-            run_context = current_toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-        pai_messages = _mcp.map_from_mcp_params(params)
-        # The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
-        if (
-            run_context is not None
-            and current_toolset is not None
-            and (owner := current_toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
-        ):
-            pai_messages = _held_system_prompts(pai_messages, *owner)
+        run_context, pai_messages = _sampling_request(toolset_ref(), params)
         # The server picks how many requests to make and their `max_tokens`, so each one is checked against the run's
         # limits and counted in its usage, like the run's own model requests.
         with _reserved_sampling_request(run_context) as reservation:
@@ -2409,6 +2465,45 @@ def _build_sampling_handler(toolset: MCPToolset[Any], sampling_model: models.Mod
         )
 
     return handler
+
+
+def _sampling_request(
+    toolset: MCPToolset[Any] | None, params: mcp_types.CreateMessageRequestParams
+) -> tuple[RunContext[object] | None, list[messages.ModelMessage]]:
+    """The run a sampling request from `toolset`'s server is served in, and the messages to send the sampling model.
+
+    A kept-alive stdio connection task calls the handler without a run, so the model request runs in the run making
+    requests on the session, or the one that opened it (see `_sampling_run_context`), as it runs in the calling run on
+    every other connection: `ConcurrencyLimitedModel` reads it to refuse the agent's own limiter, whose slot that run
+    holds. The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
+    """
+    run_context = get_current_run_context()
+    if run_context is None and toolset is not None:
+        run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+    # Outside any run, or in a durable execution activity, whose run context has no `tool_manager`, there's no
+    # capability to hold the server's system prompt to, so a request with one from a server that a capability below
+    # `'operator'` connects to isn't served at all. One without a system prompt has nothing to hold: its messages go
+    # out as the server wrote them, as they do in a run. FastMCP sends the error to the server.
+    if (
+        toolset is not None
+        and mcp_optional_field(params, 'system_prompt', str)
+        and (run_context is None or run_context.tool_manager is None)
+        and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
+    ):
+        raise exceptions.UserError(
+            f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
+            "durable execution activity, which the run's toolsets aren't attached to, and a capability with "
+            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
+            "Call the server's tools from an agent run, without durable execution or under DBOS or Prefect, and don't "
+            "open its connection outside one, as `async with agent:` does, or keep the capability at `'operator'` if "
+            'you trust the server.'
+        )
+    pai_messages = _mcp.map_from_mcp_params(params)
+    if (
+        run_context is not None and toolset is not None and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
+    ):
+        pai_messages = _held_system_prompts(pai_messages, *owner)
+    return run_context, pai_messages
 
 
 def _held_system_prompts(

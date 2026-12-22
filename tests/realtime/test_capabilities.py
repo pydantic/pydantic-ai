@@ -116,6 +116,7 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceUnavailableError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
@@ -218,6 +219,31 @@ async def test_capability_instructions_reach_session() -> None:
     assert model.instructions is not None
     assert 'Be helpful.' in model.instructions
     assert 'Speak like a pirate.' in model.instructions
+
+
+async def test_session_instructions_read_what_on_activate_set_up() -> None:
+    """A session resolves its instructions after its capabilities activate, as a standard run's first request does.
+
+    Not a VCR test: it's about the order of the session's setup, which a recording model shows without a provider.
+    """
+
+    @dataclass
+    class Ledger(AbstractCapability[None]):
+        entries: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.entries(ctx).append('connected')
+
+        def get_instructions(self) -> Callable[[RunContext[None]], str]:
+            def ledger(ctx: RunContext[None]) -> str:
+                return f'Ledger: {self.entries(ctx)}'
+
+            return ledger
+
+    model = _RecordingModel()
+    await _drain(Agent(), model, capabilities=[Ledger()])
+    assert model.instructions is not None
+    assert "Ledger: ['connected']" in model.instructions
 
 
 async def test_capability_state_ends_with_the_session() -> None:
@@ -1461,6 +1487,53 @@ async def test_on_run_error_recovers_toolset_enter_failure() -> None:
 
     assert session.result is not None
     assert session.result.output == 'recovered before resolving'
+
+
+async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
+    """Under `override(workspace=...)`, a realtime session still gets the placeholder workspace.
+
+    Realtime does not select a workspace yet, so an overridden workspace is replaced by the explicit
+    `UnavailableWorkspace` carrying the realtime reason, like a workspace capability's is.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=LocalWorkspaceBackend('/tmp')),
+        pytest.raises(WorkspaceUnavailableError, match='Realtime sessions do not support workspaces yet'),
+    ):
+        await _drain(agent, model)
+
+
+async def test_an_overridden_none_workspace_keeps_the_realtime_placeholder() -> None:
+    """Under `override(workspace=None)`, a realtime session keeps the no-workspace placeholder.
+
+    `None` only drops the run's own `workspace=` (a capability's workspace still applies), so with no
+    capability the session carries core's placeholder with its setup hint rather than the explicit
+    realtime `UnavailableWorkspace`.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=None),  # pyright: ignore[reportArgumentType]
+        pytest.raises(WorkspaceUnavailableError, match='No workspace is attached to this run'),
+    ):
+        await _drain(agent, model)
 
 
 async def test_unrecovered_session_error_propagates() -> None:
@@ -3247,6 +3320,41 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
         assert log == ['audit: activate', 'weather: activate']
 
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
+
+
+async def test_a_new_instance_a_per_step_factory_returns_for_a_loaded_capability_is_activated() -> None:
+    """As in a standard run, the new instance a per-step `DynamicCapability` returns for a loaded capability is activated.
+
+    The step's refresh deactivates the instance it replaces. The new one is still loaded, with its hooks and tools live,
+    so it's activated too, and `on_deactivate` ends that activation when the session closes.
+
+    Not a VCR test: the activation order follows the per-step factory and the scripted tool calls, not anything a
+    provider sends, so a scripted connection drives it deterministically.
+    """
+    log: list[str] = []
+
+    def fresh_audit(ctx: RunContext[None]) -> AbstractCapability[None]:
+        return _ActivationLog(log=log, id='audit', description='Audit.', defer_loading=True)
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(fresh_audit, per_run_step=True)]
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        """Check the connection."""
+        return 'pong'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(
+            session,
+            connection,
+            [_call('load_capability', '{"id": "audit"}', call_id='load'), _call('ping', call_id='ping'), _ANSWER],
+        )
+        assert log == ['audit: activate', 'audit: deactivate', 'audit: activate']
+
+    assert log == ['audit: activate', 'audit: deactivate', 'audit: activate', 'audit: deactivate']
 
 
 async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
