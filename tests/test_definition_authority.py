@@ -990,6 +990,24 @@ async def test_a_capability_below_operator_can_still_remove_output_tools() -> No
     def drop(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         return []
 
+    assert await _offered_output_tools(drop) == [[]]
+
+
+async def test_a_capability_below_operator_can_still_remove_output_tool_descriptions() -> None:
+    """Removing an output tool's description adds nothing a lowered capability wrote, so the tool is still offered."""
+
+    def strip(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(td, description=None) for td in tool_defs]
+
+    [offered] = await _offered_output_tools(strip)
+    assert offered
+    assert [td.description for td in offered] == [None] * len(offered)
+
+
+async def _offered_output_tools(
+    prepare: Callable[[RunContext[None], list[ToolDefinition]], list[ToolDefinition]],
+) -> list[list[ToolDefinition]]:
+    """The output tools offered on each request of a run whose `prepare_output_tools` has `'user'` authority."""
     output_tools: list[list[ToolDefinition]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1000,11 +1018,11 @@ async def test_a_capability_below_operator_can_still_remove_output_tools() -> No
         FunctionModel(respond, profile=INLINE),
         deps_type=type(None),
         output_type=[int, str],
-        capabilities=[PrepareOutputTools(drop).with_authority('user')],
+        capabilities=[PrepareOutputTools(prepare).with_authority('user')],
     )
 
     assert (await agent.run('Hi')).output == 'Done.'
-    assert output_tools == [[]]
+    return output_tools
 
 
 async def test_a_gated_tool_named_like_an_output_tool_is_refused_as_a_native_one_is() -> None:
