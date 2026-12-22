@@ -651,6 +651,7 @@ before every push: the merge queue tests the PR against the current target branc
      A new commit, an outdated thread, or zero unresolved threads alone is insufficient.
      Leave the verdict active while a finding or decision remains open.
      Dismiss the fully addressed bot `REQUEST_CHANGES` with the tracked helper below.
+     Leave a douwebot review on the current head for a maintainer to dismiss. An agent dismisses one only with the helper's `--decision-url` flag, linking the public comment that records the maintainer's decision.
      Dismissal is not approval and never satisfies a required fresh review.
    - A human `REQUEST_CHANGES` remains blocking until that human re-reviews or a maintainer
      dismisses it. Do not dismiss a human request.
