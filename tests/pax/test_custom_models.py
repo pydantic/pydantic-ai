@@ -473,7 +473,7 @@ def test_settings_menu_label_problem_and_clear(tmp_path: Path) -> None:
     assert source.apply(rows['display_name'], 'bad\nlabel').startswith('Use a single line')
     assert 'Saved display label' in source.apply(rows['display_name'], 'Work')
     assert display_label(context.store, 'openai:old') == 'Work (openai:old)'
-    source.apply(rows['display_name'], '')
+    assert source.apply(rows['display_name'], '') == 'Cleared display label for openai:old.'
     assert context.store.model_settings('openai:old') == {}
 
 

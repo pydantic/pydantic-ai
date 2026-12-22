@@ -163,10 +163,12 @@ class ModelSettingsSource:
             saved = self._store.model_settings(self.model)
             if raw.strip():
                 saved[DISPLAY_NAME] = raw.strip()
+                message = f'Saved display label for {self.model}.'
             else:
                 saved.pop(DISPLAY_NAME, None)
+                message = f'Cleared display label for {self.model}.'
             self._store.save_model_settings(self.model, saved)
-            return f'Saved display label for {self.model}.'
+            return message
         try:
             form = self._validated(row, raw)
         except (ValidationError, ValueError) as exc:
