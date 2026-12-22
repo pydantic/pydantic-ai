@@ -2484,18 +2484,19 @@ def _sampling_request(
         if toolset is not None and run_context is not None
         else None
     )
-    # Refused only where no lowered capability can be found to hold the server's system prompt to because the
-    # request couldn't be attributed to the run that sent it: outside any run, in a durable execution activity
-    # whose run context has no `tool_manager`, or on a kept-alive connection where the fallback above picked the
-    # run that opened the session amid several callers. A request attributed to its own run, even one connecting
-    # only at `'operator'`, is served as before, and one without a system prompt has nothing to hold: its messages
-    # go out as the server wrote them either way. FastMCP sends the error to the server.
+    # Refused only where the request couldn't be attributed to the run that sent it and a capability below
+    # `'operator'` connects to the server, so no authority can be found to hold the server's system prompt to:
+    # outside any run or in a durable execution activity whose run context has no `tool_manager`, where an
+    # attributed run with no lowered owner has nothing to hold it to, and on a kept-alive connection where the
+    # fallback above picked the run that opened the session amid several callers, where even that run's lowered
+    # owner may not be the sender's. A request attributed to its own run, even one connecting only at `'operator'`,
+    # is served as before, and one without a system prompt has nothing to hold: its messages go out as the server
+    # wrote them either way. FastMCP sends the error to the server.
     if (
         toolset is not None
         and mcp_optional_field(params, 'system_prompt', str)
-        and owner is None
         and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
-        and (ambiguous or run_context is None or run_context.tool_manager is None)
+        and (ambiguous or (owner is None and (run_context is None or run_context.tool_manager is None)))
     ):
         raise exceptions.UserError(
             f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
