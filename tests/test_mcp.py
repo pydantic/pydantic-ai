@@ -5843,6 +5843,59 @@ def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
         )
 
     @server.tool()
+    async def user_reserved_block_meta() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(type='text', text='ok'),
+                McpTextContent(
+                    type='text',
+                    text='secret',
+                    annotations=Annotations(audience=['user']),
+                    _meta={'io.modelcontextprotocol/related-task': {'taskId': 't1'}, 'fastmcp': {'x': 1}},
+                ),
+            ]
+        )
+
+    @server.tool()
+    async def user_embedded_reserved_resource_meta() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(type='text', text='ok'),
+                EmbeddedResource(
+                    type='resource',
+                    resource=TextResourceContents.model_validate(
+                        {
+                            'uri': 'resource://user-reserved.txt',
+                            'text': 'user resource',
+                            'mimeType': 'text/plain',
+                            '_meta': {'fastmcp': {'x': 1}},
+                        }
+                    ),
+                    annotations=Annotations(audience=['user']),
+                    _meta={'app-key': 'kept', 'io.modelcontextprotocol/related-task': {'taskId': 't1'}},
+                ),
+            ]
+        )
+
+    @server.tool()
+    async def assistant_embedded_reserved_resource_meta() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                EmbeddedResource(
+                    type='resource',
+                    resource=TextResourceContents.model_validate(
+                        {
+                            'uri': 'resource://assistant-reserved.txt',
+                            'text': 'assistant resource',
+                            'mimeType': 'text/plain',
+                            '_meta': {'fastmcp': {'x': 1}},
+                        }
+                    ),
+                )
+            ]
+        )
+
+    @server.tool()
     async def big_int_meta() -> FastMCPToolResult:
         return FastMCPToolResult(content=[McpTextContent(type='text', text='VISIBLE')], meta={'n': 10**5000})
 
@@ -6485,6 +6538,27 @@ class TestMCPToolResultMetadata:
         )
         assert isinstance(mixed, ToolReturn)
         assert mixed.return_value == 'tagged'
+
+        # (a) A user-only block whose `_meta` is all reserved keys reads back with no block `_meta`.
+        async with toolset:
+            user_reserved = await toolset.direct_call_tool('user_reserved_block_meta', {})
+            user_embedded = await toolset.direct_call_tool('user_embedded_reserved_resource_meta', {})
+            assert (
+                await toolset.direct_call_tool('assistant_embedded_reserved_resource_meta', {}) == 'assistant resource'
+            )
+
+        assert get_mcp_tool_result_metadata(user_reserved) == MCPToolResultMetadata(
+            user_content=(
+                MCPUserContent(index=1, content='secret', annotations=ResourceAnnotations(audience=['user'])),
+            )
+        )
+        # (b) Mixed outer `_meta` keeps only the application key; reserved-only inner resource `_meta` is gone.
+        embedded_meta = get_mcp_tool_result_metadata(user_embedded)
+        assert embedded_meta is not None
+        (embedded_user,) = embedded_meta.user_content
+        assert embedded_user.meta == {'app-key': 'kept'}
+        assert isinstance(embedded_user.content, PaiEmbeddedResource)
+        assert embedded_user.content.resource_metadata is None
 
     async def test_big_int_meta_is_dropped_and_run_succeeds(self, meta_server: FastMCP[None]) -> None:
         """An `_meta` int past the int-to-str digit limit drops the record; the run still succeeds."""

@@ -773,10 +773,10 @@ class MCPContentMeta:
     """The MCP content block type."""
 
     meta: dict[str, Any] | None = None
-    """`_meta` attached to the content block itself."""
+    """`_meta` attached to the content block itself (excluding MCP-reserved prefixes and `'fastmcp'`)."""
 
     resource_meta: dict[str, Any] | None = None
-    """`_meta` attached to the nested resource of an `EmbeddedResource` (`type == 'resource'`)."""
+    """`_meta` attached to the nested resource of an `EmbeddedResource` (`type == 'resource'`), excluding MCP-reserved prefixes and `'fastmcp'`."""
 
     uri: str | None = None
     """The resource URI when `type` is `'resource'` or `'resource_link'`."""
@@ -805,7 +805,7 @@ class MCPUserContent:
     """MCP annotations on the block (`audience`, `priority`, `last_modified`)."""
 
     meta: dict[str, Any] | None = None
-    """`_meta` on the block (for `EmbeddedResource`, inner resource `_meta` is on `content.resource_metadata`)."""
+    """`_meta` on the block, excluding MCP-reserved prefixes and `'fastmcp'` (for `EmbeddedResource`, inner resource `_meta` is on `content.resource_metadata`, likewise filtered)."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -2758,7 +2758,7 @@ def _call_tool_result_to_wire(result: CallToolResult) -> dict[str, Any]:
 
 
 def _is_ignored_result_meta_key(key: str) -> bool:
-    """Whether a top-level `CallToolResult._meta` key is protocol- or SDK-internal rather than application metadata.
+    """Whether an MCP `_meta` key (on a result, content block or embedded resource) is protocol- or SDK-internal rather than application metadata.
 
     Per the [MCP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta),
     `_meta` prefixes whose second dot-separated label is `'modelcontextprotocol'` or `'mcp'` (such as
@@ -2894,7 +2894,7 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     return_value = _select_mcp_return_value(result, assistant_parts)
 
     wire: MCPResultMetadataWire = {}
-    if result.meta and (cleaned := _application_meta(result.meta)):
+    if (cleaned := _application_meta(result.meta)) is not None:
         wire['meta'] = cleaned
 
     content_meta = [
