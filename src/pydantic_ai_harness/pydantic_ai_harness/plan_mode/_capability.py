@@ -336,6 +336,8 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Load plan mode for a new conversation, or as `active` says."""
         guard = _run_guard(self.guard, ctx)
+        if guard is None:
+            return
         active = guard.active
         if callable(active):
             self._follow(ctx, guard, active(ctx), ctx.messages)
@@ -352,6 +354,8 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         """Follow an `active` function before each model request."""
         guard = _run_guard(self.guard, ctx)
+        if guard is None:
+            return request_context
         active = guard.active
         if callable(active):
             self._follow(ctx, guard, active(ctx), request_context.messages)
@@ -373,6 +377,8 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
         """
         del call
         guard = _run_guard(self.guard, ctx)
+        if guard is None:
+            return args
         active = guard.active
         if callable(active) and not plan_mode_loaded(guard, ctx) and active(ctx) and not _approval_latched(guard, ctx):
             _deny_as_plan_mode(ctx, tool_def, args)
@@ -632,8 +638,11 @@ def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str | Non
     return guard.id
 
 
-def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) -> PlanModeGuard[AgentDepsT]:
+def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) -> PlanModeGuard[AgentDepsT] | None:
     """The guard `ctx` registers in `guard`'s place: a run-level namesake that replaced it, else `guard` itself.
+
+    `None` when the namesake is a `PlanModeGuard` no `PlanMode` starts: the run has no `PlanMode` for this id, and
+    only application code loads that guard, as its own warning says.
 
     A run-level capability replaces an agent-level one with the same `id`, so a run-level `PlanMode` replaces an
     agent-level one's guard, but not its `_PlanModeStart`, which has no `id`. Following its own guard's `active`, that
@@ -641,7 +650,9 @@ def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) ->
     """
     registered = ctx.capabilities.get(_registered_id(guard, ctx) or '')
     found = plan_mode_guards((registered,)) if registered is not None else ()
-    return found[0] if found else guard
+    run_guard = found[0] if found else guard
+    # This starter's own `guard` is started, and so is a copy of it, such as `with_authority` makes, which keeps it.
+    return run_guard if plan_mode_started(run_guard) else None
 
 
 def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:

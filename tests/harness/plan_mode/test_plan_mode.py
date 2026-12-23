@@ -385,6 +385,24 @@ async def test_run_level_plan_mode_replaces_the_agent_level_one(tmp_path: Path) 
     assert _plan_mode_records(off.all_messages()) == []
 
 
+async def test_run_level_bare_guard_is_not_started_by_the_agent_level_plan_mode(tmp_path: Path) -> None:
+    """A run-level `PlanModeGuard` on its own replaces the agent-level `PlanMode`'s guard, and nothing loads it.
+
+    The agent-level starter isn't replaced with its guard, but it doesn't start a guard no `PlanMode` starts, so the
+    guard's warning that only application code loads it holds, as it does with `active=False`.
+    """
+    agent = Agent(
+        _calls(('write_file', {'path': 'a.txt', 'content': 'written'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False)],
+    )
+    with pytest.warns(HarnessDeprecationWarning, match='PlanModeGuard'):
+        result = await agent.run('go', capabilities=[PlanModeGuard[None]()])
+    assert [part.outcome for part in _returns(result.all_messages())] == ['success']
+    assert (tmp_path / 'a.txt').read_text() == 'written'
+    assert _plan_mode_records(result.all_messages()) == []
+
+
 async def test_exit_plan_mode_pauses_without_handler_and_resumes_in_same_flow(tmp_path: Path) -> None:
     def other_tool() -> str:  # pragma: no cover
         return 'other'
