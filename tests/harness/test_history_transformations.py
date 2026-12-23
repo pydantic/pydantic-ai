@@ -597,12 +597,16 @@ async def test_history_transformations(name: str, tmp_path: Path) -> None:
     assert run.ran, 'the calls ran no tool'
     native = NativeRun(messages=run.messages, ran=run.ran, params=run.params, name=name, calls=calls)
     ui_ok = ui_imports_successful()
+    skipped: list[str] = []
     for transformation, transform in transforms().items():
         if transformation in ('vercel_ai', 'ag_ui') and not ui_ok:  # pragma: lax no cover
+            skipped.append(f'{transformation}: the UI adapters are not installed')
             continue
-        # A snapshot, so a transformation that changes the history in place can't change the side it's compared with.
-        before = copy.deepcopy(native.messages)
-        output = await transform.apply(native, tmp_path / transformation)
+        # Give each transformation its own copy of `messages` so an in-place mutation can't change
+        # the baseline (`native.messages`) or leak into any transformation that runs after it.
+        isolated = replace(native, messages=copy.deepcopy(native.messages))
+        before = native.messages
+        output = await transform.apply(isolated, tmp_path / transformation)
         compared = Compared(
             request_parts(before),
             request_parts(output),
@@ -615,6 +619,8 @@ async def test_history_transformations(name: str, tmp_path: Path) -> None:
         )
         for check in CHECKS:
             _assert_check(compared, transformation, name, check)
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 # --- The registry guard --------------------------------------------------------------------------------------------

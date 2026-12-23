@@ -156,14 +156,18 @@ def resolver(store: SettingsStore, providers: dict[str, ModelProvider] | None = 
 @pytest.mark.usefixtures('environment')
 @pytest.mark.filterwarnings('ignore:`GitHubProvider` is deprecated:pydantic_ai._warnings.PydanticAIDeprecationWarning')
 def test_every_provider_is_built_with_the_base_url() -> None:
+    skipped: list[str] = []
     for provider in PROVIDERS:
         try:
             infer_provider_class(provider.removeprefix('gateway/'))
-        except ImportError:  # pragma: lax no cover
+        except ImportError as exc:  # pragma: lax no cover
+            skipped.append(f'{provider}: {exc}')
             continue
         for key in (None,) if provider in UNKEYED else (None, 'sk-profile'):
             built = key_profiles.build_provider(provider, key=key, base_url=URL)
             assert httpx.URL(built.base_url).host == 'gateway.example', provider
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 @pytest.fixture(scope='module')

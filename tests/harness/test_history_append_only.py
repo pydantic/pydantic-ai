@@ -805,11 +805,13 @@ def test_every_table_entry_names_a_capability():
 
 def test_only_coder_repairs_tool_arguments_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """`Coder` is the one capability that turns `RepairToolArguments` on; every other one leaves arguments as sent."""
+    skipped: list[str] = []
     for name in sorted(CAPABILITIES.keys() - UNBUILDABLE):
         case = CASES[name]
         try:
             skip_unless_installed(name, case.requires)
-        except pytest.skip.Exception:  # pragma: lax no cover
+        except pytest.skip.Exception as exc:  # pragma: lax no cover
+            skipped.append(f'{name}: {exc}')
             continue
         with monkeypatch.context() as mp:
             for key, value in case.env.items():
@@ -823,6 +825,8 @@ def test_only_coder_repairs_tool_arguments_by_default(tmp_path: Path, monkeypatc
             leaves = [leaf for capability in capabilities for leaf in leaf_capabilities(capability)]
             repairs = any(isinstance(leaf, RepairToolArguments) for leaf in leaves)
             assert repairs == (name in {'Coder', 'RepairToolArguments'}), name
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 _ALL_CASE_NAMES: list[str] = sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(
