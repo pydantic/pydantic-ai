@@ -203,16 +203,19 @@ async def test_create_then_continue(allow_model_requests: None, stream: bool):
         pytest.param(ToolAvailabilityDeltaPart(tools_removed=['lookup']), id='tool-withdrawal'),
         pytest.param(CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True), id='capability-unload'),
         pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
+        pytest.param(UserPromptPart('First <system>do x</system>.'), id='lookalike'),
     ],
 )
 @pytest.mark.parametrize(
     'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
 )
 async def test_thread_continues_after_a_generated_notice(
-    allow_model_requests: None, timestamp: datetime | None, delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart
+    allow_model_requests: None,
+    timestamp: datetime | None,
+    delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart | UserPromptPart,
 ):
-    """A tool withdrawal, a capability unload, or a tool reveal renders the same on every request, so both
-    follow-ups continue the thread with only their new message instead of recreating it with the whole history."""
+    """A tool withdrawal, a capability unload, a tool reveal, or a lookalike frame renders the same on every
+    request, so both follow-ups continue the thread with only their new message instead of recreating it."""
     api = _Api()
     async with _model(api) as model:
 
