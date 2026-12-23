@@ -313,13 +313,15 @@ class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
 
 
 def _read_only(
-    workspace: Workspace, capabilities: list[AgentCapability[AgentDepsT]]
+    workspace: Workspace, capabilities: list[AgentCapability[AgentDepsT]], agent: AbstractAgent[AgentDepsT, Any]
 ) -> tuple[Workspace, list[AgentCapability[AgentDepsT]]]:
     """The workspace and capabilities a `SubAgent(read_only=True)` delegate runs with.
 
-    The parent's workspace, read-only. With none of the parent's to hand it, the delegate keeps its own, read-only.
+    The parent's workspace, read-only. With none of the parent's to hand it, a delegate whose agent supplies a
+    workspace keeps its own, read-only. One that supplies none runs in the read-only wrapper around no workspace,
+    which a capability that would act on this machine instead, like `IPythonCodeMode`, refuses.
     """
-    if workspace.attached:
+    if workspace.attached or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
         return ReadOnlyWorkspace(workspace), capabilities
     return workspace, [*capabilities, _ReadOnlyOwnWorkspace()]
 
@@ -2229,7 +2231,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # First, so the capabilities after it see the task as the sub-agent reads it.
         capabilities = [delegated, *capabilities]
         if sub_agent.read_only:
-            workspace, capabilities = _read_only(workspace, capabilities)
+            workspace, capabilities = _read_only(workspace, capabilities, sub_agent.agent)
         attempted = False
 
         async def start(limits: UsageLimits | None) -> AgentRunResult[Any]:
