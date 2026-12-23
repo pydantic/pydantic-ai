@@ -114,7 +114,7 @@ from .._instructions import (
     advance_instruction_window,
     instruction_window_start,
     is_lowered_statement,
-    named_capability_id,
+    statement_capability_id,
     superseded_at,
     window_boundary_index,
 )
@@ -6986,7 +6986,7 @@ def _project_lowered_statement(
         part,
         restated=restated,
         timestamp=message.timestamp or _utils.now_utc(),
-        supersedes_operator=supersedes_operator or named_capability_id(part.id) in superseded,
+        supersedes_operator=supersedes_operator or statement_capability_id(part) in superseded,
     )
 
 
