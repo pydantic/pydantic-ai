@@ -813,6 +813,7 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         channel = service.channel(session)
