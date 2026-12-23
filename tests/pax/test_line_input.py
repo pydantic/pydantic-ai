@@ -63,8 +63,11 @@ async def test_output_printed_before_the_prompt_stays_on_screen(key_pipe: PipeIn
     assert [line for line in terminal.lines() if line] == [URL], 'the answered prompt is erased'
     if past_frame_interval:
         assert terminal.getvalue().endswith(INLINE_OFF), 'the cursor shows and lines wrap again'
+        assert terminal.getvalue().count(URL) == 1, (
+            'the URL is printed once, at print time, and never repainted under the prompt'
+        )
         assert terminal.getvalue().index(URL) < terminal.getvalue().index('Or paste the address'), (
-            'the URL reached scrollback at print time, before the prompt painted'
+            'the URL precedes the prompt in the output'
         )
     else:
         assert terminal.getvalue().endswith(INLINE_OFF + URL + '\r\n'), 'the cursor shows and lines wrap again'
