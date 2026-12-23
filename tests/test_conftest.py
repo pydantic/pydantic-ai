@@ -268,6 +268,10 @@ class _Harness:
     instances: dict[str | None, object]
     failures: int
     exit_code: int | None = 1
+    registers: bool = True
+    """Whether a start registers its server before failing; one that fails earlier leaves the previous default."""
+    launches: bool = True
+    """Whether a registered server got as far as launching its process."""
     servers: list[_HarnessServer] = field(default_factory=list[_HarnessServer])
     defaults: list[object | None] = field(default_factory=list[object | None])
     """The default server registered as each start began."""
@@ -276,10 +280,11 @@ class _Harness:
     @contextmanager
     def __call__(self, server_startup_timeout: int | None = 30) -> Generator[None]:
         displaced = len(self.servers) < self.failures
-        server = _HarnessServer(_ServerProcess(self.exit_code if displaced else None))
+        server = _HarnessServer(_ServerProcess(self.exit_code if displaced else None) if self.launches else None)
         self.defaults.append(self.instances.get(None))
         self.servers.append(server)
-        self.instances[None] = server
+        if self.registers:
+            self.instances[None] = server
         if displaced:
             raise RuntimeError("Client error '404 Not Found' for url '.../api/health'")
         self.entered += 1
@@ -287,7 +292,13 @@ class _Harness:
 
 
 def _harness(
-    monkeypatch: pytest.MonkeyPatch, failures: int, exit_code: int | None = 1, *, has_default: bool = True
+    monkeypatch: pytest.MonkeyPatch,
+    failures: int,
+    exit_code: int | None = 1,
+    *,
+    has_default: bool = True,
+    registers: bool = True,
+    launches: bool = True,
 ) -> _Harness:
     pytest.importorskip('prefect')
     import prefect.testing.utilities
@@ -296,7 +307,7 @@ def _harness(
     # A default server registered before the harness, as a Prefect test that started its own can leave.
     instances: dict[str | None, object] = {None: object()} if has_default else {}
     monkeypatch.setattr(SubprocessASGIServer, '_instances', instances)
-    harness = _Harness(instances, failures, exit_code)
+    harness = _Harness(instances, failures, exit_code, registers=registers, launches=launches)
     monkeypatch.setattr(prefect.testing.utilities, 'prefect_test_harness', harness)
     return harness
 
@@ -328,6 +339,28 @@ def test_prefect_harness_failure_with_its_server_running_is_raised(monkeypatch: 
         pass
 
     assert len(harness.servers) == 1
+
+
+@pytest.mark.parametrize(
+    ('has_default', 'registers', 'launches'),
+    [(True, False, True), (False, False, True), (True, True, False)],
+    ids=['unregistered-with-default', 'unregistered-without-default', 'not-launched'],
+)
+def test_prefect_harness_failure_without_a_server_process_is_raised(
+    monkeypatch: pytest.MonkeyPatch, has_default: bool, registers: bool, launches: bool
+) -> None:
+    # A start that failed before registering its server, or before launching its process, has no exited process to
+    # blame a displaced port on: the failure is raised after one attempt, and no server is stopped.
+    harness = _harness(monkeypatch, failures=1, has_default=has_default, registers=registers, launches=launches)
+    previous_default = harness.instances.get(None)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    [server] = harness.servers
+    assert not server.stopped
+    if not registers:
+        assert harness.instances.get(None) is previous_default
 
 
 def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
