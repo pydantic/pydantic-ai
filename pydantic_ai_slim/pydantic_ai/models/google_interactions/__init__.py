@@ -249,7 +249,7 @@ class GoogleInteractionsModel(Model[Client]):
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
         `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
-        `supported_document_media_types` is also narrowed to PDF and CSV, plus Word and Excel for the models Google
+        `supported_document_media_types` is also narrowed to PDF and CSV, plus Office files for the models Google
         documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
@@ -273,7 +273,7 @@ class GoogleInteractionsModel(Model[Client]):
                     supports_system_prompts_before_user_turn=False,
                     # On Google Cloud, a document `content` part takes only PDF, CSV and Office files ("Only
                     # application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported",
-                    # `tests/models/test_file_format_support.py`). Word and Excel are dropped for the models Google
+                    # `tests/models/test_file_format_support.py`). Office files are dropped for the models Google
                     # documents as not reading them, which `_google_cloud_rejects_office_documents` names.
                     supported_document_media_types=document_media_types & readable_documents,
                 ),

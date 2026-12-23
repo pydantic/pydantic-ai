@@ -839,10 +839,10 @@ class GoogleModel(Model[Client]):
                 self._model_name
             ):
                 return profile
-            # Vertex AI answers Word and Excel files with a 400 for these models, where the Gemini API reads them
-            # (`tests/models/test_file_format_support.py`, and Google's document understanding page). Set here rather
-            # than in `google_cloud_model_profile`, as that's where it was recorded: gateways that reuse that profile
-            # weren't probed.
+            # Vertex AI answers Word, Excel and PowerPoint files with a 400 for these models, where the Gemini API reads
+            # them (`tests/models/test_file_format_support.py`, and Google's document understanding page). Set here
+            # rather than in `google_cloud_model_profile`, as that's where it was recorded: gateways that reuse that
+            # profile weren't probed.
             documents = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
             return merge_profile(
                 profile, ModelProfile(supported_document_media_types=documents - _OFFICE_DOCUMENT_MEDIA_TYPES)
