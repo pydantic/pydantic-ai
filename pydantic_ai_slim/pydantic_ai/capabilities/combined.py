@@ -1010,6 +1010,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     _hold_added_to(history)
                     error = new_error
                     continue
+                except BaseException as cancelled:
+                    # A cancellation that interrupted the hook isn't handed on: the run can't recover from it.
+                    _hold_unwinding(partial(_hold_added_to, history), cancelled)
+                    raise
                 _hold_added_to(history)
                 return recovered
             raise error
@@ -1150,6 +1154,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
+                except BaseException as cancelled:
+                    # A cancellation that interrupted the hook isn't handed on: the run can't recover from it.
+                    _hold_unwinding(partial(_hold_added_to, history), cancelled)
+                    raise
                 _hold_added_to(history)
                 if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
@@ -1594,9 +1602,9 @@ def _make_model_request_wrap(
                 _check_handler_responses_unchanged(held, handler.returned)
                 hold_feedback(e, held)
             raise
-        except Exception:
-            # An outer `wrap_model_request` can recover from the error, and the run then keeps what this one added.
-            handler.hold_added(request_context)
+        except BaseException as error:
+            # An outer `wrap_model_request` can recover from an error, and the run then keeps what this one added.
+            _hold_unwinding(partial(handler.hold_added, request_context), error)
             raise
         if not any(response is returned for returned, _ in handler.returned):
             raise _writes_model_turn(held, "return a response from `wrap_model_request` other than its handler's")
@@ -2302,9 +2310,9 @@ def _run_hook_held(
     history = _RunHistory.of(cap_ctx, held)
     try:
         yield history
-    except Exception:
-        # The run can recover from the error, and one driven by `iter` keeps the history the hook appended to.
-        history.hold_added()
+    except BaseException as error:
+        # The run can recover from an error, and one driven by `iter` keeps the history the hook appended to.
+        _hold_unwinding(history.hold_added, error)
         raise
     history.hold_added()
 
@@ -2386,11 +2394,34 @@ def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:
         history.hold_added()
 
 
+def _hold_unwinding(hold: Callable[[], None], error: BaseException) -> None:
+    """Hold what a hook added to the run's history, or to the request's messages, as `error` leaves the hook.
+
+    `hold` holds it, and `error` is what the hook raised or was interrupted by. A run can recover from an `Exception`,
+    so a refusal is raised in its place, as when the hook returns. A cancellation, or any other `BaseException`, is
+    the run ending, and a cancelled run's history is kept to resume from (`RunCancelled.all_messages()`), so what the
+    hook added is held all the same. A refusal mustn't replace that error, though, which the code that cancelled the
+    run waits for: it's added to the error's notes instead, and the message it refused stays as the hook left it, as it
+    does when a refusal is raised.
+    """
+    if isinstance(error, Exception):
+        hold()
+        return
+    try:
+        hold()
+    except UserError as refused:
+        error.add_note(f'Holding what a capability added to the history as the run ended was refused: {refused}')
+
+
 def _hold_added_on_run_error(history: _RunHistory | None, error: BaseException) -> None:
     """Hold what an `on_run_error` hook added to the run's history, when it's held.
 
-    A refusal is raised from `error`, the one the hook raised or recovered from, so the run's error keeps its traceback.
+    A refusal is raised from `error`, the one the hook raised or recovered from, so the run's error keeps its traceback,
+    unless `error` is a cancellation, which a refusal mustn't replace (see `_hold_unwinding`).
     """
+    if not isinstance(error, Exception):
+        _hold_unwinding(partial(_hold_added_to, history), error)
+        return
     try:
         _hold_added_to(history)
     except UserError as refused:
@@ -2437,9 +2468,9 @@ async def _request_hook_held(
         _check_instructions_unchanged(held, instructions, request_context)
         hold_feedback(e, held)
         raise
-    except Exception:
-        # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
-        hold_added()
+    except BaseException as error:
+        # An outer `wrap_model_request` can recover from an error, and the run then keeps what the hook added.
+        _hold_unwinding(hold_added, error)
         raise
     if hook == 'before_model_request':
         request_context = validate_before_model_request_context(request_context)
@@ -2709,9 +2740,9 @@ async def _after_model_request_held(
         _check_handler_responses_unchanged(held, [(response, said)], 'in `after_model_request`')
         hold_feedback(e, held)
         raise
-    except Exception:
-        # An outer `wrap_model_request` can recover from the error, and the run then keeps what the hook added.
-        hold_added()
+    except BaseException as error:
+        # An outer `wrap_model_request` can recover from an error, and the run then keeps what the hook added.
+        _hold_unwinding(hold_added, error)
         raise
     hold_added()
     # A durable hook's return comes back through its engine as a new object, so what the model reads is compared.
