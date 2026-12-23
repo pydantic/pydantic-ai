@@ -230,11 +230,11 @@ class _OutsideRecordingDurability(RecordingDurability):
 
 
 @dataclass
-class _AnswersDeferredCalls(AbstractCapability[Any]):
+class _AnswersDeferredCalls(AbstractCapability[object]):
     """Answers each deferred call with a result whose `ToolReturn.content` goes to the model on the user channel."""
 
     async def handle_deferred_tool_calls(
-        self, ctx: RunContext[Any], *, requests: DeferredToolRequests
+        self, ctx: RunContext[object], *, requests: DeferredToolRequests
     ) -> DeferredToolResults | None:
         return requests.build_results(
             calls={
