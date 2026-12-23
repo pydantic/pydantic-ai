@@ -13146,18 +13146,17 @@ def test_set_mcp_sampling_model():
     assert server2.sampling_model is server1.sampling_model
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_explicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13170,18 +13169,17 @@ async def test_explicit_context_manager():
             assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_implicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13190,12 +13188,12 @@ async def test_implicit_context_manager():
         assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 def test_parallel_mcp_calls():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
@@ -13210,9 +13208,7 @@ def test_parallel_mcp_calls():
         else:
             return ModelResponse(parts=[TextPart('finished')])
 
-    server = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=READINESS_WAIT_TIMEOUT
-    )
+    server = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     agent = Agent(FunctionModel(call_tools_parallel), toolsets=[server])
     result = agent.run_sync('call tools in parallel')
     assert result.output == snapshot('finished')

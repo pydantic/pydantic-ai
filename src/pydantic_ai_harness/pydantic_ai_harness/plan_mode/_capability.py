@@ -464,8 +464,9 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         Args:
             active: Whether plan mode starts on in a new conversation, or a function read as each run starts and
                 before each model request, which plan mode follows. See `PlanModeGuard.active`.
-            planning: Include `Planning()`. Pass a configured `Planning(...)` to share a store, or `False`
-                when planning is bound separately or omitted.
+            planning: Include `Planning()`, which a configured `Planning` elsewhere on the agent or run overrides.
+                Pass a configured `Planning(...)` to share a store, or `False` when planning is bound separately
+                or omitted.
             instructions: Guidance stated while plan mode is active.
             on_approve: Optional sync or async callback invoked when the user approves `exit_plan_mode`.
             id: Stable capability ID for the guard and its `exit_plan_mode` toolset.
@@ -475,7 +476,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         if isinstance(planning, Planning):
             capabilities.append(planning)
         elif planning:
-            capabilities.append(Planning[AgentDepsT]())
+            capabilities.append(Planning[AgentDepsT]._bundled())  # pyright: ignore[reportPrivateUsage]
         super().__init__(capabilities)
 
     @classmethod

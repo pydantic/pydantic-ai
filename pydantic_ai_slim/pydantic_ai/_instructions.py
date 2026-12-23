@@ -13,6 +13,7 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityReturnPart,
     LoadExchanges,
     catalog_lists,
+    hashed_catalog_entry_capability_id,
 )
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import dataclasses_no_defaults_repr, is_str_dict
@@ -967,6 +968,20 @@ def named_capability_id(instruction_id: InstructionId | None) -> str | None:
     return capability_id if capability_id and not capability_id.startswith(':') else None
 
 
+def statement_capability_id(part: InstructionDeltaPart) -> str | None:
+    """The capability whose text the lowered statement `part` states, if it names one.
+
+    What `named_capability_id` says, and for a deferred capability's catalog entry keyed by a hash of its id, such as an
+    MCP server's `@scope/server`, the capability the entry's text names (see `hashed_catalog_entry_capability_id`).
+    """
+    if (capability_id := named_capability_id(part.id)) is not None:
+        return capability_id
+    id_text = str(part.id) if part.id is not None else ''
+    if part.content is None or not id_text.startswith('capability:'):
+        return None
+    return hashed_catalog_entry_capability_id(id_text.removeprefix('capability:'), part.content)
+
+
 def lowered_capability_ids(block_ids: Iterable[str]) -> set[str]:
     """The capabilities the blocks below `'operator'` authority, by the id `lowered_instruction_id` takes, name."""
     return {
@@ -1044,7 +1059,7 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
         if (
             is_lowered_statement(part)
             and part.content is not None
-            and (capability_id := named_capability_id(part.id)) is not None
+            and (capability_id := statement_capability_id(part)) is not None
         ):
             stated.setdefault(capability_id, []).append(part.content)
     if not stated:

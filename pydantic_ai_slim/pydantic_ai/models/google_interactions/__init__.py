@@ -249,7 +249,7 @@ class GoogleInteractionsModel(Model[Client]):
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
         `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
-        `supported_document_media_types` is also narrowed to PDF and CSV, plus Word and Excel for the models Google
+        `supported_document_media_types` is also narrowed to PDF and CSV, plus Office files for the models Google
         documents as reading them there.
         `supports_system_prompts_before_user_turn` is turned off there too: a `system_input` step is verified only on
         the Gemini API.
@@ -273,7 +273,7 @@ class GoogleInteractionsModel(Model[Client]):
                     supports_system_prompts_before_user_turn=False,
                     # On Google Cloud, a document `content` part takes only PDF, CSV and Office files ("Only
                     # application/pdf, text/csv, and supported Office/OpenDocument MIME types are supported",
-                    # `tests/models/test_file_format_support.py`). Word and Excel are dropped for the models Google
+                    # `tests/models/test_file_format_support.py`). Office files are dropped for the models Google
                     # documents as not reading them, which `_google_cloud_rejects_office_documents` names.
                     supported_document_media_types=document_media_types & readable_documents,
                 ),
@@ -744,6 +744,17 @@ class GoogleInteractionsModel(Model[Client]):
             image_format['mime_type'] = _IMAGE_MIME_TYPE.validate_python(f'image/{tool.output_format}')
         return image_format
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part from `GoogleModel` shares the canonical system but comes from another API: only a part this API
+        # returned carries its step's index.
+        return super()._owns_native_tool_part(response, part) and step_index(part) is not None
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # Only a part that carries its Interactions step goes back.
+        return 'type' in (part.provider_details or {}) and self.accepts_stateless_artifacts(response, part)
+
     async def _map_messages(
         self,
         messages: list[ModelMessage],
@@ -1007,10 +1018,11 @@ class GoogleInteractionsModel(Model[Client]):
     def _map_native_part(
         self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> list[dict[str, JsonValue]]:
-        raw = JSON_OBJECT.validate_python(part.provider_details or {})
-        # GenerateContent history shares the canonical system but carries no Interactions step to replay.
-        if 'type' not in raw or not self.accepts_stateless_artifacts(message, part):
+        # GenerateContent history shares the canonical system but carries no Interactions step to replay: it goes as a
+        # function tool call (`Model._native_tool_parts_as_tool_calls`).
+        if not self._replays_native_tool_part(message, part):
             return []
+        raw = JSON_OBJECT.validate_python(part.provider_details or {})
         return [
             replay_step(
                 {key: value for key, value in raw.items() if not key.startswith('google_interactions_')}, [part]

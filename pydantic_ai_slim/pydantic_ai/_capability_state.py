@@ -71,7 +71,10 @@ as a tool, gets:
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
   Code the call starts that outlives it, such as a task the tool doesn't await, raises a
   [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
-  The value must be serializable by Pydantic. Two calls running at the same time that change the same state raise:
+  The value must be serializable by Pydantic. Two capabilities of the same class that both hold such state need
+  distinct `id`s, with or without durable execution: instances without an `id` aren't combined, and a tool call
+  raises a [`UserError`][pydantic_ai.exceptions.UserError] if it can't tell their values apart. Two calls running at
+  the same time that change the same state raise:
   see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
   `sequential`, unless each parallel call writes its own state.
 """
@@ -370,14 +373,24 @@ class StateCopies:
     Each is made the first time it's read, from `snapshot`: the serialized values when the call or unit started, by
     `state_key`. A state the snapshot doesn't hold starts from its factory.
 
+    `key` names a capability's state, `state_key` by default: the run's own store names a `for_run` copy's state by the
+    instance it was made from (see `CapabilityStateValues._key`).
+
     With `one_capability_per_key`, two capabilities whose state has the same key raise `UserError`. Only the run's own
     store can check that: inside a durable unit, the instance a tool holds and the one a hook gets can differ, and the
     container finds an ambiguous key when it writes the change back.
     """
 
-    def __init__(self, snapshot: Mapping[str, Any], *, one_capability_per_key: bool = False) -> None:
+    def __init__(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        key: Callable[[AbstractCapability[Any], CapabilityState[Any]], str] = state_key,
+        one_capability_per_key: bool = False,
+    ) -> None:
         self._snapshot = snapshot
         self._copies: dict[str, _Copy] = {}
+        self._key = key
         self._one_capability_per_key = one_capability_per_key
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
@@ -398,7 +411,7 @@ class StateCopies:
                 yield key, copy, value
 
     def _copy(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> _Copy:
-        key = state_key(capability, state)
+        key = self._key(capability, state)
         if (copy := self._copies.get(key)) is None:
             if key in self._snapshot:
                 base = self._snapshot[key]
@@ -508,8 +521,12 @@ class CapabilityStateValues:
         self._values: dict[int, tuple[AbstractCapability[Any], dict[CapabilityState[Any], Any]]] = {}
         # The distinct `for_run` copies each source instance resolved to that are still in the run's tree.
         self._live_copies: dict[int, dict[int, AbstractCapability[Any]]] = {}
+        # The (capability, state) pairs a durable unit's change replaces without a conflict check: see `last_writer_wins`.
+        self._last_writer_wins: set[tuple[int, int]] = set()
         # Each retired copy, with the copy that took over its `scope='run'` values.
         self._successors: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        # Each `for_run` copy, with the instance it was made from, which names its `tool_access='copy'` values.
+        self._namers: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
         self._closed = False
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
@@ -537,6 +554,15 @@ class CapabilityStateValues:
             return scope.copies.view()
         return self._snapshot()
 
+    def last_writer_wins(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> None:
+        """Let the change a call makes to `state` for `capability` replace the value even if something else changed it.
+
+        For a capability that keeps scheduling its tool calls at the same time, as a run a durable engine recorded
+        before it made them sequential must, and that took the last write instead of a conflict before it kept its
+        state here. Private: it's no part of `CapabilityState`.
+        """
+        self._last_writer_wins.add((id(self._handle(capability)), id(state)))
+
     def apply_writes(
         self, root_capability: AbstractCapability[Any], writes: Mapping[str, CapabilityStateWrite]
     ) -> None:
@@ -553,7 +579,7 @@ class CapabilityStateValues:
         `ModelRetry`, or `UserError` is raised if another call changed the same state since this one started. A call
         that raises any other exception drops its changes, as a durable unit that fails does.
         """
-        copies = StateCopies(self.snapshot(), one_capability_per_key=True)
+        copies = StateCopies(self.snapshot(), key=self._key, one_capability_per_key=True)
         # Restored with `set` rather than `reset`, as `recording_unit_side_effects` does: a Temporal workflow torn
         # down while the call is suspended closes it in another `Context`.
         previous = _TOOL_CALL_SCOPE.get()
@@ -582,6 +608,8 @@ class CapabilityStateValues:
             # A copy retired on an earlier step, such as one a per-step capability dropped for a step.
             self._succeed(previous[1], handle)
         self._handles[id(source)] = (source, handle)
+        # `for_run`'s result is aliased before the instance it was called on, which a tool holds, so that one names it.
+        self._namers[id(handle)] = (handle, source)
         live_copies[id(handle)] = handle
         # State read before the copy existed, such as by `get_workspace`, which runs before `for_run`, moves to it.
         if (moved := self._values.pop(id(source), None)) is not None:
@@ -622,6 +650,7 @@ class CapabilityStateValues:
         self._values.clear()
         self._handles.clear()
         self._successors.clear()
+        self._namers.clear()
 
     def _succeed(self, retired: AbstractCapability[Any], successor: AbstractCapability[Any]) -> None:
         """Move `retired`'s `scope='run'` values to `successor`, the copy that replaced it, and read them there from now on.
@@ -669,7 +698,7 @@ class CapabilityStateValues:
             for state, value in values.items():
                 if state.tool_access != 'copy':
                     continue
-                key = state_key(capability, state)
+                key = self._key(capability, state)
                 if (owner := owners.setdefault(key, capability)) is not capability:
                     raise _ambiguous_error(owner, state)
                 snapshot[key] = state._dump(value)  # pyright: ignore[reportPrivateUsage]
@@ -678,7 +707,8 @@ class CapabilityStateValues:
     def _merge(
         self, capability: AbstractCapability[Any], state: CapabilityState[StateT], base: Any, value: StateT
     ) -> None:
-        if not state._same_value(state._dump(self.get(capability, state)), base):  # pyright: ignore[reportPrivateUsage]
+        replaces = (id(self._handle(capability)), id(state)) in self._last_writer_wins
+        if not replaces and not state._same_value(state._dump(self.get(capability, state)), base):  # pyright: ignore[reportPrivateUsage]
             raise _conflict_error(state)
         self.set(capability, state, value)
 
@@ -694,10 +724,14 @@ class CapabilityStateValues:
 
         capabilities = [capability for capability, _ in self._values.values()]
         capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
+        # The current copy of each instance `for_run` made one of, which can be a container the run's tree doesn't list.
+        capabilities.extend(
+            handle for handle, source in self._namers.values() if self._handles[id(source)][1] is handle
+        )
         matches: dict[tuple[int, int], tuple[AbstractCapability[Any], CapabilityState[Any]]] = {}
         for capability in capabilities:
-            for state in _copy_states(type(capability)):
-                if state_key(capability, state) == key:
+            for state in self._declared_copy_states(capability):
+                if self._key(capability, state) == key:
                     matches[id(capability), id(state)] = (capability, state)
         if len(matches) > 1:
             raise _ambiguous_error(*next(iter(matches.values())))
@@ -707,6 +741,24 @@ class CapabilityStateValues:
                 "worker that ran the unit must be built with the same capabilities, and `id`s, as the run's agent."
             )
         return next(iter(matches.values()))
+
+    def _key(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> str:
+        """The `state_key` of `capability`'s value of `state`, named by the instance a `for_run` copy was made from.
+
+        A tool holds that instance, and inside a durable unit, where the run's copies aren't known, reads the value by
+        its `id`: the copy can have another `id`, or be a container, such as a `CombinedCapability`, that doesn't
+        declare the state.
+        """
+        if (entry := self._namers.get(id(capability))) is not None and state in _copy_states(type(entry[1])):
+            return state_key(entry[1], state)
+        return state_key(capability, state)
+
+    def _declared_copy_states(self, capability: AbstractCapability[Any]) -> tuple[CapabilityState[Any], ...]:
+        """The `tool_access='copy'` states `capability` holds: its own, and those of the instance it was made from."""
+        states = _copy_states(type(capability))
+        if (entry := self._namers.get(id(capability))) is not None:
+            states += tuple(state for state in _copy_states(type(entry[1])) if state not in states)
+        return states
 
     def _scope_copies(self, state: CapabilityState[Any]) -> StateCopies | None:
         if state.tool_access == 'copy' and (scope := self._open_scope()) is not None:

@@ -58,7 +58,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their request-only edits, and the same messages in the persisted run history.
+`ClampOversizedMessages` edits the history in the [`process_history`](../capabilities/custom.md#processing-history) hook, which runs once per request step before any capability's `before_model_request`, so a message a `before_model_request` hook adds for one request only is never clamped into the history. What it returns is both what the model is sent and what the run keeps, so `all_messages()` and durable replay see the history the model saw. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs the same hook over the history it's seeded with, so it clamps that history once, at the start. Compaction is not redaction: a [`ConversationStore`](conversation-store.md) saves `result.conversation`, which can still hold output that clamping trimmed from the history before the run ended, so don't rely on compaction to delete sensitive tool output from stored transcripts.
 
 ## Searching compacted history
 
@@ -409,7 +409,7 @@ agent = Agent(
 
 ## `ClearToolResults`: the cheap first tier
 
-Tool outputs usually dominate context, and the agent can re-run a tool to get the data again. `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and `DeduplicateFileReads` doesn't let a retried read supersede an earlier one.
+Tool outputs usually dominate context, and the agent can re-run a tool to get the data again. `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and `DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A read `DeduplicateFileReads` already blanked as superseded keeps its placeholder, and the other way round: the two strategies don't clear each other's results again, which would rewrite old messages and bust the prompt cache for nothing. A [`PruneToolResults`](#prunetoolresults-let-the-model-drop-a-result-it-just-read) summary or a `RelevanceCompaction` head is still cleared.
 
 Core's framework-typed `search_tools` and `load_capability` returns are left intact (a small token floor): their structured content is re-parsed later, and rewriting it via `dataclasses.replace` would bypass validation and corrupt the part. [`FileSystem`](filesystem.md)'s typed `read_file` results (`ReadFileReturnPart`) are cleared and keep their type, unless their `metadata` is neither `None` nor a `dict`: clearing marks the `metadata`, so a result that can't hold the mark stays uncleared. Clearing a [Code Mode](code-mode.md) `run_code` result also replaces the content of each nested return in its `metadata['tool_returns']` with `[cleared with the enclosing result]`.
 
@@ -424,7 +424,7 @@ agent = Agent(
 )
 ```
 
-`clear_tool_inputs=True` also blanks the cleared calls' arguments, and those calls lose their item ID as a [clamped part](#clampoversizedmessages-surviving-a-runaway-generation) does. A `load_capability` call keeps its argument, which Pydantic AI reads to know which capability is loaded. `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are, and `keep_pairs` then counts only their pairs, shared across the listed tools, so `tools=['retrieve'], keep_pairs=2` keeps the newest two `retrieve` results whatever ran in between. Setting `tools` with `exclude_tools` raises `UserError`.
+`clear_tool_inputs=True` also blanks the cleared calls' arguments, those of reads `DeduplicateFileReads` blanked included, and those calls lose their item ID as a [clamped part](#clampoversizedmessages-surviving-a-runaway-generation) does. A `load_capability` call keeps its argument, which Pydantic AI reads to know which capability is loaded. `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are, and `keep_pairs` then counts only their pairs, shared across the listed tools, so `tools=['retrieve'], keep_pairs=2` keeps the newest two `retrieve` results whatever ran in between. Setting `tools` with `exclude_tools` raises `UserError`.
 
 `keep_turns` keeps by user turn instead: the results of the last `keep_turns` completed turns plus the current one, which is never cleared, so `keep_turns=0` clears every earlier turn's. Only the user's own prompt starts a turn, not harness-added prompts (pinned messages, receipts) or a `ToolReturn`'s `content`, and a run resumed without a prompt counts the history's last turn as current. A `keep_pairs` other than its default of 3 alongside it raises `UserError`.
 
@@ -644,6 +644,10 @@ agent = Agent(
     capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
 )
 ```
+
+Reach for it when the summary would come from the conversation's own model anyway, and the threshold leaves headroom below the context window, since the record request carries the whole history plus the instruction and the record. In our measurement on a synthetic conversation of about 100,000 tokens, with GPT-6.3 Astra, GPT-6.2 Sol and Claude Opus 5.5, the compaction call cost about a thirteenth of a separate summarizer call with the same model while the cache was warm (almost all of its input was cache reads), and as much as that call with a cold cache. The saving follows the provider's discount on cached input, so it's smaller with a provider that discounts cache reads less, and there's none without prompt caching. The summaries recalled the same planted facts and corrections. That was one conversation per model, and every summary recalled all of them, so it shows no sign of a quality loss rather than proving equivalence.
+
+A [`SummarizingCompaction`](#summarizingcompaction-compress-do-not-discard) is still the better fit when it uses a cheaper model than the conversation's, since a warm cache only helps a call on the conversation's own model, and as the handler after `InContextCompaction` for what it leaves to the next handler, such as a `'context_overflow'`.
 
 The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart], any [pinned](#pinning-content-that-survives-compaction) parts and the turn being answered: nothing else of the earlier history, not even the first user message, which the summary carries. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
 

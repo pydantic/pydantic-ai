@@ -1371,7 +1371,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 compact=compact,
                 spec=spec,
             ) as agent_run,
-            agent_run._deliver_rejection_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
+            agent_run._deliver_settled_events_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
         ):
             # Handle wrap_run short-circuit: result is already available
             if agent_run.result is not None:

@@ -16,7 +16,7 @@ from typing_extensions import TypedDict, deprecated
 from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from pydantic_ai._capability_state import refusing_state_in_for_run
-from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
+from pydantic_ai._enqueue import emptied_standing_statements, hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -368,6 +368,8 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
+    # Runs for each attempt at a request, and replaces the history it's sent with.
+    'compact_history',
     # Not model request hooks, but they shape the request's tool definitions.
     'prepare_tools',
     'prepare_output_tools',
@@ -379,6 +381,7 @@ _RunHook: TypeAlias = Literal[
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
+    'on_run_error',
 ]
 _OutputHook: TypeAlias = Literal[
     'before_output_validate',
@@ -390,7 +393,11 @@ _OutputHook: TypeAlias = Literal[
     'wrap_output_process',
     'on_output_process_error',
 ]
-_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook
+_DeferredCallHook: TypeAlias = Literal[
+    # The content of a result it supplies for a call reaches the model as the handler's own text.
+    'handle_deferred_tool_calls',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
 its authority."""
 
@@ -426,6 +433,37 @@ async def _process_history_held(
     processed = await capability.process_history(ctx, messages)
     hold_added_messages(processed, snapshot, *held)
     return processed
+
+
+async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
+    compact: Callable[[RunContext[AgentDepsT], CompactionRequest], Awaitable[CompactionResult | None]],
+    ctx: RunContext[AgentDepsT],
+    request: CompactionRequest,
+) -> CompactionResult | None:
+    """A capability's `compact_history`, run as `compact`, with what it adds held to its authority below `'operator'`.
+
+    The history it returns replaces the run's, so it's held as what `process_history` returns is. Its own
+    `CompactionResult.part`, the summary standing in for the history it replaced, is the one `CompactionPart` it can
+    add: core checks that part as a compaction's, and a request-side one is sent as data with no authority. It may
+    also put back an emptied copy of a dynamic system prompt's statement it was given (see
+    `emptied_standing_statements`), which says nothing.
+    """
+    held = _held_to_ceiling(ctx, 'compact_history')
+    if held is None:
+        return await compact(ctx, request)
+    snapshot = snapshot_messages(request.messages)
+    result = await compact(ctx, request)
+    if result is None:
+        # Declining commits nothing, but the messages it was given are the run's history objects, and the next
+        # capability is given them too: what it changed there in place, or added, is held as if it had compacted.
+        hold_added_messages(request.messages, snapshot, *held)
+    else:
+        from pydantic_ai.models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
+
+        standing = _leading_standing_system_prompt(result.messages)
+        allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
+        hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
+    return result
 
 
 _warned_replaced_instructions: set[str] = set()

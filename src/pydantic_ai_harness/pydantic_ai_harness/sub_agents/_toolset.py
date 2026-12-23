@@ -8,9 +8,10 @@ import time
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
+from decimal import Decimal
 from functools import partial
 from itertools import pairwise
 from typing import Any, Generic, Literal, Protocol, TypeVar
@@ -18,15 +19,24 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
 
-from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+from pydantic_ai import AgentStreamEvent, CapabilityEvent, ModelRequestNode, capture_run_messages
 from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
-from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
+from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DurableTraits, HookTimeoutError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    AgentNode,
+    CapabilityOrdering,
+    DurableTraits,
+    HookTimeoutError,
+    NodeResult,
+    ValidatedToolArgs,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -42,7 +52,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.framing import close_tag, open_tag, register_tag
+from pydantic_ai.framing import close_tag, open_tag
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
@@ -74,6 +84,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
+from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._standalone_toolset import recording_ctx
@@ -83,6 +94,7 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     unresumable_output_message,
 )
+from pydantic_ai_harness._task_report import PARTIAL_OUTPUT_TAG
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
@@ -150,6 +162,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    Runner,
     dispatch_of,
     preview,
     reject_acceptance_receipt,
@@ -169,8 +182,6 @@ PLAIN_DELEGATION_PATCH = 'pydantic_ai_harness.sub_agents.plain_delegation_in_uni
 """The replay patch that runs a plain delegation in a durable unit of its own on an engine that runs function tools
 in workflow code, so recovering the run reuses its result instead of sending the delegate's requests again."""
 
-_PARTIAL_OUTPUT_TAG = register_tag('partial_output')
-
 _depth: ContextVar[int] = ContextVar('pydantic_ai_harness.sub_agents.depth', default=1)
 """How deep in a delegation tree the current run is, counting the top-level run as 1.
 
@@ -189,7 +200,7 @@ _limits_above: ContextVar[tuple[_ParentLimit, ...]] = ContextVar(
 """The limits of the runs above the current one that its own run doesn't check, set around each child run.
 
 A delegate with its own `usage_limits` counts its usage separately and adds it to the parent's only when it ends, so
-it runs under its own budget alone. `_ParentLimits` checks these limits before each of its requests instead.
+it runs under its own budget alone. `_ParentLimits` checks these limits as it runs instead.
 """
 
 _separate_usage: dict[int, list[RunUsage]] = {}
@@ -199,10 +210,10 @@ _separate_usage: dict[int, list[RunUsage]] = {}
 def _live_usage(usage: RunUsage) -> RunUsage:
     """`usage` with what's in flight against it, at any depth.
 
-    That's the requests runs sharing it have reserved but not yet counted, and what the delegations still running
-    under it have counted separately so far, with the requests reserved against those.
+    That's the requests and tool calls runs sharing it have reserved but not yet counted, and what the delegations
+    still running under it have counted separately so far, with what's reserved against those.
     """
-    total = usage + RunUsage(requests=reserved_requests(usage))
+    total = usage + RunUsage(requests=reserved_requests(usage), tool_calls=reserved_tool_calls(usage))
     for separate in _separate_usage.get(id(usage), ()):
         total = total + _live_usage(separate)
     return total
@@ -224,9 +235,14 @@ def _apply_limits_above(
 
     `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
     reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
-    activity has none. Returns what undoes both, which the caller calls once the child has ended.
+    activity has none. Under limits above it, the child reserves each request and tool call, as a run whose own
+    limits cap them does, so its siblings count what it has in flight against those limits. Returns what undoes all
+    of this, which the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
+    reserving = ExitStack()
+    if limits_above:
+        reserving.enter_context(reserving_all())
     registered: tuple[int, list[RunUsage]] | None = None
     if separate is not None and limits_above:
         key = id(ctx.usage)
@@ -235,6 +251,7 @@ def _apply_limits_above(
         registered = key, siblings
 
     def undo() -> None:
+        reserving.close()
         _limits_above.reset(token)
         if registered is not None:
             key, siblings = registered
@@ -257,10 +274,12 @@ class _ParentUsageLimitExceeded(UsageLimitExceeded):
 class _ParentLimits(AbstractCapability[Any]):
     """Stops a delegate that counts its usage separately once a run above it is out of budget.
 
-    Before each of the delegate's requests, each limit is checked against the usage of the run it belongs to with
-    what every delegation still running under that run has spent so far, concurrent siblings included, and the
-    requests they have in flight. A run reserves its request before this hook runs, so siblings checking at once
-    each see the others' requests, and none of them gets past a limit the others have reached.
+    Each limit is checked against the usage of the run it belongs to with what every delegation still running under
+    that run has spent so far, concurrent siblings included, and the requests and tool calls they have in flight: the
+    request limit and the token and cost limits before each of the delegate's requests, the token and cost limits
+    again once each response is committed, and the tool call limit before each tool call. A run reserves its request
+    and its batch of tool calls before these hooks run, so siblings checking at once each see the others', and none of
+    them gets past a limit the others have reached.
     """
 
     _telemetry_internal = True
@@ -275,15 +294,121 @@ class _ParentLimits(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        # This delegate's own request is reserved already, when its limits have a `request_limit`: it's the one
-        # being checked, so it doesn't count as in flight.
-        own = RunUsage(requests=1 if ctx.usage_limits is not None and ctx.usage_limits.request_limit else 0)
+        # This delegate's own request is reserved already, as every request under limits above it is (see
+        # `_apply_limits_above`): it's the one being checked, so it doesn't count as in flight.
+        own = RunUsage(requests=1)
+        self._check(lambda limits, live: limits.check_before_request(live - own))
+        return request_context
+
+    async def after_node_run(
+        self, ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]
+    ) -> NodeResult[Any]:
+        if isinstance(node, ModelRequestNode):
+            # Once the response is committed, as core checks the run's own token and cost limits.
+            self._check(_check_spend)
+        return result
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        # The delegate's batch, this call included, is reserved already, as core reserves it before running any.
+        self._check(lambda limits, live: limits.check_before_tool_call(live))
+        return args
+
+    def _check(self, check: Callable[[UsageLimits, RunUsage], None]) -> None:
         for usage, limits in self.limits:
             try:
-                limits.check_before_request(_live_usage(usage) - own)
+                check(limits, _live_usage(usage))
             except UsageLimitExceeded as exc:
                 raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
-        return request_context
+
+
+def _check_spend(limits: UsageLimits, usage: RunUsage) -> None:
+    limits.check_tokens(usage)
+    limits.check_cost(usage, warn_if_cost_unavailable=False)
+
+
+_RUN_STOPPERS: tuple[type[Exception], ...] = (UsageLimitExceeded,)
+"""What a task under an owner raises to stop the delegating run, rather than failing as a report: a usage limit the
+child doesn't settle softly as its own budget, which leaves the whole tree out of budget.
+
+Not `UserError`: core also raises it for a condition of the child's run, such as a tool call that needs approval with
+nothing to handle it, which an owner reports as the task's failure."""
+
+
+def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
+    """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, for the delegating call to raise.
+
+    The owner still records it as the task's failure. Not one raised once the task is released to the background:
+    the owner returns its receipt then, and may still be cleaning up when the task fails, so the error is the
+    task report's, not the delegating call's.
+    """
+    raised: list[Exception] = []
+
+    async def watched(record: DelegationTask) -> str:
+        try:
+            return await run(record)
+        except _RUN_STOPPERS as exc:
+            if not record.background:
+                raised.append(exc)
+            raise
+
+    return watched, raised
+
+
+def _raise_run_stopper(raised: list[Exception]) -> None:
+    """Raise what a foreground task kept, once its result has come back."""
+    if raised:
+        raise raised[0]
+
+
+class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
+    """Makes a `SubAgent(read_only=True)` delegate's own workspace read-only.
+
+    Added when the parent has no workspace to hand the delegate: an unattached workspace passed to a run leaves it to
+    the agent's own workspace capability, which this wraps once it's selected.
+
+    Under durable execution, a durable unit rebuilds the workspace from the capabilities the agent is built with,
+    which don't include this one, so the wrapper wouldn't reach a tool running in one. Ordered inside the durability
+    capability, it wraps the workspace before the durability checks it against those capabilities, which refuses the
+    run unless the delegate's own workspace capability is read-only already.
+
+    A workspace capability can decline to supply one, and then no workspace is selected for this to wrap: the run is
+    refused rather than left with a writable one.
+    """
+
+    _telemetry_internal = True
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost', wrapped_by=(BaseDurabilityCapability,))
+
+    def _prepare_workspace(self, ctx: RunContext[Any], workspace: Workspace, *, explicit: bool) -> Workspace:
+        return workspace if workspace.read_only else ReadOnlyWorkspace(workspace)
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        if not ctx.workspace.read_only:
+            raise UserError(
+                'A `SubAgent(read_only=True)` delegate whose parent has no workspace runs in its own, read-only, but '
+                'its workspace capability supplied none for this run. Give the delegate a workspace it always supplies, '
+                'or run the parent with one.'
+            )
+
+
+def _read_only(
+    workspace: Workspace, capabilities: list[AgentCapability[AgentDepsT]], agent: AbstractAgent[AgentDepsT, Any]
+) -> tuple[Workspace, list[AgentCapability[AgentDepsT]]]:
+    """The workspace and capabilities a `SubAgent(read_only=True)` delegate runs with.
+
+    The parent's workspace, read-only. With none of the parent's to hand it, a delegate whose agent supplies a
+    workspace keeps its own, read-only. One that supplies none runs in the read-only wrapper around no workspace,
+    which a capability that would act on this machine instead, like `IPythonCodeMode`, refuses.
+    """
+    # The parent's own "no workspace", as core tells it apart from an explicit one like an `UnavailableWorkspace`,
+    # which is handed on, read-only, like any other.
+    has_none = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
+    if not has_none or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        return ReadOnlyWorkspace(workspace), capabilities
+    return workspace, [*capabilities, _ReadOnlyOwnWorkspace()]
 
 
 def delegation_depth() -> int:
@@ -418,14 +543,17 @@ class SubAgent(Generic[AgentDepsT]):
     its own usage accounting so the budget counts only the child's own requests
     and tokens (not the parent's or siblings'). When `forward_usage=True`, that
     usage is added to the parent's usage after the delegation, and the parent run's
-    usage limits still apply while the child runs: before each of its requests they're
-    checked against the parent's usage plus what every delegation still running has
-    spent. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
-    is, so a top-level limit stops the whole run. A delegation
+    usage limits still apply while the child runs: they're checked against the parent's
+    usage plus what every delegation still running has spent, before each of the child's
+    requests, once each of its responses is committed, and, for `tool_calls_limit`,
+    before each of its tool calls. Reaching one raises `UsageLimitExceeded` up to the
+    delegation whose budget it is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
-    isn't counted. Hitting this budget is a soft outcome (steering message), not a
-    run-stopping `UsageLimitExceeded`."""
+    isn't counted: each such unit can spend at most what was left of the parent's limits
+    when it started, and the parent's own checks stop the run at its next request.
+    Hitting this budget is a soft outcome (steering message), not a run-stopping
+    `UsageLimitExceeded`."""
 
     timeout: float | None = None
     """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
@@ -466,7 +594,11 @@ class SubAgent(Generic[AgentDepsT]):
     message alone when `on_failure` is set, `'retry'` otherwise."""
 
     read_only: bool = dataclass_field(default=False, kw_only=True)
-    """Run in a `ReadOnlyWorkspace`; supply only trusted read-only tools as well."""
+    """Run in a `ReadOnlyWorkspace`: the parent's workspace, or the delegate's own when the parent has none. Supply only
+    trusted read-only tools as well.
+
+    The delegate's own workspace is kept only when a workspace capability the agent is built with supplies it: one a
+    capability function returns is not, and the delegate runs without a workspace."""
 
     resumable: bool = dataclass_field(default=True, kw_only=True)
     """Whether a finished task can be resumed, within a `DelegationTasks` owner or with `SubAgents.task_control` set.
@@ -1296,14 +1428,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner._delegate(  # pyright: ignore[reportPrivateUsage]
+            watched, raised = _watching_run_stoppers(run)
+            output = await owner._delegate(  # pyright: ignore[reportPrivateUsage]
                 agent_name=agent_name,
                 prompt=task,
                 conversation_id=ctx.conversation_id or ctx.run_id or '',
                 model=key,
                 background=background,
                 resume=resume,
-                run=run,
+                run=watched,
                 backgroundable=_backgroundable(workspace),
                 resumable=sub_agent.resumable,
                 working_directory=directory,
@@ -1312,6 +1445,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 parent_id=parent_id,
                 dispatch=dispatch_of(ctx),
             )
+            _raise_run_stopper(raised)
+            return output
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1539,6 +1674,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return exhausted
         task_id = resume or _new_task_id(ctx, owner)
         start_type = TaskAssignedEvent if previous is None else TaskResumedEvent
+        # A worker counts from zero, so it's sent what's left of the limits its usage is added to.
+        sent_limits = ctx.usage_limits
+        if self._forward_usage and sent_limits is not None:
+            sent_limits = _remaining_limits(ctx.usage, sent_limits)
         # The task counts as running while listeners see it, so concurrent delegations can't overrun the limit.
         with owner.starting(conversation_id):
             # The observer gets the start once the task runs, so a vetoed start reaches only listeners.
@@ -1557,7 +1696,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task_authority=task_authority,
                     steering_authority=task_authority,
                     forward_events=self._forward_events,
-                    usage_limits=ctx.usage_limits,
+                    usage_limits=sent_limits,
+                    deadline=ctx.deadline,
                 ),
             )
         if start.vetoed:
@@ -1576,6 +1716,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             workspace=workspace,
         )
 
+        watched, raised = _watching_run_stoppers(run)
         after = self._auto_background_after
         async with task_group() as group:
             if after is not None and not background and backgroundable:
@@ -1588,7 +1729,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     model=key,
                     background=background,
                     resume=resume,
-                    run=run,
+                    run=watched,
                     backgroundable=backgroundable,
                     task_id=task_id,
                     resumable=resumable,
@@ -1598,6 +1739,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     parent_id=parent_id,
                     dispatch=dispatch_of(ctx),
                 )
+                # A foreground task's result is in: a task released to the background fails later, as a report.
+                _raise_run_stopper(raised)
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
@@ -2288,6 +2431,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         delegated = DelegatedTask(prompt, task_authority=sub_agent.task_authority, instructions=instructions)
         # First, so the capabilities after it see the task as the sub-agent reads it.
         capabilities = [delegated, *capabilities]
+        if sub_agent.read_only:
+            workspace, capabilities = _read_only(workspace, capabilities, sub_agent.agent)
         attempted = False
 
         async def start(limits: UsageLimits | None) -> AgentRunResult[Any]:
@@ -2308,7 +2453,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                         usage=usage,
                         usage_limits=limits,
                         capabilities=capabilities,
-                        workspace=ReadOnlyWorkspace(workspace) if sub_agent.read_only else workspace,
+                        workspace=workspace,
                         event_stream_handler=partial(self._stream_child, owner=owner, record=record)
                         if record is not None
                         else self._event_stream_handler,
@@ -2486,7 +2631,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if sub_agent.keep_partial_output and (text := _last_text(messages, output_tools)):
             # The child's text as it wrote it: a frame-like tag in it isn't escaped, and core notes text in a tool
             # return that looks like one of its frames.
-            output = f'{output}\n\n{open_tag(_PARTIAL_OUTPUT_TAG)}{text}{close_tag(_PARTIAL_OUTPUT_TAG)}'
+            output = f'{output}\n\n{open_tag(PARTIAL_OUTPUT_TAG)}{text}{close_tag(PARTIAL_OUTPUT_TAG)}'
         return _Ended(outcome=outcome, output=output)
 
     @staticmethod
@@ -2623,6 +2768,27 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
     """Whether `response` called an output tool that `request` holds no return for."""
     answered = {part.tool_call_id for part in request.parts if isinstance(part, BaseToolReturnPart)}
     return any(call.tool_name in output_tools and call.tool_call_id not in answered for call in response.tool_calls)
+
+
+def _remaining_limits(usage: RunUsage, limits: UsageLimits) -> UsageLimits:
+    """What's left of `limits` after `usage`, counting what's in flight, for a run whose own usage starts from zero.
+
+    `per_request_input_tokens_limit` caps each request on its own, so it carries over as is.
+    """
+
+    def left(limit: int | None, used: int) -> int | None:
+        return None if limit is None else max(limit - used, 0)
+
+    cost = limits.cost_limit
+    return replace(
+        limits,
+        cost_limit=None if cost is None else max(cost - (usage.cost or 0), Decimal(0)),
+        request_limit=left(limits.request_limit, usage.requests + reserved_requests(usage)),
+        tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)),
+        input_tokens_limit=left(limits.input_tokens_limit, usage.input_tokens),
+        output_tokens_limit=left(limits.output_tokens_limit, usage.output_tokens),
+        total_tokens_limit=left(limits.total_tokens_limit, usage.total_tokens),
+    )
 
 
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:

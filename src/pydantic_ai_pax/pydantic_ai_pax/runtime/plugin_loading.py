@@ -21,7 +21,7 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias
 
 from anyio import CancelScope, to_thread
 
@@ -40,6 +40,9 @@ from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_handles
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
+
+if TYPE_CHECKING:
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 LOAD_TOOL = 'load_plugin'
 
@@ -301,6 +304,16 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         # Outside `Permissions`, so its hold comes first.
         return CapabilityOrdering(wraps=[Permissions])
+
+    def durable_unsupported_reason(self, spec: 'DurabilityEngineSpec') -> str | None:
+        """Refuse every durable engine: `load_plugin` reads the plugins this run loaded and the tasks serving them.
+
+        Both are live per-run handles, kept by run id, that a durable unit can neither record nor rebuild.
+        """
+        return (
+            'plugins loaded into the live session, and the tasks serving their tools, cannot survive '
+            f'{spec.durable_unit_noun} replay or worker restart'
+        )
 
     async def before_tool_execute(
         self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]

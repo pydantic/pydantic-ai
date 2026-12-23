@@ -31,7 +31,7 @@ BASELINES: list[tuple[str, int]] = [
     ('3.12-lowest-versions', 4),
     ('3.13-all-extras', 2),
     ('3.13-lowest-versions', 4),
-    ('3.14-all-extras', 2),
+    ('3.14-all-extras', 3),
     ('3.14-lowest-versions', 4),
     ('3.15-all-extras', 2),
     ('3.11-durable-exec-locked', 2),
@@ -483,9 +483,10 @@ def test_select_ignores_the_other_shards_modules(
 
 def test_find_test_modules_lists_this_repo():
     root = Path(__file__).parents[2]
-    modules = shard_durations.find_test_modules(root, ['tests/durable_exec'])
+    modules = shard_durations.find_test_modules(root, ['tests/durable_exec', 'tests/test_examples.py'])
     assert 'tests/test_agent.py' in modules
     assert 'tests/conftest.py' not in modules
+    assert 'tests/test_examples.py' not in modules
     assert not any(path.startswith('tests/durable_exec/') for path in modules)
 
 
