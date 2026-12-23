@@ -253,13 +253,14 @@ class SessionTelemetry:
         return phase
 
     def _announce(self, phase: Phase) -> None:
-        print(
+        # Not `print`: `pytest-xdist` workers run unbuffered, where it writes the newline separately, so the lines of two
+        # workers can run together.
+        sys.stderr.write(
             f'[session telemetry] {self._report.process}: {phase.name} took {phase.seconds:.1f}s '
             f'(CPU {phase.cpu_seconds:.1f}s, {phase.major_faults} major faults), ending {phase.ended_after:.1f}s after '
-            f'the last test; RSS {_mb(phase.rss_before_kb)} -> {_mb(phase.rss_kb)} MB, swap {_mb(phase.swap_kb)} MB',
-            file=sys.stderr,
-            flush=True,
+            f'the last test; RSS {_mb(phase.rss_before_kb)} -> {_mb(phase.rss_kb)} MB, swap {_mb(phase.swap_kb)} MB\n'
         )
+        sys.stderr.flush()
 
     def _start_phase(self) -> _Snapshot:
         now = _snapshot()
