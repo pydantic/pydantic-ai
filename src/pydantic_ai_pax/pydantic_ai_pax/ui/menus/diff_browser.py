@@ -50,7 +50,7 @@ from pydantic_ai_pax.ui.menus.text_editor import external_editor, launch_editor
 from pydantic_ai_pax.ui.prompt.prompt_buffer import PromptBuffer
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey, question_input
 from pydantic_ai_pax.ui.rendering import theme
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import escaped_char, terminal_text
 
 _RESET = '\x1b[0m'
 _DIM = '\x1b[2m'
@@ -131,7 +131,7 @@ def _safe_with_spans(text: str, *, trailing_cr: bool = False) -> tuple[str, tupl
             spans.append((pos, pos + len(escaped)))
             pos += len(escaped)
         elif not ch.isprintable():
-            escaped = f'\\x{ord(ch):02x}'
+            escaped = escaped_char(ch)
             parts.append(escaped)
             spans.append((pos, pos + len(escaped)))
             pos += len(escaped)

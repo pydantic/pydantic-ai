@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import anyio
 from anyio import CancelScope, create_task_group
@@ -16,6 +16,7 @@ from pydantic_ai._enqueue import PendingMessagePriority
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentNode,
+    CapabilityState,
     NodeResult,
     WrapRunHandler,
     on_event,
@@ -32,7 +33,7 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, RunContext, ToolDefinition
 from pydantic_ai.workspaces import WorkspaceError
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._report_delivery import enqueue_while_open, unregister_from_stack
+from pydantic_ai_harness._report_delivery import answers_request, enqueue_while_open, unregister_from_stack
 from pydantic_ai_harness.shell._capability import Shell
 from pydantic_ai_harness.shell._events import (
     BackgroundShellJob,
@@ -468,6 +469,9 @@ class ShellJobReports(AbstractCapability[object]):
     id: str | None = 'shell_job_reports'
     """Stable capability id: two reports for one conversation are one delivery surface stated twice."""
 
+    _unconfirmed: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+    """Notices delivered into a request the model hasn't answered yet, by enqueue ID (see `answers_request`)."""
+
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[object]]) -> AbstractCapability[object]:
         """Two reports under one `id` are one delivery surface stated twice; two watchers disagree."""
@@ -489,14 +493,29 @@ class ShellJobReports(AbstractCapability[object]):
         node: AgentNode[object],
         result: NodeResult[object],
     ) -> NodeResult[object]:
-        """Enqueue uncollected mid-turn completion notices as `'when_idle'` right before the run ends."""
+        """Acknowledge notices once the model answers their request, and queue uncollected ones as the run ends.
+
+        Uncollected mid-turn completion notices are enqueued as `'when_idle'` right before the run ends.
+        """
+        if answers_request(node):
+            self._acknowledge(ctx)
         if isinstance(result, End) and not isinstance(result.data.output, (DeferredToolRequests, PendingModelResponse)):
             self.link.drain_when_idle(ctx.conversation_id)
         return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        self.link.acknowledge(event.enqueue_id)
+        if event.already_in_history:
+            self.link.acknowledge(event.enqueue_id)
+        else:
+            self._unconfirmed(ctx).append(event.enqueue_id)
+
+    def _acknowledge(self, ctx: RunContext[object]) -> None:
+        """Acknowledge the notices delivered into a request the model hasn't answered yet."""
+        unconfirmed = self._unconfirmed(ctx)
+        for enqueue_id in unconfirmed:
+            self.link.acknowledge(enqueue_id)
+        unconfirmed.clear()
 
     @on_event(CommandCollectedEvent)
     async def job_collected(self, ctx: RunContext[object], event: CommandCollectedEvent) -> None:
@@ -543,4 +562,8 @@ class ShellJobReports(AbstractCapability[object]):
             deliver=deliver,
             dequeue=ctx.dequeue,
         ):
-            return await handler()
+            result = await handler()
+            # A run that didn't fail returns the history holding what it delivered, also into a request no model
+            # answered, such as one recorded at a pause.
+            self._acknowledge(ctx)
+            return result

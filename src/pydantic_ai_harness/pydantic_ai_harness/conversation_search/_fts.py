@@ -154,8 +154,14 @@ def _keys_fingerprint() -> str:
                 ModelSettingsDeltaPart(settings={}),
                 InstructionBaselinePart(instructions=[]),
                 CompactionPart(content='probe'),
+                # With a payload, so a release that dumps an unknown kind's fields in another order rebuilds the index.
                 UnknownCapabilityPart(
-                    kind='probe.event', source=OperatorSource(), content='probe', timestamp=at, record_id='probe'
+                    kind='probe.event',
+                    source=OperatorSource(),
+                    content='probe',
+                    timestamp=at,
+                    record_id='probe',
+                    data={'probe': 1},
                 ),
                 # Its words are kept apart from its message's, so a release that tells statements apart differently
                 # rebuilds the index.
@@ -802,8 +808,8 @@ class _Record:
     The same steps over each message's derived keys, so no message is decoded: a copy compaction edited is cut from
     its message's keys.
 
-    The scan keeps its own copy of these steps, in `run_history` and `_without_held_parts`, on purpose. It works on
-    decoded messages for every other store and hashes parts only where compaction held or replaced messages, while
+    The scan keeps its own copy of these steps, in `_merged_snapshots` and `_without_held_parts`, on purpose. It works
+    on decoded messages for every other store and hashes parts only where compaction held or replaced messages, while
     this works on keys derived ahead of time so stored messages need not be decoded. A change to either copy must be
     made to the other: `test_finds_what_the_scan_finds` and the compaction parity tests compare the two.
     """

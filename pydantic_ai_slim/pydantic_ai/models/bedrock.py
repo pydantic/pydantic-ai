@@ -78,7 +78,12 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES, file_input_feature
+from pydantic_ai._file_input import (
+    KNOWN_DOCUMENT_MEDIA_TYPES,
+    KNOWN_IMAGE_MEDIA_TYPES,
+    KNOWN_VIDEO_MEDIA_TYPES,
+    file_input_feature,
+)
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
@@ -95,6 +100,7 @@ from pydantic_ai.messages import (
     ERROR_OUTCOMES,
     RETURN_VALUE_KEY,
     InstructionPart,
+    _document_format,  # pyright: ignore[reportPrivateUsage]
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
@@ -950,9 +956,28 @@ class BedrockConverseModel(Model[BaseClient]):
     # The Converse API has no audio content block, and names each image's and video's format, which only the media
     # types core knows have.
     _unsupported_file_inputs = frozenset({'audio'})
-    _supported_media_types = {'image': KNOWN_IMAGE_MEDIA_TYPES, 'video': KNOWN_VIDEO_MEDIA_TYPES}
+    _supported_media_types = {
+        'image': KNOWN_IMAGE_MEDIA_TYPES,
+        'video': KNOWN_VIDEO_MEDIA_TYPES,
+        # The documents `_make_document_block` sends: Converse's `DocumentBlock.format` has no `pptx`
+        # (`DocumentFormatType` in `mypy_boto3_bedrock_runtime.literals`), and the file-format probe in
+        # `tests/models/test_file_format_support.py` recorded the refusal. Derived from the adapter's own formats, so a
+        # new `DocumentMediaType` member isn't claimed until Converse takes it.
+        'document': frozenset(
+            media_type
+            for media_type in KNOWN_DOCUMENT_MEDIA_TYPES
+            if _document_format(media_type) in _SUPPORTED_DOCUMENT_FORMATS
+        ),
+    }
     # A tool's files that a tool result can't carry here go on the user channel, framed.
     _relocates_tool_files = True
+    # Only Nova's own code interpreter goes back as a server tool block, so another provider's native tool parts go as
+    # function tool calls.
+    _replays_foreign_native_tool_parts = False
+    # Converse rejects `toolUse` and `toolResult` blocks without a `toolConfig`, so each request goes through
+    # `Model._with_history_tool_stubs`, which on a request without tools declares a stub for each tool its history
+    # calls, such as another provider's native tools. Claude also gets a native `tool_choice: {'type': 'none'}`
+    # (`_build_additional_model_request_fields`).
 
     unsupported_settings = frozenset(
         {
@@ -1446,6 +1471,9 @@ class BedrockConverseModel(Model[BaseClient]):
             model_settings,
             model_request_parameters,
         )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
+        )
         settings = cast(BedrockModelSettings, model_settings or {})
         if self._default_max_tokens(settings) is None:
             response = await self._messages_create(messages, False, settings, model_request_parameters)
@@ -1470,6 +1498,9 @@ class BedrockConverseModel(Model[BaseClient]):
         """
         check_allow_model_requests()
         model_settings, model_request_parameters = self.prepare_request(model_settings, model_request_parameters)
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
+        )
         settings = cast(BedrockModelSettings, model_settings or {})
         system_prompt, bedrock_messages = await self._map_messages(messages, model_request_parameters, settings)
         converse: ConverseTokensRequestTypeDef = {
@@ -1514,6 +1545,9 @@ class BedrockConverseModel(Model[BaseClient]):
         model_settings, model_request_parameters = self.prepare_request(
             model_settings,
             model_request_parameters,
+        )
+        model_settings, model_request_parameters = self._with_history_tool_stubs(
+            messages, model_settings, model_request_parameters
         )
         settings = cast(BedrockModelSettings, model_settings or {})
         async with self._open_stream(messages, settings, model_request_parameters) as streamed_response:

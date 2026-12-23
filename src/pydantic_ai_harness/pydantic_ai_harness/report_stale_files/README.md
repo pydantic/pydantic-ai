@@ -114,8 +114,9 @@ agent's. To keep two apart, give one its own `id`.
 - A check doesn't follow a path that now leads elsewhere. A recorded file whose real path changed since it was
   read, such as one replaced by a symlink to a file the file tools would refuse, is forgotten rather than read,
   until the model reads it again, and withdrawn from the statement if it was stated.
-- Durable execution is refused. Under a durability capability such as `TemporalDurability`, the run fails at its
-  start: the records are process memory, which a replay or another worker does not have.
+- Durable execution is refused, deferred loading included. With a durability capability such as `TemporalDurability`,
+  building the agent fails, as does a run given one: the records are process memory, which a replay or another worker
+  does not have.
 
 ## Telemetry
 

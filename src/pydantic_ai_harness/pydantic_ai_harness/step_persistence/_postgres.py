@@ -43,6 +43,7 @@ from collections.abc import Sequence
 from datetime import datetime
 
 import anyio
+import anyio.lowlevel
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai_harness.media import (
@@ -542,6 +543,8 @@ class PostgresStepStore:
             stored_messages, stored_instructions = await self._load_messages(connection, rows)
         snapshots: list[ContinuableSnapshot] = []
         for row in rows:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 snapshots.append(await self._snapshot_from_row(run_id, row, stored_messages, stored_instructions))
             except Exception:
