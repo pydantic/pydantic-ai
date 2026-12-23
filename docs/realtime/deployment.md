@@ -111,6 +111,8 @@ call [`hang_up()`][pydantic_ai.realtime.RealtimeSession.hang_up] instead (it wor
 [tool](tools.md#ending-the-session-from-a-tool) too), or
 [`hang_up(answer.session)`][pydantic_ai.agent.AgentRealtime.hang_up] on `agent.realtime(model)` when
 no sideband is attached. OpenAI supports this for both gpt-realtime and GPT-Live, and so does Azure OpenAI.
+A tripped [usage limit](observability.md#usage-and-limits) detaches the sideband the same way, so hang
+up there too if the limit is meant to end the call.
 
 The [realtime WebRTC example](../examples/realtime-webrtc.md) demonstrates the full FastAPI and
 browser flow. Provider-specific setup (Azure's Microsoft Entra ID and `webrtcfilter`) lives on the

@@ -65,20 +65,19 @@ def _stepping_model(seen: list[bool]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _agent(model: FunctionModel, strategy: str, preserve_first_user_message: bool) -> Agent[None, str]:
+def _agent(
+    model: FunctionModel, strategy: str, preserve_first_user_message: bool, *, lowered: bool = False
+) -> Agent[None, str]:
+    """An agent compacting with `strategy`, which `lowered` puts below operator authority."""
     if strategy == 'reset':
         work_log = WorkLog(InMemoryWorkLogStore())
-        capabilities = [
-            work_log,
-            CompactPastMessages(5),
-            ResetCompaction(work_log, keep_messages=2),
-        ]
+        compaction: AbstractCapability[None] = ResetCompaction(work_log, keep_messages=2)
+        capabilities: list[AbstractCapability[None]] = [work_log, CompactPastMessages(5)]
     else:
-        capabilities = [
-            CompactPastMessages(5),
-            SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=preserve_first_user_message),
-        ]
-    agent = Agent(model, system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
+        compaction = SlidingWindowCompaction(keep_messages=2, preserve_first_user_message=preserve_first_user_message)
+        capabilities = [CompactPastMessages(5)]
+    capabilities.append(compaction.with_authority('none') if lowered else compaction)
+    agent = Agent(model, deps_type=type(None), system_prompt=SYSTEM_PROMPT, capabilities=capabilities)
 
     @agent.tool_plain
     def step() -> str:
@@ -102,6 +101,19 @@ async def test_every_request_keeps_the_system_prompt(strategy: str, prompt: str 
     first = result.all_messages()[0]
     assert isinstance(first, ModelRequest)
     assert isinstance(first.parts[0], SystemPromptPart)
+
+
+@pytest.mark.parametrize('strategy', ['reset', 'sliding_window'])
+async def test_a_strategy_below_operator_authority_still_compacts(strategy: str):
+    """A lowered strategy's compacted history is held to its ceiling, which lets it add its own `CompactionPart`."""
+    seen: list[bool] = []
+    agent = _agent(_stepping_model(seen), strategy, preserve_first_user_message=True, lowered=True)
+
+    result = await agent.run('do the task')
+
+    assert result.output == 'done'
+    assert result.compactions
+    assert all(seen), seen
 
 
 @pytest.mark.parametrize('strategy', ['reset', 'sliding_window'])
@@ -244,7 +256,12 @@ Strategy = Literal['sliding_window', 'summarizing', 'relevance']
 
 
 async def _compact(
-    history: list[ModelMessage], *, keep: int = 1, first: bool = False, strategy: Strategy = 'sliding_window'
+    history: list[ModelMessage],
+    *,
+    keep: int = 1,
+    first: bool = False,
+    strategy: Strategy = 'sliding_window',
+    lowered: bool = False,
 ) -> list[ModelMessage]:
     compaction: AbstractCapability[None]
     if strategy == 'summarizing':
@@ -252,8 +269,8 @@ async def _compact(
     elif strategy == 'relevance':
         compaction = RelevanceCompaction(TestModel(), target_tokens=1, keep_tokens=1)
     else:
-        compaction = SlidingWindowCompaction(keep_messages=keep, preserve_first_user_message=first)
-    return await compact_now(compaction, history, model=TestModel())
+        compaction = SlidingWindowCompaction[None](keep_messages=keep, preserve_first_user_message=first)
+    return await compact_now(compaction.with_authority('none') if lowered else compaction, history, model=TestModel())
 
 
 def _system_prompts(message: ModelMessage) -> list[SystemPromptPart]:
@@ -397,6 +414,44 @@ async def test_an_appended_prompt_whose_latest_statement_is_kept_keeps_an_empty_
         ('', 'db'),
     ]
     assert _system_prompts(again[0]) == [standing, changed]
+
+
+async def test_a_lowered_strategy_puts_back_the_empty_statements_of_an_appended_prompt():
+    """A strategy below operator authority keeps an appended prompt standing as one at operator authority does.
+
+    The empty statements it puts back are new, but say nothing and carry over a statement it was given, so they aren't
+    held as its own instructions, which would leave the standing system prompt short and fail the compaction.
+    """
+    standing = SystemPromptPart(SYSTEM_PROMPT)
+    opening = SystemPromptPart('Use the staging database.', dynamic_ref='db', context_id='system_prompt:db')
+    restated = SystemPromptPart('Use the test database.', dynamic_ref='db', context_id='system_prompt:db')
+    changed = SystemPromptPart('Use the production database.', dynamic_ref='db', context_id='system_prompt:db')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[standing, opening, restated, UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[changed, UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('latest')]),
+    ]
+
+    # A second opening statement becomes an empty copy of the latest one, here and again in a later compaction.
+    compacted = await _compact(history, first=True, lowered=True)
+    again = await _compact(
+        [*compacted, ModelResponse(parts=[TextPart('ok')]), ModelRequest(parts=[UserPromptPart('next')])],
+        first=True,
+        lowered=True,
+    )
+    # With one opening statement and the latest one kept, the opening is an empty copy of the latest.
+    kept = await _compact(
+        [ModelRequest(parts=[standing, opening, UserPromptPart('first')]), *history[1:]], keep=3, lowered=True
+    )
+
+    assert [part.content for part in _system_prompts(compacted[0])] == [SYSTEM_PROMPT, changed.content, '']
+    assert [part.content for part in _system_prompts(again[0])] == [SYSTEM_PROMPT, changed.content, '']
+    assert [(part.content, part.dynamic_ref) for part in _system_prompts(kept[0])] == [
+        (SYSTEM_PROMPT, None),
+        ('', 'db'),
+    ]
 
 
 async def test_a_kept_first_user_request_holding_the_latest_statement_keeps_it():

@@ -129,6 +129,7 @@ def _keys_fingerprint() -> str:
         ModelRequest(
             parts=[
                 SystemPromptPart(content='probe', timestamp=at),
+                SystemPromptPart(content='probe', timestamp=at, scope='request'),
                 UserPromptPart(
                     content=[
                         'probe',
