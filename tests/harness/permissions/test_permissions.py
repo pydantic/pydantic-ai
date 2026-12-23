@@ -941,12 +941,16 @@ class TestPermissions:
             (['\\bgit\\s+-C\\b'], 'git -C sub status', 'ask'),
             (['\\brm\\b'], 'git -C sub push', 'allow'),
             ([], 'git -C sub push', 'allow'),
+            (['\\bnpm\\s+test\\b'], 'npm --prefix /tmp test', 'ask'),
+            (['\\bnpm\\s+test\\b'], 'npm --prefix /tmp install left-pad', 'allow'),
+            ([], 'npm --prefix /tmp install left-pad', 'allow'),
         ],
     )
-    async def test_own_ask_commands_skip_git_global_options(
+    async def test_own_ask_commands_skip_global_options(
         self, ask_commands: list[str], command: str, verdict: str
     ) -> None:
-        """A caller's own patterns are searched for the same way, and a list without the git patterns asks about none."""
+        """A caller's own patterns are searched for the same way, for git and install commands alike, and a list
+        without the patterns asks about none."""
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(('run_command', {'command': command})),
             deps_type=type(None),
@@ -1042,43 +1046,19 @@ class TestPermissions:
         assert await _verdict(command, [], 'auto') == verdict
 
     @pytest.mark.parametrize(
-        ('command', 'verdict'),
+        'command',
         [
-            pytest.param(f'{program} {option} value {subcommand}', 'ask', id=f'{program} {option}')
+            pytest.param(f'{program} {option} value {subcommand}', id=f'{program} {option}')
             for program, options, subcommand in _INSTALL_PROGRAM_OPTIONS
             for option in options
         ],
     )
-    async def test_ask_commands_skip_each_install_value_option(self, command: str, verdict: str) -> None:
+    async def test_ask_commands_skip_each_install_value_option(self, command: str) -> None:
         """Each value-taking option of each install program, in its separate-word spelling, is read out with its value.
 
         The option lists are this test's own copy, so dropping one from the implementation fails here.
         """
-        assert await _verdict(command, [], 'auto') == verdict
-
-    @pytest.mark.parametrize(
-        ('ask_commands', 'command', 'verdict'),
-        [
-            (['\\bnpm\\s+test\\b'], 'npm --prefix /tmp test', 'ask'),
-            (['\\bnpm\\s+test\\b'], 'npm --prefix /tmp install left-pad', 'allow'),
-            ([], 'npm --prefix /tmp install left-pad', 'allow'),
-        ],
-    )
-    async def test_own_ask_commands_skip_install_global_options(
-        self, ask_commands: list[str], command: str, verdict: str
-    ) -> None:
-        """A caller's own patterns see install commands without their global options, as they see git's."""
-        agent = Agent[None, 'str | DeferredToolRequests'](
-            _calls(('run_command', {'command': command})),
-            deps_type=type(None),
-            output_type=[str, DeferredToolRequests],
-            tools=[_SHELL_TOOL],
-            capabilities=[Permissions('auto', ask_commands=ask_commands)],
-        )
-
-        result = await agent.run('go')
-
-        assert ('ask' if isinstance(result.output, DeferredToolRequests) else 'allow') == verdict
+        assert await _verdict(command, [], 'auto') == 'ask'
 
 
 def _run_command(command: str) -> str:

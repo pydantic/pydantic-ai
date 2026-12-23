@@ -42,7 +42,7 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     'DEFAULT_EDIT_COMMANDS': {str(index): (pattern, 0) for index, pattern in enumerate(DEFAULT_EDIT_COMMANDS)},
 }
 """Every `DEFAULT_*_PATTERNS` table the package defines, and the default command patterns `RequireVerification`
-compiles, with the flags the package compiles them with"""
+compiles, with the flags the package compiles them with."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
