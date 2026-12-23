@@ -201,8 +201,8 @@ Then capabilities that shape the run without adding tools:
    model's context window, or of 200,000 tokens when the model's window is unknown, and
    [`ClearToolResults`](compaction.md#cleartoolresults-the-cheap-first-tier)`(min_clear_fraction=0.25)`, the only capability that serves that threshold.
 
-   By default, it waits until clearing old results frees at least a quarter of the history's estimated tokens, so
-   it doesn't rewrite the prompt cache for a few results. Past 90% of the window it clears whatever it can, using
+   It waits until clearing old results frees at least a quarter of the history's estimated tokens, so it doesn't
+   rewrite the prompt cache for a few results. Past 90% of the window it clears whatever it can, using
    200,000 tokens when the model's window is unknown, as the threshold does. With `Coder` alone, it also serves
    every other compaction request: another threshold's, a manual compaction such as a `/compact` command, and one
    the model asks for.
