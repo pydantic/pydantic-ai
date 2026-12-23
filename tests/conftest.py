@@ -225,8 +225,7 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
     """Ignore other shards' modules in O(1) instead of pytest's per-file O(N) `--ignore` scan."""
-    ignored = config.stash.get(_SHARD_IGNORED_KEY, None)
-    if ignored and collection_path in ignored:
+    if collection_path in config.stash[_SHARD_IGNORED_KEY]:
         return True
     return None
 

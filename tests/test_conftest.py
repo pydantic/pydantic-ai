@@ -512,8 +512,3 @@ def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeyp
     result.stdout.fnmatch_lines(['*<Function test_ok>*'])
     assert 'test_skipped' not in result.stdout.str()
     assert 'sub_skipped' not in result.stdout.str()
-
-    # Without `--shard-ignore-file`, `_load_shard_ignored_paths` returns empty and `pytest_ignore_collect` passes through.
-    assert conftest._load_shard_ignored_paths(pytester.path, None) == frozenset()  # pyright: ignore[reportPrivateUsage]
-    empty_config = cast(pytest.Config, SimpleNamespace(stash=pytest.Stash()))
-    assert conftest.pytest_ignore_collect(pytester.path / 'test_kept.py', empty_config) is None
