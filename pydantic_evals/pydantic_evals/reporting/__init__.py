@@ -733,7 +733,7 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
 
         return Panel(
             metadata_text,
-            title=title,
+            title=Text(title),
             title_align='left',
             border_style='dim',
             padding=(0, 1),
@@ -1113,7 +1113,7 @@ class ReportCaseRenderer:
 
     def build_base_table(self, title: str) -> Table:
         """Build and return a Rich Table for the diff output."""
-        table = Table(title=title, show_lines=True)
+        table = Table(title=Text(title), show_lines=True)
         table.add_column('Case ID', style='bold')
         if self.include_input:
             table.add_column('Inputs', overflow='fold')

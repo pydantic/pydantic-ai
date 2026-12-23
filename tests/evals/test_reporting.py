@@ -1534,6 +1534,63 @@ confusion_matrix_repor
 """)
 
 
+async def test_render_shows_bracketed_report_name_verbatim():
+    """A report name containing square brackets is shown as written in the summary table title.
+
+    An unmatched closing tag like `[/b]` used to make rendering raise `MarkupError`.
+    """
+    report = EvaluationReport(name='x[/b]', cases=[])
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+        x[/b]
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+
+async def test_render_diff_shows_bracketed_report_names_verbatim():
+    """Baseline and report names containing square brackets are shown as written in the diff table title.
+
+    Text that looks like a tag, like `[bold]new[/bold]` or `list[int]`, was parsed as markup and dropped.
+    """
+    report = EvaluationReport(name='[bold]new[/bold]', cases=[])
+    baseline = EvaluationReport(name='list[int]', cases=[])
+
+    output = report.render(width=120, baseline=baseline)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+   Evaluation Diff:
+     list[int] →
+   [bold]new[/bold]
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+
+async def test_render_metadata_panel_shows_bracketed_report_name_verbatim():
+    """A report name containing square brackets is shown as written in the metadata panel title."""
+    report = EvaluationReport(name='x[/b]', cases=[], experiment_metadata={'env': 'test'})
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+╭─ Evaluation Summary: x[/b] ─╮
+│ env: test                   │
+╰─────────────────────────────╯
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+
 async def test_render_diff_shows_bracketed_text_verbatim(sample_report_case: ReportCase):
     """A diff between values that differ only inside square brackets still shows both values."""
     baseline_case = replace(
