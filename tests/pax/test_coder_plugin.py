@@ -405,8 +405,8 @@ async def test_a_stale_file_edited_between_prompts_is_named_on_the_next_request(
     await session.prompt('read the notes')
     notes.write_text('edited by the user\n')
     await session.prompt('and now?')
-    # Each prompt makes two requests: one that reads, one after the read that answers. The re-read withdraws the
-    # statement.
+    # Each prompt makes a request that reads and one that answers. On the second prompt, the re-read withdraws the
+    # statement, which reaches the model in the user turn, so the model reads once more before it answers.
     assert notices(session.messages) == ([[], [], [CHANGED], [None], []] if enabled else [[], [], [], []])
 
 

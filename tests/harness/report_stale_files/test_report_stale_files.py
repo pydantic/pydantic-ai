@@ -699,6 +699,30 @@ Changed:
         assert _notices(result.all_messages())[-1] == [None]
         assert StaleFilesState.current(result.all_messages(), 'stale_files') is None
 
+    async def test_files_kept_stated_from_history_are_bounded_by_max_tracked_files(self, tmp_path: Path) -> None:
+        """A stale file evicted from the records is carried from the history only while the statement has room."""
+        first, second = tmp_path / 'first.txt', tmp_path / 'second.txt'
+        first.write_text('one\n')
+        second.write_text('one\n')
+        agent = _agent(
+            tmp_path,
+            (None, _read('first.txt')),
+            (lambda: first.write_text('two\n'), _LIST),
+            (None, _read('second.txt')),
+            (lambda: second.write_text('two\n'), _LIST),
+            (None, 'done'),
+            capability=ReportStaleFiles(max_tracked_files=1),
+        )
+        result = await agent.run('go')
+        # Reading `second.txt` evicts `first.txt`, which is carried from the history until `second.txt` fills the room.
+        assert _notices(result.all_messages()) == [
+            [],
+            [],
+            [f'{CHANGED}\n- `first.txt`'],
+            [],
+            [f'{CHANGED}\n- `second.txt`'],
+        ]
+
     async def test_a_stated_file_that_is_dropped_is_withdrawn(self, tmp_path: Path) -> None:
         """A file this instance stopped checking, as a link out of the root, isn't kept stated from history."""
         project = tmp_path / 'project'

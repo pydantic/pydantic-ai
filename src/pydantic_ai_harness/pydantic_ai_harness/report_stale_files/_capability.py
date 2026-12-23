@@ -128,7 +128,10 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     """
 
     max_tracked_files: int = 100
-    """How many files to record per conversation; past it, the least recently read or written is dropped."""
+    """How many files to record per conversation; past it, the least recently read or written is dropped.
+
+    Also how many one statement keeps: files the history states that aren't recorded fill only what is left.
+    """
 
     max_reported_files: int = 20
     """How many paths one statement names; the rest are counted."""
@@ -216,8 +219,10 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
             elif reported == 'deleted':
                 deleted.append(path)
         carried_changed, carried_deleted = await self._unrecorded_stated(ctx, recorded)
-        changed += carried_changed
-        deleted += carried_deleted
+        # Bounded like the records, so names carried from one statement to the next can't pile up past it.
+        room = max(self.max_tracked_files - len(changed) - len(deleted), 0)
+        changed += carried_changed[:room]
+        deleted += carried_deleted[: max(room - len(carried_changed), 0)]
         if not (changed or deleted):
             return {_KEY: None}
         return {_KEY: await self._statement(ctx.workspace, changed, deleted)}

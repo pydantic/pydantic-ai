@@ -62,7 +62,7 @@ flowchart TB
 
 | Option | Default | What it does |
 |---|---|---|
-| `max_tracked_files` | `100` | How many files to record per conversation. Past it, the least recently read or written file is dropped. |
+| `max_tracked_files` | `100` | How many files to record per conversation. Past it, the least recently read or written file is dropped. Also how many files one statement keeps: files the history states that aren't recorded fill only what's left. |
 | `max_reported_files` | `20` | How many paths one statement names. The rest are counted (`- and 3 more`). |
 | `max_checked_bytes` | `8 << 20` (8 MiB) | How many bytes of recorded files to read before one request, most recently read or written first. A file that doesn't fit in what is left is not checked on that request. |
 
@@ -72,7 +72,7 @@ Two `ReportStaleFiles` on one agent share the default `id` `'report_stale_files'
 
 ## Scope
 
-- Records are kept in process memory, per conversation. They are held on the instance the agent was built with and keyed by the run's `conversation_id`, so a run continued from an earlier run's `message_history` is told about changes made between the runs. A conversation continued through another instance, process, or worker starts with no records: it keeps the files its history states as stale stated until the model reads or writes them again, rather than withdrawing them, and a run in another workspace than the one a file was read in doesn't check that file or keep it stated. An instance keeps the 1,024 most recently used conversations.
+- Records are kept in process memory, per conversation. They are held on the instance the agent was built with and keyed by the run's `conversation_id`, so a run continued from an earlier run's `message_history` is told about changes made between the runs. A conversation continued through another instance, process, or worker starts with no records: it keeps the files its history states as stale stated until the model reads or writes them again, rather than withdrawing them, as far as `max_tracked_files` leaves room, and a run in another workspace than the one a file was read in doesn't check that file or keep it stated. An instance keeps the 1,024 most recently used conversations.
 - Only files reported through the events are recorded. A file the model read with a shell command is not.
 - A check doesn't follow a path that now leads elsewhere. A recorded file whose real path changed since it was read, such as one replaced by a symlink to a file the file tools would refuse, is forgotten rather than read, until the model reads it again, and withdrawn from the statement if it was stated.
 - Durable execution is refused. Under a durability capability such as `TemporalDurability`, the run fails at its start: the records are process memory, which a replay or another worker does not have.
