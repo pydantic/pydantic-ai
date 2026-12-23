@@ -608,6 +608,43 @@ use their own conversation IDs and receive no foreground timer tools. In headles
 promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurring_fires`
 (default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`).
 
+## Peer sessions
+
+The opt-in `peers` plugin (`pydantic_ai_pax.builtin_plugins.peers`, enable with `/plugins enable peers`)
+binds harness [`Peers`](../../docs/harness/peers.md) so multiple interactive Pax sessions of the
+same OS user can discover and message each other with `list_peers` and `send_message`, or from the
+prompt with `/peers [list | name <handle> | send <target> <text>]`. When enabled, each interactive
+session publishes its conversation ID, handle, conversation title, workspace path, idle/running
+status, unread count, and whether it accepts messages (and, with `backend='socket'`, its process ID)
+to every same-user peer on the shared local network, and `send_message` asks for approval outside
+`/permissions full` or while plan mode is on (matching `pax sessions send`, since messaging another
+session can start work under its permissions). If you pass `--agent` with your own `Peers`
+capability, the built-in `peers` plugin stands down. Unlike `pax sessions` / `pax sessions send`
+(which is a one-way CLI control channel over Pax's live registry), `peers` gives agents
+bidirectional discovery and messaging over harness `Peers`.
+
+Two transports are configurable via `/plugins configure peers` (which exposes `backend`, `handle`,
+`path`, `auto_wake`, and `accept_messages`):
+
+- `sqlite` (default): `SqlitePeerNetwork` under Pax's state folder (`peers/peers.sqlite`). Works on
+  macOS, Linux, and Windows, preserves unread messages across restarts and conversation switches, and
+  uses per-address OS lock files beside the database so crashed sessions are reaped automatically on
+  the next listing or registration.
+- `socket`: `LocalSocketPeerNetwork` over private per-user Unix sockets on Linux and macOS. Live
+  presence only (unread messages stay in memory, crashed peers disappear at the next listing) with
+  instant push wake-up.
+
+Inbound delivery, model reads of queued peer messages, and automatic idle wake-ups respect
+`sessions.accept_messages` at once (including live mid-run toggles) and the plugin's
+`accept_messages` / `auto_wake` settings from the next turn (a running turn keeps the plugin
+settings it started with), and cap consecutive automated peer wake-ups
+(`max_consecutive_peer_wakes`, default `5`, reset on the next user prompt) to stop ping-pong loops.
+In headless `-p` runs, non-TTY line-mode sessions (`host.can_wake` is `False`), and provider
+sandboxes (`/workspace PROVIDER`; `/workspace bubblewrap` runs keep them), the plugin exposes no
+peer tools. Settings: `backend` (`'sqlite'` or `'socket'`), `handle`, `path`, `auto_wake`,
+`accept_messages`, `poll_interval_seconds` (default `1.0`), `max_consecutive_peer_wakes` (default
+`5`), `max_messages_per_run` (default `10`), and `max_received_per_request` (default `10`).
+
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
@@ -1490,6 +1527,7 @@ settings using the former import paths are redirected to the new modules.
 | `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `timers` | `pydantic_ai_pax.builtin_plugins.timers` | `{}` | harness `Timers`: one-shot or recurring check-ins the agent schedules; see [Scheduled wake-ups](#scheduled-wake-ups) |
+| `peers` (off until enabled) | `pydantic_ai_pax.builtin_plugins.peers` | `{}` | harness [`Peers`](../../docs/harness/peers.md): lets multiple local Pax sessions discover and message each other (`list_peers`, `send_message`, `/peers`), configurable between `sqlite` (default, persistent across restarts) and `socket` (Linux/macOS Unix sockets, live-only with instant push wake-up) via `/plugins configure peers` |
 | `diffs` | `pydantic_ai_pax.builtin_plugins.diffs` | `{}` | `/diffs`: browse Git diffs with review checkpoints and line-anchored notes added to the prompt draft; see [Reviewing diffs](docs/reference.md#reviewing-diffs-diffs) |
 | `observability` | `pydantic_ai_pax.builtin_plugins.logfire` | `{}` | traces agent runs to Logfire; see [Observability](#observability-default-agent-tracing) |
 | `notifications` | `pydantic_ai_pax.builtin_plugins.notifications` | `{}` | desktop notifications when a turn ends or waits for you; see [Desktop notifications](#desktop-notifications) |

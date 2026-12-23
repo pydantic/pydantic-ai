@@ -14,6 +14,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.freehand import Freehand
+from pydantic_ai_harness.peers import Peers
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
 from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
@@ -76,6 +77,7 @@ is not imported to read its class, so otherwise it counts as shaping the context
 
 AGENT_INCLUDED: Mapping[str, Binds] = {
     COMPACTION_FACTORY: (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction),
+    'pydantic_ai_pax.builtin_plugins.peers': Peers,
 }
 """Factory of a plugin a supplied agent already provides, to the capability classes the agent must bind."""
 
