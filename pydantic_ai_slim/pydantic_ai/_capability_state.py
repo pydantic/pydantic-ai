@@ -107,7 +107,9 @@ class CapabilityState(Generic[StateT]):
     [`UserError`][pydantic_ai.exceptions.UserError] in the next major version: the run holds a value for each
     capability instance, and can copy the instance `for_run` returns, so a value set there wouldn't follow the copy
     the hooks run on. Set it up in [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
-    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead.
+    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead. A task
+    `for_run` starts, such as a background worker, counts as `for_run` for as long as it runs, because it copies the
+    context it was started in: start one that uses state from a hook instead.
 
     State that only capability hooks read and change works under every durable execution engine as it is, because
     the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
