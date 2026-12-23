@@ -113,6 +113,8 @@ from .._instructions import (
     advance_instruction_window,
     instruction_window_start,
     is_lowered_statement,
+    named_capability_id,
+    superseded_at,
     window_boundary_index,
 )
 from .._json_schema import (
@@ -6582,7 +6584,9 @@ def _project_instruction_state(
 
     So is a statement of a block below `'operator'` authority, a lowered capability's instructions: it's rendered until
     the latest compaction as a capability part at its authority, framed data on the user channel that the lookalike
-    pass renders like any other (`lowered_instruction_statement`), never in the application's voice.
+    pass renders like any other (`lowered_instruction_statement`), never in the application's voice. When it replaces
+    the capability's text in the operator's voice, because its authority was lowered, a note says so: text a load
+    stated, or text the window before the one its request opened carried (`superseded_at`).
 
     The baseline parts themselves are dropped. Every request in the current window was sent the same prefix,
     `prefix` (the request's instruction parts), so those requests get their `instructions` rendered from it,
@@ -6599,9 +6603,11 @@ def _project_instruction_state(
     loads_start = _post_compaction_window_start(messages)
     projected: list[ModelMessage] = []
     for index, message in enumerate(messages):
+        superseded: set[str] = set()
         if (next_window := advance_instruction_window(window, message)) is not window:
             window = next_window
             values = InstructionValues.at(window)
+            superseded = superseded_at(messages, index)
         if isinstance(message, ModelResponse):
             for part_index, part in enumerate(message.parts):
                 if (index, part_index) >= loads_start:
@@ -6615,7 +6621,11 @@ def _project_instruction_state(
         for part_index, part in enumerate(message.parts):
             in_loads_window = (index, part_index) >= loads_start
             if is_lowered_statement(part):
-                parts.extend(_project_lowered_statement(part, lowered, in_window=in_loads_window, message=message))
+                parts.extend(
+                    _project_lowered_statement(
+                        part, lowered, loaded, superseded, in_window=in_loads_window, message=message
+                    )
+                )
             elif in_loads_window and loaded.tracks(part):
                 # A statement of a loaded capability's block, which no instruction window restates, so it stays in
                 # effect until the compaction that ends the load.
@@ -6649,17 +6659,30 @@ def _project_instruction_state(
 
 
 def _project_lowered_statement(
-    part: InstructionDeltaPart, lowered: LoweredInstructions, *, in_window: bool, message: ModelRequest
+    part: InstructionDeltaPart,
+    lowered: LoweredInstructions,
+    loaded: LoadedInstructionValues,
+    superseded: Collection[str],
+    *,
+    in_window: bool,
+    message: ModelRequest,
 ) -> list[SystemPromptPart | CapabilityPart]:
     """What a statement of a block below operator authority in `message` is projected as.
 
     No instruction window restates such a block, so its statements stay in effect until the latest compaction, before
-    which they're dropped (`in_window` is `False`). Each is a capability part at the block's authority.
+    which they're dropped (`in_window` is `False`). Each is a capability part at the block's authority. It supersedes
+    operator text when it states a loaded capability's block that a statement in the operator's voice last stated, or
+    names one of the `superseded` capabilities, whose text the window `message` opened left out.
     """
     if not in_window:
         return []
+    restated = lowered.apply(part)
+    supersedes_operator = loaded.supersede(part) if loaded.tracks(part) else False
     return lowered_instruction_statement(
-        part, restated=lowered.apply(part), timestamp=message.timestamp or _utils.now_utc()
+        part,
+        restated=restated,
+        timestamp=message.timestamp or _utils.now_utc(),
+        supersedes_operator=supersedes_operator or named_capability_id(part.id) in superseded,
     )
 
 

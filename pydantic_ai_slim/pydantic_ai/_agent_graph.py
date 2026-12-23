@@ -168,10 +168,12 @@ from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
     LoadedInstructionValues,
+    LoweredCapabilities,
     instruction_window,
     loaded_instruction_withdrawal,
     loaded_part_capability_id,
     lowered_block_id,
+    lowered_capability_ids,
     recorded_prefix,
     restate_loaded_instructions,
     update_instruction_history,
@@ -257,6 +259,7 @@ from .toolsets._capability_owned import stored_tool_members
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
+    owned_instruction_sources,
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
@@ -887,6 +890,8 @@ class _StepRecording:
     """The thinking effort currently recorded, as `_record_model_settings_changes` resolves it."""
     rewrites_outside_prefix: bool
     """Whether the instructions were recorded for a model that reads dynamic rewrite-mode blocks outside the prefix."""
+    lowered: LoweredCapabilities
+    """The capabilities below operator authority, by id, with their toolsets (see `update_instruction_history`)."""
     compacted: list[_messages.ModelMessage] | None = None
     """The compacted messages the current attempt sends, which the instruction window is found in instead of `messages`.
 
@@ -1003,6 +1008,7 @@ class _StepRecording:
             self.targets,
             removed=self.removed,
             rewrites_outside_prefix=self.rewrites_outside_prefix,
+            lowered=self.lowered,
         )
         for target in self.instruction_targets:
             if sent is None:
@@ -6194,6 +6200,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         rewrites_outside_prefix = (
             hook_kept_parts and request_context.model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
         )
+        block_authorities = self._loaded_block_authorities(ctx)
+        # A lowered capability whose text the prefix carries in the operator's voice opens a new window without it.
+        lowered = owned_instruction_sources(
+            ctx.deps.tool_manager.toolset,
+            lowered_capability_ids(
+                block_id for block_id, authority in block_authorities.items() if authority != 'operator'
+            ),
+        )
         request_context.model_request_parameters = withhold_unowned_toolset_ids(
             replace(
                 hook_parameters,
@@ -6203,6 +6217,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     recording_targets,
                     removed=self._step_removed_instruction_ids,
                     rewrites_outside_prefix=rewrites_outside_prefix,
+                    lowered=lowered,
                 ),
                 instruction_visibility=None,
             ),
@@ -6219,7 +6234,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 for capability_id, capability in ctx.deps.capabilities.items()
                 if capability.defer_loading is not True
             },
-            authorities=self._loaded_block_authorities(ctx),
+            authorities=block_authorities,
         )
         update_lowered_instruction_history(
             messages, loaded_parts, self._lowered_authorities, recording_targets, loaded=loaded
@@ -6257,6 +6272,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             sent=request_context.model_request_parameters.instruction_parts,
             effort=effort,
             rewrites_outside_prefix=rewrites_outside_prefix,
+            lowered=lowered,
         )
 
     async def _prepare_for_attempt_model(
