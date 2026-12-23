@@ -1251,7 +1251,8 @@ unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` o
 modifying `messages`, `await commit_messages(...)` persists and swaps history between turns,
 `await compact_history(*, focus=None, reason='manual', capabilities=())` compacts retained
 history through the conversation's agent (`AbstractAgent.compact_history`) and commits only
-when a capability compacts (`result.compactions` is non-empty) (`capabilities` is typed
+when a capability compacts (`result.compactions` is non-empty; `coder`'s tool-result clearing
+doesn't answer a manual request, so with the `compaction` plugin off, pass or bind a strategy) (`capabilities` is typed
 `AgentCapability[object]` because deps are contravariant, so pass a capability that does not
 depend on deps, such as an inline `NativeCompaction()`, or construct a deps-typed one, such as
 one stored from `get_capabilities`, so it infers as `object` here),
