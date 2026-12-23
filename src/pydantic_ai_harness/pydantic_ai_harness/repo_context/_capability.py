@@ -736,6 +736,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             is_target = current == directory
             await self._enqueue_directory(
                 ctx,
+                state,
                 current,
                 in_history,
                 written_file=written_file if is_target else None,
@@ -802,6 +803,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     async def _enqueue_directory(
         self,
         ctx: RunContext[AgentDepsT],
+        state: _RunState,
         directory: Path,
         in_history: dict[str, str | None],
         *,
@@ -810,9 +812,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         written_file: Path | None = None,
         lowered: bool = False,
     ) -> None:
-        state = self._state(ctx)
         if not state.by_authority:
-            await self._enqueue_unpatched_directory(ctx, directory, in_history, written_file=written_file)
+            await self._enqueue_unpatched_directory(ctx, state, directory, in_history, written_file=written_file)
             return
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames, state.excluded_files)
@@ -857,6 +858,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     async def _enqueue_unpatched_directory(
         self,
         ctx: RunContext[AgentDepsT],
+        state: _RunState,
         directory: Path,
         in_history: dict[str, str | None],
         *,
@@ -868,7 +870,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         for the note's source, after the rest; the note is always repository data or a pointer, whatever the file's
         authority.
         """
-        state = self._state(ctx)
         key = str(directory)
         path = await dir_context_file_path(ctx.workspace, directory, self.filenames, state.excluded_files)
         context_file = None
