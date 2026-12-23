@@ -15,11 +15,13 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Com
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    CompactionSurvival,
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     ToolCallPart,
-    ToolReturnPart,
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import (
@@ -85,6 +87,28 @@ class _PlanApproved(BaseModel):
     run_id: str | None
 
 
+@dataclass(kw_only=True)
+class _PlanApprovedForRunPart(
+    InstructionCapabilityPart,
+    namespace='plan_mode',
+    name='plan_approved_for_run',
+    compaction_survival=CompactionSurvival(keep_latest_by=('plan_mode_id',), lifetime='run'),
+):
+    """What `PlanMode` records when a plan is approved while its `active` function still returns `True`.
+
+    It keeps plan mode off for the rest of the run that recorded it: a compaction in that run adds it again, and a
+    later run doesn't read it. An approval after which `active` returns `False` records none, so plan mode loads again
+    when `active` next returns `True`, in the same run too.
+    """
+
+    plan_mode_id: str | None
+    """The id the approved `PlanModeGuard` is registered under. Never sent to the model."""
+
+    run_id: str | None
+    """The run the plan was approved in, which a compaction doesn't change wherever it adds the part again. Never sent
+    to the model."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class PlanApprovalRequest:
     """An `exit_plan_mode` call held until a person approves or asks to revise the plan."""
@@ -131,8 +155,13 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
 
     With `True`, `PlanMode` loads this capability as a run starts, unless the conversation's history records it
     unloaded since, as after an approved plan. A function is read as each run starts and before each model request:
-    plan mode is loaded while it returns `True`, except for the rest of a run in which a plan was approved, and unloaded
-    while it returns `False`.
+    plan mode is loaded while it returns `True` and unloaded while it returns `False`. It's also read before each tool
+    call while plan mode isn't loaded, so a call made before plan mode loads, such as one of the response the function
+    started returning `True` during, is denied as plan mode would deny it.
+
+    An approval switches plan mode off. If the function still returns `True` once `on_approve` has run, plan mode stays
+    off for the rest of that run, compaction included; if `on_approve` made it return `False`, plan mode loads again
+    when it next returns `True`, in the same run too.
     """
 
     _: KW_ONLY
@@ -224,10 +253,22 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             result = self.on_approve(ctx)
             if inspect.isawaitable(result):
                 await result
+        capability_id = _registered_id(self, ctx)
+        if callable(self.active) and self.active(ctx):
+            # `PlanMode` would load plan mode again before the next request, so the approval keeps it off for the rest
+            # of the run, recorded in history so a compaction in the run keeps it.
+            ctx.enqueue(
+                _PlanApprovedForRunPart(
+                    content='The user approved the plan, so plan mode stays off for the rest of this run.',
+                    source=OperatorSource(),
+                    plan_mode_id=capability_id,
+                    run_id=ctx.run_id,
+                )
+            )
         # From a tool hook, which runs outside durable units, so the unload is recorded on the next request, or at the
         # end of the history if the run ends first. The calls of this response that run after this one still run under
         # plan mode: the model made them before it knew the plan was approved.
-        ctx.unload_capability(_registered_id(self, ctx) or self)
+        ctx.unload_capability(capability_id or self)
 
     async def before_tool_execute(
         self,
@@ -244,11 +285,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             # loaded too late to validate isn't run, as the run refuses the calls a load reaches before they start.
             await self._approve_exit(ctx)
             return args
-        denied = _denied_action(ctx, tool_def, args)
-        if denied is not None:
-            action, message = denied
-            _trace(ctx, decision='deny', action=action)
-            raise SkipToolExecution(ToolDenied(message))
+        _deny_as_plan_mode(ctx, tool_def, args)
         return args
 
 
@@ -257,15 +294,22 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
     """Load `guard` as a run starts, following its `active`, and keep it in step with an `active` function.
 
     `PlanModeGuard` is deferred, so its own hooks don't run until it's loaded: this always-on part of `PlanMode` loads
-    it. Everything it decides is read from the run: which capabilities are active, which the application unloaded, and
+    it, and denies what it would for a call made while an `active` function wants it but it isn't loaded yet.
+    Everything it decides is read from the run: which capabilities are active, which the application unloaded, and
     the approvals in history.
     """
 
     guard: PlanModeGuard[AgentDepsT]
 
+    telemetry_namespace = 'plan_mode'
+
     @classmethod
     def get_serialization_name(cls) -> str | None:
         return None
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Run outside `Permissions`, as the guard does, so its denials happen before permission prompts."""
+        return CapabilityOrdering(wraps=[Permissions])
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Load plan mode for a new conversation, or as `active` says."""
@@ -289,10 +333,35 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
             self._follow(ctx, active(ctx), request_context.messages)
         return request_context
 
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Deny what plan mode would for a call made while an `active` function wants it, before it loads.
+
+        `guard` loads before the next model request, so the calls of the response the function started returning
+        `True` during would otherwise run unguarded. `exit_plan_mode` is `guard`'s own tool, which can't be called
+        while it isn't loaded.
+        """
+        del call
+        active = self.guard.active
+        if (
+            callable(active)
+            and not plan_mode_loaded(self.guard, ctx)
+            and active(ctx)
+            and not _approval_latched(self.guard, ctx)
+        ):
+            _deny_as_plan_mode(ctx, tool_def, args)
+        return args
+
     def _follow(self, ctx: RunContext[AgentDepsT], wanted: bool, messages: Sequence[ModelMessage]) -> None:
         """Load or unload `guard` as `wanted` says, with `messages` the history the next model request is made from."""
         loaded = plan_mode_loaded(self.guard, ctx)
-        if wanted and not loaded and not _approved_in_run(ctx):
+        if wanted and not loaded and not _approval_latched(self.guard, ctx):
             ctx.load_capability(self.guard)
         elif not wanted and loaded and not _continues_suspended(messages):
             # An unload can't reach the calls of a suspended response being continued, so it waits for the next request.
@@ -503,6 +572,15 @@ def _denied_action(
     return None
 
 
+def _deny_as_plan_mode(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> None:
+    """Skip this tool call with plan mode's denial, when plan mode denies it."""
+    denied = _denied_action(ctx, tool_def, args)
+    if denied is not None:
+        action, message = denied
+        _trace(ctx, decision='deny', action=action)
+        raise SkipToolExecution(ToolDenied(message))
+
+
 def plan_mode_loaded(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
     """Whether `guard` is active in `ctx`, which is whether plan mode is on."""
     capability_id = _registered_id(guard, ctx)
@@ -523,16 +601,13 @@ def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str | Non
     return guard.id
 
 
-def _approved_in_run(ctx: RunContext[Any]) -> bool:
-    """Whether a plan was approved in this run: an `exit_plan_mode` call ran, which it only does once approved."""
-    return any(
-        isinstance(message, ModelRequest)
-        and message.run_id == ctx.run_id
-        and any(
-            isinstance(part, ToolReturnPart) and part.tool_kind == EXIT_PLAN_MODE_KIND.id and part.outcome == 'success'
-            for part in message.parts
-        )
+def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
+    """Whether an approval in this run keeps `guard` unloaded for the rest of it: see `_PlanApprovedForRunPart`."""
+    capability_id = _registered_id(guard, ctx)
+    return ctx.run_id is not None and any(
+        isinstance(part, _PlanApprovedForRunPart) and part.plan_mode_id == capability_id and part.run_id == ctx.run_id
         for message in ctx.messages
+        for part in message.parts
     )
 
 
