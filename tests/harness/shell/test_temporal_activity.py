@@ -244,6 +244,15 @@ async def test_run_command_keeps_its_timeout_in_a_long_activity(tmp_path: Path) 
     assert 'done' in str(returned)
 
 
+async def test_run_command_keeps_a_timeout_below_the_floor_in_an_activity(tmp_path: Path) -> None:
+    # The 0.1 s floor bounds the activity's share only: it never lengthens a shorter timeout the caller asked for.
+    toolset = _run_command_toolset()
+    backend = RecordedTimeouts(tmp_path, time_out=True)
+    returned = await _activity(timedelta(minutes=5)).run(toolset.run_command, _ctx(backend), 'sleep 60', timeout=0.05)
+    assert backend.timeouts == [0.05]
+    assert str(returned).endswith('[Command timed out after 0.05s]')
+
+
 class PollWatch(LaunchWatch):
     """Lets a test wait until a retry reads a job's status, and can hide it as not yet published."""
 
