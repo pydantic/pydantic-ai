@@ -786,7 +786,9 @@ async def test_project_instructions_are_stated_again_after_a_compaction() -> Non
     ]
     result = await agent.run('next', message_history=history)
     # In full, not as a change against the statement the compaction dropped.
-    assert [(s.content, s.change, s.base_hash) for s in project_states(result.new_messages())] == [('Rule.', None, None)]
+    assert [(s.content, s.change, s.base_hash) for s in project_states(result.new_messages())] == [
+        ('Rule.', None, None)
+    ]
 
 
 async def test_project_instructions_are_decided_from_the_history_by_each_new_agent(tmp_path: Path) -> None:
