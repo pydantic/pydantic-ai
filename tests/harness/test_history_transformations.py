@@ -851,7 +851,14 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _BUILDS,
     ),
     **dict.fromkeys(
-        ['pydantic_ai._mcp.map_from_mcp_params', 'pydantic_ai_harness.browser_use._model._map_messages'], _FOREIGN
+        [
+            'pydantic_ai._mcp.map_from_mcp_params',
+            'pydantic_ai_harness.browser_use._model._map_messages',
+            # Rebuilt from the gen_ai OpenTelemetry messages a run's span recorded in Logfire.
+            'pydantic_ai_harness.conversation_search._logfire.LogfireHistorySource.run_history',
+            'pydantic_ai_harness.conversation_search._logfire.otel_to_messages',
+        ],
+        _FOREIGN,
     ),
     **dict.fromkeys(
         [
