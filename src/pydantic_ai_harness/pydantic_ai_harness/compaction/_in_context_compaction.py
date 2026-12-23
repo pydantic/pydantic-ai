@@ -300,7 +300,7 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
                 ctx, strategy=self.strategy_id, skipped='no_record', error=error, messages=messages
             )
             return None
-        part = CompactionPart(content=record.render())
+        part = CompactionPart(content=record.render(), own_model=True)
         tail = messages[kept_from:]
         compacted = [with_part(current_standing(standing, messages, tail), part), *tail]
         compacted = reinject_pinned(messages, compacted, protected_tail=len(tail))

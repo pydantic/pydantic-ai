@@ -253,7 +253,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         system, part, call, returned = sent_parts(recorder.requests[0])
         assert (system, part, call, returned) == (
             messages[0].parts[0],
-            CompactionPart(content='Searched.'),
+            CompactionPart(content='Searched.', own_model=True),
             messages[1].parts[0],
             messages[2].parts[0],
         )
@@ -272,7 +272,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert sent_parts(recorder.requests[0])[:3] == [
             messages[0].parts[0],
             messages[1].parts[0],
-            CompactionPart(content='Greeted.'),
+            CompactionPart(content='Greeted.', own_model=True),
         ]
 
     async def test_an_answered_prompt_for_one_request_isnt_put_back(self):
@@ -288,7 +288,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         result = await agent.run('Book it.', message_history=messages, compact=True)
 
         system, part, kept = sent_parts(recorder.requests[0])
-        assert (system, part) == (messages[0].parts[0], CompactionPart(content='Searched.'))
+        assert (system, part) == (messages[0].parts[0], CompactionPart(content='Searched.', own_model=True))
         assert isinstance(kept, UserPromptPart) and kept.content == 'Book it.'
         assert all(p is not one_off for message in result.all_messages() for p in message.parts)
 
@@ -934,7 +934,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         result = await agent.run('next', message_history=messages, compact=True)
 
-        assert sent_parts(recorder.requests[0])[:2] == [CompactionPart(content='s'), pinned]
+        assert sent_parts(recorder.requests[0])[:2] == [CompactionPart(content='s', own_model=True), pinned]
         assert result.compactions[0].kept_from == 2
 
     async def test_leaves_a_context_overflow_to_the_next_handler(self):

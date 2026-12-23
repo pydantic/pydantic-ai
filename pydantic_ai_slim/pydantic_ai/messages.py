@@ -4851,6 +4851,16 @@ class CompactionPart:
     Pydantic AI Harness's `SummarizingCompaction` marks the summaries it writes here.
     """
 
+    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
+    """Whether the model continuing this conversation wrote the summary, as Pydantic AI Harness's
+    `InContextCompaction` has it do, rather than a separate summarization model.
+
+    Carried to [`source`][pydantic_ai.messages.CompactionPart.source] as
+    [`ModelSource.own_model`][pydantic_ai.messages.ModelSource.own_model]; the summary's authority stays `'none'`
+    either way. Left out of the serialized part when `False`, so stored histories that don't set it serialize as
+    before.
+    """
+
     part_kind: Literal['compaction'] = 'compaction'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -4874,16 +4884,17 @@ class CompactionPart:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
         # `encrypted_content` and `kind` were fields.
-        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', 'own_model': False, **state})
         self.__post_init__()
 
     @property
     def source(self) -> CapabilityPartSource:
         """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
 
-        A summary another model wrote of what it replaces.
+        A summary a model wrote of what it replaces: the conversation's own model when
+        [`own_model`][pydantic_ai.messages.CompactionPart.own_model] is set.
         """
-        return ModelSource('summarization model')
+        return ModelSource('summarization model', own_model=self.own_model)
 
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
@@ -5735,6 +5746,15 @@ class ModelSource:
     """The model's role, as the notes about its text name it, such as `'trajectory judge'`: "the trajectory judge"."""
 
     _: KW_ONLY
+
+    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
+    """Whether the model continuing this conversation wrote the content earlier, such as a summary it wrote of its
+    own history, rather than a separate model.
+
+    It records who wrote the text and doesn't change its authority, which stays `'none'`. Notes don't use it yet:
+    they name `author` either way. Left out of the serialized source when `False`, so stored histories that don't set
+    it serialize as before.
+    """
 
     source_kind: Literal['model'] = 'model'
     """Source type identifier, used as a discriminator."""
