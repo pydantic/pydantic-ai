@@ -2386,6 +2386,10 @@ class TestPerRunCallables:
         assert result == '<secret>x_secret</secret>'
         assert factory.requests[0].browser_session.cdp_url == 'ws://sync.example:9222'
         assert factory.requests[0].browser_session.browser_profile.user_agent == 'async-ua'
+        assert factory.requests[0].browser_session.browser_profile.allowed_domains == [
+            'http*://example.com',
+            'http*://www.example.com',
+        ]
 
         # Sync `browser_profile` returning `None` falls back to default headless profile.
         factory_none = _success_factory('plain')
