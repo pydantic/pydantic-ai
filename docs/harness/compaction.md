@@ -118,6 +118,8 @@ The window is the model's [`context_window`](../models/overview.md#inspecting-a-
 
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it, the budget follows.
 
+Under durable execution, a model request records the window of the model that served it on its response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read the window the latest response from that model recorded ahead of the one it reports now, so a replay under another release or pricing data decides as the recorded run did.
+
 ### When the window does not resolve
 
 Local endpoints, bespoke deployments, registry models without a recorded window, and a `FallbackModel` with no windowed model resolve to nothing. `CompactionThreshold(fraction=...)` then doesn't compact, and warns once; a request that overflows the window is still compacted and retried. The harness capabilities that take a fraction take it of `fallback_context_window` instead, by default a conservative 200K (`DEFAULT_CONTEXT_WINDOW`): compacting early costs one summary, overestimating costs the request. Pass the window you know as `context_window=`:
