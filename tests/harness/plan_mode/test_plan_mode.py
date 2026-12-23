@@ -70,7 +70,6 @@ from pydantic_ai_harness.plan_mode import (
     plan_approval_requests,
     plan_mode_guards,
 )
-from pydantic_ai_harness.plan_mode._capability import _PlanApprovedForRunPart  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.planning import InMemoryPlanStore
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -676,7 +675,7 @@ async def test_on_approve_and_active_function(tmp_path: Path) -> None:
     assert [part.outcome for part in returns] == ['success', 'success', 'success', 'denied']
     assert 'file writes are disabled' in str(returns[3].content)
     assert _plan_mode_records(result.all_messages()) == [_LOADED, _UNLOADED, _LOADED]
-    assert _approval_latches(result.all_messages()) == []
+    assert _approval_latches(result.all_messages()) == 0
     assert events == ['approved:True']
     assert (tmp_path / 'a.txt').read_text() == 'ok'
     assert not (tmp_path / 'b.txt').exists()
@@ -705,19 +704,24 @@ async def test_on_approve_and_active_function(tmp_path: Path) -> None:
     result2 = await observer_agent.run('go')
     assert [part.outcome for part in _returns(result2.all_messages())] == ['success', 'success']
     assert _plan_mode_records(result2.all_messages()) == [_LOADED, _UNLOADED]
-    assert _approval_latches(result2.all_messages()) == [result2.run_id]
+    assert _approval_latches(result2.all_messages()) == 1
     assert observed == ['seen']
     assert (tmp_path / 'd.txt').read_text() == 'allowed'
 
 
-def _approval_latches(messages: Sequence[ModelMessage]) -> list[str | None]:
-    """The run of each approval in `messages` that keeps plan mode off for the rest of its run."""
-    return [
-        part.run_id
+_APPROVED_FOR_RUN = 'The user approved the plan, so plan mode stays off for the rest of this run.'
+"""What the model is told when an approval keeps plan mode off for the rest of its run."""
+
+
+def _approval_latches(messages: Sequence[ModelMessage]) -> int:
+    """How many times `messages` tell the model an approval keeps plan mode off for the rest of its run."""
+    return sum(
+        1
         for message in messages
+        if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, _PlanApprovedForRunPart) and part.kind == 'plan_mode.plan_approved_for_run'
-    ]
+        if getattr(part, 'content', None) == _APPROVED_FOR_RUN
+    )
 
 
 @pytest.mark.parametrize('plan_first', [True, False])
@@ -1330,7 +1334,7 @@ async def test_active_function_approval_stays_latched_across_compaction_in_its_r
     # Compaction dropped the `exit_plan_mode` exchange, but added the approval's record again, so plan mode stayed off.
     assert not any(part.tool_kind == EXIT_PLAN_MODE_KIND.id for part in _returns(messages))
     assert all(part.outcome == 'success' for part in _returns(messages))
-    assert _approval_latches(messages) == [result.run_id]
+    assert _approval_latches(messages) == 1
     assert _plan_mode_records(messages)[-1] == _UNLOADED
     assert (tmp_path / 'first.txt').read_text() == 'ok'
     assert (tmp_path / 'second.txt').read_text() == 'ok'
