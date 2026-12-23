@@ -18,11 +18,20 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentStreamEvent, DeferredToolRequests, RunContext, SkipModelRequest
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentStreamEvent,
+    DeferredToolRequests,
+    RunContext,
+    SkipModelRequest,
+    ToolDenied,
+)
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     BinaryContent,
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -35,6 +44,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolResults
 from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.peers import PeerMessagePart
@@ -1233,6 +1243,86 @@ async def test_held_steering_waits_out_the_turns_that_resume_a_pause(
     await session.prompt('next')
     assert [part.content for part in seen_requests[-1].parts if _typed(part)] == ['unread', 'next']
     assert session.unread_steering == []
+
+
+async def test_steering_at_a_deferred_tool_pause_is_recorded_and_read_once_on_resume() -> None:
+    """Steering a run takes as it pauses for deferred tools is recorded at the pause and read once on resume (#19144).
+
+    `drain_pending_messages_at_end` drains the accepted steering into history marked as part of the pause, emitting the
+    `EnqueuedMessagesEvent` that makes the footer read 'Steering delivered' even though the paused run never sends the
+    steering to the model. So it is not held for the next prompt, and resuming the pause with the calls' results sends
+    the steering to the model exactly once.
+    """
+    seen_typed: list[list[object]] = []
+    started, release = anyio.Event(), anyio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        seen_typed.append(
+            [part.content for m in messages if isinstance(m, ModelRequest) for part in m.parts if _typed(part)]
+        )
+        last = messages[-1]
+        assert isinstance(last, ModelRequest)
+        if any(isinstance(part, ToolReturnPart) for part in last.parts):
+            # Resuming with the declined call's result: the model reads the whole history, steering included.
+            yield 'done'
+            return
+        started.set()
+        await release.wait()
+        yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
+
+    agent = Agent(FunctionModel(stream_function=stream), output_type=[str, DeferredToolRequests], deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    def need_approval() -> str:
+        return 'approved'  # pragma: no cover
+
+    session = Session(agent, deps=None)
+    delivered_status: list[str] = []
+
+    async def capture(event: AgentStreamEvent) -> None:
+        if isinstance(event, EnqueuedMessagesEvent):
+            delivered_status.append(session.steering_status())
+
+    session.on_stream_event = capture
+
+    result: AgentRunResult[str | DeferredToolRequests] | None = None
+
+    async def run_until_pause() -> None:
+        nonlocal result
+        result = await session.prompt('go')
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(run_until_pause)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        # The run takes the steering while it is streaming the response that pauses it.
+        assert session.steer('mid')
+        release.set()
+
+    assert result is not None
+    assert isinstance(result.output, DeferredToolRequests)
+    # The pause drained the steering into history and counted it delivered, though the model never read it.
+    assert delivered_status == ['Steering delivered: 1']
+    assert seen_typed[0] == ['go'], 'the paused run sent the model the prompt, not the steering it took as it paused'
+    # The steering is recorded after the paused response, not held for the next prompt.
+    assert session.unread_steering == []
+    assert session.steering_status() == ''
+    response_index = next(i for i, m in enumerate(session.messages) if isinstance(m, ModelResponse))
+    steering = [
+        i
+        for i, m in enumerate(session.messages)
+        if isinstance(m, ModelRequest) and any(_typed(p) and p.content == 'mid' for p in m.parts)
+    ]
+    assert len(steering) == 1 and steering[0] > response_index
+
+    # Resuming the pause with the call declined sends the recorded steering to the model exactly once.
+    call_id = result.output.approvals[0].tool_call_id
+    resumed = await agent.run(
+        message_history=session.messages,
+        deferred_tool_results=DeferredToolResults(approvals={call_id: ToolDenied()}),
+    )
+    assert resumed.output == 'done'
+    assert seen_typed[-1] == ['go', 'mid']
 
 
 @pytest.mark.parametrize('parallel', [False, True])
