@@ -44,6 +44,14 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 """Every `DEFAULT_*_PATTERNS` table the package defines, and the default command patterns `RequireVerification`
 compiles, with the flags the package compiles them with."""
 
+TABLE_METHODS: dict[str, Method] = {'DEFAULT_VERIFICATION_COMMANDS': 'match'}
+"""The method each table's patterns run with, where the call that compiles them runs one way only.
+
+`RequireVerification._verifies` calls `pattern.match(step)` on each stripped `&&` step of the last statement, so
+`DEFAULT_VERIFICATION_COMMANDS` is checked with `match`, as the code calls it. Its edit commands are searched in
+`_is_edit_command`, so `DEFAULT_EDIT_COMMANDS` keeps the default `scan`.
+"""
+
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
     'artifact_scanning/_scanner.py::ArtifactScanner.__post_init__': (
@@ -78,10 +86,22 @@ _SCAN = PackageScan(Path(pydantic_ai_harness.__file__).parent)
 
 @pytest.mark.parametrize(
     ('pattern', 'flags', 'method'),
-    [pytest.param(*p, id=label) for label, p in _SCAN.checked_patterns(PATTERN_TABLES).items()],
+    [pytest.param(*p, id=label) for label, p in _SCAN.checked_patterns(PATTERN_TABLES, TABLE_METHODS).items()],
 )
 def test_scanning_is_linear(pattern: str, flags: int, method: Method):
     assert linearity_failure(pattern, flags, method) is None
+
+
+def test_the_verification_commands_run_with_match():
+    """`_verifies` matches each stripped step, so the oracle checks those patterns with `match`, as the code calls
+    them; the edit commands it searches keep `scan`."""
+    checked = _SCAN.checked_patterns(PATTERN_TABLES, TABLE_METHODS)
+    assert {
+        method for label, (_, _, method) in checked.items() if label.startswith('DEFAULT_VERIFICATION_COMMANDS[')
+    } == {'match'}
+    assert {method for label, (_, _, method) in checked.items() if label.startswith('DEFAULT_EDIT_COMMANDS[')} == {
+        'scan'
+    }
 
 
 @pytest.mark.parametrize(
