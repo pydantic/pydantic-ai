@@ -491,8 +491,7 @@ def _canonicalizing_schema(
     exact, and it's what lets both sides use the class they imported.
 
     A copy whose fields differ, made before an edited class was defined again, such as by `importlib.reload`, is
-    serialized with its own class's schema and `config` instead, so what's saved is exactly the fields it has. Loading
-    it goes through the registered class, which fills in a field it added from its default.
+    serialized with its own class's schema and `config` instead, so what's saved is exactly the fields it has.
 
     That side may not have imported the class's module at all. Pydantic resolves postponed annotations against
     `sys.modules`, so when they don't resolve there, the schema is built again with the host's module put there.
