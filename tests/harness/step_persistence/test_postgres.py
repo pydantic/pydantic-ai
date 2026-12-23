@@ -381,6 +381,21 @@ class TestPostgresStepStoreRetention:
         resumable = await store.latest_snapshot(run_id='r1')
         assert resumable is not None and resumable.step_index == 0
 
+    async def test_pruning_is_one_statement(self, pool: SqlitePool) -> None:
+        """The prune ranks and deletes in one statement, so a save committing meanwhile isn't deleted.
+
+        Not a VCR test: this is the store's SQL, which no provider exchange involves.
+        """
+        store = PostgresStepStore(pool, media_store=None, max_snapshots_per_run=2)
+        for step in range(2):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step, messages=_user_messages()))
+        pool.statements.clear()
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=_user_messages()))
+        touching = [s for s in pool.statements if 'step_persistence_snapshots' in s and not s.startswith('INSERT')]
+        assert len(touching) == 1 and touching[0].startswith('DELETE FROM step_persistence_snapshots')
+        assert [s.step_index for s in await store.list_snapshots(run_id='r1')] == [1, 2]
+
     async def test_keyed_writes_are_idempotent_after_pruning(self, pool: SqlitePool) -> None:
         """The key ledger outlives the snapshot row, so a late replay cannot resurrect it."""
         store = PostgresStepStore(pool, media_store=None, max_snapshots_per_run=1)

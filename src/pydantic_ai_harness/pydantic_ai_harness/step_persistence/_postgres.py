@@ -68,7 +68,6 @@ from pydantic_ai_harness.step_persistence._store import (
     _AutoMedia,  # pyright: ignore[reportPrivateUsage]
     _event_from_row,  # pyright: ignore[reportPrivateUsage]
     _opt_str,  # pyright: ignore[reportPrivateUsage]
-    _retained_seqs,  # pyright: ignore[reportPrivateUsage]
     _run_from_row,  # pyright: ignore[reportPrivateUsage]
     _snapshot_state,  # pyright: ignore[reportPrivateUsage]
     _tool_effect_from_row,  # pyright: ignore[reportPrivateUsage]
@@ -77,7 +76,6 @@ from pydantic_ai_harness.step_persistence._store import (
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     RunRecord,
-    SnapshotState,
     StepEvent,
     ToolEffectRecord,
 )
@@ -457,32 +455,24 @@ class PostgresStepStore:
         deleted snapshot row never removes a media row -- orphaned-blob GC is
         a separate concern (see the capability README non-goals).
 
-        The retain set comes from `_retained_seqs`, so the newest overall and
-        the newest `complete` survive even when the newest `keep` rows are
-        all `interrupted`. It is bound as one array parameter, so its size
-        does not grow the statement.
+        The retain set is `_retained_seqs`'s: the newest `max_snapshots_per_run` rows by `seq`, which include the newest
+        overall, plus the newest `complete` one, so both read modes stay served even when the newest rows are all
+        `interrupted`. A row stored without a state reads as `complete`, as `_snapshot_state` reads it.
 
-        The `DELETE` is also limited to the rows this prune enumerated. Under
-        `READ COMMITTED` each statement takes its own snapshot, so a save that
-        commits between the `SELECT` and the `DELETE` would otherwise have its
-        row deleted without the retain rule having seen it. Concurrent saves
-        can leave a run above the bound until the next save prunes it.
+        One statement, so it reads the run's rows from one snapshot: under `READ COMMITTED` a save that commits while
+        it runs is neither ranked nor deleted. Concurrent saves can leave a run above the bound until the next save
+        prunes it.
         """
         if self._max_snapshots_per_run is None:
             return
-        rows = await connection.fetch(f'SELECT seq, state FROM {self._snapshots_table} WHERE run_id = $1', run_id)
-        entries: list[tuple[int, SnapshotState]] = []
-        for row in rows:
-            seq = row[0]
-            assert isinstance(seq, int)
-            entries.append((seq, _snapshot_state(row[1])))
-        retained = _retained_seqs(entries, self._max_snapshots_per_run)
         await connection.execute(
-            f'DELETE FROM {self._snapshots_table} '
-            'WHERE run_id = $1 AND NOT (seq = ANY($2::bigint[])) AND seq = ANY($3::bigint[])',
+            f'DELETE FROM {self._snapshots_table} WHERE run_id = $1 AND seq IN ('
+            'SELECT seq FROM (SELECT seq, row_number() OVER (ORDER BY seq DESC) AS newest '
+            f'FROM {self._snapshots_table} WHERE run_id = $1) ranked WHERE newest > $2) '
+            f'AND seq IS DISTINCT FROM (SELECT MAX(seq) FROM {self._snapshots_table} '
+            "WHERE run_id = $1 AND (state IS NULL OR state = 'complete'))",
             run_id,
-            sorted(retained),
-            sorted(seq for seq, _ in entries),
+            self._max_snapshots_per_run,
         )
 
     async def _snapshot_from_row(
