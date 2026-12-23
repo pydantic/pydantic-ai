@@ -1,9 +1,9 @@
 """What the hook-probe matrices share: the probe's text, the history a run continues, and the checks on what's kept.
 
-`tests/test_capability_hook_probes.py` probes every hook in a standard run, and `tests/realtime/test_hook_probes.py`
-the hooks a realtime session runs. Both check what a probe at some authority wrote with `assert_stored_within` (B) and
-what a follow-up run sends with `assert_sent_within` (A), and classify the methods of `AbstractCapability` that aren't
-hooks in `NOT_A_HOOK`.
+`tests/test_capability_hook_probes.py` probes every hook in a standard run. It checks what a probe at some authority
+wrote with `assert_stored_within` (B) and what a follow-up run sends with `assert_sent_within` (A), and classifies the
+methods of `AbstractCapability` that aren't hooks in `NOT_A_HOOK`. They're here, with public names, so that a matrix
+that drives the hooks another way, such as through a realtime session, checks them the same way.
 """
 
 from __future__ import annotations

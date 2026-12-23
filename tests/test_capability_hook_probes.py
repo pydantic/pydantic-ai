@@ -6,7 +6,7 @@ and what the model is sent, and the system-voice check `tests/conftest.py` turns
 `HookProbe` writes text from one hook, through one `ProbeAction`: it appends a request with a system prompt and user
 text to `ctx.messages`, appends a model response there, edits the application's system prompt in place, raises
 `ModelRetry` with feedback of its own, or, from a tool hook that returns the tool's result, returns `ToolReturn.content`
-of its own. The probe's text and the checks are in `tests/_hook_probes.py`, which the realtime matrix shares. Each
+of its own. The probe's text and the checks are in `tests/_hook_probes.py`, for other matrices to share. Each
 `ProbePoint` in `HOOK_DRIVERS` names the hook, the probe that writes from it and the run that makes it fire. Every
 point runs every action it can take with the probe at `'none'`, `'user'` and `'operator'`, and checks:
 
