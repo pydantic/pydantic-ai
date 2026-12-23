@@ -1531,7 +1531,9 @@ Run `/login claude-agent` to start `claude auth login` on your machine. The firs
 time, Pax uses the login your own Claude Code already has, if any; run it again to
 switch accounts. Pax uses the Claude Code executable bundled with
 `pydantic-ai-slim[claude-agent]` if available, otherwise the `claude` installed for
-you. Pax shows the link Claude Code prints. If the browser cannot reach this
+you. On POSIX, Pax looks for it only in absolute `PATH` directories, skipping entries
+such as `.`, and then in Claude Code's usual install locations. Pax shows the link
+Claude Code prints. If the browser cannot reach this
 machine, Pax passes the code you paste back to that process. Claude Code stores the
 login, not Pax. The `claude-agent:` models use that login through Pydantic AI's
 Claude Agent provider.
@@ -3445,7 +3447,7 @@ You can also redeclare the plugin with your own settings;
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
-| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
+| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 
