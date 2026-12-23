@@ -680,6 +680,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     engine that asks for them as `args_as_sent`.
     """
 
+    _run_error: BaseException | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The error the run is ending with, set only on the context `on_deactivate` gets when the run ends. Read through
+    `run_error`.
+    """
+
     _answered_by: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -763,6 +770,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
         should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
         """
         return RunInstrumentation(self)
+
+    @property
+    def run_error(self) -> BaseException | None:
+        """The error the run is ending with, for `on_deactivate` to read.
+
+        Set only on the context [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] gets
+        when the run (or realtime session) ends: the exception it is ending with, the one its body failed or was
+        cancelled with or one raised while ending it, or `None` when it succeeded. `on_deactivate` runs before
+        [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] and the rest of `wrap_run`, which
+        can still recover the run from this error. It's `None` everywhere else, including for a capability
+        deactivated mid-run because it was unloaded or a per-step factory stopped returning it. A capability that
+        releases a resource there can use it the way `wrap_run` uses the exception it sees, for instance to drop a
+        cleanup error when the run already failed, so the run's own error is the one reported.
+        """
+        return self._run_error
 
     @property
     def model_id(self) -> str | None:
