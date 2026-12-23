@@ -292,6 +292,32 @@ class TestPermissions:
         [request] = person.asked
         assert (request.action, request.subject) == ('command', 'git -C sub push origin main')
 
+    async def test_auto_mode_asks_for_other_git_global_options_clean(self, tmp_path: Path) -> None:
+        _git_repository(tmp_path / 'sub')
+        (tmp_path / 'sub' / 'untracked.txt').write_text('do not delete\n')
+        person = _Person(PermissionDecision(approved=False, reason='not now'))
+        command = 'git --no-pager -c core.pager=cat -C sub clean -fd'
+        agent = _agent(tmp_path, _calls(('run_command', {'command': command})), 'auto', person)
+
+        await agent.run('go')
+
+        assert (tmp_path / 'sub' / 'untracked.txt').exists()
+        [request] = person.asked
+        assert (request.action, request.subject) == ('command', command)
+
+    async def test_auto_mode_asks_for_git_c_option_quoted_path(self, tmp_path: Path) -> None:
+        _git_repository(tmp_path / 'sub dir')
+        (tmp_path / 'sub dir' / 'untracked.txt').write_text('do not delete\n')
+        person = _Person(PermissionDecision(approved=False, reason='not now'))
+        command = 'git -C "sub dir" clean -fd'
+        agent = _agent(tmp_path, _calls(('run_command', {'command': command})), 'auto', person)
+
+        await agent.run('go')
+
+        assert (tmp_path / 'sub dir' / 'untracked.txt').exists()
+        [request] = person.asked
+        assert (request.action, request.subject) == ('command', command)
+
     async def test_read_only_asks_before_writes_and_commands(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=False), PermissionDecision(approved=False))
         model = _calls(
@@ -663,7 +689,22 @@ class TestPermissions:
             ('rm note.txt', False),
             ('git push origin main', True),
             ('git reset --hard HEAD~1', True),
+            ('git -C proj push', True),
+            ('git -C proj reset --hard', True),
+            ('git -C proj clean -fd', True),
+            ('git --no-pager clean -fd', True),
+            ('git -P push', True),
+            ('git -c core.pager=cat clean -fd', True),
+            ('git --git-dir=.git reset --hard', True),
+            ('git --git-dir .git clean -fd', True),
+            ('git -C a -C b push', True),
+            ('git -C "my dir" clean -fd', True),
+            ("git -C 'my dir' push", True),
+            ('git -C my\\ dir clean -fd', True),
             ('git status', False),
+            ('git -C proj status', False),
+            ('git --no-pager log --oneline', False),
+            ('git -C proj log --grep=push', False),
             ('sudo ls', True),
             ('curl https://example.com', True),
             ('uv add httpx', True),

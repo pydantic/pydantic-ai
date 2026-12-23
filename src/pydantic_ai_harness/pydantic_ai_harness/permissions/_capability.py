@@ -103,13 +103,13 @@ _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write
 
 _PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
 """What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
-_GIT_C_OPTION = r'(?:\s+-C\s+\S+)?'
-"""An optional `-C <dir>`, which `git` takes before its subcommand: `git -C repo push` runs on `repo`'s repository."""
+_GIT_GLOBAL_OPTIONS = r"""(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*"""
+"""Options `git` takes before its subcommand, each with its value when it takes one: `git -C repo push`, `git --no-pager -c a=b clean`."""
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    rf'\bgit{_PROGRAM_END}{_GIT_C_OPTION}\s+push\b',
-    rf'\bgit{_PROGRAM_END}{_GIT_C_OPTION}\s+(reset\s+--hard|clean)\b',
+    rf'\bgit{_PROGRAM_END}{_GIT_GLOBAL_OPTIONS}\s+push\b',
+    rf'\bgit{_PROGRAM_END}{_GIT_GLOBAL_OPTIONS}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
     rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
@@ -118,7 +118,8 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
-ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
+ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`.
+The git patterns allow the global options `git` takes before its subcommand, as in `git -C repo push`."""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
