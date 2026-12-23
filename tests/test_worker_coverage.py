@@ -12,7 +12,7 @@ from . import worker_coverage
 
 pytest_plugins = ['pytester']
 
-pytestmark = pytest.mark.subprocess(reason='checks what happens to the coverage of `pytest-xdist` worker processes')
+SUBPROCESS = pytest.mark.subprocess(reason='checks what happens to the coverage of `pytest-xdist` worker processes')
 
 CONFTEST = """
 import os
@@ -51,15 +51,11 @@ def pytest_unconfigure(config):
 """
 
 
-@pytest.mark.parametrize('damaged', [False, True])
-def test_lost_worker_coverage_fails_the_session(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, damaged: bool
-):
-    rcfile = pytester.path / 'coveragerc'
-    rcfile.write_text('[run]\nbranch = true\nparallel = true\nsource = .\n', encoding='utf-8')
+@pytest.fixture(autouse=True)
+def isolated_workers(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let inner workers import `tests.worker_coverage`, without this run's plugins or coverage."""
     monkeypatch.delenv('COVERAGE_PROCESS_CONFIG', raising=False)
-    monkeypatch.setenv('COVERAGE_PROCESS_START', str(rcfile))
-    monkeypatch.setenv('COVERAGE_FILE', str(pytester.path / 'data' / '.coverage'))
+    monkeypatch.delenv('COVERAGE_PROCESS_START', raising=False)
     monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
     # xdist replaces its workers' `sys.path` with the one this process started with, which only has the repo root when
     # an editable install adds it.
@@ -68,13 +64,30 @@ def test_lost_worker_coverage_fails_the_session(
         '_sys_path',
         [str(Path(__file__).parent.parent), *xdist.workermanage._sys_path],  # pyright: ignore[reportPrivateUsage]
     )
-    pytester.makeconftest(f'DAMAGED = {damaged}\n{CONFTEST}')
     pytester.makepyfile('import pytest\n\n@pytest.mark.parametrize("n", range(12))\ndef test_nothing(n):\n    pass\n')
 
+
+def run_with_controller_coverage(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, current: object | None, *args: str
+) -> pytest.RunResult:
+    """Run an inner session whose controller, this process, finds `current` as its active `Coverage`."""
     with monkeypatch.context() as controller:
-        # The controller is this process, which isn't measured in a local run.
-        controller.setattr(worker_coverage, 'Coverage', SimpleNamespace(current=object))
-        result = pytester.runpytest_inprocess('-p', 'xdist', '-n6', '--max-worker-restart=0', '-p', 'no:cacheprovider')
+        controller.setattr(worker_coverage, 'Coverage', SimpleNamespace(current=lambda: current))
+        return pytester.runpytest_inprocess('-p', 'xdist', '-p', 'no:cacheprovider', *args)
+
+
+@SUBPROCESS
+@pytest.mark.parametrize('damaged', [False, True])
+def test_lost_worker_coverage_fails_the_session(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, damaged: bool
+):
+    rcfile = pytester.path / 'coveragerc'
+    rcfile.write_text('[run]\nbranch = true\nparallel = true\nsource = .\n', encoding='utf-8')
+    monkeypatch.setenv('COVERAGE_PROCESS_START', str(rcfile))
+    monkeypatch.setenv('COVERAGE_FILE', str(pytester.path / 'data' / '.coverage'))
+    pytester.makeconftest(f'DAMAGED = {damaged}\n{CONFTEST}')
+
+    result = run_with_controller_coverage(pytester, monkeypatch, object(), '-n6', '--max-worker-restart=0')
 
     lost = [line.split(':')[0] for line in result.outlines if line.startswith('gw')]
     if damaged:
@@ -97,3 +110,20 @@ def test_lost_worker_coverage_fails_the_session(
         assert lost == []
         # Each worker's exit left the file it reported as it was, under the same name.
         assert len(list((pytester.path / 'data').iterdir())) == 6
+
+
+@SUBPROCESS
+def test_session_without_coverage_is_unaffected(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch):
+    pytester.makeconftest(f'DAMAGED = False\n{CONFTEST}')
+    result = run_with_controller_coverage(pytester, monkeypatch, None, '-n1')
+    result.assert_outcomes(passed=12)
+    assert result.ret == pytest.ExitCode.OK
+    result.stdout.no_fnmatch_line('*lost worker coverage*')
+
+
+def test_session_without_xdist_workers_is_unaffected(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch):
+    pytester.makeconftest(f'DAMAGED = False\n{CONFTEST}')
+    result = run_with_controller_coverage(pytester, monkeypatch, object())
+    result.assert_outcomes(passed=12)
+    assert result.ret == pytest.ExitCode.OK
+    result.stdout.no_fnmatch_line('*lost worker coverage*')

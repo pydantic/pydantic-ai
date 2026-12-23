@@ -42,7 +42,10 @@ def pytest_testnodedown(node: WorkerController, error: object | None) -> None:
 
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_sessionfinish(session: pytest.Session) -> Generator[None, object, object]:
-    """Innermost, so it runs after every other plugin's hook and before `pytest-xdist` sends a worker's output."""
+    """Innermost, so it runs before `pytest-xdist` sends a worker's output, and after its controller stops the workers.
+
+    The controller's own hook returns only once every worker process has exited or been killed.
+    """
     try:
         return (yield)
     finally:
