@@ -498,7 +498,6 @@ def _canonicalizing_schema(
     `sys.modules`, so when they don't resolve there, the schema is built again with the host's module put there.
     A class that builds without it is left alone: its module can bind a name differently, such as a shadowed builtin.
     """
-
     frozen = tuple(sorted(config.items()))
 
     def serialize(
