@@ -274,13 +274,15 @@ def _undefined_names_batch(examples: Sequence[CodeExample], tmp_path: Path) -> l
     )
     if result.returncode > 1:  # pragma: no cover - ruff itself failed, not the snippet
         raise RuntimeError(f'ruff failed on doc snippets: {result.stderr or result.stdout}')
-    problems: list[str] = []
-    for raw_path, row, column, message in _F821_FILE.findall(result.stdout):  # pragma: no cover
-        example = by_name[Path(raw_path).name]
-        problems.append(f'{example.path}:{example.start_line + int(row)}:{int(column) + example.indent} {message}')
-    if result.returncode == 1 and not problems:  # pragma: no cover
-        raise RuntimeError(f'ruff reported a violation this cannot read: {result.stdout}')
-    return problems
+    if result.returncode == 1:  # pragma: no cover
+        problems: list[str] = []
+        for raw_path, row, column, message in _F821_FILE.findall(result.stdout):
+            example = by_name[Path(raw_path).name]
+            problems.append(f'{example.path}:{example.start_line + int(row)}:{int(column) + example.indent} {message}')
+        if not problems:
+            raise RuntimeError(f'ruff reported a violation this cannot read: {result.stdout}')
+        return problems
+    return []
 
 
 def _name_checked_snippets() -> list[CodeExample]:
