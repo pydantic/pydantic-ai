@@ -102,6 +102,7 @@ from pydantic_ai_harness.planning import InMemoryPlanStore, PlanItem, Planning
 from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._inline_snapshot import snapshot
 from tests.conftest import RequestCapture, try_import
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 from tests.harness._rendering import sent_messages
@@ -538,6 +539,61 @@ async def test_snapshot_dispatch_failure_is_ignored_and_recorded() -> None:
     assert span.attributes is not None
     assert span.attributes['pydantic_ai.memory.exception_type'] == 'RuntimeError'
     assert operation in {name for name, _ in durability.calls}
+
+
+async def test_recovery_after_a_tool_unit_loads_the_snapshot_once() -> None:
+    """A recovery decides the run's snapshot load again over the journaled operations, and keeps it after a tool call.
+
+    The worker crashes on the request after a `write_memory` call, which changed the stored memory. The recovered run
+    takes the snapshot load and the write from the journal, and the run's state says the snapshot was loaded, so the
+    request after the tool call states the snapshot the run started with, without loading memory again.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    sent: list[list[ModelMessage]] = []
+    crash = True
+    store = InMemoryMemoryStore({'main/MEMORY.md': '- likes tea\n'})
+    # One instance for both attempts, as a worker's agent would hold: the recovery must not see the first attempt's load.
+    memory = Memory[None](store=store)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            return ModelResponse(
+                parts=[ToolCallPart('write_memory', {'content': '- likes coffee'}, tool_call_id='write-1')]
+            )
+        if crash:
+            raise RuntimeError('worker crashed')
+        return ModelResponse(parts=[TextPart('noted')])
+
+    def build() -> Agent[None, str]:
+        return Agent(
+            FunctionModel(model),
+            name='memory_journal',
+            deps_type=type(None),
+            capabilities=[memory, JournalDurability(journal)],
+        )
+
+    with pytest.raises(RuntimeError, match='worker crashed'):
+        await build().run('I like coffee now', run_id='run-1')
+    assert len(sent) == 2
+
+    crash = False
+    result = await build().run('I like coffee now', run_id='run-1')
+
+    assert result.output == 'noted'
+    # The first response and the write came from the journal: only the request that crashed was sent again, and the
+    # write was applied once.
+    assert len(sent) == 3
+    assert store.files['main/MEMORY.md'] == '- likes tea\n- likes coffee\n'
+    # Both attempts loaded the snapshot once, on their first request, and the recovery took it from the journal.
+    assert [position for name, position in journal if name.endswith('.load_snapshot')] == [0]
+    (state,) = _snapshot_parts(result.all_messages())
+    assert '- likes tea' in _snapshot_text(state)
+    assert 'likes coffee' not in _snapshot_text(state)
+    # The recovered request after the tool call carries the run's snapshot, not the memory the write changed.
+    (context,) = _memory_contexts(sent[2])
+    assert '- likes tea' in context
+    assert 'likes coffee' not in context
 
 
 @dataclass

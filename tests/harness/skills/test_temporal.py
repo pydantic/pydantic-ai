@@ -48,7 +48,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.skills import Skills
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal-skills')]
 
 TEMPORAL_PORT = 7257  # avoid conflict with the other Temporal suites
 TASK_QUEUE = 'pydantic-ai-harness-skills-queue'

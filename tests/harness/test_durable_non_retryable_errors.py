@@ -47,6 +47,7 @@ with try_import() as dbos_installed:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
+    from tests.dbos_utils import launch_dbos
 
 with try_import() as aws_lambda_installed:
     from aws_durable_execution_sdk_python.retries import RetryDecision
@@ -155,8 +156,7 @@ def dbos(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DBOS]:
         'name': 'pydantic_non_retryable_tests',
         'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
     }
-    dbos = DBOS(config=config)
-    DBOS.launch()
+    dbos = launch_dbos(config)
     try:
         yield dbos
     finally:
