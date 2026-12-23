@@ -44,6 +44,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ManagedPrompt
 from pydantic_ai_harness.logfire import ManagedPrompt as ManagedPromptFromPackage
 from tests.harness._recording_durability import RecordingDurability
+from tests.harness.conftest import IsPartialDict
 
 DEFAULT = 'You are a helpful assistant.'
 
@@ -793,7 +794,7 @@ async def test_a_durable_run_records_the_resolution() -> None:
     operation = 'prompted__capability__managed-prompt-durable_slug.resolve'
     recorded = [value for name, value in bound.results if name == operation]
     assert recorded == [
-        {'value': {'value': DEFAULT, 'label': None, 'version': None, 'reason': 'code_default'}, 'usage_delta': {}}
+        IsPartialDict(value={'value': DEFAULT, 'label': None, 'version': None, 'reason': 'code_default'})
     ]
 
 
@@ -820,3 +821,26 @@ async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
 
     assert instructions_seen(result.all_messages()) == ['The recorded prompt.', 'The recorded prompt.']
     assert seen == [('production', 3)]
+
+
+class _RecordedBeforeResolveDurability(RecordingDurability):
+    """Replays a run recorded before the resolution was a durable operation, recording each patch it's asked."""
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append(('patch', (patch_id,)))
+        return False
+
+
+async def test_a_durable_run_recorded_before_the_resolve_operation_resolves_inline() -> None:
+    """Its replay resolves the variable inline, scheduling no `resolve` operation its history doesn't have."""
+    capability = ManagedPrompt('inline_slug', default=DEFAULT)
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, _RecordedBeforeResolveDurability()])
+
+    with capability._variable.override('The live prompt.'):  # pyright: ignore[reportPrivateUsage]
+        result = await agent.run('hello')
+
+    assert instructions_seen(result.all_messages()) == ['The live prompt.']
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    assert ('patch', ('pydantic_ai_harness.managed_prompt.durable_resolve',)) in bound.calls
+    assert [name for name, _ in bound.results if name.endswith('.resolve')] == []

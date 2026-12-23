@@ -14,8 +14,15 @@ from logfire.variables import ResolutionReason, ResolvedVariable, Variable
 from pydantic_handlebars import HandlebarsError
 
 from pydantic_ai import TemplateStr
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    Instrumentation,
+    durable_operation,
+)
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -57,6 +64,13 @@ class _Resolution:
 
 
 _RESOLVE_OPERATION = 'resolve'
+
+_DURABLE_RESOLVE_PATCH = 'pydantic_ai_harness.managed_prompt.durable_resolve'
+"""Marks durable runs that record the prompt resolution as the `resolve` operation.
+
+A run recorded before it resolved the variable inline, so its replay resolves inline too and schedules no operation
+its history doesn't have.
+"""
 
 
 def _is_template_variable(variable: Variable[str]) -> bool:
@@ -256,6 +270,10 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         active = self._active.get()
         return active.resolved if active is not None else None
 
+    def durable_traits(self) -> DurableTraits:
+        """The resolution's replay patch, so a durable run recorded before it was an operation replays inline."""
+        return DurableTraits(replay_patches=(_DURABLE_RESOLVE_PATCH,))
+
     def get_ordering(self) -> CapabilityOrdering:
         """Run outermost so the prompt's baggage envelops the whole run, including the run span."""
         return CapabilityOrdering(position='outermost', wraps=[Instrumentation])
@@ -309,9 +327,11 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
 
         Under a durable engine, the resolution is recorded once, so a replay or a resume on another worker reuses it
         rather than resolving again and perhaps picking another version partway through the run. The rebuilt
-        resolution then has no `exception` or `composed_from`. Without one, it's Logfire's own resolution.
+        resolution then has no `exception` or `composed_from`. Without one, or replaying a run recorded before the
+        resolution was recorded, it's Logfire's own resolution.
         """
-        if durable_operation_dispatch(ctx, self, _RESOLVE_OPERATION) is None:
+        dispatched = durable_operation_dispatch(ctx, self, _RESOLVE_OPERATION) is not None
+        if not dispatched or not await replay_patched(ctx, _DURABLE_RESOLVE_PATCH):
             return self._variable.get(targeting_key=targeting_key, attributes=attributes, label=self.label)
         recorded = await self._resolve_recorded(ctx, targeting_key, None if attributes is None else dict(attributes))
         return ResolvedVariable(
