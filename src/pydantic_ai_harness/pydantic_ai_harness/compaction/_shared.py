@@ -832,7 +832,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
 
     The cleared part is marked in its `metadata` when that is `None` or a `dict`, so
     `has_cleared_mark` recognizes it without trusting its model-visible content. A typed part with
-    other metadata can't be marked, so it isn't cleared.
+    other metadata can't be marked, so it isn't cleared. Marks of an earlier placeholder clear are dropped:
+    *placeholder* may be other content, like a pruned summary, that later clears should still replace.
     """
     if not _has_clearable_type(part):
         return None
@@ -841,7 +842,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**_with_cleared_nested_returns(metadata), CLEARED_TOOL_RESULT_METADATA: True}
+        kept = {key: value for key, value in metadata.items() if key not in _PLACEHOLDER_MARKS}
+        metadata = {**_with_cleared_nested_returns(kept), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
         # Only a plain part's clear is recognized by its content, so a cleared typed part without the mark
         # would go unrecognized.
@@ -910,6 +912,9 @@ PLACEHOLDER_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder.v1
 Set next to `CLEARED_TOOL_RESULT_METADATA` by `ClearToolResults` and `DeduplicateFileReads`, so each tells the
 other's placeholders apart from content other strategies leave behind the cleared mark, like a pruned summary.
 """
+
+_PLACEHOLDER_MARKS = (PLACEHOLDER_METADATA, PLACEHOLDER_FUNCTION_METADATA)
+"""The marks of a clear with a placeholder, which `cleared_return` drops when it writes other content."""
 
 
 def _has_placeholder_mark(part: ToolReturnPart) -> bool:
