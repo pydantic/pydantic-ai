@@ -542,8 +542,8 @@ class PromptSurface(io.StringIO):
         which a later erase would count; a progress line such as a `!` command's dots still shows.
         """
         tail = self.transcript.rows(self.transcript.end, width=width) if self._partial else ()
-        if len(tail) > height:
-            # Once the first row scrolls off, the next repaint cannot erase the whole line.
+        if len(tail) >= height:
+            # A repaint cannot erase rows that scrolled off, and tmux saves a screen erased from its top row to history.
             return False
         parts = [erase + INLINE_OFF] if (erase := self._erase_inline()) else []
         if printed := self.transcript.printed(width=width):
