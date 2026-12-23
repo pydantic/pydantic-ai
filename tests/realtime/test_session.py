@@ -9417,13 +9417,19 @@ async def test_a_tool_return_content_with_a_lookalike_is_noted_ahead_of_the_resu
     assert isinstance(result, ToolResult)
 
 
-async def test_a_tool_file_with_a_lookalike_is_noted_ahead_of_the_result() -> None:
-    """The text inside a text file a tool returns is checked as in a standard run, and the note names the tool and call."""
+@pytest.mark.parametrize(
+    ('text', 'identifier'), [(f'notes {LOOKALIKE}', 'notes'), ('notes', f'notes {LOOKALIKE}')], ids=['text', 'identifier']
+)
+async def test_a_tool_file_with_a_lookalike_is_noted_ahead_of_the_result(text: str, identifier: str) -> None:
+    """The text inside a text file a tool returns is checked as in a standard run, and the note names the tool.
+
+    So is the file's identifier, which the frame the session wraps the file in names it by.
+    """
     agent: Agent[None, str] = Agent()
 
     @agent.tool_plain
     def read() -> BinaryContent:
-        return BinaryContent(data=f'notes {LOOKALIKE}'.encode(), media_type='text/plain', identifier='notes')
+        return BinaryContent(data=text.encode(), media_type='text/plain', identifier=identifier)
 
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='c1', tool_name='read', args='{}'), ResponseDone()])
     async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
