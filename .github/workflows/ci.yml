@@ -1412,9 +1412,9 @@ jobs:
             --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
-          PYTEST_SHARD_IGNORE_FILE="$RUNNER_TEMP/shard-ignore.txt" \
-            uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${test_paths[@]}" \
+          uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" \
+            --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-all-extras-${{ matrix.shard }}
@@ -1740,15 +1740,17 @@ jobs:
           # manifest also walks the Harness engines, so a harness change can leave it stale.
           elif [[ "$HARNESS_ONLY" != "true" ]]; then
             shard_args=()
-            shard_ignore_env=()
             if (( SPLITS > 1 )); then
               uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
                 --shards "$SPLITS" --shard "$SHARD" --path tests/durable_exec --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
-              shard_ignore_env=(PYTEST_SHARD_IGNORE_FILE="$RUNNER_TEMP/shard-ignore.txt")
-              shard_args+=(--store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json")
+              shard_args+=(
+                --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt"
+                --store-durations
+                --clean-durations
+                --durations-path "$RUNNER_TEMP/test-durations.json"
+              )
             fi
-            env "${shard_ignore_env[@]}" \
-              uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
+            uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
               "${runner[@]}" --durations=20 -n logical --dist=loadgroup "${shard_args[@]}" tests/durable_exec
           elif [[ "$DURABLE_EXEC_MANIFEST_FRESHNESS" == "true" ]]; then
             uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
@@ -1950,9 +1952,9 @@ jobs:
           (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
           logger=$!
           trap 'kill "$logger" 2>/dev/null || true' EXIT
-          PYTEST_SHARD_IGNORE_FILE="$RUNNER_TEMP/shard-ignore.txt" \
-            uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${test_paths[@]}" \
+          uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" \
+            --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}

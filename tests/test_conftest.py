@@ -256,7 +256,6 @@ def test_drop_root_log_handlers_on_closed_streams() -> None:
             logging.root.removeHandler(handler)
 
 
-<<<<<<< HEAD
 def _teardown_after(item: pytest.Item, change: Callable[[], None]) -> None:
     """Run `main_module_guard`'s teardown wrapper for `item` around `change`, as pytest would after a test."""
     teardown = main_module_guard.pytest_runtest_teardown(item)
@@ -482,17 +481,13 @@ def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
     assert harness.instances[None] is harness.servers[-1]
 
 
-def test_shard_ignore_file_skips_listed_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
-    """`PYTEST_SHARD_IGNORE_FILE` excludes listed modules in O(1) during collection."""
-    monkeypatch.delenv(conftest.SHARD_IGNORE_FILE_ENV_VAR, raising=False)
-    assert conftest._load_shard_ignored_paths(tmp_path) == frozenset()  # pyright: ignore[reportPrivateUsage]
+def test_shard_ignore_file_skips_listed_paths(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    """`--shard-ignore-file` excludes listed modules in O(1) during collection without leaking into subprocesses."""
+    assert conftest._load_shard_ignored_paths(tmp_path, None) == frozenset()  # pyright: ignore[reportPrivateUsage]
 
     ignore_file = tmp_path / 'shard-ignore.txt'
     ignore_file.write_text('tests/test_a.py\n\n  tests/sub/test_b.py  \n', encoding='utf-8')
-    monkeypatch.setenv(conftest.SHARD_IGNORE_FILE_ENV_VAR, str(ignore_file))
-    ignored = conftest._load_shard_ignored_paths(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    ignored = conftest._load_shard_ignored_paths(tmp_path, str(ignore_file))  # pyright: ignore[reportPrivateUsage]
     expected_a = Path(os.path.abspath(tmp_path / 'tests/test_a.py'))
     expected_b = Path(os.path.abspath(tmp_path / 'tests/sub/test_b.py'))
     assert ignored == frozenset({expected_a, expected_b})
