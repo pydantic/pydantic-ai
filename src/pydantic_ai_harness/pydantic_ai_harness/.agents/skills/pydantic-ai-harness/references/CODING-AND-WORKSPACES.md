@@ -424,7 +424,7 @@ watcher = ShellJobWatcher(
 | `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them once the model answers the request that carries them or the run ends without failing, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 

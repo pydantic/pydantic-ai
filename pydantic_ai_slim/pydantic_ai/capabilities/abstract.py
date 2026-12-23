@@ -377,6 +377,7 @@ _ModelRequestHook: TypeAlias = Literal[
 ]
 _RunHook: TypeAlias = Literal[
     'before_run',
+    'after_run',
     'wrap_run',
     'before_node_run',
     'after_node_run',

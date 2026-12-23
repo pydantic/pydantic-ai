@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 
 import pytest
@@ -49,13 +50,12 @@ from pydantic_ai.messages import (
     UnknownCapabilityPart,
     UserPromptPart,
 )
-from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RequestUsage
+
+if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai_harness.compaction._summary import is_summary_part
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, TaskOutputPart
@@ -369,13 +369,10 @@ def context(part: ModelRequestPart | ModelResponsePart) -> tuple[str, str]:
     return kind, item.content
 
 
-class ClaudeCodeProvider(AnthropicProvider):
-    @property
-    def name(self) -> str:
-        return 'claude-code'
+def openai_model() -> 'OpenAIResponsesModel':
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
 
-
-def openai_model() -> OpenAIResponsesModel:
     return OpenAIResponsesModel('gpt-6-astra', provider=OpenAIProvider(api_key='key'))
 
 
@@ -411,6 +408,14 @@ def test_claude_code_transcript_continues_the_last_branch(tmp_path: Path) -> Non
     )
     # A provider that only renames `AnthropicProvider`, such as one signing in with Claude Code's subscription,
     # continues from the signed thinking too.
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    class ClaudeCodeProvider(AnthropicProvider):
+        @property
+        def name(self) -> str:
+            return 'claude-code'
+
     claude_code = AnthropicModel('claude-sonnet-4-5', provider=ClaudeCodeProvider(api_key='key'))
     assert all(
         claude_code.accepts_stateless_artifacts(response, part) for part in (response.parts[0], response.parts[3])
