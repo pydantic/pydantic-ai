@@ -871,7 +871,10 @@ class TestCompletedRunCwd:
         assert len(list(state_dir.iterdir())) == left
 
     def test_persisting_the_directory_declares_its_replay_patch_for_the_run_to_ask_as_it_starts(self) -> None:
-        """A durable engine asks a patch first at the same point of every run, so the declaration is pinned here."""
+        """A durable engine asks a patch first at the same point of every run, so the declaration is pinned here.
+
+        Not a VCR test: it checks a declared durable trait, which no model request exercises outside a durable engine.
+        """
         assert Shell[None](persist_cwd=True).durable_traits().deferred_replay_patches == (
             'pydantic_ai_harness:shell_clear_cwd_on_deactivate',
         )
