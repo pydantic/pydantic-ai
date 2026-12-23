@@ -13,7 +13,6 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from functools import reduce
 from typing import Final, Literal, assert_never
 
 from typing_extensions import TypedDict
@@ -121,10 +120,11 @@ def replaced_authority(messages: Sequence[ModelMessage]) -> Authority:
     lowest: Authority = 'operator'
     for message in messages:
         if isinstance(message, ModelRequest):
-            authorities = map(_request_part_authority, message.parts)
+            authorities = [_request_part_authority(part) for part in message.parts]
         else:
-            authorities = map(_response_part_authority, message.parts)
-        lowest = reduce(_lower_authority, authorities, lowest)
+            authorities = [_response_part_authority(part) for part in message.parts]
+        for authority in authorities:
+            lowest = _lower_authority(lowest, authority)
     return lowest
 
 

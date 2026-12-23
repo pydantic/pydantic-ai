@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Mapping, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import Field, dataclass, field, fields, is_dataclass, replace
+from dataclasses import Field as DataclassField, dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
 from pydantic import Discriminator, Field
@@ -1540,7 +1540,7 @@ a summary replaced held untrusted content: a capability below `'operator'` that 
 """
 
 
-def _said_field(f: Field[Any]) -> bool:
+def _said_field(f: DataclassField[Any]) -> bool:
     """Whether `says_the_same` compares dataclass field `f`: every compared one but `metadata`, and the authority ones."""
     return (f.compare and f.name != 'metadata') or f.name in _AUTHORITY_FIELDS
 

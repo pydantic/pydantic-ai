@@ -2343,11 +2343,14 @@ def test_every_rewrite_and_drop_has_a_sentinel():
     ],
 )
 def test_rewrites_and_drops_apply(sentinel: Sentinel):
-    # Compared serialized: copying would rebuild the deprecated `RetryPromptPart`, which warns, and equality leaves
-    # some fields out, like `CompactionPart.replaced_authority`.
+    # Compared serialized: copying would rebuild the deprecated `RetryPromptPart`, which warns.
     sent = ModelMessagesTypeAdapter.dump_json(sentinel.before)
-    expected = ModelMessagesTypeAdapter.dump_json(sentinel.after)
-    assert sent != expected, 'a sentinel must show the rewrite, so its two sides differ'
+    # Equality leaves some fields out, like `CompactionPart.replaced_authority`: a rewrite of one shows serialized.
+    # (Only then: an `after` side can hold matchers such as `IsStr`, which don't serialize.)
+    expected = ModelMessagesTypeAdapter.dump_json(sentinel.after) if sentinel.before == sentinel.after else None
+    assert expected != sent if expected is not None else sentinel.before != sentinel.after, (
+        'a sentinel must show the rewrite, so its two sides differ'
+    )
 
     if sentinel.warns is None:
         with warnings.catch_warnings():
@@ -2357,7 +2360,8 @@ def test_rewrites_and_drops_apply(sentinel: Sentinel):
         with pytest.warns(UserWarning, match=sentinel.warns):
             sanitized = sanitize_messages(sentinel.before, **sentinel.options)
     assert sanitized == sentinel.after
-    assert ModelMessagesTypeAdapter.dump_json(sanitized) == expected
+    if expected is not None:
+        assert ModelMessagesTypeAdapter.dump_json(sanitized) == expected
     assert ModelMessagesTypeAdapter.dump_json(sentinel.before) == sent, 'sanitizing must not change its input'
     if sentinel.kept_with is not None:
         assert _without_client_tools_mark(sanitize_messages(sentinel.before, **sentinel.kept_with)) == sentinel.before
