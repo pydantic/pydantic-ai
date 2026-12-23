@@ -24,6 +24,7 @@ from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserSettings
 from pydantic_ai_pax.builtin_plugins.coder import DEFAULT_SKILL_FOLDERS, CoderSettings
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin, CompactionSettings
 from pydantic_ai_pax.builtin_plugins.day_ai import DayAISource
+from pydantic_ai_pax.builtin_plugins.freehand import FreehandSettings
 from pydantic_ai_pax.builtin_plugins.logfire import LogfireAccount, LogfireSettings, LogfireSource
 from pydantic_ai_pax.builtin_plugins.logfire_mcp import LogfireMCPSettings
 from pydantic_ai_pax.builtin_plugins.notion import NotionSettings, NotionSource
@@ -156,6 +157,32 @@ async def test_httpx_opt_in_is_ignored_by_older_builds(tmp_path: Path, recorder:
         assert store.plugins() == [saved]
     finally:
         await loader.close('exit')
+
+
+async def test_freehand_purist_mode_is_ignored_by_older_builds(tmp_path: Path) -> None:
+    """An older build reads Freehand without `purist`, so its plugin still loads, and the saved value stays."""
+    store = SettingsStore(tmp_path / 'config.db')
+    freehand = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'freehand')
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(freehand,),
+    )
+    await loader.load_all()
+    await loader.enable('freehand')
+    await loader.save_settings('freehand', FreehandSettings(purist=True))
+    [saved] = store.plugins()
+    requirements = store.plugin_requirements('freehand')
+    assert (saved.settings['purist'], requirements) == (True, {'purist': ['freehand-purist']})
+    old_view = apply_requirements(
+        saved.settings, stored_requirements(requirements, saved.settings), defaults={}, supported=frozenset()
+    )
+    assert 'purist' not in old_view.settings
+    FreehandSettings.model_validate(old_view.settings)
+    assert store.plugins() == [saved]
+    await loader.close('exit')
 
 
 async def test_variables_key_is_ignored_by_older_builds(tmp_path: Path, recorder: Recorder) -> None:

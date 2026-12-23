@@ -3256,6 +3256,17 @@ def test_ordering_innermost():
     assert _cap_names(combined) == ['PlainCapA', 'PlainCapB', 'InnermostCap']
 
 
+def test_ordering_keeps_an_order_that_already_satisfies_the_constraints():
+    """A constrained capability isn't moved behind unconstrained ones listed after it when its order is already valid.
+
+    Releasing every ready capability as a batch would put `PlainCapB` between `WrapsACap` and the `PlainCapA` it wraps
+    (#19642). The order is computed when the capabilities are combined, before any model request, so it's pinned
+    directly rather than through a recorded run.
+    """
+    combined = CombinedCapability([WrapsACap(), PlainCapA(), PlainCapB()])
+    assert _cap_names(combined) == ['WrapsACap', 'PlainCapA', 'PlainCapB']
+
+
 def test_ordering_both_outermost_and_innermost():
     """Both outermost and innermost present."""
     combined = CombinedCapability([PlainCapA(), InnermostCap(), OutermostCap()])

@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 1.0 renames `DynamicWorkflow.reveal()` to `DynamicWorkflow.reveal_permanently()`, with no alias (#12997): the new name says that a revealed sub-agent stays callable for the rest of the run. Calling `reveal()` raises `AttributeError`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}
