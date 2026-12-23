@@ -501,8 +501,10 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   until the last ends. A lost DevTools connection kills Chrome at once in either scope.
 - For multi-tenant apps sharing one `Agent`, `user_data_dir`, `allowed_domains`, and `policy` accept sync or async
   `RunContext` callables (requires `session_scope='run'`; with `defer_loading=True`, callables resolve lazily on the
-  first browser tool call). Callables fail closed with `UserError` on `None` or invalid values without launching Chrome;
-  make I/O callables `async` since sync callables run inline on the event loop.
+  first browser tool call and a callable `allowed_domains`/`policy` keeps a fixed generic egress notice instead of
+  listing allowed hosts to preserve prompt caching—use eager loading `defer_loading=False` if the model should see the
+  allowlist upfront). Callables fail closed with `UserError` on `None` or invalid values without launching Chrome; make
+  I/O callables `async` since sync callables run inline on the event loop.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`

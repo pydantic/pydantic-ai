@@ -294,6 +294,11 @@ Sync callables run inline on the event loop and should not block; make a callabl
 callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise `UserError` at
 construction.
 
+With `defer_loading=True` and a callable `allowed_domains` or `policy`, the tool instructions keep a fixed generic
+egress notice for the whole run rather than listing the resolved allowed hosts (so resolving the policy on the first
+tool call does not invalidate the prompt cache). Use the default eager loading (`defer_loading=False`) when you want the
+model to see the allowlist upfront.
+
 ## Two of them
 
 `CDPBrowser` declares the default `id` `'cdp_browser'`. Two `CDPBrowser`s on one agent that share it are one

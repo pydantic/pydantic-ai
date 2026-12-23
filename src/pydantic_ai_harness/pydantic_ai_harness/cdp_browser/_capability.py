@@ -6,8 +6,7 @@ teardown) are recorded in the `_client` module docstring.
 
 from __future__ import annotations
 
-import inspect
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, TypeGuard
@@ -19,7 +18,16 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    AllowedDomainsFunc,
+    CDPBrowserToolset,
+    EgressPolicyFunc,
+    UserDataDirFunc,
+    call_resolver,
+    check_extra_args,
+    reject_per_run_callables_in_agent_scope,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -44,17 +52,6 @@ def _validate_allowed_domains(raw: object) -> list[str]:
             )
         domains.append(item)
     return domains
-
-
-async def _resolve_allowed_domains_policy(
-    resolver: Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]],
-    ctx: RunContext[AgentDepsT],
-    *,
-    block_private_addresses: bool,
-) -> EgressPolicy:
-    result = resolver(ctx)
-    raw: object = await result if inspect.isawaitable(result) else result
-    return EgressPolicy(allowed_domains=_validate_allowed_domains(raw), block_private_addresses=block_private_addresses)
 
 
 @dataclass
@@ -113,7 +110,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
     """
 
-    user_data_dir: str | Path | Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]] | None = None
+    user_data_dir: str | Path | UserDataDirFunc[AgentDepsT] | None = None
     """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
 
     It must be new or empty on first use, never a person's own Chrome profile: each launch resets its site settings.
@@ -141,7 +138,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
     """The CDP commands the model may send. Defaults to `DEFAULT_ALLOWED_CDP_METHODS`."""
 
-    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
+    allowed_domains: list[str] | AllowedDomainsFunc[AgentDepsT] | None = None
     """Egress allowlist. `None` (default) allows every public host.
 
     Each entry matches its exact host and any subdomain. It bounds top-level navigation and the requests a page's
@@ -164,7 +161,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     app or an internal dashboard.
     """
 
-    policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
+    policy: EgressPolicy | EgressPolicyFunc[AgentDepsT] | None = None
     """Full egress policy, the same `EgressPolicy` `PlaywrightBrowser` takes, for rules the shorthands cannot express.
 
     Mutually exclusive with `allowed_domains` and `block_private_addresses`. Absent from `from_spec`, since a
@@ -210,26 +207,18 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     To keep two, give each its own `id` and wrap them in `PrefixTools`.
     """
 
-    _policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] = field(
-        init=False, repr=False, compare=False
-    )
+    _policy: EgressPolicy | EgressPolicyFunc[AgentDepsT] = field(init=False, repr=False, compare=False)
     _driver: CDPDriver | None = field(init=False, repr=False, compare=False)
     _shared: CDPBrowserToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
     def _has_per_run_callable(self) -> bool:
         return (
-            (
-                self.user_data_dir is not None
-                and not isinstance(self.user_data_dir, str | Path)
-                and callable(self.user_data_dir)
-            )
+            callable(self.user_data_dir)
             or callable(self.allowed_domains)
             or (self.policy is not None and not isinstance(self.policy, EgressPolicy) and callable(self.policy))
         )
 
-    def _build_policy_source(
-        self,
-    ) -> EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]]:
+    def _build_policy_source(self) -> EgressPolicy | EgressPolicyFunc[AgentDepsT]:
         if self.policy is not None:
             return self.policy
         if callable(self.allowed_domains):
@@ -237,8 +226,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             block_private = self.block_private_addresses
 
             async def _resolve_domains(ctx: RunContext[AgentDepsT]) -> EgressPolicy:
-                return await _resolve_allowed_domains_policy(
-                    domains_resolver, ctx, block_private_addresses=block_private
+                raw = await call_resolver(domains_resolver, ctx)
+                return EgressPolicy(
+                    allowed_domains=_validate_allowed_domains(raw), block_private_addresses=block_private
                 )
 
             return _resolve_domains
@@ -255,10 +245,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
             )
         if self.session_scope == 'agent' and self._has_per_run_callable():
-            raise UserError(
-                "session_scope='agent' shares one Chrome across runs and cannot be combined with per-run callable "
-                "configuration (user_data_dir, allowed_domains, or policy); use session_scope='run' instead."
-            )
+            reject_per_run_callables_in_agent_scope('user_data_dir, allowed_domains, or policy')
         # Normalized, so the same settings given in either form compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
         self.extra_args = check_extra_args(self.extra_args)

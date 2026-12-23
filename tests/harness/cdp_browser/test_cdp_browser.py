@@ -2733,10 +2733,12 @@ class TestMultiTenantCallables:
         def get_policy(ctx: RunContext[None]) -> EgressPolicy:
             return EgressPolicy()  # pragma: no cover
 
-        with pytest.raises(UserError, match=r"session_scope='agent' shares one Chrome across runs"):
+        with pytest.raises(UserError, match=r'user_data_dir or policy') as dir_exc:
             CDPBrowserToolset[None](session_scope='agent', user_data_dir=get_dir)
-        with pytest.raises(UserError, match=r"session_scope='agent' shares one Chrome across runs"):
+        assert 'allowed_domains' not in str(dir_exc.value)
+        with pytest.raises(UserError, match=r'user_data_dir or policy') as policy_exc:
             CDPBrowserToolset[None](session_scope='agent', policy=get_policy)
+        assert 'allowed_domains' not in str(policy_exc.value)
 
     @pytest.mark.parametrize(
         'case',

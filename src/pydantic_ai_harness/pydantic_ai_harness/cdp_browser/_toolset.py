@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, TypeAlias
 from urllib.parse import urlparse
 
 import anyio
@@ -336,6 +336,23 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
     )
 
 
+UserDataDirFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]]
+AllowedDomainsFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]]
+EgressPolicyFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]]
+
+
+async def call_resolver(resolver: Callable[[RunContext[AgentDepsT]], object], ctx: RunContext[AgentDepsT]) -> object:
+    result = resolver(ctx)
+    return await result if inspect.isawaitable(result) else result
+
+
+def reject_per_run_callables_in_agent_scope(fields: str) -> None:
+    raise UserError(
+        "session_scope='agent' shares one Chrome across runs and cannot be combined with per-run callable "
+        f"configuration ({fields}); use session_scope='run' instead."
+    )
+
+
 def _validate_user_data_dir(raw: object) -> Path:
     if isinstance(raw, str):
         if not raw.strip():
@@ -352,29 +369,11 @@ def _validate_user_data_dir(raw: object) -> Path:
     raise UserError(f'`user_data_dir` callable must return a str or Path, got {got}.')
 
 
-async def _resolve_user_data_dir(
-    resolver: Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]],
-    ctx: RunContext[AgentDepsT],
-) -> Path:
-    result = resolver(ctx)
-    raw: object = await result if inspect.isawaitable(result) else result
-    return _validate_user_data_dir(raw)
-
-
 def _validate_policy(raw: object) -> EgressPolicy:
     if not isinstance(raw, EgressPolicy):
         got = 'None' if raw is None else type(raw).__name__
         raise UserError(f'`policy` callable must return an EgressPolicy, got {got}.')
     return raw
-
-
-async def _resolve_policy(
-    resolver: Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]],
-    ctx: RunContext[AgentDepsT],
-) -> EgressPolicy:
-    result = resolver(ctx)
-    raw: object = await result if inspect.isawaitable(result) else result
-    return _validate_policy(raw)
 
 
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
@@ -393,24 +392,21 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
-        user_data_dir: str
-        | Path
-        | Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]]
-        | None = None,
+        user_data_dir: str | Path | UserDataDirFunc[AgentDepsT] | None = None,
         extra_args: Sequence[str] = (),
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
-        policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None,
+        policy: EgressPolicy | EgressPolicyFunc[AgentDepsT] | None = None,
         overlay: bool = False,
         driver: CDPDriver | None = None,
         session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = None,
     ):
-        user_data_dir_resolver: Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]] | None = None
+        user_data_dir_resolver: UserDataDirFunc[AgentDepsT] | None = None
         if user_data_dir is not None and not isinstance(user_data_dir, str | Path):
             user_data_dir_resolver = user_data_dir
             user_data_dir = None
 
-        policy_resolver: Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
+        policy_resolver: EgressPolicyFunc[AgentDepsT] | None = None
         unresolved_policy: EgressPolicy | None = None
         if policy is not None and not isinstance(policy, EgressPolicy):
             policy_resolver = policy
@@ -418,10 +414,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             policy = unresolved_policy
 
         if session_scope == 'agent' and (user_data_dir_resolver is not None or policy_resolver is not None):
-            raise UserError(
-                "session_scope='agent' shares one Chrome across runs and cannot be combined with per-run callable "
-                "configuration (user_data_dir, allowed_domains, or policy); use session_scope='run' instead."
-            )
+            reject_per_run_callables_in_agent_scope('user_data_dir or policy')
 
         self._user_data_dir_resolver = user_data_dir_resolver
         self._policy_resolver = policy_resolver
@@ -543,11 +536,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         resolved_user_data_dir = self.user_data_dir
         if needs_dir:
             assert self._user_data_dir_resolver is not None
-            resolved_user_data_dir = await _resolve_user_data_dir(self._user_data_dir_resolver, self._run_ctx)
+            resolved_user_data_dir = _validate_user_data_dir(
+                await call_resolver(self._user_data_dir_resolver, self._run_ctx)
+            )
         resolved_policy = self.policy
         if needs_policy:
             assert self._policy_resolver is not None
-            resolved_policy = await _resolve_policy(self._policy_resolver, self._run_ctx)
+            resolved_policy = _validate_policy(await call_resolver(self._policy_resolver, self._run_ctx))
         self.user_data_dir = resolved_user_data_dir
         self.policy = resolved_policy
         self._event_domains = self._compute_event_domains()
