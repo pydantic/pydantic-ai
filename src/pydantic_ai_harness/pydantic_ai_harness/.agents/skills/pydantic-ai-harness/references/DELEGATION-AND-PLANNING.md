@@ -193,7 +193,10 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
   `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
-  A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
+  A `SubAgent.usage_limits` gives that child separate accounting for its own budget, added to the
+  parent's usage when it ends; the parent's limits still apply while it runs, checked before each
+  child request against the parent's usage plus every running delegation's, so parallel children
+  share the parent's budget.
 - The parent's own tools are not passed on. Bind tools directly to explicit child agents, use
   `include_self=True` for a fresh run of the agent with all capabilities and tools bound to it, or
   use `tool_resolver` to give disk agents tools.

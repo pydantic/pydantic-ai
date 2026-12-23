@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 1.0 removes `PluginHost.workspace`, deprecated since 2026-12-15 with a warning naming `PluginHost.directory`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19633"
+}

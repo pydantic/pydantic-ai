@@ -26,7 +26,7 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HookTimeoutError
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DurableTraits, HookTimeoutError
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -54,7 +54,7 @@ from pydantic_ai.messages import (
     is_retry,
     repair_messages,
 )
-from pydantic_ai.models import KnownModelName, Model
+from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -177,6 +177,112 @@ Set around each child run, so every run started inside a delegation -- including
 of a delegation -- reads its own level, and sibling delegations running concurrently in one
 parent step each read the level their parent set.
 """
+
+
+_ParentLimit = tuple[RunUsage, UsageLimits]
+"""The usage limits of a run above a delegation, with the usage that run counts into."""
+
+_limits_above: ContextVar[tuple[_ParentLimit, ...]] = ContextVar(
+    'pydantic_ai_harness.sub_agents.limits_above', default=()
+)
+"""The limits of the runs above the current one that its own run doesn't check, set around each child run.
+
+A delegate with its own `usage_limits` counts its usage separately and adds it to the parent's only when it ends, so
+it runs under its own budget alone. `_ParentLimits` checks these limits before each of its requests instead.
+"""
+
+_separate_usage: dict[int, list[RunUsage]] = {}
+"""The separate usage of each delegation still running, by the `id` of the usage it's added to when it ends."""
+
+
+def _live_usage(usage: RunUsage) -> RunUsage:
+    """`usage` with what's in flight against it, at any depth.
+
+    That's the requests runs sharing it have reserved but not yet counted, and what the delegations still running
+    under it have counted separately so far, with the requests reserved against those.
+    """
+    total = usage + RunUsage(requests=reserved_requests(usage))
+    for separate in _separate_usage.get(id(usage), ()):
+        total = total + _live_usage(separate)
+    return total
+
+
+def _own_budget_reached(exc: UsageLimitExceeded, *, own_budget: bool, child_usage: RunUsage | None) -> bool:
+    """Whether `exc` is a child with its own budget reaching it, which settles softly, rather than a limit above it.
+
+    A limit of a run above the child stops the tree up to the delegation whose own budget it is: the one whose
+    separate usage, `child_usage`, the limit belongs to.
+    """
+    return own_budget and (not isinstance(exc, _ParentUsageLimitExceeded) or exc.usage is child_usage)
+
+
+def _apply_limits_above(
+    ctx: RunContext[Any], separate: RunUsage | None, limits_above: tuple[_ParentLimit, ...]
+) -> Callable[[], None]:
+    """Set `limits_above` for a child's run, and make `separate`, its own usage, visible to them meanwhile.
+
+    `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
+    reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
+    activity has none. Returns what undoes both, which the caller calls once the child has ended.
+    """
+    token = _limits_above.set(limits_above)
+    registered: tuple[int, list[RunUsage]] | None = None
+    if separate is not None and limits_above:
+        key = id(ctx.usage)
+        siblings = _separate_usage.setdefault(key, [])
+        siblings.append(separate)
+        registered = key, siblings
+
+    def undo() -> None:
+        _limits_above.reset(token)
+        if registered is not None:
+            key, siblings = registered
+            siblings[:] = [running for running in siblings if running is not separate]
+            if not siblings:
+                del _separate_usage[key]
+
+    return undo
+
+
+class _ParentUsageLimitExceeded(UsageLimitExceeded):
+    """A run above a delegation is out of budget, so everything below that run stops, not only the delegate."""
+
+    def __init__(self, message: str, *, usage: RunUsage) -> None:
+        super().__init__(message)
+        self.usage = usage
+        """The usage the exceeded limits belong to: where the delegation whose own budget they are settles softly."""
+
+
+class _ParentLimits(AbstractCapability[Any]):
+    """Stops a delegate that counts its usage separately once a run above it is out of budget.
+
+    Before each of the delegate's requests, each limit is checked against the usage of the run it belongs to with
+    what every delegation still running under that run has spent so far, concurrent siblings included, and the
+    requests they have in flight. A run reserves its request before this hook runs, so siblings checking at once
+    each see the others' requests, and none of them gets past a limit the others have reached.
+    """
+
+    _telemetry_internal = True
+
+    def __init__(self, limits: tuple[_ParentLimit, ...]) -> None:
+        self.limits = limits
+
+    # It only reads usage, so it can be added to a sub-agent run under durable execution too.
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(safe_at_runtime=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        # This delegate's own request is reserved already, when its limits have a `request_limit`: it's the one
+        # being checked, so it doesn't count as in flight.
+        own = RunUsage(requests=1 if ctx.usage_limits is not None and ctx.usage_limits.request_limit else 0)
+        for usage, limits in self.limits:
+            try:
+                limits.check_before_request(_live_usage(usage) - own)
+            except UsageLimitExceeded as exc:
+                raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
+        return request_context
 
 
 def delegation_depth() -> int:
@@ -310,8 +416,15 @@ class SubAgent(Generic[AgentDepsT]):
     """Request/token budget for one delegation. When set, the child runs with
     its own usage accounting so the budget counts only the child's own requests
     and tokens (not the parent's or siblings'). When `forward_usage=True`, that
-    usage is added to the parent's usage after the delegation. Hitting this budget
-    is a soft outcome (steering message), not a run-stopping `UsageLimitExceeded`."""
+    usage is added to the parent's usage after the delegation, and the parent run's
+    usage limits still apply while the child runs: before each of its requests they're
+    checked against the parent's usage plus what every delegation still running has
+    spent. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
+    is, so a top-level limit stops the whole run. A delegation
+    that runs in a durable unit of its own, such as a Temporal activity, checks them
+    against the usage the unit was handed, so what the rest of the run spends meanwhile
+    isn't counted. Hitting this budget is a soft outcome (steering message), not a
+    run-stopping `UsageLimitExceeded`."""
 
     timeout: float | None = None
     """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
@@ -1867,6 +1980,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         serving_model = ServingModelRecorder()
         capabilities = self._child_capabilities(ctx, sub_agent, owner, record, serving_model, extra_capabilities)
         own_budget, child_usage, usage_limits = self._child_budget(ctx, sub_agent, managed=managed or owner is not None)
+        limits_above = self._add_limits_above(ctx, child_usage, capabilities)
 
         run_model, settings = self._run_model(ctx, sub_agent, key=key, is_self=is_self)
         messages: list[ModelMessage] = []
@@ -1886,12 +2000,14 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             resume=resume,
         )
         token = _depth.set(_depth.get() + 1)
+        undo_limits = _apply_limits_above(ctx, child_usage, limits_above)
         try:
             ended = await self._settle(
                 agent_name,
                 sub_agent,
                 run,
                 own_budget=own_budget,
+                child_usage=child_usage,
                 serving_model=serving_model,
                 messages=messages,
                 forwarding=_Forwarding(task, ctx.tool_call_id) if forward_deferred else None,
@@ -1921,6 +2037,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise
         finally:
             _depth.reset(token)
+            undo_limits()
             if child_usage is not None and self._forward_usage:
                 ctx.usage.incr(child_usage)
         model = _answered_by(serving_model, run_model, sub_agent.agent.model)
@@ -1996,6 +2113,26 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             # Shared usage is checked against the parent's limits, so they bound the whole tree.
             usage_limits = ctx.usage_limits if managed or self._forward_usage else None
         return own_budget, child_usage, usage_limits
+
+    def _add_limits_above(
+        self,
+        ctx: RunContext[AgentDepsT],
+        child_usage: RunUsage | None,
+        capabilities: list[AgentCapability[AgentDepsT]],
+    ) -> tuple[_ParentLimit, ...]:
+        """The limits of the runs above a child that its own run doesn't check, with `_ParentLimits` added for them.
+
+        See `_limits_above`. A child counting into `child_usage` adds the parent run's own limits to the ones above the
+        parent. None apply when its usage isn't forwarded, as it never reaches them.
+        """
+        if not self._forward_usage:
+            return ()
+        above = _limits_above.get()
+        if child_usage is not None and ctx.usage_limits is not None:
+            above = (*above, (ctx.usage, ctx.usage_limits))
+        if above:
+            capabilities.append(_ParentLimits(above))
+        return above
 
     def _run_model(
         self, ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT], *, key: str | None, is_self: bool
@@ -2125,6 +2262,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         run: Coroutine[Any, Any, AgentRunResult[Any]],
         *,
         own_budget: bool,
+        child_usage: RunUsage | None,
         serving_model: ServingModelRecorder,
         messages: Sequence[ModelMessage],
         forwarding: _Forwarding | None = None,
@@ -2153,8 +2291,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 messages,
                 serving_model.output_tools,
             )
-        except UsageLimitExceeded:
-            if own_budget:
+        except UsageLimitExceeded as exc:
+            if _own_budget_reached(exc, own_budget=own_budget, child_usage=child_usage):
                 return self._stopped(
                     'budget',
                     sub_agent,
@@ -2162,7 +2300,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     messages,
                     serving_model.output_tools,
                 )
-            # A shared/parent usage limit means the whole tree is out of budget.
+            # A shared or ancestor limit: propagate to the delegation whose budget it is.
             raise
         except (ModelRetry, UnexpectedModelBehavior) as exc:
             return self._model_error_outcome(agent_name, sub_agent, exc)
