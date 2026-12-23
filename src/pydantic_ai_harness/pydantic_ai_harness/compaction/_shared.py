@@ -905,19 +905,27 @@ per result, so this key tells a result `ClearToolResults` cleared with one apart
 """
 
 
-def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:
+def _clear_once(
+    part: ToolReturnPart,
+    placeholder: str | Callable[[ToolReturnPart], str],
+    *,
+    treat_marked_as_cleared: bool = False,
+) -> ToolReturnPart | None:
     """*part* cleared with *placeholder*, or `None` if it is already cleared or can't be cleared.
 
-    A part carrying the cleared mark is already cleared, whichever strategy cleared it and with whatever
-    placeholder, so `ClearToolResults` and `DeduplicateFileReads` don't clear each other's results again.
-    A string placeholder also recognizes its own unmarked clears by their content, as it always has. A
-    function's output differs per part, so its clears are recognized by their metadata marks only, and a
-    part whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output. An already cleared `run_code` result whose nested returns an older version left in place
-    only gets those cleared.
+    A string placeholder recognizes its own clears by their content, as it always has. With
+    *treat_marked_as_cleared*, a part carrying the cleared mark counts as cleared too, whichever strategy
+    cleared it and with whatever placeholder, so `ClearToolResults` and `DeduplicateFileReads` don't clear
+    each other's results again. A function's output differs per part, so its clears are recognized by
+    their metadata marks instead, and a part whose metadata can't hold them is left alone: clearing it
+    again would call the placeholder on its own output. An already cleared `run_code` result whose nested
+    returns an older version left in place only gets those cleared.
     """
     if isinstance(placeholder, str):
-        done = has_cleared_mark(part) or (str(part.content) == placeholder and not _is_code_mode_result(part))
+        marked = has_cleared_mark(part)
+        done = (treat_marked_as_cleared and marked) or (
+            str(part.content) == placeholder and (marked or not _is_code_mode_result(part))
+        )
         return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
     if not is_str_dict(metadata) or not _has_clearable_type(part):
@@ -949,13 +957,16 @@ def rebuild_with_cleared(
     selected id would blank the newer turn's result too.
 
     The `ToolReturnPart` / `ToolCallPart` are kept in place with placeholder content,
-    so tool-call pairing is never broken.  Already-blanked parts are left untouched. A
-    callable *placeholder* is called once per part it clears, with the original part. A
-    `load_capability` call keeps its input: core reads which capability is loaded from it.
+    so tool-call pairing is never broken.  Already-blanked parts are left untouched, including ones
+    another strategy blanked with its own placeholder. A callable *placeholder* is called once per
+    part it clears, with the original part. A `load_capability` call keeps its input: core reads
+    which capability is loaded from it.
     """
     contents = dict.fromkeys(clear_return_positions, placeholder)
     return [
-        _clear_returns(message, lambda part_index, _: contents.get((message_index, part_index)))
+        _clear_returns(
+            message, lambda part_index, _: contents.get((message_index, part_index)), treat_marked_as_cleared=True
+        )
         if isinstance(message, ModelRequest)
         else _clear_inputs(message, message_index, clear_input_positions)
         for message_index, message in enumerate(messages)
@@ -965,17 +976,21 @@ def rebuild_with_cleared(
 def _clear_returns(
     message: ModelRequest,
     placeholder_for: Callable[[int, ToolReturnPart], str | Callable[[ToolReturnPart], str] | None],
+    *,
+    treat_marked_as_cleared: bool = False,
 ) -> ModelRequest:
     """*message* with each return that `placeholder_for(part_index, part)` names a placeholder for cleared once.
 
-    Returns *message* itself when no part changes.
+    Returns *message* itself when no part changes. *treat_marked_as_cleared* is passed to `_clear_once`.
     """
     request_parts: list[ModelRequestPart] = []
     changed = False
     for part_index, part in enumerate(message.parts):
         placeholder = placeholder_for(part_index, part) if isinstance(part, ToolReturnPart) else None
         cleared = (
-            _clear_once(part, placeholder) if isinstance(part, ToolReturnPart) and placeholder is not None else None
+            _clear_once(part, placeholder, treat_marked_as_cleared=treat_marked_as_cleared)
+            if isinstance(part, ToolReturnPart) and placeholder is not None
+            else None
         )
         if cleared is not None:
             request_parts.append(cleared)
