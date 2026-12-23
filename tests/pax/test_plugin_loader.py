@@ -1590,7 +1590,7 @@ def test_a_reload_that_changes_a_kind_s_fields_waits_for_a_restart(tmp_path: Pat
     Core would rebuild a part the earlier class made as the new class when a history holding it is saved, and an
     added field fails there, far from the reload (#19736). The fields compared are the class's effective ones, so a
     field a mixin adds counts. The refused import is undone: the earlier class is registered again, a kind only it
-    added is dropped, and the stable name goes back. A reload that leaves the fields alone still runs, and so does one
+    added is dropped, and the stable name goes back. So is an import that raises after redefining the kind. A reload that leaves the fields alone still runs, and so does one
     that only adds a `ClassVar`.
 
     Not a VCR test: importing a drop-in file makes no model request.
@@ -1603,6 +1603,11 @@ def test_a_reload_that_changes_a_kind_s_fields_waits_for_a_restart(tmp_path: Pat
         with pytest.raises(ChangedKindError, match=r'^Restart Pax to load the changed fields of ChangingPart\.$'):
             import_file('changing', path, mixin_changed.encode())
         assert sys.modules[first.__name__] is first
+        assert CAPABILITY_PART_TYPES['dropin_fields.changing'] is first.ChangingPart
+        assert 'dropin_fields.new' not in CAPABILITY_PART_TYPES
+        # A file that raises after redefining the kind gives its registration back too.
+        with pytest.raises(RuntimeError, match='late'):
+            import_file('changing', path, (mixin_changed + '\nraise RuntimeError("late")\n').encode())
         assert CAPABILITY_PART_TYPES['dropin_fields.changing'] is first.ChangingPart
         assert 'dropin_fields.new' not in CAPABILITY_PART_TYPES
         forget_file(import_file('changing', path, (CHANGING_KIND + '    note: ClassVar[str] = ""\n').encode()))

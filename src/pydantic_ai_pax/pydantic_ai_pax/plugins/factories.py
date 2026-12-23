@@ -86,6 +86,9 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     try:
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
     except BaseException:
+        if stable != qualified:
+            # A class the file defined before it raised took over its kind's registration: give it back.
+            _restore_kinds(stable, before)
         forget_file(module)
         raise
     if stable != qualified:
@@ -116,6 +119,10 @@ def _refuse_changed_kinds(stable: str, before: dict[tuple[int, str], type[Any]],
     reload, where it says what to do. The fields compared are the effective ones, inherited ones included. The
     earlier classes are registered again and this import is forgotten. Relax this once #19736 makes core serialize
     such a value as itself.
+
+    Only the public registries in `_KIND_REGISTRIES` are restored. Core's typed tool-part registries are private,
+    and their fields can't change on a redefinition (core refuses added fields), but a refused or failed import still
+    leaves them pointing at its class.
     """
     after = _registered_kinds(stable)
     changed = sorted(
@@ -127,14 +134,19 @@ def _refuse_changed_kinds(stable: str, before: dict[tuple[int, str], type[Any]],
     )
     if not changed:
         return
-    for index, tag in after:
+    _restore_kinds(stable, before)
+    forget_file(module)
+    raise ChangedKindError(f'Restart Pax to load the changed fields of {", ".join(changed)}.')
+
+
+def _restore_kinds(stable: str, before: dict[tuple[int, str], type[Any]]) -> None:
+    """Register `before`'s classes again for the kinds a drop-in's import took over, and drop the ones it added."""
+    for index, tag in _registered_kinds(stable):
         registry = _KIND_REGISTRIES[index]
         if (index, tag) in before:
             registry[tag] = before[index, tag]
         else:
             del registry[tag]
-    forget_file(module)
-    raise ChangedKindError(f'Restart Pax to load the changed fields of {", ".join(changed)}.')
 
 
 def forget_file(module: ModuleType | None) -> None:
