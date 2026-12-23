@@ -314,7 +314,8 @@ length, or give long material to the backend as a tool result instead.
 [`enqueue()`](tools.md#enqueuing-prompts) delivers text the same way once the model is idle, except that it
 isn't something the caller typed: Live hears it as added by the application (`The application added: ...`),
 while the backend still gets it as the user's message, as it's recorded. That includes what a capability
-enqueues, which comes with its own frame and note. [System prompts](turns.md#system-prompts), sent with
+enqueues, which comes with its own frame and note. To have Live hear text as the caller's, such as a message
+they typed while the model was speaking, `send()` it. [System prompts](turns.md#system-prompts), sent with
 `send()` or enqueued on their own, aren't the user's words either: Live hears them as context as they are
 (`<system>`-tagged), and with a reply asked for, the backend gets them as a developer message, so the model
 doesn't later tell the caller they said it. Enqueued together with user text, they go to the backend with it
