@@ -18,12 +18,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
-from importlib.machinery import ModuleSpec
 from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast, overload
 
 import httpx
 import httpx2
@@ -85,7 +84,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, io_reinit_probe, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, io_reinit_probe, main_module_guard, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -172,6 +171,7 @@ os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
+    config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.addinivalue_line(
@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.util.types import AttributeValue
     from pluggy import Result
+    from pytest_examples import EvalExample
 
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.xai import XaiProvider
@@ -1310,36 +1311,15 @@ def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
     drop_root_log_handlers_on_closed_streams()
 
 
-@pytest.fixture(autouse=True)
-def main_module_unchanged() -> Iterator[None]:
-    """Fail a test that leaves `sys.modules['__main__']`, or its `__spec__`, other than it found them.
+@pytest.fixture
+def eval_example(eval_example: EvalExample, monkeypatch: pytest.MonkeyPatch) -> EvalExample:
+    """pytest-examples' `eval_example`, with `sys.modules['__main__']` put back once the test ends.
 
-    From Python 3.14, argparse names a program after `__main__.__spec__`: a spec named `__main__` makes it
-    `python <argv[0]>`, so a test that leaves one behind changes what every later argparse test in the worker prints
-    (#19805). The module and its spec are restored before the test fails, so the tests after it run as before.
+    Running an example installs it as a `__main__` module built from a spec named `__main__` and leaves it there, which
+    from Python 3.14 changes the program name argparse prints in every later test in the worker (#19805).
     """
-    main = sys.modules.get('__main__')
-    spec = getattr(main, '__spec__', None)
-    yield
-    after = sys.modules.get('__main__')
-    if after is not main or getattr(after, '__spec__', None) is not spec:  # pragma: no branch
-        _restore_main_module_and_fail(main, spec, after)
-
-
-def _restore_main_module_and_fail(  # pragma: no cover
-    main: ModuleType | None, spec: ModuleSpec | None, after: ModuleType | None
-) -> NoReturn:
-    """Put back the `__main__` module and spec a test found, then fail it, naming what it left behind."""
-    left = getattr(after, '__spec__', None)
-    if main is None:
-        sys.modules.pop('__main__', None)
-    else:
-        sys.modules['__main__'] = main
-        main.__spec__ = spec
-    pytest.fail(
-        f'The test left `sys.modules["__main__"]` changed: {after!r} with `__spec__` {left!r}, '
-        f'where it found {main!r} with `__spec__` {spec!r}. Restore it, as `monkeypatch.setitem` would.'
-    )
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    return eval_example
 
 
 @pytest.fixture
