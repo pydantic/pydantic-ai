@@ -896,12 +896,16 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
 
 
 @pytest.mark.parametrize('hold', [False, True])
-async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_turn(tmp_path: Path, hold: bool) -> None:
+@pytest.mark.parametrize('stage', ['saving turn', 'closing model'])
+async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_turn(
+    tmp_path: Path, stage: CancelStage, hold: bool
+) -> None:
     """A peer message that arrives once a cancelled turn's run reads no more input starts the next turn, as when idle.
 
     It used to wait for a prompt as the cancelled turn's unread input, its sender told it was queued (#19610). It
-    arrives here after the session's prompt returned, before the turn marks its run ended. A cancel that holds the
-    session's wake-ups, as Esc does, holds it too, and its sender is told it is queued.
+    arrives while the session saves the turn, its steering closed, or after the session's prompt returned, before
+    the turn marks its run ended. A cancel that holds the session's wake-ups, as Esc does, holds it too, and its
+    sender is told it is queued.
     """
     streaming = anyio.Event()
     handled = anyio.Event()
@@ -935,12 +939,12 @@ async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_
     set_stage = shell.session.on_cancel_stage
     assert set_stage is not None
 
-    def stage(name: CancelStage) -> None:
+    def report_stage(name: CancelStage) -> None:
         set_stage(name)
-        if name == 'closing model':
+        if name == stage:
             deliveries.append(shell.send_message('peer hello', sender='bob'))
 
-    shell.session.on_cancel_stage = stage
+    shell.session.on_cancel_stage = report_stage
 
     async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
         live.interrupts = shell.interrupts
