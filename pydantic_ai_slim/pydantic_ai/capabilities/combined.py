@@ -48,6 +48,7 @@ from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
     AgentDepsT,
     AgentNativeTool,
+    DeferredToolCallResult,
     DeferredToolRequests,
     DeferredToolResults,
     ObjectJsonSchema,
@@ -1495,7 +1496,7 @@ def _handler_content_held(results: DeferredToolResults, capability_id: str) -> D
     # Imported here: `_tool_execution` imports the capabilities package's dependencies.
     from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 
-    calls: dict[str, Any] = {}
+    calls: dict[str, DeferredToolCallResult | Any] = {}
     for tool_call_id, result in results.calls.items():
         if isinstance(result, ToolReturn) and result.content is not None:
             result = replace(
