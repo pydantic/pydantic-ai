@@ -74,7 +74,10 @@ _INSTRUCTIONS_SEND_ONLY = (
     'A peer reads your message at its next model request, which may be much later. Do not wait for a reply.'
 )
 
-_EXPECT_REPLY_INSTRUCTION = ' Set `expect_reply=True` when you want the peer to reply asynchronously with `reply_to`.'
+_EXPECT_REPLY_INSTRUCTION = (
+    ' Set `expect_reply=True` when you want a peer to reply asynchronously with `reply_to`, '
+    'and answer incoming messages marked `expect_reply="true"` with `send_message(..., reply_to=<id>)`.'
+)
 
 _memberships: WeakKeyDictionary[InMemoryPeerNetwork, dict[str, ReferenceType[object]]] = WeakKeyDictionary()
 """Static members `Peers` registered on each `InMemoryPeerNetwork`, by address.
@@ -82,6 +85,10 @@ _memberships: WeakKeyDictionary[InMemoryPeerNetwork, dict[str, ReferenceType[obj
 A new `Peers(network)` bound to the same agent, as a run capability or from a capability function, reuses the
 member instead of registering again. A collected agent's entry stays, as its address stays taken on the network.
 """
+
+_send_only_registrations: WeakKeyDictionary[InMemoryPeerNetwork, set[str]] = WeakKeyDictionary()
+"""Addresses a static `Peers(..., receive=False)` auto-registered with `accepting=False`, eligible to upgrade if a
+receiving `Peers` later binds the same agent (without overriding an explicit host `accepts_messages=False`)."""
 
 
 @dataclass
@@ -224,6 +231,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         self,
         network: InMemoryPeerNetwork,
         memberships: dict[str, ReferenceType[object]],
+        send_only: set[str],
         address: str,
         agent: AbstractAgent[AgentDepsT, object],
     ) -> bool:
@@ -231,6 +239,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         net_member = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if member is not None and (net_member is None or not net_member.registered):
             memberships.pop(address, None)
+            send_only.discard(address)
             member = None
         if member is None:
             return False
@@ -242,20 +251,26 @@ class Peers(AbstractCapability[AgentDepsT]):
         self, network: InMemoryPeerNetwork, address: str, agent: AbstractAgent[AgentDepsT, object]
     ) -> None:
         memberships = _memberships.setdefault(network, {})
-        if self._check_existing_membership(network, memberships, address, agent):
-            existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
-            if self.receive and existing is not None and not existing.inbox.accepting:
+        send_only = _send_only_registrations.setdefault(network, set())
+        if self._check_existing_membership(network, memberships, send_only, address, agent):
+            if self.receive and address in send_only:
+                send_only.discard(address)
+                existing = network._members[address]  # pyright: ignore[reportPrivateUsage]
                 existing.inbox.accepting = True
                 existing.info = replace(existing.info, accepts_messages=True)
             return
         existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if existing is None:
             network._register_sync(address, handle=address, accepting=self.receive)  # pyright: ignore[reportPrivateUsage]
+            if not self.receive:
+                send_only.add(address)
         elif not existing.registered:
             # An unregistered mailbox keeps its messages; if a lone send-only `Peers(receive=False)` binds it,
             # disable incoming messages so peers get `refused` rather than queueing into an undrained mailbox.
             accepting = existing.inbox.accepting if self.receive else False
             network._register_sync(address, handle=address, accepting=accepting)  # pyright: ignore[reportPrivateUsage]
+            if not self.receive:
+                send_only.add(address)
         memberships[address] = ref[object](agent)
 
     def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
@@ -276,11 +291,8 @@ class Peers(AbstractCapability[AgentDepsT]):
     def _get_outbox(self, address: str) -> PeerOutbox:
         return self.network.endpoint(address)
 
-    def _uses_lookup(self, ctx: RunContext[AgentDepsT], address: str) -> bool:
-        state = self._send_state(ctx)
-        if state.uses_lookup is None:
-            state.uses_lookup = isinstance(self._get_outbox(address), PeerLookup)
-        return state.uses_lookup
+    def _uses_lookup(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return bool(self._send_state(ctx).uses_lookup)
 
     def _get_endpoint(self, address: str) -> PeerEndpoint:
         endpoint = self.network.endpoint(address)
@@ -341,11 +353,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         outbox = self._get_outbox(address)
         try:
             if expect_reply:
-                if not isinstance(outbox, PeerReplyOutbox):
-                    raise UserError(
-                        '`Peers(expect_reply=True)` requires an endpoint implementing `PeerReplyOutbox` '
-                        '(`send_expecting_reply`).'
-                    )
+                assert isinstance(outbox, PeerReplyOutbox)
                 return await outbox.send_expecting_reply(recipient, text, idempotency_key=key, reply_to=reply_to)
             return await outbox.send(recipient, text, idempotency_key=key, reply_to=reply_to)
         except LookupError:
@@ -385,7 +393,13 @@ class Peers(AbstractCapability[AgentDepsT]):
     def _init_run_context(self, ctx: RunContext[AgentDepsT]) -> str:
         address = self._resolve_address(ctx)
         if self._enabled_tools:
-            self._uses_lookup(ctx, address)
+            outbox = self._get_outbox(address)
+            self._send_state(ctx).uses_lookup = isinstance(outbox, PeerLookup)
+            if self.expect_reply and 'send_message' in self._enabled_tools and not isinstance(outbox, PeerReplyOutbox):
+                raise UserError(
+                    '`Peers(expect_reply=True)` requires an endpoint implementing `PeerReplyOutbox` '
+                    '(`send_expecting_reply`).'
+                )
         return address
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
@@ -551,7 +565,7 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         Each entry includes its id, handle, status, and count of messages it has not read yet.
         """
         address = self.capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
-        if self.capability._uses_lookup(ctx, address):  # pyright: ignore[reportPrivateUsage]
+        if self.capability._uses_lookup(ctx):  # pyright: ignore[reportPrivateUsage]
             matches = await self.capability._search_peers(ctx, address, query, self.capability.max_listed + 1)  # pyright: ignore[reportPrivateUsage]
             rows = [self._describe_peer(peer) for peer in matches[: self.capability.max_listed]]
             if len(matches) > self.capability.max_listed:
@@ -593,7 +607,7 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
 
     async def _resolve_target(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> PeerInfo:
         capability = self.capability
-        if capability._uses_lookup(ctx, address):  # pyright: ignore[reportPrivateUsage]
+        if capability._uses_lookup(ctx):  # pyright: ignore[reportPrivateUsage]
             matches = await capability._resolve_peer(ctx, address, to)  # pyright: ignore[reportPrivateUsage]
             if not matches:
                 raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')

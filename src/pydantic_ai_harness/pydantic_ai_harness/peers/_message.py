@@ -49,6 +49,9 @@ class PeerMessagePart(
     """Identifier of the earlier message this one replies to, if any."""
 
     def _rendered_attributes(self) -> dict[str, str | None]:
+        # Derive `expect_reply` from `self.message.expect_reply` rather than adding a duplicate field.
+        # Safe with `_break_framed_capability_part` because `'true'` contains no special tokens, so core never
+        # calls `_with_attribute_values({'expect_reply': ...})` on this part.
         attrs = super()._rendered_attributes()
         if self.message.expect_reply:
             attrs['expect_reply'] = 'true'

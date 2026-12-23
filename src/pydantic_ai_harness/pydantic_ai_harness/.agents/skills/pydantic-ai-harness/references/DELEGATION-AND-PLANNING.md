@@ -404,7 +404,7 @@ Use `Peers` when independently run sessions need to exchange messages without co
 | --- | --- | --- |
 | Multiple agents in one Python process | `InMemoryPeerNetwork()` | Static `Peers(network)` auto-registers by `address` or `agent.name` |
 | Multiple local processes on one machine (e.g. CLI tabs) | `SqlitePeerNetwork(path)` | Host calls `await network.register(addr)` on startup and `await network.unregister(addr)` on exit |
-| Multi-worker server across machines (e.g. Postgres) | Custom `PeerNetwork` + `PeerEndpoint` | Managed by the host database |
+| Multi-worker server across machines (e.g. Postgres) | Custom `PeerNetwork` + `PeerEndpoint` (or send-only `PeerOutboxNetwork` + `PeerOutbox` with `receive=False`) | Managed by the host database |
 
 ### Setup patterns
 
@@ -448,16 +448,25 @@ Always pass both `allow_discover` and `allow_send` whenever one built-in network
 
 Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions.
 
+**4. Send-only / deferred peer tools & unified-inbox hosts:**
+
+Pass `receive=False` to keep `list_peers` and `send_message` out of cold prompts without touching the inbox:
+- Pair a deferred `Peers(network, receive=False, defer_loading=True, id='peers-sender')` (or place it inside a deferred `CombinedCapability`) with an always-on receiving `Peers(network, tools=(), id='peers-inbox')`.
+- Or, if the host drains incoming peer messages through its own unified inbox, implement only `PeerOutboxNetwork` + `PeerOutbox` with `Peers(network, receive=False)` and construct parts via `PeerMessagePart.from_message(message)`.
+
 ### Implementing a custom `PeerNetwork` (e.g. Postgres)
 
-Implement two small protocols from `pydantic_ai_harness.peers`:
-- `PeerNetwork.endpoint(address: str) -> PeerEndpoint`: pure, non-blocking factory binding one authenticated `address` to both sending and inbox reading.
-- `PeerEndpoint` (5 async methods):
+Implement the protocols from `pydantic_ai_harness.peers`:
+- `PeerNetwork.endpoint(address: str) -> PeerEndpoint` (or send-only `PeerOutboxNetwork.endpoint(address: str) -> PeerOutbox` with `receive=False`): pure, non-blocking factory binding one authenticated `address` to sending (and inbox reading when full).
+- `PeerOutbox` (2 async methods, extended by `PeerEndpoint` with 3 inbox methods):
   - `list_peers() -> Sequence[PeerInfo]`: return other peers visible to this address (enforce tenant policy here).
   - `send(recipient, text, *, idempotency_key, reply_to=None) -> PeerDelivery`: check authorization **before** looking up `recipient` (no existence or queue-depth oracle), derive `PeerSender` from this endpoint's authenticated address (never tool args), deduplicate retries by `idempotency_key`, and raise `LookupError` if an authorized recipient does not exist.
   - `take(run_id, *, read_key, limit=None) -> PeerMessageBatch`: atomically claim this address for `run_id`, return up to `limit` untaken messages oldest-first with an optional fencing `claim_token` (`f'{run_id}:{epoch}'`), and replay the **exact same batch** when `(run_id, read_key)` repeats after a crash. Return an empty batch when another run holds an unexpired claim.
   - `acknowledge(run_id, message_ids, *, claim_token=None)`: mark handled only if `(run_id, claim_token)` still owns the claim.
   - `release(run_id, *, claim_token=None)`: release the claim and return unacknowledged messages to pending only if `(run_id, claim_token)` still owns it.
+- Optional standalone protocols implemented alongside `PeerOutbox` or `PeerEndpoint`:
+  - `PeerLookup` (`search(query, *, limit)` and `resolve(to)`): avoids loading all reachable peers on every `list_peers` and `send_message` call.
+  - `PeerReplyOutbox` (`send_expecting_reply(recipient, text, *, idempotency_key, reply_to=None)`): required when enabling `Peers(..., expect_reply=True)` to expose non-blocking `expect_reply=True` on `send_message` (rendered as `expect_reply="true"` on the recipient's `PeerMessagePart`).
 
 ### Key behaviors and gotchas
 

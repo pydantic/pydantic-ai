@@ -1757,28 +1757,21 @@ class TestPeersServerSeams:
             await agent.run('go')
 
         class _V1Endpoint:
-            async def list_peers(self) -> Sequence[PeerInfo]:
+            async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
                 return [PeerInfo(id='b', handle='b')]
 
             async def send(
                 self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-            ) -> PeerDelivery:
+            ) -> PeerDelivery:  # pragma: no cover
                 return PeerDelivery(message_id='m1', status='queued', pending=1)
 
         class _V1Net:
             def endpoint(self, address: str) -> PeerOutbox:
                 return _V1Endpoint()
 
-        # `expect_reply=False` still uses `PeerOutbox.send`, even when `Peers(expect_reply=True)`.
-        ok_res = await Agent(
-            tool_model('send_message', {'to': 'b', 'text': 'hi', 'expect_reply': False}),
-            capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True)],
-        ).run('go')
-        assert 'message queued' in tool_results(ok_res.all_messages())[0]
-
-        # `expect_reply=True` requires `PeerReplyOutbox` (`send_expecting_reply`).
+        # `Peers(expect_reply=True)` validates `PeerReplyOutbox` upfront at run start, before any model call or send step.
         agent_v1 = Agent(
-            tool_model('send_message', {'to': 'b', 'text': 'hi', 'expect_reply': True}),
+            TestModel(call_tools=[]),
             capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True)],
         )
         with pytest.raises(UserError, match='implementing `PeerReplyOutbox`'):
@@ -1965,3 +1958,9 @@ class TestPeersServerSeams:
             for p in m.parts
             if (pm := read_peer_message(p)) is not None
         ] == ['welcome']
+
+        # Rebinding an agent whose mailbox the host explicitly disabled must preserve `accepts_messages=False`.
+        bob = Agent(TestModel(call_tools=[]), name='bob', capabilities=[Peers(net)])
+        await net.update('bob', accepts_messages=False)
+        await bob.run('rebind', capabilities=[Peers(net)])
+        assert (await net.endpoint('alice').send('bob', 'blocked', idempotency_key='k4')).status == 'refused'
