@@ -424,14 +424,16 @@ async def buffered_events(
 
 def leftover_event_stream(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    events: list[_messages.AgentStreamEvent] | None = None,
 ) -> AsyncIterator[_messages.AgentStreamEvent]:
     """The events buffered after the run's last node stream closed, wrapped in the capability chain as a node's are.
 
     Hooks that run once a node has finished, and the pending-message drain at the end of a run, can emit events no
-    node stream remains to deliver.
+    node stream remains to deliver. `events` streams those events, taken out of the buffer, instead of all of it.
     """
     run_context = build_run_context(ctx)
-    inner = dispatch_event_stream(run_context, buffered_events(ctx.state.event_stream_buffer))
+    source = ctx.state.event_stream_buffer if events is None else events
+    inner = dispatch_event_stream(run_context, buffered_events(source))
     return aiter(ctx.deps.root_capability.wrap_run_event_stream(run_context, stream=inner))
 
 
