@@ -1406,6 +1406,9 @@ it already registered is the exception: `/plugins reload`, another session loadi
 it and `load_plugin` refuse it until you restart Pax, because a history may still
 hold values made with the earlier fields. Only field names are compared: a reload
 that only changes a field's type goes through, so restart Pax yourself after one.
+A part or event kind defined in a drop-in package, or in a module a single-file
+drop-in imports, can't be redefined in a running process: `/plugins reload` and
+another session loading the drop-in refuse it, saying to restart Pax.
 
 A plugin loaded before a conversation's first request, at startup or by `/plugins enable` before you
 have sent anything, is part of the instructions every request carries. One that loads once the

@@ -258,7 +258,7 @@ async def record(ctx, event):
     print(event.text)
 ```
 
-Per-run state (the request counter and per-reminder fire counts) is isolated via `for_run`, so concurrent runs on the same agent never share fire state.
+The request counter and per-reminder fire counts live on the run, in a run-scoped [`CapabilityState`](../capabilities/custom.md#per-run-state-isolation), so concurrent runs on the same agent never share fire state. Under [durable execution](../durable_execution/overview.md) the hook that counts them (`before_model_request`) runs in workflow code, so when Temporal, DBOS, or Prefect replays a run, it runs again in the same order over the journaled responses and fires the same reminders.
 
 ## Telemetry
 

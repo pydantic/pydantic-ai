@@ -521,8 +521,8 @@ class QueuedInput:
 
 
 MessageDelivery = Literal['started', 'queued', 'steered']
-"""How `LiveSession.send_message` delivered a message: it started a turn, steers the run, or waits for the run to end
-or, after an interrupt, for the user to resume."""
+"""How `LiveSession.send_message` delivered a message: it started a turn (also once a running turn's run reads no more
+input), steers the run, or waits for the run to end or, after an interrupt, for the user to resume."""
 
 
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
@@ -658,7 +658,8 @@ class LiveSession(Protocol):
     def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
         """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
 
-        An idle session starts a turn on it, unless the user just interrupted it: then it waits for the next prompt
+        An idle session starts a turn on it (`'started'`), and so does one whose running turn's run reads no more
+        input as it finishes, however that run ended. After a user interrupt it instead waits for the next prompt
         (`'queued'`). A running one reads it when the run would end, or at its next model request with `steer`.
         It never answers an open question or approval. Raises `RuntimeError` where the session
         takes no messages: a line-mode or headless prompt, or `sessions.accept_messages` off; and `ValueError` for

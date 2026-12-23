@@ -9,9 +9,10 @@ database written before the index existed is indexed by its first search.
 The store keeps each distinct message once, by the SHA-256 of its stored JSON, and a snapshot only references the
 messages it holds. A run repeats every message of the runs it continues, so rebuilding each run's record from decoded
 snapshots would decode the same message once per snapshot of every later run. Instead, what the rebuild and the index
-need of a stored message (its keys, and whether compaction wrote into it) is derived once, kept in
-`conversation_search_stored`, and the record is rebuilt from the snapshots' references alone. A message is only
-decoded the first time it is seen, when compaction edited it, when its words must be written, and to show it.
+need of a stored message (its keys, which of its parts compaction wrote, and each part's words) is derived once, kept
+in `conversation_search_stored` and `conversation_search_parts`, and the record is rebuilt from the snapshots'
+references alone. A copy of a message that compaction edited keeps some of its parts, so its keys and words are put
+together from theirs. A message is only decoded the first time it is seen, and to show it.
 
 FTS5 `MATCH` only finds the candidate messages. Ranking is BM25 over the in-scope corpus: FTS5's own
 `bm25()` takes its statistics from the whole table, every conversation in the store.
@@ -210,8 +211,11 @@ def _keys_fingerprint() -> str:
         ),
     ]
     keys = [[message_hash(probe), *part_hashes(probe), *delta_keys(probe)] for probe in probes]
-    # Which parts are bookkeeping and which compaction wrote, as the stored keys record them.
-    keys.extend([[str(_keys(probe).consumed), str(_keys(probe).artifacts)] for probe in probes])
+    # Which parts are bookkeeping and which compaction wrote, as the stored keys record them, and the keys the
+    # bookkeeping parts' words are kept under.
+    keys.extend(
+        [[str(_keys(probe).consumed), str(_keys(probe).artifacts), str(_keys(probe).bookkeeping)] for probe in probes]
+    )
     # The dedup keys intentionally omit instruction bookkeeping. Include its wire representation too.
     digest = hashlib.sha256(ModelMessagesTypeAdapter.dump_json(probes))
     digest.update(json.dumps(keys).encode())
@@ -253,11 +257,18 @@ _TABLES = (
     'run_id TEXT NOT NULL, position INTEGER NOT NULL, hash TEXT NOT NULL, deltas TEXT NOT NULL, '
     'PRIMARY KEY (run_id, position)) WITHOUT ROWID',
     'CREATE INDEX IF NOT EXISTS conversation_search_messages_document ON conversation_search_messages (hash, deltas)',
-    # What the record rebuild needs of each stored message, by the store's own key. Hashes only: a message's
-    # words are rendered again when a document needs them, so no text is copied here.
+    # What the record rebuild needs of each stored message, by the store's own key. Hashes only: its parts' words are
+    # kept once each, in `conversation_search_parts`.
     'CREATE TABLE IF NOT EXISTS conversation_search_stored ('
-    'sha256 TEXT PRIMARY KEY, hash TEXT NOT NULL, parts TEXT NOT NULL, deltas TEXT NOT NULL, '
-    'consumed INTEGER NOT NULL, artifacts INTEGER NOT NULL) WITHOUT ROWID',
+    'sha256 TEXT PRIMARY KEY, hash TEXT NOT NULL, rest TEXT NOT NULL, parts TEXT NOT NULL, deltas TEXT NOT NULL, '
+    'consumed INTEGER NOT NULL, artifacts TEXT NOT NULL, bookkeeping TEXT NOT NULL, '
+    'bookkeeping_words TEXT NOT NULL) WITHOUT ROWID',
+    # Each distinct part's words, by the key the stored messages holding it name it with, so documents, and the
+    # copies compaction edited, are put together without decoding a message again. Kept per part, not per message:
+    # each version of a request that collects a part per event would repeat its earlier parts' words. `refs` counts
+    # the stored messages naming it, so releasing the last one takes its words along.
+    'CREATE TABLE IF NOT EXISTS conversation_search_parts ('
+    'key TEXT PRIMARY KEY, refs INTEGER NOT NULL, words TEXT NOT NULL, statement TEXT) WITHOUT ROWID',
     # Each distinct statement's words, kept out of its message's document with what deciding whether a later statement
     # replaced it needs: a document is shared across conversations, and that decision is not. Keyed by all of it, not
     # by `record_id`: a copy that keeps the `record_id`, as a redaction does, is a statement of its own.
@@ -293,6 +304,15 @@ _CREATE_STATEMENT_FTS_TABLE = (
 )
 """The external-content FTS5 table over `conversation_search_statements.words`, tokenized as `_CREATE_FTS_TABLE`."""
 
+_STORED_WORD_KEYS = (
+    "SELECT value FROM json_each('[\"' || replace(trim({row}.parts || ' ' || {row}.bookkeeping_words), ' ', '\",\"') "
+    "|| '\"]')"
+)
+"""The keys a `conversation_search_stored` row names its parts' words with, split on spaces: each is hex."""
+
+_DERIVED_TABLES = ('conversation_search_stored', 'conversation_search_parts')
+"""What is derived from stored messages, dropped when another format took the index over: their columns may differ."""
+
 _TRIGGERS = (
     'CREATE TRIGGER IF NOT EXISTS conversation_search_documents_insert '
     'AFTER INSERT ON conversation_search_documents BEGIN '
@@ -318,6 +338,10 @@ _TRIGGERS = (
     # A stored message the store releases takes its derived keys along.
     'CREATE TRIGGER IF NOT EXISTS conversation_search_stored_delete AFTER DELETE ON snapshot_messages BEGIN '
     'DELETE FROM conversation_search_stored WHERE sha256 = OLD.sha256; END',
+    # A part's words go with the last stored message naming it; `_store_derived` counts them up.
+    'CREATE TRIGGER IF NOT EXISTS conversation_search_parts_release AFTER DELETE ON conversation_search_stored BEGIN '
+    f'UPDATE conversation_search_parts SET refs = refs - 1 WHERE key IN ({_STORED_WORD_KEYS.format(row="OLD")}); '
+    f'DELETE FROM conversation_search_parts WHERE refs <= 0 AND key IN ({_STORED_WORD_KEYS.format(row="OLD")}); END',
     'CREATE TRIGGER IF NOT EXISTS conversation_search_statements_insert '
     'AFTER INSERT ON conversation_search_statements BEGIN '
     'INSERT INTO conversation_search_statement_fts (rowid, words) VALUES (NEW.id, NEW.words); END',
@@ -347,6 +371,7 @@ _SCHEMA_OBJECTS = (
     'conversation_search_messages',
     'conversation_search_messages_document',
     'conversation_search_stored',
+    'conversation_search_parts',
     'conversation_search_statements',
     'conversation_search_document_statements',
     'conversation_search_document_statements_statement',
@@ -358,6 +383,7 @@ _SCHEMA_OBJECTS = (
     'conversation_search_messages_delete',
     'conversation_search_runs_delete',
     'conversation_search_stored_delete',
+    'conversation_search_parts_release',
     'conversation_search_statements_insert',
     'conversation_search_statements_update',
     'conversation_search_statements_delete',
@@ -385,12 +411,6 @@ _MAX_CACHED_PART_BYTES = 65_536
 
 _PART_KEY_CHARS = 16
 """Hex characters of each part hash the index keeps: 64 bits, so two distinct parts share one only by chance."""
-
-_MAX_LAYOUTS = 500_000
-"""How many part keys the layouts one refresh or reload keeps hold in total, to put decoded messages together again.
-
-Counted in parts, not messages: a request that collects a part per event holds thousands of them.
-"""
 
 _PartKey = tuple[str, bytes]
 """A decoded part's cache key: its message's kind and a digest of the part's stored JSON, not the JSON itself."""
@@ -475,6 +495,47 @@ class _Words:
 
 
 @dataclass(frozen=True, kw_only=True)
+class _PartWords:
+    """One part's document words, or the part as a statement, whose words are kept apart from its message's."""
+
+    words: list[str]
+    statement: _Statement | None = None
+
+    @property
+    def row(self) -> tuple[str, str | None]:
+        """The `words` and `statement` its index row holds."""
+        if (statement := self.statement) is None:
+            return ' '.join(self.words), None
+        record = statement.record
+        fields = [record.record_id, *record.key, record.on_change, record.withdrawn, statement.words]
+        return ' '.join(self.words), json.dumps(fields)
+
+
+def _assembled_words(keys: _Keys, found: Mapping[str, _PartWords]) -> _Words | None:
+    """The words of a message with `keys`, put together from `found` parts' words, or `None` if one is missing."""
+    words = _Words(document=[], statements=[])
+    for _, key in keys.layout:
+        if (part := found.get(key)) is None:
+            return None
+        words.add(part.words, part.statement)
+    return words
+
+
+def _part_words(words: str, statement: str | None) -> _PartWords:
+    """A part's words as its index row holds them; see `_PartWords.row`."""
+    if statement is None:
+        return _PartWords(words=_split(words))
+    record_id, kind, key, on_change, withdrawn, stated = json.loads(statement)
+    record = StatementRecord(
+        key=(kind, key),
+        on_change='rewrite' if on_change == 'rewrite' else 'append',
+        withdrawn=bool(withdrawn),
+        record_id=record_id,
+    )
+    return _PartWords(words=_split(words), statement=_Statement(record=record, words=stated))
+
+
+@dataclass(frozen=True, kw_only=True)
 class _Keys:
     """What the record rebuild and the index need of one message, derived once per stored message."""
 
@@ -486,13 +547,53 @@ class _Keys:
     """Its `delta_keys`."""
     consumed: int
     """How many of `parts` `_without_held` reads: its parts that are not instruction bookkeeping."""
-    artifacts: bool
-    """Whether `without_compaction_artifacts` changes it."""
+    artifacts: tuple[int, ...]
+    """The positions of the parts `without_compaction_artifacts` takes out."""
+    rest: str
+    """The `message_hash` of the message without its parts, which `hash` is built from."""
+    bookkeeping: tuple[tuple[int, str], ...]
+    """The position of each instruction bookkeeping part, and the key its words are kept under."""
 
     @property
     def row(self) -> tuple[str, str]:
         """The `hash` and `deltas` its index row holds."""
         return ' '.join(self.parts), ' '.join(self.deltas)
+
+    @property
+    def layout(self) -> list[tuple[str | None, str]]:
+        """Each part's `parts` entry, `None` for instruction bookkeeping, and the key its words are kept under.
+
+        A part's words are kept under its `parts` entry, or a key of its own for bookkeeping, which has none.
+        """
+        marks = dict(self.bookkeeping)
+        hashes = iter(self.parts)
+        layout: list[tuple[str | None, str]] = []
+        for position in range(self.consumed + len(marks)):
+            if position in marks:
+                layout.append((None, marks[position]))
+            else:
+                key = next(hashes)
+                layout.append((key, key))
+        return layout
+
+
+def _stored_keys(
+    hash_: str, rest: str, parts: str, deltas: str, consumed: int, artifacts: str, bookkeeping: str, words: str
+) -> _Keys:
+    """A message's keys as its `conversation_search_stored` row holds them."""
+    return _Keys(
+        hash=hash_,
+        parts=tuple(parts.split()),
+        deltas=tuple(deltas.split()),
+        consumed=consumed,
+        artifacts=tuple(int(position) for position in artifacts.split()),
+        rest=rest,
+        bookkeeping=tuple(zip((int(position) for position in bookkeeping.split()), words.split())),
+    )
+
+
+def _message_key(rest: str, parts: Sequence[str]) -> str:
+    return hashlib.sha256(' '.join([rest, *parts]).encode()).hexdigest()
 
 
 def _consumed(message: ModelMessage) -> int:
@@ -501,8 +602,12 @@ def _consumed(message: ModelMessage) -> int:
     return len(message.parts)
 
 
-def _keys(message: ModelMessage, parts: Sequence[str] | None = None) -> _Keys:
-    """`message`'s keys, given its `part_hashes` when they are known.
+def _keys(
+    message: ModelMessage,
+    parts: Sequence[str] | None = None,
+    bookkeeping: Sequence[tuple[int, str]] | None = None,
+) -> _Keys:
+    """`message`'s keys, given its `part_hashes` and its bookkeeping parts' keys when they are known.
 
     Its `hash` is built from the hashes of its parts and of the rest of it, so it is equal for two messages exactly
     when `message_hash` is, without serializing a message of thousands of parts once more. Part hashes are cut to
@@ -510,13 +615,36 @@ def _keys(message: ModelMessage, parts: Sequence[str] | None = None) -> _Keys:
     """
     parts = [part[:_PART_KEY_CHARS] for part in (part_hashes(message) if parts is None else parts)]
     rest = message_hash(replace(message, parts=[]))
+    if bookkeeping is None:
+        bookkeeping = [
+            (position, _bookkeeping_key(part))
+            for position, part in enumerate(message.parts)
+            if isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
+        ]
     return _Keys(
-        hash=hashlib.sha256(' '.join([rest, *parts]).encode()).hexdigest(),
+        hash=_message_key(rest, parts),
         parts=tuple(parts),
         deltas=tuple(delta_keys(message)),
         consumed=_consumed(message),
-        artifacts=without_compaction_artifacts([message]) != [message],
+        artifacts=_artifacts(message),
+        rest=rest,
+        bookkeeping=tuple(bookkeeping),
     )
+
+
+def _artifacts(message: ModelMessage) -> tuple[int, ...]:
+    """The positions of the parts of `message` that `without_compaction_artifacts` takes out."""
+    cleaned = without_compaction_artifacts([message])
+    if len(cleaned) == 1 and cleaned[0] is message:
+        return ()
+    kept = {id(part) for copy in cleaned for part in copy.parts}
+    return tuple(position for position, part in enumerate(message.parts) if id(part) not in kept)
+
+
+def _bookkeeping_key(part: InstructionDeltaPart | InstructionBaselinePart) -> str:
+    """The key an instruction bookkeeping part's words are kept under, as it has no `part_hashes` entry."""
+    serialized = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    return hashlib.sha256(serialized).hexdigest()[:_PART_KEY_CHARS]
 
 
 def _text_words(message: ModelMessage) -> list[str]:
@@ -552,6 +680,8 @@ class _Part:
     words: list[str] | None = None
     statement: _Statement | None = None
     """The part as a statement, once its words are computed, if it is a request's statement; then `words` is empty."""
+    words_key: str | None = None
+    """The key an instruction bookkeeping part's words are kept under, once computed."""
 
 
 @dataclass(eq=False, kw_only=True)
@@ -562,25 +692,59 @@ class _Item:
     sha256: str | None
     """The stored message this is, unchanged; `None` for an edited copy."""
     message: ModelMessage | None = None
-    """The decoded message, once something needed it; always set on an edited copy."""
+    """The decoded message, once something needed it."""
+    source: _Item | None = None
+    """The unchanged message an edited copy was cut from."""
+    kept: tuple[int, ...] = ()
+    """The positions of the parts of `source` an edited copy keeps."""
 
 
-def _edited(message: ModelMessage) -> _Item:
-    return _Item(keys=_keys(message), sha256=None, message=message)
+def _cut(item: _Item, kept: Sequence[int]) -> _Item:
+    """A copy of `item` with only its parts at the positions `kept`, its keys put together from `item`'s.
+
+    Compaction only takes parts out, leaving the rest of the message as it is, so nothing is decoded: a request's part
+    is hashed alone, and a response's part with the rest of its response, which the copy keeps. Every caller keeps
+    each instruction bookkeeping part, so the copy's `delta_keys` are `item`'s.
+    """
+    keys = item.keys
+    layout = keys.layout
+    parts: list[str] = []
+    bookkeeping: list[tuple[int, str]] = []
+    for index, position in enumerate(kept):
+        part, words = layout[position]
+        if part is None:
+            bookkeeping.append((index, words))
+        else:
+            parts.append(part)
+    # A message with nothing but bookkeeping has its own `message_hash` as its only part hash. That hash leaves
+    # bookkeeping out, so it is the `message_hash` of the message without its parts: `rest`.
+    hashes = parts or [keys.rest[:_PART_KEY_CHARS]]
+    artifacts = set(keys.artifacts)
+    copy = _Keys(
+        hash=_message_key(keys.rest, hashes),
+        parts=tuple(hashes),
+        deltas=keys.deltas,
+        consumed=len(parts),
+        artifacts=tuple(index for index, position in enumerate(kept) if position in artifacts),
+        rest=keys.rest,
+        bookkeeping=tuple(bookkeeping),
+    )
+    if item.source is None:
+        return _Item(keys=copy, sha256=None, source=item, kept=tuple(kept))
+    return _Item(keys=copy, sha256=None, source=item.source, kept=tuple(item.kept[position] for position in kept))
 
 
-def _without_artifacts(item: _Item, materialize: Callable[[_Item], ModelMessage]) -> _Item | None:
+def _without_artifacts(item: _Item) -> _Item | None:
     """`without_compaction_artifacts` of one item: itself, an edited copy, or `None` when nothing is left."""
     if not item.keys.artifacts:
         return item
-    cleaned = without_compaction_artifacts([materialize(item)])
-    return _edited(cleaned[0]) if cleaned else None
+    artifacts = set(item.keys.artifacts)
+    kept = [position for position in range(len(item.keys.layout)) if position not in artifacts]
+    return _cut(item, kept) if kept else None
 
 
-def _without_held(
-    items: Sequence[_Item], held: Counter[str], materialize: Callable[[_Item], ModelMessage]
-) -> list[_Item]:
-    """`_without_held_parts` over items, decoding a message only when some of its parts are dropped.
+def _without_held(items: Sequence[_Item], held: Counter[str]) -> list[_Item]:
+    """`_without_held_parts` over items, cutting a copy of a message when some of its parts are dropped.
 
     A message that keeps every part is equal to itself, so the item stands for it unchanged.
     """
@@ -598,19 +762,16 @@ def _without_held(
         new = [is_new(key) for key in item.keys.parts[: item.keys.consumed]]
         if all(new):
             out.append(item)
-        elif (kept := _kept_parts(materialize(item), new)) is not None:
+        elif (kept := _kept_parts(item, new)) is not None:
             out.append(kept)
     return out
 
 
-def _kept_parts(message: ModelMessage, new: list[bool]) -> _Item | None:
-    """An edited copy of `message` with the parts `new` marks, or `None` when nothing but bookkeeping is left."""
+def _kept_parts(item: _Item, new: list[bool]) -> _Item | None:
+    """A copy of `item` with the parts `new` marks and its bookkeeping, or `None` when nothing else is left."""
     verdicts = iter(new)
-    if isinstance(message, ModelRequest):
-        kept = [part for part in message.parts if is_bookkeeping(part) or next(verdicts)]
-        return None if all(is_bookkeeping(part) for part in kept) else _edited(replace(message, parts=kept))
-    kept_parts = [part for part in message.parts if next(verdicts)]
-    return _edited(replace(message, parts=kept_parts)) if kept_parts else None
+    kept = [position for position, (part, _) in enumerate(item.keys.layout) if part is None or next(verdicts)]
+    return _cut(item, kept) if len(kept) > len(item.keys.bookkeeping) else None
 
 
 def _held_elsewhere(
@@ -638,7 +799,8 @@ def _held_elsewhere(
 class _Record:
     """A run's durable record, built from its `complete` snapshots as `SnapshotHistorySource.run_history` builds it.
 
-    The same steps over each message's derived keys, so a message is decoded only where compaction edited it.
+    The same steps over each message's derived keys, so no message is decoded: a copy compaction edited is cut from
+    its message's keys.
 
     The scan keeps its own copy of these steps, in `run_history` and `_without_held_parts`, on purpose. It works on
     decoded messages for every other store and hashes parts only where compaction held or replaced messages, while
@@ -646,21 +808,19 @@ class _Record:
     made to the other: `test_finds_what_the_scan_finds` and the compaction parity tests compare the two.
     """
 
-    def __init__(self, materialize: Callable[[_Item], ModelMessage]) -> None:
+    def __init__(self) -> None:
         self.items: list[_Item] = []
         self._hashes: list[str] = []
         self._parts: Counter[str] = Counter()
-        self._materialize = materialize
 
     def add(self, snapshot: Sequence[_Item]) -> None:
-        materialize = self._materialize
-        items = [cleaned for item in snapshot if (cleaned := _without_artifacts(item, materialize)) is not None]
+        items = [cleaned for item in snapshot if (cleaned := _without_artifacts(item)) is not None]
         record_end, snapshot_end, length = kept_tail(self._hashes, [item.keys.hash for item in items])
         record_start, snapshot_start = record_end - length, snapshot_end - length
-        added = _without_held(items[:snapshot_start], self._parts, materialize)
+        added = _without_held(items[:snapshot_start], self._parts)
         new = items[snapshot_end:]
         if replaced := self.items[record_end:]:
-            new = _without_held(new, Counter(chain.from_iterable(item.keys.parts for item in replaced)), materialize)
+            new = _without_held(new, Counter(chain.from_iterable(item.keys.parts for item in replaced)))
         self.items[record_start:record_end] = [*added, *items[snapshot_start:snapshot_end]]
         self._hashes[record_start:record_start] = [item.keys.hash for item in added]
         self.items.extend(new)
@@ -668,9 +828,9 @@ class _Record:
         self._parts.update(chain.from_iterable(item.keys.parts for item in [*added, *new]))
 
 
-def _rebuild(snapshots: Sequence[Sequence[_Item]], materialize: Callable[[_Item], ModelMessage]) -> list[_Item]:
+def _rebuild(snapshots: Sequence[Sequence[_Item]]) -> list[_Item]:
     """A run's durable record from its `complete` snapshots."""
-    record = _Record(materialize)
+    record = _Record()
     for snapshot in snapshots:
         record.add(snapshot)
     return record.items
@@ -698,20 +858,16 @@ class _StoredRecords:
         self._remembered = 0
         """The size of `_keys`, counted as `_MAX_REMEMBERED_KEYS` counts it."""
         self._undecodable: set[str] = set()
-        self.unsaved: dict[str, tuple[_Keys, _Words]] = {}
-        """Keys and words decoded here that `conversation_search_stored` does not hold yet."""
-        self.fresh_words: dict[str, _Words] = {}
-        """The words of the messages the current load decoded, so a new document is not decoded twice."""
+        self.unsaved: dict[str, tuple[_Keys, dict[str, _PartWords]]] = {}
+        """Keys and parts' words decoded here that the index does not hold yet."""
+        self.fresh_parts: dict[str, dict[str, _PartWords]] = {}
+        """The parts' words of the messages the current load decoded, by the key each is kept under."""
         self.fresh_keys: dict[str, _Keys] = {}
         """The keys of the messages the latest decode found, which its caller takes out as it reads them."""
         self._parts: OrderedDict[_PartKey, _Part] = OrderedDict()
         self._parts_size = 0
         """The summed `size` of `_parts`, as `_MAX_PARTS_BYTES` counts it."""
-        self._assembled: dict[int, tuple[_Keys, _Words, ModelMessage, list[_PartKey]]] = {}
-        self._layouts: OrderedDict[str, tuple[ModelMessage, list[_PartKey]]] = OrderedDict()
-        """Each recently decoded message without its parts, and its parts' keys, to put it together again."""
-        self._layout_parts = 0
-        """How many part keys `_layouts` holds, as `_MAX_LAYOUTS` counts them."""
+        self._assembled: dict[int, tuple[_Keys, dict[str, _PartWords]]] = {}
 
     def items(self, conn: sqlite3.Connection, run_id: str, *, full: bool) -> list[list[_Item]]:
         """The run's `complete` snapshots as items, oldest first, skipping a snapshot that does not decode.
@@ -756,7 +912,6 @@ class _StoredRecords:
             if not full:
                 # Not stored once, so its words are only kept for this load.
                 self._record(sha256, message)
-                self._drop_layout(sha256)
             keys = self._keys.get(sha256) or self._remember(sha256, self.fresh_keys.pop(sha256, None) or _keys(message))
             items.append(_Item(keys=keys, sha256=None if full else sha256, message=message))
         self._assembled.clear()
@@ -777,40 +932,41 @@ class _StoredRecords:
         needed = list(dict.fromkeys(sha256 for sha256 in shas if sha256 not in found))
         if not needed:
             return found
-        for sha256, hash_, parts, deltas, consumed, artifacts in conn.execute(
-            'SELECT sha256, hash, parts, deltas, consumed, artifacts FROM conversation_search_stored '
-            'WHERE sha256 IN (SELECT value FROM json_each(?))',
+        for sha256, *row in conn.execute(
+            'SELECT sha256, hash, rest, parts, deltas, consumed, artifacts, bookkeeping, bookkeeping_words '
+            'FROM conversation_search_stored WHERE sha256 IN (SELECT value FROM json_each(?))',
             (json.dumps(needed),),
         ):
-            found[sha256] = self._remember(
-                sha256,
-                _Keys(
-                    hash=hash_,
-                    parts=tuple(parts.split()),
-                    deltas=tuple(deltas.split()),
-                    consumed=consumed,
-                    artifacts=bool(artifacts),
-                ),
-            )
+            found[sha256] = self._remember(sha256, _stored_keys(*row))
         if decode := [sha256 for sha256 in needed if sha256 not in found]:
             self.messages(conn, decode)
             for sha256 in decode:
                 found[sha256] = self._remember(sha256, self.fresh_keys.pop(sha256))
-                self.unsaved[sha256] = (found[sha256], self.fresh_words[sha256])
+                self.unsaved[sha256] = (found[sha256], self.fresh_parts[sha256])
         return found
 
-    def words(self, conn: sqlite3.Connection, shas: Sequence[str]) -> dict[str, _Words]:
-        """The words of stored messages' documents: kept from this load, or decoded now."""
-        found = {sha256: words for sha256 in shas if (words := self.fresh_words.get(sha256)) is not None}
-        found.update((sha256, self.unsaved[sha256][1]) for sha256 in shas if sha256 in self.unsaved)
-        if missing := [sha256 for sha256 in shas if sha256 not in found]:
-            self.messages(conn, missing)
-            found.update((sha256, self.fresh_words[sha256]) for sha256 in missing)
+    def part_words(self, conn: sqlite3.Connection, items: Collection[_Item]) -> dict[str, _PartWords]:
+        """The words of the parts of `items`, by the key each is kept under: from this load's decodes, or the index.
+
+        A part neither holds, as when another process released its message meanwhile, is left out.
+        """
+        found: dict[str, _PartWords] = {}
+        for item in items:
+            sha256 = (item.source or item).sha256
+            # Only an inline snapshot decoded to be shown has no `sha256`, and nothing is indexed from it.
+            assert sha256 is not None, 'an indexed item names the message its parts were kept for'
+            found.update(self.fresh_parts.get(sha256, {}))
+        wanted = {key for item in items for _, key in item.keys.layout if key not in found}
+        for key, words, statement in conn.execute(
+            'SELECT key, words, statement FROM conversation_search_parts WHERE key IN (SELECT value FROM json_each(?))',
+            (json.dumps(sorted(wanted)),),
+        ):
+            found[key] = _part_words(words, statement)
         return found
 
     def prepare(
         self, conn: sqlite3.Connection, after: str, limit: int
-    ) -> tuple[list[tuple[str, _Keys, _Words]], str | None]:
+    ) -> tuple[list[tuple[str, _Keys, dict[str, _PartWords]]], str | None]:
         """Derive up to `limit` stored messages `conversation_search_stored` lacks, in key order after `after`.
 
         Reading the store in its own order reads it front to back, which a first index of a large
@@ -822,7 +978,7 @@ class _StoredRecords:
             'ORDER BY m.sha256 LIMIT ?',
             (after, limit),
         ).fetchall()
-        prepared: list[tuple[str, _Keys, _Words]] = []
+        prepared: list[tuple[str, _Keys, dict[str, _PartWords]]] = []
         for sha256, text in rows:
             try:
                 (message,) = self._decode([text], instructions=None)
@@ -834,10 +990,8 @@ class _StoredRecords:
                 self._assembled.clear()
                 continue
             self._record(sha256, message)
-            prepared.append((sha256, self.fresh_keys.pop(sha256), self.fresh_words.pop(sha256)))
+            prepared.append((sha256, self.fresh_keys.pop(sha256), self.fresh_parts.pop(sha256)))
         self._assembled.clear()
-        self._layouts.clear()
-        self._layout_parts = 0
         return prepared, (rows[-1][0] if len(rows) == limit else None)
 
     def messages(self, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False) -> dict[str, ModelMessage]:
@@ -891,7 +1045,7 @@ class _StoredRecords:
     def _decode(self, texts: Sequence[str], *, instructions: Mapping[str, str] | None) -> list[ModelMessage]:
         """Decode messages from their stored JSON; `instructions=None` drops each request's instructions.
 
-        Without instructions, each message's keys and words land in `fresh_keys` and `fresh_words` too.
+        Without instructions, each message's keys and parts' words land in `fresh_keys` and `fresh_parts` too.
         """
         objects: list[object] = []
         for text in texts:
@@ -912,27 +1066,8 @@ class _StoredRecords:
         return [self._assemble(value) for value in objects]
 
     def _record(self, sha256: str, message: ModelMessage) -> None:
-        """Keep the keys and words `_assemble` found for `message`, stored as `sha256`."""
-        self.fresh_keys[sha256], self.fresh_words[sha256], shell, keys = self._assembled.pop(id(message))
-        self._drop_layout(sha256)
-        self._layouts[sha256] = (shell, keys)
-        self._layout_parts += len(keys)
-        while self._layout_parts > _MAX_LAYOUTS:
-            self._layout_parts -= len(self._layouts.popitem(last=False)[1][1])
-
-    def _drop_layout(self, sha256: str) -> None:
-        if (layout := self._layouts.pop(sha256, None)) is not None:
-            self._layout_parts -= len(layout[1])
-
-    def _reassembled(self, sha256: str) -> ModelMessage | None:
-        """A recently decoded message put together from its kept parts, or `None` when some were let go."""
-        if (layout := self._layouts.get(sha256)) is None:
-            return None
-        shell, keys = layout
-        # Only for a part too large to keep, or one let go since; the caller then decodes the message again.
-        if any(key not in self._parts for key in keys):
-            return None
-        return replace(shell, parts=[self._parts[key].part for key in keys])
+        """Keep the keys and parts' words `_assemble` found for `message`, stored as `sha256`."""
+        self.fresh_keys[sha256], self.fresh_parts[sha256] = self._assembled.pop(id(message))
 
     def _assemble(self, value: object) -> ModelMessage:
         """Decode one message part by part, reusing the parts already decoded.
@@ -956,17 +1091,27 @@ class _StoredRecords:
             entries[index] = self._keep(keys[index], _Part(part=part, size=len(texts[index])))
         ordered = [entries[index] for index in range(len(keys))]
         message = replace(shell, parts=[entry.part for entry in ordered])
+        self._assembled[id(message)] = self._message_keys(message, keys, ordered)
+        return message
+
+    def _message_keys(
+        self, message: ModelMessage, keys: list[_PartKey], ordered: list[_Part]
+    ) -> tuple[_Keys, dict[str, _PartWords]]:
+        """`message`'s keys and its parts' words, from its parts' cache entries `ordered`, kept under `keys`."""
         hashes: list[str] = []
-        words = _Words(document=[], statements=[])
+        bookkeeping: list[tuple[int, str]] = []
+        words: dict[str, _PartWords] = {}
         for index, (key, entry) in enumerate(zip(keys, ordered)):
             if key in self._parts:
                 self._parts.move_to_end(key)
             part_hash, part_words = self._part_keys(entry, message, index)
-            words.add(part_words, entry.statement)
-            if part_hash is not None:
+            words_key = self._words_key(entry, part_hash)
+            words[words_key] = _PartWords(words=part_words, statement=entry.statement)
+            if part_hash is None:
+                bookkeeping.append((index, words_key))
+            else:
                 hashes.append(part_hash)
-        self._assembled[id(message)] = (_keys(message, hashes or None), words, replace(shell, parts=[]), keys)
-        return message
+        return _keys(message, hashes or None, bookkeeping), words
 
     def _keep(self, key: _PartKey, entry: _Part) -> _Part:
         """Keep a newly decoded part for the next version of its message, unless it is too large; return it.
@@ -1003,13 +1148,25 @@ class _StoredRecords:
             cached.hash = part_hash(message, index)
         return cached.hash, cached.words
 
+    @staticmethod
+    def _words_key(cached: _Part, part_hash: str | None) -> str:
+        """The key the words of `cached`'s part are kept under, given its `part_hashes` entry, if it has one."""
+        if part_hash is not None:
+            return part_hash[:_PART_KEY_CHARS]
+        if cached.words_key is None:
+            assert isinstance(cached.part, InstructionDeltaPart | InstructionBaselinePart), 'bookkeeping has no hash'
+            cached.words_key = _bookkeeping_key(cached.part)
+        return cached.words_key
+
     def materializer(self, conn: sqlite3.Connection, *, full: bool) -> Callable[[_Item], ModelMessage]:
         def materialize(item: _Item) -> ModelMessage:
             if item.message is None:
-                assert item.sha256 is not None, 'an edited copy holds its message'
-                if full or (message := self._reassembled(item.sha256)) is None:
-                    message = self.messages(conn, [item.sha256], full=full)[item.sha256]
-                item.message = message
+                if item.source is not None:
+                    source = materialize(item.source)
+                    item.message = replace(source, parts=[source.parts[position] for position in item.kept])
+                else:
+                    assert item.sha256 is not None, 'an inline message is decoded with its snapshot'
+                    item.message = self.messages(conn, [item.sha256], full=full)[item.sha256]
             return item.message
 
         return materialize
@@ -1213,33 +1370,55 @@ class _Loaded:
     """A stale run's record as the index stores it, and the keys and words derived for it that are not stored yet."""
 
     messages: list[_IndexedMessage]
-    stored: list[tuple[str, _Keys, _Words]]
+    stored: list[tuple[str, _Keys, dict[str, _PartWords]]]
 
 
-def _store_derived(conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, _Words]], format_version: str) -> None:
-    """Keep each stored message's derived keys, unless another process already did or the store released it.
+def _store_derived(
+    conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, Mapping[str, _PartWords]]], format_version: str
+) -> None:
+    """Keep each stored message's keys and parts' words, unless another process did or the store released it.
 
     Nothing is kept once a process on a release that serializes messages differently took the index over, so the
-    table never mixes keys of two serializations.
+    tables never mix keys of two serializations.
     """
+    by_sha = {sha256: (keys, held) for sha256, keys, held in derived}
+    # A message released since it was read would leave keys behind that its delete trigger already missed.
+    new = [
+        (sha256, *by_sha[sha256])
+        for (sha256,) in conn.execute(
+            'SELECT value FROM json_each(?) WHERE value IN (SELECT sha256 FROM snapshot_messages) '
+            'AND value NOT IN (SELECT sha256 FROM conversation_search_stored) '
+            "AND EXISTS (SELECT 1 FROM conversation_search_meta WHERE key = 'format' AND value = ?)",
+            (json.dumps(list(by_sha)), format_version),
+        )
+    ]
     conn.executemany(
-        # A message released since it was read would leave keys behind that its delete trigger already missed.
-        'INSERT OR IGNORE INTO conversation_search_stored (sha256, hash, parts, deltas, consumed, artifacts) '
-        'SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM snapshot_messages WHERE sha256 = ?) '
-        "AND EXISTS (SELECT 1 FROM conversation_search_meta WHERE key = 'format' AND value = ?)",
-        [
-            (
-                sha256,
-                keys.hash,
-                ' '.join(keys.parts),
-                ' '.join(keys.deltas),
-                keys.consumed,
-                keys.artifacts,
-                sha256,
-                format_version,
-            )
-            for sha256, keys, _ in derived
-        ],
+        'INSERT INTO conversation_search_stored '
+        '(sha256, hash, rest, parts, deltas, consumed, artifacts, bookkeeping, bookkeeping_words) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [(sha256, *_stored_row(keys)) for sha256, keys, _ in new],
+    )
+    # Each part counts the stored messages naming it, as the trigger that releases them counts them down.
+    named = Counter(chain.from_iterable({*keys.parts, *(key for _, key in keys.bookkeeping)} for _, keys, _ in new))
+    parts = {key: words for _, _, held in new for key, words in held.items()}
+    conn.executemany(
+        'INSERT INTO conversation_search_parts (key, refs, words, statement) VALUES (?, ?, ?, ?) '
+        'ON CONFLICT (key) DO UPDATE SET refs = refs + excluded.refs',
+        [(key, named[key], *words.row) for key, words in parts.items()],
+    )
+
+
+def _stored_row(keys: _Keys) -> tuple[str, str, str, str, int, str, str, str]:
+    """`keys` as their `conversation_search_stored` row holds them, but its `sha256`; see `_stored_keys`."""
+    return (
+        keys.hash,
+        keys.rest,
+        ' '.join(keys.parts),
+        ' '.join(keys.deltas),
+        keys.consumed,
+        ' '.join(map(str, keys.artifacts)),
+        ' '.join(str(position) for position, _ in keys.bookkeeping),
+        ' '.join(key for _, key in keys.bookkeeping),
     )
 
 
@@ -1317,17 +1496,25 @@ class _SqliteSearchIndex:
                 # Checked first so a reader takes no write lock once the index exists.
                 if present != len(_SCHEMA_OBJECTS) or self._format(conn) != self._format_version:
                     with _transaction(conn, 'BEGIN IMMEDIATE'):
-                        for statement in (*_TABLES, _CREATE_FTS_TABLE, _CREATE_STATEMENT_FTS_TABLE, *_TRIGGERS):
-                            conn.execute(statement)
-                        if self._format(conn) != self._format_version:
-                            # Keys derived by another format; runs re-index on their own `format_version`.
-                            conn.execute('DELETE FROM conversation_search_stored')
-                            conn.execute(
-                                "INSERT OR REPLACE INTO conversation_search_meta (key, value) VALUES ('format', ?)",
-                                (self._format_version,),
-                            )
+                        self._set_up(conn)
                 self._ready = True
             yield conn
+
+    def _set_up(self, conn: sqlite3.Connection) -> None:
+        """Create the index's tables, and take the index over from another format."""
+        conn.execute(_TABLES[0])
+        taken_over = self._format(conn) != self._format_version
+        if taken_over:
+            # Derived by another format, maybe with other columns; runs re-index on their own `format_version`.
+            for table in _DERIVED_TABLES:
+                conn.execute(f'DROP TABLE IF EXISTS {table}')
+        for statement in (*_TABLES, _CREATE_FTS_TABLE, _CREATE_STATEMENT_FTS_TABLE, *_TRIGGERS):
+            conn.execute(statement)
+        if taken_over:
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_search_meta (key, value) VALUES ('format', ?)",
+                (self._format_version,),
+            )
 
     @staticmethod
     def _format(conn: sqlite3.Connection) -> str | None:
@@ -1434,17 +1621,17 @@ class _SqliteSearchIndex:
         `rendered`, when another format indexed the run, holds the documents this refresh already rendered again;
         every other document is rendered.
         """
-        records.fresh_words.clear()
+        records.fresh_parts.clear()
         # One read transaction, so the words are read from the snapshots the record was built from,
         # even when another process prunes their messages meanwhile.
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
             snapshots = records.items(conn, run_id, full=False)
-            record = _rebuild(snapshots, records.materializer(conn, full=False))
+            record = _rebuild(snapshots)
             rows = [item.keys.row for item in record]
             held = _held_elsewhere(conn, rows, run_id, self._format_version)
             # A document held elsewhere is not dropped by replacing this run's rows; a format change renders all again.
             words = self._document_words(conn, records, record, rows, held if rendered is None else rendered)
-        records.fresh_words.clear()
+        records.fresh_parts.clear()
         referenced = {item.sha256 for snapshot in snapshots for item in snapshot}
         stored = [(sha256, *derived) for sha256, derived in records.unsaved.items() if sha256 in referenced]
         messages = [_indexed(row, words.get(row)) for row in rows]
@@ -1458,21 +1645,18 @@ class _SqliteSearchIndex:
         rows: list[tuple[str, str]],
         skip: set[tuple[str, str]],
     ) -> dict[tuple[str, str], _Words]:
-        """The words of each document of `record` outside `skip`, rendered once each."""
-        words: dict[tuple[str, str], _Words] = {}
-        stored: dict[str, tuple[str, str]] = {}
+        """The words of each document of `record` outside `skip`, put together from its parts' words once each.
+
+        A message is only decoded and rendered when the index no longer holds some of its parts' words, as when
+        another process released them meanwhile.
+        """
+        wanted: dict[tuple[str, str], _Item] = {}
         for item, row in zip(record, rows):
-            if row in skip or row in words:
-                continue
-            if item.sha256 is None:
-                assert item.message is not None, 'an edited copy holds its message'
-                words[row] = _words(item.message)
-            else:
-                stored.setdefault(item.sha256, row)
-                skip.add(row)
-        for sha256, found in records.words(conn, list(stored)).items() if stored else ():
-            words[stored[sha256]] = found
-        return words
+            if row not in skip:
+                wanted.setdefault(row, item)
+        found = records.part_words(conn, list(wanted.values()))
+        materialize = records.materializer(conn, full=False)
+        return {row: _assembled_words(item.keys, found) or _words(materialize(item)) for row, item in wanted.items()}
 
     def _sync_replace(self, run_id: str, state: _State, loaded: _Loaded) -> bool:
         """Write the run's loaded record, unless it changed or was indexed meanwhile; return whether it was written."""
@@ -1548,7 +1732,7 @@ class _SqliteSearchIndex:
         records = _StoredRecords(self._store)
         with self._connect() as conn, _transaction(conn, 'BEGIN'):
             materialize = records.materializer(conn, full=True)
-            record = _rebuild(records.items(conn, run_id, full=True), materialize)
+            record = _rebuild(records.items(conn, run_id, full=True))
             return [
                 ([item.keys.row for item in record[start:end]], [materialize(item) for item in record[start:end]])
                 for start, end in spans
