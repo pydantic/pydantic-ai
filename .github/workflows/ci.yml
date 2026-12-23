@@ -1381,10 +1381,10 @@ jobs:
       # whole test modules to shards by the `test-durations-baseline` durations and writes the
       # other shards' paths to an ignore file read via `--shard-ignore-file`, so a shard's workers
       # never collect them (`pytest-split` would have every worker collect the whole suite, then
-      # deselect most of it). The 3.11 cells use four
-      # shards (three on a harness-only change), and the 3.14 cells three (two on a harness-only
-      # change): each worker holds every module of its shard, and with two shards the 16 GB 3.14
-      # runner ran out of memory late in shard 2 (https://github.com/pydantic/pydantic-ai/issues/19821).
+      # deselect most of it). The 3.11 cells use four shards (three on a harness-only change), and
+      # the 3.14 cells three (two on a harness-only change): each worker holds every module of its
+      # shard, and with two shards the 16 GB 3.14 runner ran out of memory late in shard 2
+      # (https://github.com/pydantic/pydantic-ai/issues/19821).
       # Every test module runs in exactly one shard per version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
@@ -2065,7 +2065,7 @@ jobs:
       - run: uv run --all-extras python tests/import_examples.py
 
       - name: run the docs examples
-        if: matrix.python-version == '3.14'
+        if: env.COLLECT_COVERAGE == 'true'
         shell: bash
         run: |
           mkdir -p .coverage
