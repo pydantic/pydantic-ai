@@ -744,6 +744,17 @@ class GoogleInteractionsModel(Model[Client]):
             image_format['mime_type'] = _IMAGE_MIME_TYPE.validate_python(f'image/{tool.output_format}')
         return image_format
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part from `GoogleModel` shares the canonical system but comes from another API: only a part this API
+        # returned carries its step's index.
+        return super()._owns_native_tool_part(response, part) and step_index(part) is not None
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # Only a part that carries its Interactions step goes back.
+        return 'type' in (part.provider_details or {}) and self.accepts_stateless_artifacts(response, part)
+
     async def _map_messages(
         self,
         messages: list[ModelMessage],
@@ -1007,10 +1018,11 @@ class GoogleInteractionsModel(Model[Client]):
     def _map_native_part(
         self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> list[dict[str, JsonValue]]:
-        raw = JSON_OBJECT.validate_python(part.provider_details or {})
-        # GenerateContent history shares the canonical system but carries no Interactions step to replay.
-        if 'type' not in raw or not self.accepts_stateless_artifacts(message, part):
+        # GenerateContent history shares the canonical system but carries no Interactions step to replay: it goes as a
+        # function tool call (`Model._native_tool_parts_as_tool_calls`).
+        if not self._replays_native_tool_part(message, part):
             return []
+        raw = JSON_OBJECT.validate_python(part.provider_details or {})
         return [
             replay_step(
                 {key: value for key, value in raw.items() if not key.startswith('google_interactions_')}, [part]
