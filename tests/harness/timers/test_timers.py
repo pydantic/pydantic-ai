@@ -499,11 +499,12 @@ async def test_unacknowledged_wakeup_preserved_when_run_fails() -> None:
         assert not registry.waiting(conversation_id='c1')
 
 
-async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again() -> None:
+@pytest.mark.parametrize('streaming', [False, True], ids=['run', 'run_stream'])
+async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again(streaming: bool) -> None:
     """A wake-up counts as delivered only once the model answers the request that carried it (#19678).
 
     The model fails after the wake-up entered its request, and the host retries from the history it had before that
-    run, which doesn't hold the wake-up: the retry still gets it.
+    run, which doesn't hold the wake-up: the retry still gets it. `run_stream()` confirms it once the stream finishes.
     """
     clock = FakeClock()
     woken: list[str | None] = []
@@ -525,15 +526,25 @@ async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again
 
         agent = Agent(_streaming_model(failing_run), capabilities=[Timers(registry=registry, conversation_id='c1')])
         with pytest.raises(RuntimeError, match='model crashed'):
-            await agent.run(None)
+            if streaming:
+                async with agent.run_stream(None) as failing:
+                    await failing.get_output()  # pragma: no cover
+            else:
+                await agent.run(None)
         assert registry.waiting(conversation_id='c1')
         assert woken == ['c1', 'c1']
 
         agent2 = Agent(_streaming_model(recover), capabilities=[Timers(registry=registry, conversation_id='c1')])
-        res = await agent2.run(None)
-        assert res.output == 'Recovered.'
+        if streaming:
+            async with agent2.run_stream(None) as stream:
+                output = await stream.get_output()
+            messages = stream.all_messages()
+        else:
+            res = await agent2.run(None)
+            output, messages = res.output, res.all_messages()
+        assert output == 'Recovered.'
         assert [[('Morning check' in text) for text in texts] for texts in seen] == [[True], [True]]
-        assert [part.content for part in _timer_wakeups(res.all_messages())] == ['Morning check']
+        assert [part.content for part in _timer_wakeups(messages)] == ['Morning check']
         assert not registry.waiting(conversation_id='c1')
         assert woken == ['c1', 'c1']
 
