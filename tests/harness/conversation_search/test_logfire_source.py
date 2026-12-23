@@ -15,7 +15,7 @@ import sys
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import logfire
 import pytest
@@ -45,7 +45,7 @@ from pydantic_ai_harness.conversation_search import (
     LogfireHistorySource,
 )
 
-from ...conftest import IsDatetime
+from ...conftest import IsDatetime, IsNow
 
 RUN = '0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4e5f'
 OTHER_RUN = '0193c4f2-7a1b-7c3d-8e4f-0a1b2c3d4ea9'
@@ -56,6 +56,7 @@ class FakeClient:
         self.rows: list[dict[str, object]] = rows or []
         self.calls: list[tuple[str, int | None]] = []
         self.environments: list[str | list[str] | None] = []
+        self.windows: list[tuple[datetime, datetime | None]] = []
 
     async def query_json_rows(
         self,
@@ -68,6 +69,7 @@ class FakeClient:
     ) -> Mapping[str, object]:
         assert min_timestamp.tzinfo is not None
         self.calls.append((sql, limit))
+        self.windows.append((min_timestamp, max_timestamp))
         self.environments.append(environment)
         return {'columns': [], 'rows': self.rows}
 
@@ -506,6 +508,18 @@ class TestLogfireHistorySource:
             service_name='svc',
         )
         assert await source.search('alpha', conversation_id=None, run_id=None, limit=3, context_lines=0) == []
+
+    async def test_every_query_reaches_back_as_far_as_lookback(self) -> None:
+        """The window bounds which past runs a search can reach: 30 days by default, or `lookback`."""
+        client = FakeClient()
+        await LogfireHistorySource(client, service_name='svc').list_runs()
+        source = LogfireHistorySource(client, service_name='svc', lookback=timedelta(days=1))
+        await source.search('weight', conversation_id=None, run_id=None, limit=3, context_lines=0)
+        await source.list_runs()
+        await source.run_history(run_id=OTHER_RUN)
+        (default, default_end), *one_day = client.windows
+        assert (default + timedelta(days=30), default_end) == (IsNow(tz=UTC), None)
+        assert [(start + timedelta(days=1), end) for start, end in one_day] == [(IsNow(tz=UTC), None)] * 3
 
     async def test_list_runs(self) -> None:
         client = FakeClient(
