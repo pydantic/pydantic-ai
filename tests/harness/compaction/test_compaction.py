@@ -651,6 +651,8 @@ def _reused_id_history() -> list[ModelMessage]:
 
 
 class TestFindSafeCutoff:
+    """Not VCR tests: cutoff selection is a pure function of the message list, with no provider exchange to record."""
+
     def test_fewer_messages_than_keep(self):
         msgs: list[ModelMessage] = [_user('a')]
         assert find_safe_cutoff(msgs, 5) == 0
@@ -851,6 +853,73 @@ class TestSlidingWindowCompaction:
         messages = _reused_id_history()
         result = await handled(sw, messages)
         assert _parts(_kept(result)) == _parts(messages[4:])
+
+    async def test_cuts_right_after_a_provider_compaction_when_a_server_reuses_tool_call_ids(self):
+        """The first safe cut after a compaction in the tail isn't pushed past a later turn reusing an id."""
+        sw = SlidingWindowCompaction(keep_messages=6, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('q1'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+            ModelResponse(parts=[CompactionPart(content='Earlier summary.')]),
+            _user('q2'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+            _assistant('a2'),
+            _user('q3'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[4:])
+
+    async def test_cut_after_a_provider_compaction_keeps_a_far_reply_with_its_call(self):
+        """A compaction between a call and a reply many messages later moves the cut past the reply."""
+        sw = SlidingWindowCompaction(keep_messages=8, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('a'),
+            _tool_call('fn', 'tc1'),
+            _user('b'),
+            _assistant('c'),
+            _user('d'),
+            _assistant('e'),
+            ModelResponse(parts=[CompactionPart(content='Earlier summary.')]),
+            _user('f'),
+            _assistant('g'),
+            _tool_return('fn', 'tc1'),
+            _user('h'),
+            _assistant('i'),
+            _user('j'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[10:])
+
+    async def test_keep_tokens_zero_cuts_between_turns_that_reuse_a_tool_call_id(self):
+        sw = SlidingWindowCompaction(keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('q1'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+            _assistant('a1'),
+            _user('q2'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[5:])
+
+    async def test_keep_tokens_zero_keeps_a_far_reply_with_its_call(self):
+        sw = SlidingWindowCompaction(keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('a'),
+            _tool_call('fn', 'tc1'),
+            _user('b'),
+            _assistant('c'),
+            _user('d'),
+            _assistant('e'),
+            _user('f'),
+            _tool_return('fn', 'tc1'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[1:])
 
     async def test_keeps_tool_call_with_its_retry_prompt(self):
         sw = SlidingWindowCompaction(keep_messages=5, preserve_first_user_message=False)
