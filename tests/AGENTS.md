@@ -317,6 +317,16 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
 - A port read from a socket bound to port 0 and used after that socket closes. Take one from `reserve_loopback_port()` in `tests/_ports.py`, or hand the bound socket to the server
 - A wait on the real clock whose delay or timeout is a number written in the test module, or a loop that sleeps. When the real wait is what the test proves, mark the line with `# real-wait: <reason>`, at its end or on the line above
 
+### Reading the session telemetry
+
+`tests/session_telemetry.py` reports where each CI test run spent its time and memory, at the end of the job log and in the step summary. Read it before you optimize the suite, instead of guessing from `--durations`:
+
+- "Fixtures most tests set up" lists what nearly every test pays before it does anything. A fixture you add to `tests/conftest.py` with `autouse=True` shows up there.
+- "Test modules during which memory grew most" names modules to check for a `module`- or `session`-scoped fixture that holds on to what it no longer needs.
+- "From the last test to the end of the session" times each step of the shutdown. Major faults during a step mean that it waited for swapped-out memory.
+
+To see it locally on Linux, set `GITHUB_STEP_SUMMARY` to a scratch file.
+
 ## Garbage from earlier tests
 
 `tests/gc_isolation.py` freezes every existing object before each test, so a test's collections, including explicit `gc.collect()` calls, only reach objects created since. Garbage in a reference cycle from an earlier test therefore can't be finalized by this test's collections, or land in its `pytest.warns` record or raise under its `simplefilter('error')`. Don't add per-test `gc.freeze()` calls or filter `ResourceWarning`s out of a record to work around that kind of failure.
