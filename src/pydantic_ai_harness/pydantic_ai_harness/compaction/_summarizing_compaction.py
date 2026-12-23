@@ -71,6 +71,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_note,
     split_standing_prompt,
     traced_compaction,
     with_receipts,
@@ -379,14 +380,16 @@ def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
 
     A summary is a `CompactionPart` marked as this capability's own (see `is_summary_part`); the last
     one in the history is the newest. A `CompactionPart` an application wrote itself is not one.
-    Failing that, a history saved by an earlier release holds its summary as a `SystemPromptPart`
-    opening with `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
+    The notes a later handler put after it, such as cleared tool results, are left off: they aren't
+    part of the summary, and a summary updated with them would carry them on. Failing that, a history
+    saved by an earlier release holds its summary as a `SystemPromptPart` opening with
+    `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
     first one is the newest.
     """
     for message in reversed(messages):
         for part in reversed(message.parts):
-            if is_summary_part(part) and part.content:
-                return _without_bridge_prefix(part.content)
+            if is_summary_part(part) and (summary := split_note(part)[0]):
+                return _without_bridge_prefix(summary)
     for message in messages:
         for part in message.parts:
             # A request-scoped prompt (such as a `SystemReminders` reminder) is never a summary, whatever its text.

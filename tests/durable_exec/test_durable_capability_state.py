@@ -25,7 +25,14 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityState, Valida
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import CallToolResult, tool_call_side_effects
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 

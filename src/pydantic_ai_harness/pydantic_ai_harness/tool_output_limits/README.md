@@ -437,7 +437,10 @@ class OverflowStore(Protocol):
 A built-in `Summarize` call is a real request to the model, so its full usage (tokens and the
 request itself) folds into the run's `ctx.usage`, exactly like `SummarizingCompaction`. Its nested
 run receives the parent limits unchanged except that a finite request limit reserves one request for
-the pending parent request, and is filed under the parent run's `conversation_id`.
+the pending parent request, and is filed under the parent run's `conversation_id`. With
+`count_tokens_before_request=True`, a summary model that can't count tokens, such as an
+`openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the
+token and cost limits are checked against its response instead.
 
 By default `Summarize` inherits the running agent's model (`ctx.model`). Pass a model id or
 instance to `Summarize(model=...)` to override, or a `summarize` callable to bypass the
