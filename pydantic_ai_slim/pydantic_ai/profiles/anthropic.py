@@ -312,7 +312,7 @@ class AnthropicModelProfile(ModelProfile, total=False):
     `AnthropicModel` rejects a request over it before sending, where `anthropic_enforces_strict_schema_limits`
     is on. On Claude Opus 5.6 and Sonnet 5.6 the Claude API allows 256; `AnthropicProvider` sets that for the
     5.6 models, and `AnthropicModel` resets it to the standard value on the Google Cloud, Bedrock, Bedrock
-    Mantle, and Claude Platform on AWS clients, whose 5.6 limits are unverified.
+    Mantle, Vertex, Foundry, and Claude Platform on AWS clients, whose 5.6 limits are unverified.
     """
 
     anthropic_max_strict_optional_parameters: int | None

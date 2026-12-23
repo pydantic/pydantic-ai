@@ -50,9 +50,7 @@ with try_import() as imports_successful:
         AnthropicProvider,
         _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
-    from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.gateway import gateway_provider
-    from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -1310,6 +1308,11 @@ def test_opus_5_6_fast_speed_by_client_kind():
     documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google Cloud client
     opts it back in; Bedrock (both transports) and OpenRouter surfaces read the shared profile's `False`.
     """
+    pytest.importorskip('openai')
+    pytest.importorskip('boto3')
+    from pydantic_ai.providers.bedrock import BedrockProvider
+    from pydantic_ai.providers.openrouter import OpenRouterProvider
+
     shared = anthropic_model_profile('claude-opus-5-6')
     assert shared is not None
     assert shared.get('anthropic_supports_fast_speed') is False
