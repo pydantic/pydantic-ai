@@ -27,17 +27,16 @@ from __future__ import annotations
 import ast
 import importlib.util
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
-from pydantic_ai import Agent, RunContext, UserError
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs
 from pydantic_ai.capabilities.conformance import Calls, CapabilityBuilder
-from pydantic_ai.durable_exec.conformance import _NESTED as _SUITE_COUNTS  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -116,15 +115,7 @@ from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
-from pydantic_ai_harness.peers import (
-    InMemoryPeerNetwork,
-    OutboundPeers,
-    PeerDelivery,
-    PeerInfo,
-    PeerOutbox,
-    PeerSendRequest,
-    SqlitePeerNetwork,
-)
+from pydantic_ai_harness.peers import InMemoryPeerNetwork
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
@@ -542,50 +533,6 @@ _SHELL_JOB_WATCHER_SECOND = ShellJobWatcher(
     conversation_id=lambda: 'c1', can_wake=lambda: True, wake=lambda: _SHELL_JOB_WATCHER_WAKES.append('second')
 )
 _SHELL_JOB_WATCHER_WAKES: list[str] = []
-
-
-class _ConformancePeerOutbox:
-    def __init__(self, network: _ConformanceOutboxNetwork, address: str) -> None:
-        self._network = network
-        self._address = address
-
-    async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
-        await self._network.ensure_seeded()
-        return await self._network.inner.outbox(self._address).search(query, limit=limit)
-
-    async def resolve(self, to: str, *, limit: int) -> Sequence[PeerInfo]:
-        await self._network.ensure_seeded()
-        return await self._network.inner.outbox(self._address).resolve(to, limit=limit)
-
-    async def send(self, request: PeerSendRequest) -> PeerDelivery:
-        await self._network.ensure_seeded()
-        _SUITE_COUNTS['outbound_peers.send'] += 1
-        return await self._network.inner.outbox(self._address).send(request)
-
-
-class _ConformanceOutboxNetwork:
-    def __init__(self, path: Path) -> None:
-        self.inner = SqlitePeerNetwork(path)
-        self._seeded = False
-
-    async def ensure_seeded(self) -> None:
-        if self._seeded:
-            return
-        for addr in ('alice', 'bob'):
-            try:
-                await self.inner.register(addr)
-            except UserError:
-                pass
-        self._seeded = True
-
-    def outbox(self, address: str) -> PeerOutbox:
-        return _ConformancePeerOutbox(self, address)
-
-
-def _outbound_peers(directory: Path) -> list[AbstractCapability[None]]:
-    return [
-        OutboundPeers[None](network=_ConformanceOutboxNetwork(directory / 'outbound-peers.sqlite'), address='alice')
-    ]
 
 
 CASES: dict[str, CapabilityCase] = {
@@ -2150,6 +2097,9 @@ CASES: dict[str, CapabilityCase] = {
             requests=('ask_user.answer',),
         ),
     ),
+    '_PeersCommon': CapabilityCase(
+        Anonymous('the abstract base of `Peers` and `OutboundPeers`; never attached itself')
+    ),
     'OutboundPeers': CapabilityCase(
         Narrows(
             'one peer outbox network per id; merging two networks would widen who the agent can message',
@@ -2158,14 +2108,8 @@ CASES: dict[str, CapabilityCase] = {
                 cls(network=InMemoryPeerNetwork(), address='b'),
             ),
         ),
-        build=_capabilities_of(_outbound_peers),
-        calls=Calls(
-            (
-                ('list_peers', {}),
-                ('send_message', {'to': 'bob', 'text': 'hello'}),
-            ),
-            build=_outbound_peers,
-        ),
+        build=_capabilities_of(CALLS['OutboundPeers'].build),
+        calls=CALLS['OutboundPeers'],
         durable_steps=DurableSteps(
             requests=('outbound_peers.send',),
             dbos=(

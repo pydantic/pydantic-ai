@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "Not a compatibility impact: adds `'OutboundPeers'` to `pydantic_ai_harness.conformance.CALLS` (as documented: minor releases may add cases). Existing `CALLS` entries are unchanged; third-party durable engine suites subclassing `HarnessDurableEngineSuite` now also run the `OutboundPeers` case.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19907"
+}

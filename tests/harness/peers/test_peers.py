@@ -1821,6 +1821,7 @@ class TestOutboundPeers:
         assert [m.text for m in await net.list_pending('bob')] == ['continue', 'continue']
 
     async def test_peer_message_part_from_message_and_round_trip_and_network_typing(self) -> None:
+        """Offline unit test of `PeerMessagePart.from_message`, JSON round trip, and `Peers.network` typing; no model call to record as VCR."""
         net = InMemoryPeerNetwork()
         # Static type check: `Peers.network` stays `PeerNetwork`, so `.endpoint(...).take(...)` stays valid.
         peers_cap: Peers[None] = Peers(net, address='a')

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -12,7 +13,8 @@ import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import CombinedCapability
-from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.durable_exec import JSON_CODEC, DurabilityEngineSpec
+from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -522,6 +524,28 @@ async def test_default_peers_calls_endpoint_only_inside_durable_ops_with_v1_payl
             'reply_to': None,
         }
     ]
+
+    # Pin the durable capability-state key recorded across a wrapped tool unit (as Temporal/Prefect record it)
+    # so existing v1.0.0 runs with `peers:Peers._send_state` in their journal replay without breaking.
+    class _WrappedToolsDurability(RecordingDurability):
+        engine_spec = replace(RecordingDurability.engine_spec, wrapped_toolset_kinds=frozenset({'function'}))
+
+    wrapped = _WrappedToolsDurability()
+    wrapped_agent = Agent(
+        FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+        name='alice',
+        capabilities=[Peers(inner, address='alice'), wrapped],
+    )
+    assert (await wrapped_agent.run('go')).output == 'done'
+    state_keys = [
+        key
+        for name, result in wrapped.results
+        if 'call_tool' in name
+        for effects in [JSON_CODEC.load(CallToolResult, result).side_effects]
+        if effects is not None
+        for key in effects.capability_state
+    ]
+    assert state_keys == ['peers:Peers._send_state']
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from anyio import CancelScope
@@ -157,7 +158,7 @@ def _is_durable_suspension(ctx: RunContext[object], exc: BaseException) -> bool:
 
 
 @dataclass(kw_only=True)
-class _PeersCommon(Generic[AgentDepsT]):
+class _PeersCommon(AbstractCapability[AgentDepsT], ABC):
     """Shared address resolution, tool validation, and run-scoped limits for `Peers` and `OutboundPeers`."""
 
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
@@ -174,7 +175,9 @@ class _PeersCommon(Generic[AgentDepsT]):
     _bound_static_address: str | None = field(default=None, init=False, repr=False, compare=False)
     _enabled_tools: frozenset[str] = field(default=_ALL_TOOLS, init=False, repr=False, compare=False)
 
-    _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
+    # Declared on each concrete subclass so `CapabilityState.__set_name__` keeps the concrete class name
+    # (preserving the v1.0.0 durable state key `peers:Peers._send_state` on `Peers`).
+    _send_state: ClassVar[CapabilityState[_SendState]]
 
     def _validate_base(self) -> None:
         if min(self.max_messages_per_run, self.max_message_bytes, self.max_listed) < 1:
@@ -203,7 +206,6 @@ class _PeersCommon(Generic[AgentDepsT]):
         return copied, static_addr
 
     def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
-        assert isinstance(self, AbstractCapability)
         state = self._send_state(ctx)
         if state.address is not None:
             return state.address
@@ -230,21 +232,20 @@ class _PeersCommon(Generic[AgentDepsT]):
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         if not self._enabled_tools:
             return None
-        assert isinstance(self, (Peers, OutboundPeers))
         return _PeerTools(self)
 
     async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
-        assert isinstance(self, AbstractCapability)
         if self._send_state(ctx).address is None:
             self._resolve_address(ctx)
 
-    async def _list_for_tool(self, ctx: RunContext[AgentDepsT], address: str, query: str) -> str:
-        raise NotImplementedError  # pragma: no cover
+    @abstractmethod
+    async def _list_for_tool(self, ctx: RunContext[AgentDepsT], address: str, query: str) -> str: ...
 
-    async def _resolve_for_tool(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> PeerInfo:
-        raise NotImplementedError  # pragma: no cover
+    @abstractmethod
+    async def _resolve_for_tool(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> PeerInfo: ...
 
+    @abstractmethod
     async def _deliver_for_tool(
         self,
         ctx: RunContext[AgentDepsT],
@@ -253,12 +254,11 @@ class _PeersCommon(Generic[AgentDepsT]):
         text: str,
         key: str,
         reply_to: str | None,
-    ) -> PeerDelivery | None:
-        raise NotImplementedError  # pragma: no cover
+    ) -> PeerDelivery | None: ...
 
 
 @dataclass
-class OutboundPeers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
+class OutboundPeers(_PeersCommon[AgentDepsT]):
     """Send-only peer discovery and messaging over a `PeerOutboxNetwork`, without claiming or reading an inbox.
 
     Use `OutboundPeers` when outbound tools should be deferred (`defer_loading=True`) independently
@@ -275,6 +275,8 @@ class OutboundPeers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Shared `PeerOutboxNetwork` providing one bound `PeerOutbox` per authenticated address."""
     _: KW_ONLY
     id: str | None = 'outbound_peers'
+
+    _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
 
     def __post_init__(self) -> None:
         self._validate_base()
@@ -348,7 +350,7 @@ class OutboundPeers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
 
 
 @dataclass
-class Peers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
+class Peers(_PeersCommon[AgentDepsT]):
     """Let an agent discover, send, and receive messages over a shared `PeerNetwork`.
 
     Pass a `PeerNetwork` (such as `InMemoryPeerNetwork`, `SqlitePeerNetwork`, or a host's Postgres
@@ -371,6 +373,7 @@ class Peers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Maximum number of incoming peer messages delivered into a single model request (`None` for unlimited)."""
     id: str | None = 'peers'
 
+    _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
     _read_state: ClassVar[CapabilityState[_ReadState]] = CapabilityState(_ReadState)
 
     def __post_init__(self) -> None:
@@ -637,7 +640,7 @@ class Peers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
 class _PeerTools(FunctionToolset[AgentDepsT]):
     """Static toolset registered once on the agent; all per-run counters live in `CapabilityState`."""
 
-    def __init__(self, capability: Peers[AgentDepsT] | OutboundPeers[AgentDepsT]) -> None:
+    def __init__(self, capability: _PeersCommon[AgentDepsT]) -> None:
         super().__init__(id=capability.id)
         self.capability = capability
         if 'list_peers' in capability._enabled_tools:  # pyright: ignore[reportPrivateUsage]

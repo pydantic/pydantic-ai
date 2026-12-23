@@ -70,7 +70,18 @@ from .freehand import Freehand
 from .guardrails import ToolGuardrail
 from .macroscope import Macroscope
 from .memory import InMemoryMemoryStore, Memory
-from .peers import PeerDelivery, PeerEndpoint, PeerInfo, PeerMessageBatch, Peers, PeerSender, SqlitePeerNetwork
+from .peers import (
+    OutboundPeers,
+    PeerDelivery,
+    PeerEndpoint,
+    PeerInfo,
+    PeerMessageBatch,
+    PeerOutbox,
+    Peers,
+    PeerSender,
+    PeerSendRequest,
+    SqlitePeerNetwork,
+)
 from .permissions import PermissionRule, Permissions
 from .plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, PlanModeGuard, ask_plan_approval
 from .planning import Planning, SqlitePlanStore
@@ -491,9 +502,35 @@ class _ConformancePeerNetwork:
     def endpoint(self, address: str) -> PeerEndpoint:
         return _ConformancePeerEndpoint(self, address)
 
+    def outbox(self, address: str) -> PeerOutbox:
+        return _ConformancePeerOutbox(self, address)
+
+
+class _ConformancePeerOutbox:
+    def __init__(self, network: _ConformancePeerNetwork, address: str) -> None:
+        self._network = network
+        self._address = address
+
+    async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
+        await self._network.ensure_seeded()
+        return await self._network.inner.outbox(self._address).search(query, limit=limit)
+
+    async def resolve(self, to: str, *, limit: int) -> Sequence[PeerInfo]:
+        await self._network.ensure_seeded()
+        return await self._network.inner.outbox(self._address).resolve(to, limit=limit)
+
+    async def send(self, request: PeerSendRequest) -> PeerDelivery:
+        await self._network.ensure_seeded()
+        _SUITE_COUNTS['outbound_peers.send'] += 1
+        return await self._network.inner.outbox(self._address).send(request)
+
 
 def _peers(directory: Path) -> list[AbstractCapability[None]]:
     return [Peers[None](network=_ConformancePeerNetwork(directory / 'peers.sqlite'), address='alice')]
+
+
+def _outbound_peers(directory: Path) -> list[AbstractCapability[None]]:
+    return [OutboundPeers[None](network=_ConformancePeerNetwork(directory / 'outbound-peers.sqlite'), address='alice')]
 
 
 CALLS: Mapping[str, Calls] = {
@@ -566,6 +603,13 @@ CALLS: Mapping[str, Calls] = {
             ('delete_memory', {'file': 'missing.md'}),
         ),
         build=lambda _: [Memory(store=InMemoryMemoryStore())],
+    ),
+    'OutboundPeers': Calls(
+        (
+            ('list_peers', {}),
+            ('send_message', {'to': 'bob', 'text': 'hello'}),
+        ),
+        build=_outbound_peers,
     ),
     'Peers': Calls(
         (
