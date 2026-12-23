@@ -1602,11 +1602,12 @@ async def test_print_styles_plain_table_titles():
         cases=[],
         analyses=[TableResult(title='Summary', columns=['Metric'], rows=[['accuracy']])],
     )
-    console = Console(file=StringIO(), width=120, force_terminal=True, color_system='standard')
+    stream = StringIO()
+    console = Console(file=stream, width=120, force_terminal=True, color_system='standard')
 
     report.print(console=console)
 
-    assert trim_trailing_whitespace(console.file.getvalue()) == snapshot("""\
+    assert trim_trailing_whitespace(stream.getvalue()) == snapshot("""\
 \x1b[3m Evaluation Summary:  \x1b[0m
 \x1b[3m     plain_report     \x1b[0m
 ┏━━━━━━━━━┳━━━━━━━━━━┓
