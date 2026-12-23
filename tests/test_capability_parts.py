@@ -530,6 +530,34 @@ def test_a_part_whose_class_was_defined_again_with_the_same_fields_is_saved_as_t
         CAPABILITY_PART_TYPES.pop('test_redefined.report', None)
 
 
+@pytest.mark.parametrize('mode', ['python', 'json'])
+def test_a_schema_built_before_a_class_was_redefined_loads_its_kind_as_the_new_class(mode: str) -> None:
+    """A payload loads as the class registered now, not the one registered when the schema was built (#19866).
+
+    That's the usual reload case: a process saves or loads a history, which builds `ModelMessagesTypeAdapter`'s
+    schema, then a plugin or module defining a part kind is reloaded with other fields. A live instance of the earlier
+    class is left as it is. Not a VCR test: it's about class registration and schema building, and makes no model
+    request.
+    """
+    old_cls = _define_report_part({'note': str, 'gone': str}, {})
+    adapter = TypeAdapter(list[ModelMessage])
+    old = _report_part(old_cls, note='kept', gone='dropped')
+    saved = adapter.dump_python([ModelRequest(parts=[old])], mode='json')
+    new_cls = _define_report_part({'note': str, 'count': int}, {'count': 0})
+    try:
+        loaded = adapter.validate_json(json.dumps(saved)) if mode == 'json' else adapter.validate_python(saved)
+        [request] = loaded
+        [reloaded] = request.parts
+        assert type(reloaded) is new_cls
+        assert (getattr(reloaded, 'note'), getattr(reloaded, 'count')) == ('kept', 0)
+        assert not hasattr(reloaded, 'gone')
+
+        [live_request] = adapter.validate_python([ModelRequest(parts=[old])])
+        assert live_request.parts == [old]
+    finally:
+        CAPABILITY_PART_TYPES.pop('test_redefined.report', None)
+
+
 def test_a_part_class_that_cant_be_built_fails_the_message_schema() -> None:
     """Unlike an event class (#16264), a part class whose schema can't be built isn't left out of the union.
 

@@ -308,7 +308,10 @@ def event_family_schema(
             )
         try:
             choices[tag] = _canonicalizing_schema(
-                handler, event_cls, late_registration if late_registration is not None else pydantic.ConfigDict()
+                handler,
+                event_cls,
+                late_registration if late_registration is not None else pydantic.ConfigDict(),
+                current_class=functools.partial(registry.get, tag),
             )
         except (pydantic.PydanticUndefinedAnnotation, pydantic.PydanticUserError) as e:
             if not skip_unbuildable:
@@ -456,7 +459,10 @@ def _late_adapter(cls: type[Any], config: tuple[tuple[str, Any], ...]) -> pydant
 def _schema_with_host_modules(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) -> Any:
     """The event class's own schema, built again with the host's modules when its annotations don't resolve.
 
-    See `_canonicalizing_schema`.
+    Under a `set_replay_isolation_guard`, the isolated side may not have imported the class's module at all. Pydantic
+    resolves postponed annotations against `sys.modules`, so when they don't resolve there, the schema is built again
+    with the host's module put there. A class that builds without it is left alone: its module can bind a name
+    differently, such as a shadowed builtin.
     """
     try:
         return handler.generate_schema(event_cls)
@@ -480,8 +486,39 @@ def _schema_with_host_modules(handler: pydantic.GetCoreSchemaHandler, event_cls:
                     del sys.modules[name]
 
 
+def _loading_as_current(
+    event_cls: type[Any], config: tuple[tuple[str, Any], ...], current_class: Callable[[], type[Any] | None]
+) -> pydantic_core.core_schema.WithInfoWrapValidatorFunction:
+    """A validator that loads a payload as `current_class()` when that's a later definition of `event_cls`.
+
+    A schema keeps the class registered when it was built. After that class is defined again under its name, such as
+    by `importlib.reload`, a payload of its kind loads as the class registered now, as it would through a schema built
+    after the redefinition. A live instance is left as it is.
+    """
+
+    def validate(
+        value: Any,
+        validate_built: pydantic_core.core_schema.ValidatorFunctionWrapHandler,
+        info: pydantic_core.core_schema.ValidationInfo,
+    ) -> Any:
+        current = current_class()
+        redefined = current is not None and current is not event_cls and is_redefinition(event_cls, current)
+        if current is None or not redefined or not is_str_dict(value):
+            return validate_built(value)
+        adapter = _late_adapter(current, config)
+        if info.mode == 'json':
+            return adapter.validate_json(pydantic_core.to_json([value]))[0]
+        return adapter.validate_python([value])[0]
+
+    return validate
+
+
 def _canonicalizing_schema(
-    handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any], config: pydantic.ConfigDict
+    handler: pydantic.GetCoreSchemaHandler,
+    event_cls: type[Any],
+    config: pydantic.ConfigDict,
+    *,
+    current_class: Callable[[], type[Any] | None],
 ) -> Any:
     """The event class's own schema, serializing a re-executed copy of it as the registered class.
 
@@ -491,11 +528,8 @@ def _canonicalizing_schema(
     exact, and it's what lets both sides use the class they imported.
 
     A copy whose fields differ, made before an edited class was defined again, such as by `importlib.reload`, is
-    serialized with its own class's schema and `config` instead, so what's saved is exactly the fields it has.
-
-    That side may not have imported the class's module at all. Pydantic resolves postponed annotations against
-    `sys.modules`, so when they don't resolve there, the schema is built again with the host's module put there.
-    A class that builds without it is left alone: its module can bind a name differently, such as a shadowed builtin.
+    serialized with its own class's schema and `config` instead, so what's saved is exactly the fields it has. A
+    payload loads as the class registered under the tag now, `current_class()` (see `_loading_as_current`).
     """
     frozen = tuple(sorted(config.items()))
 
@@ -508,8 +542,8 @@ def _canonicalizing_schema(
             return _dump_as(own_cls, frozen, value, info)
         return serializer(_canonicalize(value, event_cls))
 
-    return pydantic_core.core_schema.no_info_before_validator_function(
-        lambda value: value,
+    return pydantic_core.core_schema.with_info_wrap_validator_function(
+        _loading_as_current(event_cls, frozen, current_class),
         _schema_with_host_modules(handler, event_cls),
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize, info_arg=True),
     )
