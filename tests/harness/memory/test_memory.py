@@ -439,6 +439,79 @@ async def test_snapshot_load_dispatches_as_durable_operation() -> None:
     assert 'memory__capability__memory.load_snapshot' in {name for name, _ in bound.calls}
 
 
+class _RecordedBeforeStateLoadDurability(RecordingDurability):
+    """Replays a run recorded before `Memory` loaded its snapshot in `get_state`, recording each patch it's asked."""
+
+    async def _patched(self, patch_id: str) -> bool:
+        self.calls.append(('patch', (patch_id,)))
+        return False
+
+
+async def _run_planning_then_memory(
+    durability: RecordingDurability, *, inject_memory: bool = True, history: list[ModelMessage] | None = None
+) -> tuple[AgentRunResult[str], list[str]]:
+    """Run an agent with `Planning` ahead of `Memory`, both reading their stores, and the operations it ran."""
+    store = InMemoryMemoryStore()
+    await _seed(store, 'main/MEMORY.md', '- durable fact')
+    plan_store = InMemoryPlanStore()
+    await plan_store.set_items([PlanItem(content='stay on task')])
+    memory = Memory[object](store=store, inject_memory=inject_memory)
+    agent = Agent(
+        TestModel(call_tools=[]), name='memory', capabilities=[Planning[object](store=plan_store), memory, durability]
+    )
+    result = await agent.run('continue', message_history=history)
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    operations = [name for name, _ in bound.calls if name.startswith('memory__capability__')]
+    return result, operations
+
+
+async def test_snapshot_load_runs_before_earlier_capabilities_request_hooks() -> None:
+    """A new run loads the snapshot in `get_state`, ahead of every capability's `before_model_request`."""
+    result, operations = await _run_planning_then_memory(RecordingDurability())
+
+    assert operations == ['memory__capability__memory.load_snapshot', 'memory__capability__planning.read_plan']
+    (state,) = _snapshot_parts(result.all_messages())
+    assert '- durable fact' in _snapshot_text(state)
+    assert _legacy_snapshot_parts(result.all_messages()) == []
+
+
+async def test_a_durable_run_recorded_before_the_state_load_keeps_its_operation_order() -> None:
+    """Its replay loads in `before_model_request`, after the operations of capabilities ahead of `Memory`.
+
+    That's where it recorded `load_snapshot`, and it records the snapshot as a `MemorySnapshotPart`, as it did then.
+    """
+    assert Memory().durable_traits().replay_patches == ('pydantic_ai_harness:memory_state_load',)
+    durability = _RecordedBeforeStateLoadDurability()
+    result, operations = await _run_planning_then_memory(durability)
+
+    assert ('patch', ('pydantic_ai_harness:memory_state_load',)) in durability.calls
+    assert operations == ['memory__capability__planning.read_plan', 'memory__capability__memory.load_snapshot']
+    assert _snapshot_parts(result.all_messages()) == []
+    (snapshot,) = _legacy_snapshot_parts(result.all_messages())
+    assert '- durable fact' in snapshot.content
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    # Before the prompt, so the question comes last.
+    assert [type(part).__name__ for part in request.parts][-3:-1] == ['MemorySnapshotPart', 'UserPromptPart']
+
+    # The next such run finds the same snapshot latest, and records none.
+    again, operations = await _run_planning_then_memory(
+        _RecordedBeforeStateLoadDurability(), history=result.all_messages()
+    )
+    assert operations == ['memory__capability__planning.read_plan', 'memory__capability__memory.load_snapshot']
+    assert len(_legacy_snapshot_parts(again.all_messages())) == 1
+    assert _snapshot_parts(again.all_messages()) == []
+
+
+async def test_a_durable_run_recorded_before_the_state_load_without_injection_loads_nothing() -> None:
+    durability = _RecordedBeforeStateLoadDurability()
+    result, operations = await _run_planning_then_memory(durability, inject_memory=False)
+
+    assert operations == ['memory__capability__planning.read_plan']
+    assert _legacy_snapshot_parts(result.all_messages()) == []
+
+
 def test_default_id_allows_disabled_injection_with_durability() -> None:
     memory = Memory(inject_memory=False)
     assert memory.id == 'memory'

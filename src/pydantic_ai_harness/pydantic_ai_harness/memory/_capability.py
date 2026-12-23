@@ -6,23 +6,28 @@ import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, TypeVar
 
 from opentelemetry.trace import Span
 
 from pydantic_ai.agent.abstract import AgentInstructions
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
     CompactionSurvival,
     DataCapabilityPart,
+    ModelMessage,
+    ModelRequest,
     ModelResponse,
     ModelSource,
     StatePart,
     ToolReturnPart,
     WorkspaceSource,
+    post_compaction_window,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._combine import one_per_id
@@ -79,6 +84,15 @@ _MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
 authority. Stores don't record which entries a user edited."""
 
 
+_STATE_LOAD_PATCH: Final = 'pydantic_ai_harness:memory_state_load'
+"""Marks durable runs that load the snapshot in `get_state`, before every capability's `before_model_request`.
+
+A run recorded before it loaded the snapshot in `Memory.before_model_request`, so the `load_snapshot` operation came
+after those of the capabilities ahead of `Memory`. Its replay keeps that order and records a `MemorySnapshotPart`.
+"""
+
+_Loaded = TypeVar('_Loaded')
+
 _STATE_DESCRIPTION: Final = 'Your persistent memory from earlier runs, as it was when a run last loaded it.'
 """What a `MemoryState` is, which the framework writes into the note sent with each full statement."""
 
@@ -110,9 +124,9 @@ class MemorySnapshotPart(
 ):
     """Deprecated: a snapshot of stored memory, as `Memory` recorded it before it stated a `MemoryState` instead.
 
-    No longer recorded. It stays registered so a history that holds one still loads and renders as it did, and
-    compaction still keeps the latest one of each scope and capability. Read the current memory with
-    `MemoryState.current(messages, key)`.
+    Recorded only by a durable run that an earlier release recorded, as it replays. It stays registered so a history
+    that holds one still loads and renders as it did, and compaction still keeps the latest one of each scope and
+    capability. Read the current memory with `MemoryState.current(messages, key)`.
     """
 
     scope_hash: str
@@ -225,6 +239,9 @@ class Memory(AbstractCapability[AgentDepsT]):
     _run_noted: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `_note_run_start` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
 
+    _run_loads_in_hook: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether this run loads the snapshot in `before_model_request`: a durable run recorded before that moved."""
+
     _toolset: MemoryToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `memory` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
@@ -250,6 +267,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         clone._run_loaded = False
         clone._run_continues = False
         clone._run_noted = False
+        clone._run_loads_in_hook = False
         store, scope = clone._resolve_scope(ctx)
         clone._resolved_scope = (store.bind(ctx.workspace) if isinstance(store, FileMemoryStore) else store, scope)
         return clone
@@ -260,7 +278,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         Read here rather than in `for_run`, which a durable engine also calls to rebuild the capability inside an
         activity, where the run's prompt and history aren't carried.
         """
-        self._note_run_start(ctx)
+        await self._note_run_start(ctx)
 
     async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
@@ -268,9 +286,18 @@ class Memory(AbstractCapability[AgentDepsT]):
         So the load fails when a `FileMemoryStore` has no workspace, as the run would have.
         """
         if not self._run_noted:
-            self._note_run_start(ctx)
+            await self._note_run_start(ctx)
 
-    def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
+    def durable_traits(self) -> DurableTraits:
+        """The snapshot load's replay patch, so a durable run recorded before it moved to `get_state` keeps its order.
+
+        Declared, so the run asks it as it starts, before any request, also for a copy with `defer_loading=True`.
+        """
+        return DurableTraits(replay_patches=(_STATE_LOAD_PATCH,))
+
+    async def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
+        # The run asked it as it started, so this reads the recorded answer, before any load.
+        self._run_loads_in_hook = not await replay_patched(ctx, _STATE_LOAD_PATCH)
         store, _ = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         self._run_continues = _continues_earlier_work(ctx)
         if isinstance(store, FileMemoryStore) and store.workspace is None and not ctx.workspace.attached:
@@ -380,15 +407,78 @@ class Memory(AbstractCapability[AgentDepsT]):
         stays current.
         """
         key = memory_state_key(self.id)
-        if not self._run_loaded:
+        # A durable run recorded before the load moved here loads in `before_model_request`, and states what the
+        # history states, so nothing new.
+        if not (self._run_loaded or self._run_loads_in_hook):
             self._run_loaded = True
-            if self.inject_memory and not (self._run_continues or _responded_in_run(ctx)):
+            if self._loads_snapshot(ctx):
                 self._run_state = await self._load_state(ctx, key)
         state = self._run_state if self._run_state is not None else MemoryState.current(ctx.messages, key)
         return {} if state is None else {key: state}
 
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Load the snapshot here for a durable run recorded before `get_state` loaded it, as that version did.
+
+        Its replay then runs the `load_snapshot` operation where it recorded it, after the operations of the
+        capabilities ahead of `Memory`, and records a changed snapshot as a `MemorySnapshotPart` before the prompt.
+        Every other run loads it in `get_state`.
+        """
+        if self._run_loads_in_hook and not self._run_loaded:
+            self._run_loaded = True
+            if self._loads_snapshot(ctx):
+                await self._load_snapshot_part(ctx)
+        return request_context
+
+    def _loads_snapshot(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the run's first request loads the snapshot: not when it would follow tool results or a response."""
+        return self.inject_memory and not (self._run_continues or _responded_in_run(ctx))
+
     async def _load_state(self, ctx: RunContext[AgentDepsT], key: str) -> MemoryState | None:
         """The snapshot to state this run, or `None` to keep stating what the history states."""
+
+        def to_state(
+            snapshot: tuple[str, bool] | None, source: CapabilityPartSource
+        ) -> tuple[MemoryState | None, str | None]:
+            current = MemoryState.current(ctx.messages, key)
+            state = _state_to_record(ctx, key, snapshot, source, current)
+            appended = None if state is None or (current is not None and current.text == state.text) else state.text
+            return state, appended
+
+        return await self._load(ctx, to_state)
+
+    async def _load_snapshot_part(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Record a changed snapshot as a `MemorySnapshotPart` before the prompt, as `before_model_request` once did."""
+        _, scope = self.resolve_scope(ctx)
+        metadata = snapshot_metadata(scope, self.id)
+        # Compaction replaces what came before its boundary, so a snapshot there is no longer seen by the model.
+        latest = _latest_snapshot_part(post_compaction_window(ctx.messages), metadata)
+
+        def to_part(
+            snapshot: tuple[str, bool] | None, source: CapabilityPartSource
+        ) -> tuple[MemorySnapshotPart | None, str | None]:
+            appended = _snapshot_to_append(ctx.messages, snapshot, latest)
+            if appended is None:
+                return None, None
+            part = MemorySnapshotPart(
+                content=appended, source=source, scope_hash=metadata['scope'], memory_id=metadata['id']
+            )
+            return part, appended
+
+        part = await self._load(ctx, to_part)
+        if part is not None:
+            ctx.enqueue(part, placement='before_prompt')
+
+    async def _load(
+        self,
+        ctx: RunContext[AgentDepsT],
+        record: Callable[[tuple[str, bool] | None, CapabilityPartSource], tuple[_Loaded | None, str | None]],
+    ) -> _Loaded | None:
+        """Load and render the snapshot, and what `record` makes of it with its source, or `None` when the load failed.
+
+        `record` also returns the text the run adds to the conversation, or `None` when it adds none.
+        """
         store, scope = self.resolve_scope(ctx)
         with ctx.instrumentation.open_span(
             'memory.inject',
@@ -422,11 +512,9 @@ class Memory(AbstractCapability[AgentDepsT]):
                 file_reader(ctx, store, scope),
                 reserved=len(directory_instruction(self, store, scope) or ''),
             )
-            current = MemoryState.current(ctx.messages, key)
-            state = _state_to_record(ctx, key, snapshot, source, current)
-            appended = None if state is None or (current is not None and current.text == state.text) else state.text
+            loaded_value, appended = record(snapshot, source)
             self._record_injection(span, main, subfiles, files_truncated, snapshot, appended, withheld)
-        return state
+        return loaded_value
 
     def _record_injection(
         self,
@@ -632,6 +720,33 @@ def _state_to_record(
         # Memory never has any: the agent writes it, often from tool output, even in a `'user'` workspace.
         source = source.lowered('none')
     return MemoryState(key=key, content=rendered, source=source)
+
+
+def _latest_snapshot_part(messages: list[ModelMessage], metadata: dict[str, str]) -> str | None:
+    """The content of the latest `MemorySnapshotPart` for this scope and capability in `messages`, or `None`."""
+    parts = (
+        part
+        for message in reversed(messages)
+        if isinstance(message, ModelRequest)
+        for part in reversed(message.parts)
+        if isinstance(part, MemorySnapshotPart)
+        and part.scope_hash == metadata['scope']
+        and part.memory_id == metadata['id']
+    )
+    return next((part.content for part in parts), None)
+
+
+def _snapshot_to_append(
+    messages: list[ModelMessage], snapshot: tuple[str, bool] | None, latest: str | None
+) -> str | None:
+    """The snapshot to record: `None` when it doesn't fit the budget, can be skipped, or is already the latest.
+
+    An empty snapshot is skipped only in a fresh conversation, whose history is just this request and holds none.
+    """
+    rendered, skippable = (None, False) if snapshot is None else snapshot
+    if rendered is None or rendered == latest or (skippable and len(messages) <= 1 and latest is None):
+        return None
+    return rendered
 
 
 def _record_load_error(span: Span, exception_type: str) -> None:
