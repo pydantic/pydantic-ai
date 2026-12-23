@@ -429,23 +429,36 @@ async def resolve_capability_block_instructions(
     if capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
         from ._definition_gate import gate_catalogs
 
-        # The wrapper is the capability's code too, so what it says is held to the capability's authority; what the
-        # toolset it wraps says isn't the capability's (see `capability_wrapper_toolset`).
-        if wrappers := capability_wrappers(toolset, capability):
-            # Asking the wrapper runs `get_instructions`, in durable units on some engines, which a run recorded
-            # before the block carried what it says doesn't have.
-            from ..durable_exec._patches import WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH, replay_patched
-
-            if await replay_patched(ctx, WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH):
-                for wrapper in wrappers:
-                    parts.extend(await wrapper.capability_instructions(ctx))
-
+        parts.extend(await _wrapper_instructions(capability, toolset, ctx))
         for group, catalog, _ in await gate_catalogs(toolset, ctx):
             if group.owner is capability:
                 parts.append(catalog)
 
     source = CapabilityInstructionSource(block_id)
     return [replace(part, id=InstructionId(source, name=part.name)) for part in parts]
+
+
+async def _wrapper_instructions(
+    capability: AbstractCapability[AgentDepsT], toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]
+) -> list[InstructionPart]:
+    """What the wrapper toolsets `capability.get_wrapper_toolset()` returned in `toolset` say themselves.
+
+    The wrapper is the capability's code too, so below `'operator'` what it says is in the capability's block; what the
+    toolset it wraps says isn't the capability's (see `capability_wrapper_toolset`).
+    """
+    wrappers = capability_wrappers(toolset, capability)
+    if not wrappers:
+        return []
+    # Asking the wrapper runs `get_instructions`, in durable units on some engines, which a run recorded before the
+    # block carried what it says doesn't have.
+    from ..durable_exec._patches import WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH, replay_patched
+
+    if not await replay_patched(ctx, WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH):
+        return []
+    parts: list[InstructionPart] = []
+    for wrapper in wrappers:
+        parts.extend(await wrapper.capability_instructions(ctx))
+    return parts
 
 
 @dataclass(frozen=True)
