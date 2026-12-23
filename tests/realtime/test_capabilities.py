@@ -1021,6 +1021,7 @@ async def test_session_cancelled_while_connecting_hands_back_the_processed_seed(
     assert exc_info.value.new_messages() == []
 
 
+@dataclass
 class _AppendsOnRunError(AbstractCapability[None]):
     """Appends a request with a system prompt to `ctx.messages` in `on_run_error`, then re-raises."""
 
