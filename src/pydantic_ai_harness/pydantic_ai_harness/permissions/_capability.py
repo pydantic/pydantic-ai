@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import re
 import secrets
@@ -103,13 +104,11 @@ _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write
 
 _PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
 """What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
-_GIT_GLOBAL_OPTIONS = r"""(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|(?:\\.|[^\s"'\\-])(?:\\.|[^\s\\])*\\?))?)*"""
-"""Options `git` takes before its subcommand, each with its value when it takes one: `git -C repo push`, `git --no-pager -c a=b clean`."""
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
     rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    rf'\bgit{_PROGRAM_END}{_GIT_GLOBAL_OPTIONS}\s+push\b',
-    rf'\bgit{_PROGRAM_END}{_GIT_GLOBAL_OPTIONS}\s+(reset\s+--hard|clean)\b',
+    rf'\bgit{_PROGRAM_END}\s+push\b',
+    rf'\bgit{_PROGRAM_END}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
     rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
@@ -118,8 +117,26 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
-ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`.
-The git patterns allow the global options `git` takes before its subcommand, as in `git -C repo push`."""
+ignoring case. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
+
+_GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
+"""The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
+_GIT_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++',
+        re.IGNORECASE,
+    )
+    for part in (
+        r"""[^\s"'\\;&|<>]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*'""",
+        r"""[^\s"';&|<>]|"[^"]*"|'[^']*'""",
+    )
+)
+"""`git` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
+
+The first pattern reads a backslash as escaping the next character, as POSIX shells do, and the second as part of a
+value, as in the Windows path `C:\\repo\\`. Any other option counts as taking no value, and `.git` is a folder, not
+the program. Every repeat is possessive, so each word has one reading and a command is read once, in linear time.
+"""
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
@@ -367,6 +384,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
     asks like `git push`.
+
+    Each is also searched for in the command without the options `git` takes before its subcommand, so
+    `git -C repo push` asks like `git push`.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
@@ -865,7 +885,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
-        if any(pattern.search(command) for pattern in self._patterns):
+        # `git -C repo --no-pager push` runs `git push`, so each pattern also sees the command without those options.
+        # The space keeps what follows them a word of its own, as in `git -C repo"push`.
+        readings = dict.fromkeys((command, *(options.sub(r'\1 ', command) for options in _GIT_GLOBAL_OPTIONS)))
+        if any(pattern.search(reading) for reading, pattern in itertools.product(readings, self._patterns)):
             reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
         return None

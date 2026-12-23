@@ -1,5 +1,0 @@
-{
-  "against": "v2.83.0",
-  "reason": "`DEFAULT_ASK_COMMANDS` git patterns now also match the global options `git` takes before its subcommand, such as `git -C proj clean -fd` and `git --no-pager clean -fd`, so these commands ask like their plain forms (#19697). Code that searches the defaults with `re.search` itself now matches these spellings too; a list that extends the defaults needs no change.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19717"
-}
