@@ -25,6 +25,7 @@ from time import monotonic
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast, overload
 
+import anyio.pytest_plugin as _anyio_pytest_plugin
 import httpx
 import httpx2
 import pydantic_core
@@ -175,11 +176,20 @@ pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
 _test_started_at = monotonic()
 """When the running test's setup began, as a `monotonic()` reading. `IsNow` allows for the time since then."""
 
+_session_event_loop: asyncio.AbstractEventLoop | None = None
+"""Session event loop from `event_loop`; re-installed before each test after anyio's runner clears it."""
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup() -> None:
     global _test_started_at
     _test_started_at = monotonic()
+    # AnyIO's asyncio `TestRunner` closes its `asyncio.Runner` when the last async lease ends, which
+    # calls `asyncio.set_event_loop(None)` and wipes the session loop for subsequent plain sync tests.
+    if (
+        _session_event_loop is not None and _anyio_pytest_plugin._current_runner is None  # pyright: ignore[reportPrivateUsage]
+    ):
+        asyncio.set_event_loop(_session_event_loop)
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
@@ -1132,10 +1142,15 @@ def instrumented() -> Instrumented:
 
 @pytest.fixture(scope='session', autouse=True)
 def event_loop() -> Iterator[None]:
+    global _session_event_loop
     new_loop = asyncio.new_event_loop()
+    _session_event_loop = new_loop
     asyncio.set_event_loop(new_loop)
-    yield
-    new_loop.close()
+    try:
+        yield
+    finally:
+        _session_event_loop = None
+        new_loop.close()
 
 
 class UndrivableEventLoop(asyncio.AbstractEventLoop):
