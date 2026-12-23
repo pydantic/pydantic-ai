@@ -4481,6 +4481,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             '_enclosing_runs',
             '_permission_layers',
             '_run_capabilities_by_id',
+            '_run_error',
             '_run_held_toolsets',
             '_run_span',
             '_tool_call',

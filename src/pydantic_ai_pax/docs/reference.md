@@ -51,6 +51,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/memory` | Show where this project's memory is kept (from the built-in `memory` plugin, off until enabled) |
 | `/usage` | Tokens and cost per turn and auxiliary source |
 | `/cost` | Total retained-history and auxiliary cost and tokens |
+| `/copy [N]` | Copy the last response's Markdown to the clipboard, or the `N`th-latest |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
@@ -970,7 +971,7 @@ repository symlinks can select any readable file beneath it. See
 for symlink loading, scope, and backend requirements.
 
 Interactive commands: `/login`, `/set` (alias `/settings`), `/system-prompt`, `/theme`, `/model`, `/model add`, `/model decision`, `/model settings`, `/model chains`, `/help`, `/clear` (alias `/new`), `/resume`, `/diffs`, `/tasks`, `/exit`, `/config`,
-`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
+`/plugins`, `/reload`, `/update`, `/usage`, `/cost`, `/copy`, `/fork`, `/forks`, `/compact` and `/auto-compact` from the built-in `compaction` plugin, and `/refine` and `/reflect` from the built-in `refinement` plugin.
 Tab completion suggests commands, settings, boolean values, plugin identifiers,
 and paths after `@`. Suggestions match any substring, case-sensitively. While
 you type a command name, the best match comes first and is highlighted without
@@ -1531,7 +1532,9 @@ Run `/login claude-agent` to start `claude auth login` on your machine. The firs
 time, Pax uses the login your own Claude Code already has, if any; run it again to
 switch accounts. Pax uses the Claude Code executable bundled with
 `pydantic-ai-slim[claude-agent]` if available, otherwise the `claude` installed for
-you. Pax shows the link Claude Code prints. If the browser cannot reach this
+you. On POSIX, Pax looks for it only in absolute `PATH` directories, skipping entries
+such as `.`, and then in Claude Code's usual install locations. Pax shows the link
+Claude Code prints. If the browser cannot reach this
 machine, Pax passes the code you paste back to that process. Claude Code stores the
 login, not Pax. The `claude-agent:` models use that login through Pydantic AI's
 Claude Agent provider.
@@ -1963,6 +1966,12 @@ Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 `xclip`, or `xsel` on Linux. Over SSH, or without one of those, it asks the
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
 *Applications in terminal may access clipboard*; tmux: `set-clipboard on`).
+`/copy` copies the last response the same way, as its Markdown source rather than
+the rendered text, without thinking or tool calls, and with control characters and bidi overrides
+escaped as `\xNN` text; `/copy 2` copies the one before it.
+It works while a turn runs, copying from the turns before it. In the web UI it
+copies on the machine Pax runs on; with no clipboard command there and no
+terminal to ask over OSC 52, as on a server, it says it couldn't copy.
 Holding Shift (Option in iTerm2) still uses the terminal's own selection in most
 terminals. On exit, Pax prints the retained
 transcript into native terminal scrollback, without output cleared by Ctrl+L. Typing updates the draft row; a
@@ -3445,7 +3454,7 @@ You can also redeclare the plugin with your own settings;
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
-| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use |
+| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 
@@ -4057,16 +4066,20 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle (and not paused after a user interrupt), and starts a turn on it.
+- `started`: the session was idle (and not paused after a user interrupt), or its running turn is being
+  cancelled or its run reads no more input as it finishes, and starts a turn on it.
 - `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
   or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
   waits for you, it adds what it waits for.
 - `steered`: the session accepts it for the next feasible model request or, if the run has none
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 
-A `queued` or `steered` message that arrives too late for a turn that completes starts the next;
-after a failed or interrupted turn it waits for your next turn instead. `/clear`, `/new`, `/fork`
-and `/resume` drop unread messages, as closing the session does, which lists them.
+A `queued` or `steered` message the run never reads starts the next turn once that turn completes;
+after a failed or interrupted turn it waits for your next turn instead. A message that arrives while the
+turn is being cancelled, or once its run reads no more input, is `started` rather than `queued` or `steered`:
+it starts the next turn however the run ended, unless a user interrupt holds the session, which reports it
+`queued` until they resume. `/clear`, `/new`, `/fork` and `/resume` drop unread messages, as closing the
+session does, which lists them.
 
 These replies confirm acceptance, not inclusion in history or provider acknowledgment.
 Use `pax sessions` to check status without starting a turn.
