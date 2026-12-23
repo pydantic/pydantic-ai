@@ -496,6 +496,21 @@ async def test_bundled_planning_does_not_override_explicit_planning(tmp_path: Pa
     assert {'add_subtask', 'set_dependency', 'get_available_tasks'} <= offered[0]
 
 
+async def test_two_bundled_plannings_still_merge(tmp_path: Path) -> None:
+    offered: list[set[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        offered.append({tool.name for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), PlanMode(), PlanMode()]
+    )
+    await agent.run('plan')
+    assert {'read_plan', 'write_plan'} <= offered[0]
+
+
 async def test_on_approve_sync_async_observer_and_reenter_mid_run(tmp_path: Path) -> None:
     # 1. Async stateful callback clears `active`, and toggling back on mid-run re-engages plan mode.
     state = {'active': True}
