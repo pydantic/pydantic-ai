@@ -1567,8 +1567,20 @@ from pydantic_ai.messages import DataCapabilityPart
 
 
 @dataclass(kw_only=True)
-class ChangingPart(DataCapabilityPart[str], namespace='dropin_fields', name='changing', tag='changing'):
+class Labelled:
     label: str = ''
+
+
+@dataclass(kw_only=True)
+class ChangingPart(Labelled, DataCapabilityPart[str], namespace='dropin_fields', name='changing', tag='changing'):
+    pass
+"""
+
+NEW_KIND = """
+
+@dataclass(kw_only=True)
+class NewPart(DataCapabilityPart[str], namespace='dropin_fields', name='new', tag='new'):
+    pass
 """
 
 
@@ -1576,24 +1588,28 @@ def test_a_reload_that_changes_a_kind_s_fields_waits_for_a_restart(tmp_path: Pat
     """Running a drop-in again with different fields on a part kind it registered is refused, with what to do.
 
     Core would rebuild a part the earlier class made as the new class when a history holding it is saved, and an
-    added field fails there, far from the reload (#19736). A reload that leaves the fields alone still runs, and so
-    does one that only adds a `ClassVar`.
+    added field fails there, far from the reload (#19736). The fields compared are the class's effective ones, so a
+    field a mixin adds counts. The refused import is undone: the earlier class is registered again, a kind only it
+    added is dropped, and the stable name goes back. A reload that leaves the fields alone still runs, and so does one
+    that only adds a `ClassVar`.
 
     Not a VCR test: importing a drop-in file makes no model request.
     """
     path = tmp_path / 'changing.py'
     first = import_file('changing', path, CHANGING_KIND.encode())
     try:
+        # The added field is the mixin's, and the import also adds a kind of its own.
+        mixin_changed = CHANGING_KIND.replace("label: str = ''\n", "label: str = ''\n    extra: int = 0\n") + NEW_KIND
         with pytest.raises(ChangedKindError, match=r'^Restart Pax to load the changed fields of ChangingPart\.$'):
-            import_file('changing', path, (CHANGING_KIND + '    extra: int = 0\n').encode())
+            import_file('changing', path, mixin_changed.encode())
         assert sys.modules[first.__name__] is first
         assert CAPABILITY_PART_TYPES['dropin_fields.changing'] is first.ChangingPart
+        assert 'dropin_fields.new' not in CAPABILITY_PART_TYPES
         forget_file(import_file('changing', path, (CHANGING_KIND + '    note: ClassVar[str] = ""\n').encode()))
-        with pytest.raises(SyntaxError):
-            import_file('changing', path, b'class (')
     finally:
         forget_file(first)
         CAPABILITY_PART_TYPES.pop('dropin_fields.changing', None)
+        CAPABILITY_PART_TYPES.pop('dropin_fields.new', None)
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
