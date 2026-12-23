@@ -8453,7 +8453,10 @@ def repair_messages(messages: Sequence[ModelMessage], *, repair_last_response: b
             the run with this history and no new prompt, or by passing `deferred_tool_results`; repairing
             them would abandon that work.
     """
-    return _clean_message_history(list(messages), repair_last_response=repair_last_response)
+    # The history this returns is kept, like a run's, so a load from code isn't merged into a client's marked request.
+    return _clean_message_history(
+        list(messages), repair_last_response=repair_last_response, keep_client_loads_apart=True
+    )
 
 
 def sanitize_messages(
