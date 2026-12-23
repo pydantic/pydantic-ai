@@ -42,7 +42,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.framing import close_tag, open_tag, register_tag
+from pydantic_ai.framing import close_tag, open_tag
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
@@ -83,6 +83,7 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     unresumable_output_message,
 )
+from pydantic_ai_harness._task_report import PARTIAL_OUTPUT_TAG
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
@@ -168,8 +169,6 @@ DEFAULT_MAX_DEPTH = 3
 PLAIN_DELEGATION_PATCH = 'pydantic_ai_harness.sub_agents.plain_delegation_in_unit'
 """The replay patch that runs a plain delegation in a durable unit of its own on an engine that runs function tools
 in workflow code, so recovering the run reuses its result instead of sending the delegate's requests again."""
-
-_PARTIAL_OUTPUT_TAG = register_tag('partial_output')
 
 _depth: ContextVar[int] = ContextVar('pydantic_ai_harness.sub_agents.depth', default=1)
 """How deep in a delegation tree the current run is, counting the top-level run as 1.
@@ -2486,7 +2485,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if sub_agent.keep_partial_output and (text := _last_text(messages, output_tools)):
             # The child's text as it wrote it: a frame-like tag in it isn't escaped, and core notes text in a tool
             # return that looks like one of its frames.
-            output = f'{output}\n\n{open_tag(_PARTIAL_OUTPUT_TAG)}{text}{close_tag(_PARTIAL_OUTPUT_TAG)}'
+            output = f'{output}\n\n{open_tag(PARTIAL_OUTPUT_TAG)}{text}{close_tag(PARTIAL_OUTPUT_TAG)}'
         return _Ended(outcome=outcome, output=output)
 
     @staticmethod

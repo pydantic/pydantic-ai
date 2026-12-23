@@ -308,7 +308,9 @@ escaped, so a file stays inside its own block.
 
 A `ContextFilePart` sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with
 the path HTML-escaped. The file goes out as written: an opening or closing
-`<pyai:data>` tag in it, or text that looks like one of Pydantic AI's frames,
+`<pyai:data>` tag in it, a tag another capability registered with
+[`register_tag`](https://pydantic.dev/docs/ai/api/pydantic-ai/framing/#pydantic_ai.framing.register_tag),
+such as `<plan_reminder>`, or text that looks like one of Pydantic AI's frames,
 such as a `<system>` tag, gets a note saying the file's author wrote it, so a
 file stays inside its own block. Find a note in history by its type.
 
