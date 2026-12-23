@@ -52,7 +52,6 @@ from pydantic_ai_harness.shell._persistent import (
 from pydantic_ai_harness.shell._policy import is_interactive_command, recoverable, run_model_command
 from pydantic_ai_harness.shell._temporal import unit_abandoned, unit_time_left
 
-
 _RUN_COMMAND_UNIT_RESERVE = 5.0
 """Seconds a `run_command` in a Temporal activity leaves before the activity times out, to stop the command and return.
 
