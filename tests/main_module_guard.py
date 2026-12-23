@@ -18,6 +18,7 @@ import sys
 from collections.abc import Generator
 from importlib.machinery import ModuleSpec
 from types import ModuleType
+from typing import NoReturn
 
 import pytest
 
@@ -46,7 +47,7 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, object, object
 
 def _restore_and_fail(  # pragma: no cover
     main: ModuleType | None, spec: ModuleSpec | None, after: ModuleType | None
-) -> None:
+) -> NoReturn:
     """Put back the `__main__` module and spec the test found, then fail it, naming what it left behind."""
     left = getattr(after, '__spec__', None)
     if main is None:
