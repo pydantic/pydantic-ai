@@ -4820,6 +4820,40 @@ class TestCompactionSpan:
         assert 'summarizing_compaction' in agent_run_names(capfire)
         assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
 
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summary_run_is_not_traced_when_parent_opts_out_of_instrument_all(
+        self, capfire: CaptureLogfire
+    ) -> None:
+        """`agent.instrument = False` keeps the summarizer untraced too, even under `Agent.instrument_all()`."""
+        history: list[ModelMessage] = [_user('the secret plan'), _assistant('noted'), _user('q1'), _assistant('a1')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        agent = Agent(
+            TestModel(),
+            name='outer',
+            capabilities=[CompactionThreshold(tokens=1), SummarizingCompaction(summarizer, keep_messages=1)],
+        )
+        agent.instrument = False
+
+        await agent.run('next', message_history=history)
+        await agent.compact_history(history)
+
+        assert capfire.exporter.exported_spans_as_dict() == []
+
+    async def test_compact_now_summary_run_follows_global_instrumentation(self, capfire: CaptureLogfire) -> None:
+        """`compact_now` traces its summarizer under `Agent.instrument_all()` and respects its `include_content`."""
+        history: list[ModelMessage] = [_user('the secret plan'), _assistant('noted'), _user('q1'), _assistant('a1')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        Agent.instrument_all(InstrumentationSettings(include_content=False))
+        try:
+            await compaction.compact_now(SummarizingCompaction(summarizer, keep_messages=1), history, model=TestModel())
+        finally:
+            Agent.instrument_all(False)
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert 'summarizing_compaction' in agent_run_names(capfire)
+        assert _compact_spans(capfire)
+        assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
+
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 
         agent: Agent[None, str] = Agent(

@@ -23,6 +23,7 @@ from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
 from pydantic_ai.capabilities import Capability, CompactionThreshold, Instrumentation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -1138,6 +1139,24 @@ class TestSummarize:
         assert 'tool_output_limits' in agent_run_names(capfire)
         assert not [span['name'] for span in spans if 'the secret output' in repr(span['attributes'])]
 
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summarizer_run_is_not_traced_when_parent_opts_out_of_instrument_all(self, capfire: CaptureLogfire):
+        """`agent.instrument = False` keeps the summarizer untraced too, even under `Agent.instrument_all()`."""
+
+        def large_output() -> str:
+            return 'the secret output ' * 10
+
+        agent = Agent(
+            TestModel(call_tools='all'),
+            name='outer',
+            capabilities=[ToolOutputLimits(bands=[Band(over=5, action=Summarize(model=_fixed_model('THE SUMMARY')))])],
+            toolsets=[FunctionToolset(tools=[large_output], id='large-output')],
+        )
+        agent.instrument = False
+        await agent.run('call the tool')
+
+        assert capfire.exporter.exported_spans_as_dict() == []
+
     async def test_summarizer_run_belongs_to_the_tool_caller_conversation(self):
         summary_conversations: set[str | None] = set()
 
@@ -1287,8 +1306,7 @@ class TestSummarize:
             'test:summary',
             name='tool_output_limits',
             instructions='You summarize oversized tool output.',
-            # The fake context is outside an instrumented run, so the summarizer follows the global instrumentation.
-            capabilities=[],
+            capabilities=parent_instrumentation(ctx),
         )
 
     async def test_realtime_run_without_a_model_raises(self):

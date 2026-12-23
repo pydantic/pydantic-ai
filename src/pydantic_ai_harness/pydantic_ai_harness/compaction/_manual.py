@@ -9,7 +9,14 @@ from opentelemetry.trace import NoOpTracer, Tracer
 
 from pydantic_ai import Agent
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    Instrumentation,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import infer_model
@@ -24,20 +31,40 @@ if TYPE_CHECKING:
 
 @dataclass
 class _OnTracer(WrapperCapability[AgentDepsT]):
-    """Compact with *wrapped*, recording its `compact_messages` span on `tracer` rather than the agent's."""
+    """Compact with *wrapped*, recording its `compact_messages` span on `tracer` rather than the agent's.
+
+    When `instrumentation` is set, exposes it on `ctx.root_capability` for the strategy's internal agents
+    (such as a summarizer) without instrumenting the outer wrapper agent that `compact_now` runs on.
+    """
 
     tracer: Tracer = field(kw_only=True)
+    instrumentation: Instrumentation | None = field(default=None, kw_only=True)
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
-        return await self.wrapped.compact_history(replace(ctx, tracer=self.tracer), request)
+        if self.instrumentation is not None:
+            root: AbstractCapability[Any] = (
+                CombinedCapability([self.instrumentation, ctx.root_capability])
+                if ctx.root_capability is not None
+                else self.instrumentation
+            )
+            ctx = replace(ctx, tracer=self.tracer, root_capability=root)
+        else:
+            ctx = replace(ctx, tracer=self.tracer)
+        return await self.wrapped.compact_history(ctx, request)
+
+
+def _global_instrumentation_settings() -> InstrumentationSettings | None:
+    """The instrumentation settings `Agent.instrument_all` set, or `None` when disabled."""
+    default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
+    if default is False:
+        return None
+    return InstrumentationSettings() if default is True else default
 
 
 def _instrumentation_tracer() -> Tracer:
     """The tracer of the instrumentation `Agent.instrument_all` set, or a no-op one when there is none."""
-    default = Agent._instrument_default  # pyright: ignore[reportPrivateUsage]
-    if default is False:
-        return NoOpTracer()
-    return (InstrumentationSettings() if default is True else default).tracer
+    settings = _global_instrumentation_settings()
+    return NoOpTracer() if settings is None else settings.tracer
 
 
 @overload  # pragma: no cover -- a typing-only stub, never executed
@@ -124,8 +151,13 @@ async def compact_now(
         )
     resolved = infer_model(model)
     # Not instrumented: its run span would export the history as its messages. Only the strategy's span, which records
-    # statistics, goes to the tracer.
-    capability = _OnTracer(strategy, tracer=tracer if tracer is not None else _instrumentation_tracer())
+    # statistics, goes to the tracer, and internal agents (such as a summarizer) follow `Agent.instrument_all`.
+    global_settings = _global_instrumentation_settings()
+    capability = _OnTracer(
+        strategy,
+        tracer=tracer if tracer is not None else _instrumentation_tracer(),
+        instrumentation=Instrumentation(settings=global_settings) if global_settings is not None else None,
+    )
     agent = Agent[Any, str](resolved, capabilities=[capability])
     agent.instrument = False
     result = await agent.compact_history(

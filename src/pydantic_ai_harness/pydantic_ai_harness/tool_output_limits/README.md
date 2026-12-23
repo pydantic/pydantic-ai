@@ -484,7 +484,8 @@ When no fallback produces a result, the return is unchanged and only `fallback_f
 A `Summarize` action without its own `summarize` callable makes an extra model call through a
 nested agent named `tool_output_limits`. It's traced under your run's instrumentation and
 `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an
-`Instrumentation` capability, since its prompt is the whole tool output.
+`Instrumentation` capability, and not traced when the run isn't instrumented (including
+`agent.instrument = False` under `Agent.instrument_all()`), since its prompt is the whole tool output.
 
 ## Edge cases
 

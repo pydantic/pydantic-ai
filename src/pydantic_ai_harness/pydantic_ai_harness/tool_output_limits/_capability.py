@@ -17,6 +17,7 @@ from typing import Any, ClassVar, Literal
 from pydantic_ai import FunctionToolset, Tool, ToolKind
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
+from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.framing import second_model_prompt
 from pydantic_ai.messages import (
@@ -34,7 +35,6 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceReadOnlyError
 from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, ReadUnit
 from pydantic_ai_harness._models import is_request_response_model
-from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
@@ -801,7 +801,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             model,
             name='tool_output_limits',
             instructions='You summarize oversized tool output.',
-            capabilities=summarizer_instrumentation(ctx),
+            capabilities=parent_instrumentation(ctx),
         )
         with second_model_prompt():
             run = await run_with_count_tokens_fallback(
