@@ -653,10 +653,17 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     async def __aenter__(self) -> Self:
         # Under the lock, so concurrent runs of an `'agent'`-scoped toolset start one Chrome.
+        # An unresolved prototype toolset (entered via `async with agent:` before `for_run(ctx)`)
+        # stays unstarted; only the per-run copy returned by `for_run(ctx)` resolves and launches Chrome.
         async with self._start_lock:
             if self._closed:
                 raise RuntimeError('`CDPBrowserToolset` is closed: `aclose()` was called, so it starts no other Chrome')
-            if self._entered == 0 and not self._lazy and self._exit_stack is None:
+            if (
+                self._entered == 0
+                and not self._lazy
+                and self._exit_stack is None
+                and (self._resolved or self._run_ctx is not None)
+            ):
                 await self._start()
             self._entered += 1
         return self

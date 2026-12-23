@@ -2964,9 +2964,11 @@ class TestMultiTenantCallables:
         with pytest.raises(RuntimeError, match='must be entered'):
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
         assert not called
-        with pytest.raises(RuntimeError, match=r'requires `for_run\(ctx\)`'):
-            async with toolset:
-                pass  # pragma: no cover
+        # Entering an unresolved prototype (as `async with agent:` does) succeeds without starting Chrome;
+        # calling a browser tool directly on the prototype without `for_run(ctx)` still raises.
+        async with toolset:
+            with pytest.raises(RuntimeError, match=r'requires `for_run\(ctx\)`'):
+                await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
         assert not called
 
         # Both properties remain assignable for backwards compatibility and clear pending resolvers.
@@ -2976,3 +2978,37 @@ class TestMultiTenantCallables:
         toolset.user_data_dir = replacement_dir
         assert toolset.policy is replacement_policy
         assert toolset.user_data_dir == replacement_dir
+
+    async def test_async_with_agent_works_with_per_run_callables(self, chrome: FakeChrome, tmp_path: Path):
+        """Entering `async with agent:` leaves the unresolved prototype unstarted and launches per-run Chrome on run()."""
+        dir_calls = 0
+
+        def get_dir(ctx: RunContext[str]) -> Path:
+            nonlocal dir_calls
+            dir_calls += 1
+            return tmp_path / ctx.deps
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not tool_returns(messages):
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=str,
+            capabilities=[
+                CDPBrowser(
+                    user_data_dir=get_dir,
+                    allowed_domains=lambda ctx: [f'{ctx.deps}.example'],
+                )
+            ],
+        )
+        async with agent:
+            assert dir_calls == 0
+            assert chrome.launches == []
+            result = await agent.run('go', deps='tenant-a')
+
+        assert result.output == 'done'
+        assert dir_calls == 1
+        assert len(chrome.launches) == 1
+        assert f'--user-data-dir={tmp_path / "tenant-a"}' in chrome.launches[0]
