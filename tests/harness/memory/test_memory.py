@@ -2391,11 +2391,19 @@ class TestInjection:
         assert changed.key == 'org_memory'
         assert '## Org notes' in _snapshot_text(changed)
         assert '- new org fact' in _snapshot_text(changed)
+        # The model is sent it as a diff against the org memory's earlier statement.
+        assert _memory_contexts(second.all_messages())[2:] == [
+            '<pyai:data kind="memory.state" key="org_memory" change="diff">\n--- before\n+++ after\n@@ -3,3 +3,3 @@\n'
+            ' ### MEMORY.md\n \n-- org fact\n+- new org fact\n</pyai:data>'
+        ]
 
         await store.delete('org/MEMORY.md', expected_version=org.version)
         third = await agent.run('third', message_history=second.all_messages())
         [emptied] = _snapshot_parts(third.all_messages())[3:]
         assert (emptied.key, _snapshot_text(emptied)) == ('org_memory', '## Org notes\n\n[memory is empty]')
+        assert _memory_contexts(third.all_messages())[3:] == [
+            '<pyai:data kind="memory.state" key="org_memory">\n## Org notes\n\n[memory is empty]\n</pyai:data>'
+        ]
 
     async def test_empty_snapshot_that_does_not_fit_the_budget_is_omitted(self) -> None:
         store = InMemoryMemoryStore()
