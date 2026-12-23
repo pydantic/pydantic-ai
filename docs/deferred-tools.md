@@ -577,7 +577,7 @@ _(This example is complete, it can be run "as is")_
 
 !!! warning "Loading only the last few messages of a paused conversation"
 
-    A [`ConversationStore.load`][pydantic_ai.conversation_store.ConversationStore.load] with `limit=` can return a window that leaves out the [`ModelResponse`][pydantic_ai.messages.ModelResponse] that made the pending calls, while the conversation still lists them in [`deferred_tool_requests`][pydantic_ai.conversation.Conversation.deferred_tool_requests]. A new prompt on such a window runs instead of raising, and saving that run clears `deferred_tool_requests`, so the pending calls are lost. While `deferred_tool_requests` is set, load the whole conversation.
+    A [`ConversationStore.load`][pydantic_ai.conversation_store.ConversationStore.load] with `limit=` can return a window that leaves out the [`ModelResponse`][pydantic_ai.messages.ModelResponse] that made the pending calls, while the conversation still lists them in [`deferred_tool_requests`][pydantic_ai.conversation.Conversation.deferred_tool_requests]. A new prompt on such a window runs instead of raising, and saving that run drops the pending calls from `deferred_tool_requests`. While `deferred_tool_requests` is set, load the whole conversation.
 
 ## Observing deferred tool calls in a stream
 
