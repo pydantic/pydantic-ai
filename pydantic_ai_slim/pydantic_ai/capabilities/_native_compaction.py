@@ -84,13 +84,19 @@ def _rendered_before(
     request before it. Rendered without the turn, that request would count as unanswered, so a request-scoped system
     prompt in it would be sent at its end, where the conversation's own request leaves it out. (A trailing response
     alone doesn't answer it either: rendering takes it for a suspended response that continues the request.) So the
-    whole history is rendered, and cut again at that response, the last one in it.
+    whole history is rendered, and cut again at that response.
+
+    Rendering the turn can add responses after it, such as a tool exchange it synthesizes, so the cut is found by count:
+    the history before the turn renders to as many responses on its own as within the whole history, since what
+    rendering adds or drops there doesn't depend on what follows it.
     """
+    before = model.prepare_messages(list(messages[:kept_from]), parameters)
     if not isinstance(messages[kept_from], ModelResponse):
-        return model.prepare_messages(list(messages[:kept_from]), parameters)
+        return before
+    responses = sum(isinstance(message, ModelResponse) for message in before)
     rendered = model.prepare_messages(list(messages), parameters)
-    last_response = max(index for index, message in enumerate(rendered) if isinstance(message, ModelResponse))
-    return rendered[:last_response]
+    turn_start = [index for index, message in enumerate(rendered) if isinstance(message, ModelResponse)][responses]
+    return rendered[:turn_start]
 
 
 def _turn_start(messages: Sequence[ModelMessage]) -> int:
