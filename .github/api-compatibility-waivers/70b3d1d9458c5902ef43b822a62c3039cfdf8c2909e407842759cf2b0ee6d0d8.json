@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "Not a break under the 1.x version policy: `Memory` states its snapshot from `get_state()` as a `MemoryState` instead of enqueuing a `MemorySnapshotPart` from its own `before_model_request` override, so the override is gone. `Memory().before_model_request` still exists, inherited from `AbstractCapability`, with the same signature, and a subclass that overrides it still runs. What the model is sent is not a public contract, and `MemorySnapshotPart` stays registered and exported, so stored histories still load.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19842"
+}
