@@ -621,12 +621,17 @@ class PendingMessageQueue(list[PendingMessage]):
         `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
-        queued, or its unload is already queued.
+        queued, or its unload is already queued. An unload already queued is made non-reloadable by one with
+        `reloadable=False`, so the stricter policy holds whichever call came first.
         """
         with self._lock:
             if self._closed:
                 raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
-            if self._queued_record(capability_id, unload=True) is not None:
+            if (index := self._queued_record(capability_id, unload=True)) is not None:
+                queued = self._capability_loads[index]
+                assert isinstance(queued, CapabilityLoadDeltaPart)
+                if not reloadable:
+                    queued.reloadable = False
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
                 # The load's reveal follows it, if it has one.
