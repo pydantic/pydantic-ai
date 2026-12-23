@@ -8,7 +8,7 @@ import time
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
@@ -150,10 +150,11 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
-    dispatched_from,
+    dispatch_of,
     preview,
     reject_acceptance_receipt,
     run_owned,
+    tasks_of_run,
 )
 
 logger = logging.getLogger(__name__)
@@ -549,6 +550,31 @@ class RecordDelegation(Protocol):
         ...
 
 
+@dataclass
+class RunDelegations:
+    """What one run of a `SubAgents` capability's delegate tools keeps, as the capability's `CapabilityState`."""
+
+    call_counts: Counter[str] = dataclass_field(default_factory=Counter[str])
+    """How many delegations to each sub-agent with `max_calls` this run charged, by name."""
+
+    created: dict[str, tuple[DynamicAgentSpec, SubAgent[Any]]] = dataclass_field(
+        default_factory=dict[str, 'tuple[DynamicAgentSpec, SubAgent[Any]]']
+    )
+    """The sub-agents this run created with `create_agent`, by name, with the spec each was built from."""
+
+    creating: set[str] = dataclass_field(default_factory=set[str])
+    """The names `create_agent` calls hold while listeners see them, so parallel calls see them taken."""
+
+    owner: DelegationTasks | None = None
+    """The owner a run of `SubAgents` with `task_control` opened for itself, while it's open, which its tools use."""
+
+    held_by_run: bool = False
+    """Whether `SubAgents.wrap_run` set the run up, as for a copy active from the start, so `on_activate` doesn't."""
+
+    stack: AsyncExitStack | None = None
+    """Undoes what `SubAgents.on_activate` set up for a copy loaded mid-run, in `on_deactivate`."""
+
+
 _NOT_STARTED_KEY = 'pydantic_ai_harness.sub_agents.not_started'
 """The `ToolReturn.metadata` key marking a delegate call that never started, for `CountedDelegations` to refund and
 unwrap.
@@ -570,7 +596,7 @@ _start: ContextVar[_Start | None] = ContextVar('pydantic_ai_harness.sub_agents.s
 
 @dataclass
 class CountedDelegations(WrapperToolset[AgentDepsT]):
-    """Counts the calls to a `SubAgentToolset`'s delegate tool against each delegate's `max_calls`, in `counts`.
+    """Counts the calls to a `SubAgentToolset`'s delegate tool against each delegate's `max_calls`.
 
     `SubAgents` wraps its toolset in it, inside every other capability's hooks and toolset wrappers, so a call one of
     them stops never reaches it, and outside the delegate tool's durable unit, so under durable execution it counts in
@@ -583,8 +609,8 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
 
     delegates: SubAgentToolset[AgentDepsT]
     """The toolset `wrapped` holds, perhaps behind a durable engine's wrapper, which resolves a call's delegate."""
-    counts: Counter[str]
-    """This run's delegations by sub-agent name."""
+    run_delegations: Callable[[RunContext[AgentDepsT]], RunDelegations]
+    """Resolve the run's counters only when the workflow charges a delegation."""
     refuse_in_workflow: bool
     """False for the entire lifetime of a run that scheduled a unit even for a refusal."""
 
@@ -599,9 +625,10 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
             agent_name, sub_agent = budget
             assert sub_agent.max_calls is not None
-            if self.counts[agent_name] < sub_agent.max_calls:
-                self.counts[agent_name] += 1
-                charged = agent_name
+            counts = self.run_delegations(ctx).call_counts
+            if counts[agent_name] < sub_agent.max_calls:
+                counts[agent_name] += 1
+                charged = counts, agent_name
             else:
                 telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
                 _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
@@ -617,12 +644,14 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
             # A run recorded before the upgrade replays the old unit's results, in which a refusal before the start
             # was raised unmarked, without using a slot. Refunding every retry on that path keeps those runs' counts.
             if charged is not None and not self.refuse_in_workflow:
-                self.counts[charged] -= 1
+                counts, agent_name = charged
+                counts[agent_name] -= 1
             raise
         if (refusal := _refusal(result)) is None:
             return result
         if charged is not None:
-            self.counts[charged] -= 1
+            counts, agent_name = charged
+            counts[agent_name] -= 1
         # A refusal the tool raised as a `ModelRetry` is raised again here, inside the tool call, so the run counts the
         # retry and every capability's `on_tool_execute_error` sees it run out, as when nothing wraps the tool.
         message, retry = refusal
@@ -789,42 +818,51 @@ def _tree_has(toolset: AbstractToolset[AgentDepsT], predicate: Callable[[Abstrac
     return found
 
 
-def _resumable_here(owner: DelegationTasks, resume: str, *, conversation_id: str, agent_name: str) -> DelegationTask:
-    """The task `resume` names, if the delegating run, and not another task, started it.
+def _resumable_here(
+    owner: DelegationTasks, parent_id: str | None, resume: str, *, conversation_id: str, agent_name: str
+) -> DelegationTask:
+    """The task `resume` names, if the delegating run, the task `parent_id`, and not another task, started it.
 
     Raises:
         ModelRetry: the task can't be resumed, or another task started it.
     """
     previous = owner.check_resume(resume, conversation_id=conversation_id, agent_name=agent_name)
-    if previous.parent_id != DelegationTasks.child_id():
+    if previous.parent_id != parent_id:
         raise ModelRetry(f'Task {resume} was started by another task; only the agent that started it can resume it.')
     return previous
 
 
 def _resolve_resume(
-    owner: DelegationTasks, resume: str | None, model: str | None, *, conversation_id: str, agent_name: str
+    owner: DelegationTasks,
+    parent_id: str | None,
+    resume: str | None,
+    model: str | None,
+    *,
+    conversation_id: str,
+    agent_name: str,
 ) -> tuple[DelegationTask | None, str | None]:
     """The task `resume` names, if any, and the model to run on: `model`, else the resumed task's."""
     if resume is None:
         return None, model
-    previous = _resumable_here(owner, resume, conversation_id=conversation_id, agent_name=agent_name)
+    previous = _resumable_here(owner, parent_id, resume, conversation_id=conversation_id, agent_name=agent_name)
     if model is None:
         model = previous.model
     return previous, model
 
 
-def _conversation_id(ctx: RunContext[Any], owner: DelegationTasks) -> str:
-    """The conversation the current run's tasks belong to: a child's tasks belong to its parent's."""
-    parent_id = DelegationTasks.child_id()
+def _conversation_id(ctx: RunContext[Any], owner: DelegationTasks, parent_id: str | None) -> str:
+    """The conversation the current run's tasks belong to: the tasks of a task, `parent_id`, belong to its own."""
     if parent_id is not None:
         return owner.records[parent_id].conversation_id
     return ctx.conversation_id or ctx.run_id or ''
 
 
-def _descendants(ctx: RunContext[Any], owner: DelegationTasks) -> list[DelegationTask]:
-    """The tasks the current run started, and the tasks they started in turn, oldest first."""
-    ancestor = DelegationTasks.child_id()
-    conversation_id = _conversation_id(ctx, owner)
+def _descendants(ctx: RunContext[Any], owner: DelegationTasks, ancestor: str | None) -> list[DelegationTask]:
+    """The tasks the current run, the task `ancestor` or a top-level run, started, and the tasks they started in turn.
+
+    Oldest first.
+    """
+    conversation_id = _conversation_id(ctx, owner, ancestor)
 
     def descends(record: DelegationTask) -> bool:
         parent = record.parent_id
@@ -837,11 +875,11 @@ def _descendants(ctx: RunContext[Any], owner: DelegationTasks) -> list[Delegatio
     return [r for r in owner.records.values() if r.conversation_id == conversation_id and descends(r)]
 
 
-def _task_line(owner: DelegationTasks, record: DelegationTask) -> str:
+def _task_line(owner: DelegationTasks, record: DelegationTask, parent_id: str | None) -> str:
     details = ['running' if record.status == 'running' else f'finished: {record.outcome}']
     if record.background:
         details.append('background')
-    if record.parent_id != DelegationTasks.child_id():
+    if record.parent_id != parent_id:
         details.append(f'started by task {record.parent_id}')
     details.append('resumable' if record.resumable and not record.user_stopped else 'not resumable')
     line = f'- {record.id} ({record.agent_name}, {", ".join(details)}): {preview(record.prompt)!r}'
@@ -911,14 +949,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         forward_deferred_calls: bool = False,
         deferred_state_store: DeferredStateStore | None = None,
         _record_delegation: RecordDelegation | None = None,
+        _run_delegations: Callable[[RunContext[Any]], RunDelegations] | None = None,
         _charged_by_capability: bool = False,
         _plain_delegation_gated: bool = False,
     ) -> None:
         super().__init__(id=id)
-        if dynamic_agents is not None and created is None:
-            raise ValueError(
-                '`dynamic_agents` needs a `created` mapping that is cleared as each run ends, as `SubAgents` does.'
-            )
+        if dynamic_agents is not None and created is None and _run_delegations is None:
+            raise ValueError('`dynamic_agents` needs a `created` mapping that its owner clears as each run ends.')
         self._task_control = task_control
         control = task_control if task_control is not None else TaskControl()
         self._remote: dict[str, RemoteSubAgent] = {remote.name: remote for remote in control.remote_agents}
@@ -928,8 +965,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self._max_running_tasks = control.max_running_tasks
         self._forward_events = control.forward_events
         self._dynamic_agents = dynamic_agents
-        # Agents created with `create_agent`, keyed by run_id then name. Shared with the capability, which
-        # clears each run's entry in wrap_run.
+        # The run's own delegation state, which `SubAgents` keeps in a `CapabilityState`. A toolset built without it
+        # keeps it in `created`, `call_counts` and `_creating` instead, keyed by `run_id`.
+        self._run_delegations = _run_delegations
+        # Agents created with `create_agent`, keyed by run_id then name. Cleared by whoever passed it, as each run ends.
         self._created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = (
             created if created is not None else {}
         )
@@ -983,11 +1022,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             durable=False if in_workflow else None,
         )
         if task_control is not None:
-            self.add_function(self.list_tasks, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.check_task, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.message_task, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.answer_task, prepare=self._prepare_control, metadata={'temporal': False})
-            self.add_function(self.cancel_task, prepare=self._prepare_control, metadata={'temporal': False})
+            self.add_function(self.list_tasks, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.check_task, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.message_task, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.answer_task, prepare=self._prepare_task_control, metadata={'temporal': False})
+            self.add_function(self.cancel_task, prepare=self._prepare_task_control, metadata={'temporal': False})
         if dynamic_agents is not None:
             self.add_function(
                 self.create_agent,
@@ -995,6 +1034,18 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 prepare=self._prepare_control,
                 metadata={'temporal': False},
             )
+
+    def _tasks_of(self, ctx: RunContext[AgentDepsT]) -> tuple[DelegationTasks | None, str | None]:
+        """The owner this run's delegations go to, and the task this run is in it, `None` for a top-level run.
+
+        A task's run reads both from the `DelegationReports` its delegate tool passed it, and a run of `SubAgents`
+        with `task_control` reads the owner it opened for itself from the run's state. Any other run uses the owner the
+        application bound, if any.
+        """
+        # Only a task-control toolset reads the run's state: its tools run in workflow code, while a plain delegate tool
+        # may run in a durable unit, which can't read it.
+        run_delegations = self._run_delegations if self._task_control is not None else None
+        return tasks_of_run(ctx, None if run_delegations is None else lambda: run_delegations(ctx).owner)
 
     def _delegates_tool(self, tool_name: str) -> bool:
         """Whether `tool_name`, this toolset's own name for a tool, is its delegate tool, whose units take the layer."""
@@ -1011,6 +1062,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _prepare_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
         """Offer a task-control or `create_agent` tool only where the delegate tool is offered."""
         return None if at_max_depth(self._max_depth) else tool_def
+
+    def _prepare_task_control(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
+        """Offer a task-control tool only where the delegate tool is offered, in a run with an owner.
+
+        A copy loaded mid-run under durable execution opens none, so its run has no tasks to manage.
+        """
+        return None if at_max_depth(self._max_depth) or self._tasks_of(ctx)[0] is None else tool_def
 
     def _prepare_delegate(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> ToolDefinition | None:
         """Shape the delegate tool's `model` argument to the configured menu, or hide it at `max_depth`.
@@ -1039,8 +1097,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             properties.pop(_MODEL_ARG, None)
         if self._workspace_resolver is None:
             properties.pop('working_directory', None)
-        if DelegationTasks.current() is None:
-            # `SubAgents(task_control=...)` opens an owner for each run, around the tool calls.
+        if self._tasks_of(ctx)[0] is None:
+            # `SubAgents(task_control=...)` opens an owner for each run, before the tool calls.
             properties.pop('background', None)
             properties.pop('resume', None)
         schema['properties'] = properties
@@ -1080,7 +1138,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         """
         # The tool's schema requires a string `agent_name`, so a call that reaches here has one.
         agent_name: str = args['agent_name']
-        if (owner := DelegationTasks.current()) is not None:
+        if (owner := self._tasks_of(ctx)[0]) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         try:
             sub_agent = self._resolve_agent(ctx, agent_name)
@@ -1185,7 +1243,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 On resume, omit it to keep the saved directory, or supply the same resolved directory.
         """
         self._check_child_workflow(ctx)
-        owner = DelegationTasks.current()
+        owner, parent_id = self._tasks_of(ctx)
         reject_acceptance_receipt(task, has_task_control=self._task_control is not None, owner=owner)
         if owner is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
@@ -1195,6 +1253,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return await self._delegate_controlled(
                 ctx,
                 owner,
+                parent_id,
                 agent_name,
                 task,
                 model=model,
@@ -1209,12 +1268,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
         if owner is not None and resume is not None and run_owned(owner):
             # In the tree of a task-control run, plain delegations keep its rule on who resumes a task.
-            _resumable_here(owner, resume, conversation_id=_conversation_id(ctx, owner), agent_name=agent_name)
+            conversation_id = _conversation_id(ctx, owner, parent_id)
+            _resumable_here(owner, parent_id, resume, conversation_id=conversation_id, agent_name=agent_name)
 
         # Resolved before the call budget is charged, so a bad model key costs nothing.
         key = self._resolve_model_key(agent_name, sub_agent, model)
         previous = (
-            owner.check_resume(resume, conversation_id=_conversation_id(ctx, owner), agent_name=agent_name)
+            owner.check_resume(resume, conversation_id=_conversation_id(ctx, owner, parent_id), agent_name=agent_name)
             if owner is not None and resume is not None
             else None
         )
@@ -1232,25 +1292,26 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
             async def run(record: DelegationTask) -> str:
                 ended = await self._run_delegation(
-                    ctx, agent_name, sub_agent, task=task, key=key, record=record, workspace=workspace
+                    ctx, agent_name, sub_agent, task=task, key=key, record=record, owner=owner, workspace=workspace
                 )
                 return ended.result()
 
-            with dispatched_from(ctx):
-                return await owner.delegate(
-                    agent_name=agent_name,
-                    prompt=task,
-                    conversation_id=ctx.conversation_id or ctx.run_id or '',
-                    model=key,
-                    background=background,
-                    resume=resume,
-                    run=run,
-                    backgroundable=_backgroundable(workspace),
-                    resumable=sub_agent.resumable,
-                    working_directory=directory,
-                    in_flight=in_flight,
-                    task_authority=sub_agent.task_authority,
-                )
+            return await owner._delegate(  # pyright: ignore[reportPrivateUsage]
+                agent_name=agent_name,
+                prompt=task,
+                conversation_id=ctx.conversation_id or ctx.run_id or '',
+                model=key,
+                background=background,
+                resume=resume,
+                run=run,
+                backgroundable=_backgroundable(workspace),
+                resumable=sub_agent.resumable,
+                working_directory=directory,
+                in_flight=in_flight,
+                task_authority=sub_agent.task_authority,
+                parent_id=parent_id,
+                dispatch=dispatch_of(ctx),
+            )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1344,7 +1405,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             or not await replay_patched(ctx, PLAIN_DELEGATION_PATCH)
         ):
             return None
-        created = self._created.get(ctx.run_id or '', {}).get(agent_name)
+        created = self._created_by_run(ctx).get(agent_name) if self._dynamic_agents is not None else None
         spec = created[0] if created else None
         overrides: dict[str, TaskAuthority | list[CarriedLayer]] = {}
         if task_authority is not None:
@@ -1424,7 +1485,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if agent is None:  # pragma: no cover - the running agent is always set during a run
                 raise UserError('Delegating to the running agent requires `RunContext.agent`.')
             return SubAgent(agent, name=SELF_AGENT_NAME)
-        owner = DelegationTasks.current()
+        # The owner the run's tasks go to, as plan mode reads it, not just the one bound to the execution context.
+        owner = self._tasks_of(ctx)[0]
         if owner is not None and agent_name in owner.agents:
             return owner.agents[agent_name]
         created = self._created_agents(ctx)
@@ -1440,6 +1502,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         self,
         ctx: RunContext[AgentDepsT],
         owner: DelegationTasks,
+        parent_id: str | None,
         agent_name: str,
         task: str,
         *,
@@ -1448,10 +1511,14 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         resume: str | None,
         working_directory: str | None,
     ) -> str:
-        """Delegate with `SubAgents(task_control=...)`: announce the task, then hand it to the owner."""
-        parent_id = DelegationTasks.child_id()
-        conversation_id = _conversation_id(ctx, owner)
-        previous, model = _resolve_resume(owner, resume, model, conversation_id=conversation_id, agent_name=agent_name)
+        """Delegate with `SubAgents(task_control=...)`: announce the task, then hand it to the owner.
+
+        `parent_id` is the task the delegating run is, `None` for a top-level run.
+        """
+        conversation_id = _conversation_id(ctx, owner, parent_id)
+        previous, model = _resolve_resume(
+            owner, parent_id, resume, model, conversation_id=conversation_id, agent_name=agent_name
+        )
         workspace, directory = await self._delegation_workspace(ctx, agent_name, working_directory, previous)
         backgroundable = _backgroundable(workspace)
         if background and not backgroundable:
@@ -1514,22 +1581,23 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if after is not None and not background and backgroundable:
                 group.start_soon(self._background_after, ctx, owner, task_id, after)
             try:
-                with dispatched_from(ctx):
-                    output = await owner.delegate(
-                        agent_name=agent_name,
-                        prompt=start.prompt,
-                        conversation_id=conversation_id,
-                        model=key,
-                        background=background,
-                        resume=resume,
-                        run=run,
-                        backgroundable=backgroundable,
-                        task_id=task_id,
-                        resumable=resumable,
-                        working_directory=directory,
-                        in_flight=in_flight,
-                        task_authority=start.steering_authority,
-                    )
+                output = await owner._delegate(  # pyright: ignore[reportPrivateUsage]
+                    agent_name=agent_name,
+                    prompt=start.prompt,
+                    conversation_id=conversation_id,
+                    model=key,
+                    background=background,
+                    resume=resume,
+                    run=run,
+                    backgroundable=backgroundable,
+                    task_id=task_id,
+                    resumable=resumable,
+                    working_directory=directory,
+                    in_flight=in_flight,
+                    task_authority=start.steering_authority,
+                    parent_id=parent_id,
+                    dispatch=dispatch_of(ctx),
+                )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
@@ -1636,6 +1704,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task=record.prompt,
                     key=key,
                     record=record,
+                    owner=owner,
                     extra_capabilities=[link],
                     workspace=workspace,
                 )
@@ -1663,10 +1732,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
 
     def _created_agents(self, ctx: RunContext[AgentDepsT]) -> dict[str, SubAgent[AgentDepsT]]:
         """The sub-agents this run created with `create_agent`."""
-        # Read only when agents can be created: a durable activity's context may not carry `run_id`.
+        # Read only when agents can be created, which keeps it out of a delegation's durable unit, such as a Temporal
+        # activity, which can't read the run's state.
         if self._dynamic_agents is None:
             return {}
-        return {name: sub_agent for name, (_, sub_agent) in self._created.get(ctx.run_id or '', {}).items()}
+        return {name: sub_agent for name, (_, sub_agent) in self._created_by_run(ctx).items()}
+
+    def _created_by_run(self, ctx: RunContext[AgentDepsT]) -> dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]:
+        """The sub-agents this run created, with their specs, read only in the run's own code."""
+        if self._run_delegations is not None:
+            return self._run_delegations(ctx).created
+        return self._created.get(ctx.run_id or '', {})
 
     def _telemetry(self, ctx: RunContext[AgentDepsT]) -> TaskTelemetry:
         # Decided by name, not by this run's created agents: a task outlives the run that created its agent.
@@ -1681,22 +1757,25 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             configured.update(owner.agents)
         return TaskTelemetry(ctx=recording_ctx(ctx, _STANDALONE_SUB_AGENTS), configured_names=frozenset(configured))
 
-    def _owner(self) -> DelegationTasks:
-        owner = DelegationTasks.current()
-        assert owner is not None, '`SubAgents(task_control=...)` opens or binds an owner around every run.'
-        return owner
+    def _owner(self, ctx: RunContext[AgentDepsT]) -> tuple[DelegationTasks, str | None]:
+        """The owner of this run's tasks, and the task this run is in it, `None` for a top-level run."""
+        owner, parent_id = self._tasks_of(ctx)
+        assert owner is not None, '`SubAgents(task_control=...)` opens or binds an owner for every run.'
+        return owner, parent_id
 
-    def _visible(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks, task_id: str) -> DelegationTask:
-        """A task this run started, directly or through the tasks it started."""
+    def _visible(
+        self, ctx: RunContext[AgentDepsT], owner: DelegationTasks, parent_id: str | None, task_id: str
+    ) -> DelegationTask:
+        """A task this run (the task `parent_id`, or a top-level run) started, itself or through its tasks."""
         record = owner.records.get(task_id)
-        if record is None or record not in _descendants(ctx, owner):
+        if record is None or record not in _descendants(ctx, owner, parent_id):
             raise ModelRetry(f'Unknown task {task_id!r}. Call `list_tasks` to see your tasks.')
         return record
 
     async def list_tasks(self, ctx: RunContext[AgentDepsT]) -> str:
         """List the tasks you started, and the tasks they started in turn, with their status and IDs."""
-        owner = self._owner()
-        visible = _descendants(ctx, owner)
+        owner, parent_id = self._owner(ctx)
+        visible = _descendants(ctx, owner, parent_id)
         if not visible:
             return 'You have not started any tasks.'
         running = [record for record in visible if record.status == 'running']
@@ -1706,7 +1785,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         room = _MAX_LISTED_TASKS - len(listed_running)
         listed_finished = finished[-room:] if room else []
         shown = {record.id for record in [*listed_running, *listed_finished]}
-        lines = [_task_line(owner, record) for record in visible if record.id in shown]
+        lines = [_task_line(owner, record, parent_id) for record in visible if record.id in shown]
         omitted = [
             f'{count} {kind} task{"s" if count != 1 else ""}'
             for count, kind in (
@@ -1727,8 +1806,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             ctx: The run context.
             task_id: The task's ID.
         """
-        owner = self._owner()
-        record = self._visible(ctx, owner, task_id)
+        owner, parent_id = self._owner(ctx)
+        record = self._visible(ctx, owner, parent_id, task_id)
         error = record.output if record.status != 'running' and record.outcome == 'failed' and record.output else None
         return _snapshot_text(owner.snapshot(record.id), background=record.background, error=error)
 
@@ -1743,9 +1822,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             task_id: The task's ID.
             message: What to tell it.
         """
-        owner = self._owner()
-        record = self._visible(ctx, owner, task_id)
-        if record.parent_id != DelegationTasks.child_id():
+        owner, parent_id = self._owner(ctx)
+        record = self._visible(ctx, owner, parent_id, task_id)
+        if record.parent_id != parent_id:
             raise ModelRetry(f'Task {task_id} is steered by the task that started it, {record.parent_id}, not you.')
         if ctx.in_durable_context:
             raise ModelRetry(f'Task {task_id} runs in a durable unit of its own, which messages cannot reach.')
@@ -1803,9 +1882,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             task_id: The task's ID.
             answer: Your answer.
         """
-        owner = self._owner()
-        record = self._visible(ctx, owner, task_id)
-        if record.parent_id != DelegationTasks.child_id():
+        owner, parent_id = self._owner(ctx)
+        record = self._visible(ctx, owner, parent_id, task_id)
+        if record.parent_id != parent_id:
             raise ModelRetry(f'Task {task_id} asks the task that started it, {record.parent_id}, not you.')
         question = owner.pending_question(task_id)
         if question is None:
@@ -1818,7 +1897,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         if event.vetoed:
             return _vetoed_reply('The answer was not sent', event)
-        if not owner.answer(task_id, question_id=question[0], answer=event.answer, in_flight=_in_flight(ctx)[1]):
+        answered = owner._answer(  # pyright: ignore[reportPrivateUsage]
+            task_id, question_id=question[0], answer=event.answer, in_flight=_in_flight(ctx)[1], parent_id=parent_id
+        )
+        if not answered:
             return f'Task {task_id} is no longer waiting for that answer.'
         return f'Answer sent to task {task_id}.'
 
@@ -1831,8 +1913,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             force: Stop it immediately, interrupting its current step. By default it stops before its next
                 model request.
         """
-        owner = self._owner()
-        record = self._visible(ctx, owner, task_id)
+        owner, canceller = self._owner(ctx)
+        record = self._visible(ctx, owner, canceller, task_id)
         if record.status != 'running':
             return f'Task {task_id} already finished ({record.outcome}); there is nothing to cancel.'
         # A task in a durable unit of its own can only be stopped right away.
@@ -1841,7 +1923,6 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         event = await self._announce(ctx, owner, record, event_type(task_id=task_id, agent_name=record.agent_name))
         if event.vetoed:
             return _vetoed_reply('The cancellation was not sent', event)
-        canceller = DelegationTasks.child_id()
         save = owner.cancelling(task_id, by=canceller)
         if force:
             await owner.cancel(task_id, user=False)
@@ -1878,13 +1959,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         assert dynamic is not None, '`create_agent` is only offered with `dynamic_agents` set.'
         if (problem := validate_agent_name(name)) is not None:
             raise ModelRetry(problem)
-        run_key = ctx.run_id or ''
-        created = self._created.setdefault(run_key, {})
-        reserved = self._creating.get(run_key, set())
+        created, reserved = self._creation_state(ctx)
         taken = {*self._agents, *self._remote, *created, *reserved}
         if self._include_self:
             taken.add(SELF_AGENT_NAME)
-        if (owner := DelegationTasks.current()) is not None:
+        if (owner := self._tasks_of(ctx)[0]) is not None:
             # They resolve first, so a created namesake would be unreachable.
             taken.update(owner.agents, owner.aliases)
         if name in taken:
@@ -1900,9 +1979,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             raise ModelRetry('You cannot choose a model; omit `model` to use your own.')
         event = AgentCreatedEvent(agent_name=name, description=description, instructions=instructions, model=model)
         # Reserved before listeners see it, so a parallel call cannot take the name or the last place meanwhile.
-        creating = self._creating.setdefault(run_key, set())
-        creating.add(name)
-        try:
+        with self._reserving(ctx, reserved, name):
             if _emits_events(ctx):
                 await ctx.emit(event)
             if event.vetoed:
@@ -1917,11 +1994,31 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 instructions_authority=dynamic.instructions_authority,
             )
             created[name] = (spec, self._build_created(spec))
-        finally:
-            creating.discard(name)
-            if not creating:
-                del self._creating[run_key]
         return f'Created sub-agent {name!r}. Delegate tasks to it with `{self._tool_name}`.'
+
+    def _creation_state(
+        self, ctx: RunContext[AgentDepsT]
+    ) -> tuple[dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]], set[str]]:
+        """The sub-agents this run created, and the names `create_agent` calls hold for it."""
+        if self._run_delegations is not None:
+            state = self._run_delegations(ctx)
+            return state.created, state.creating
+        run_key = ctx.run_id or ''
+        return self._created.setdefault(run_key, {}), self._creating.get(run_key, set())
+
+    @contextmanager
+    def _reserving(self, ctx: RunContext[AgentDepsT], reserved: set[str], name: str) -> Generator[None]:
+        """Hold `name` in `reserved`, the names `_creation_state` returned, while the body runs."""
+        run_key = ctx.run_id or ''
+        if self._run_delegations is None:
+            reserved = self._creating.setdefault(run_key, reserved)
+        reserved.add(name)
+        try:
+            yield
+        finally:
+            reserved.discard(name)
+            if not reserved and self._run_delegations is None:
+                del self._creating[run_key]
 
     def _build_created(self, spec: DynamicAgentSpec) -> SubAgent[AgentDepsT]:
         dynamic = self._dynamic_agents
@@ -1950,6 +2047,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         key: str | None,
         workspace: Workspace,
         record: DelegationTask | None = None,
+        owner: DelegationTasks | None = None,
         extra_capabilities: Sequence[AbstractCapability[Any]] = (),
         managed: bool = False,
         resume: tuple[list[ModelMessage], DeferredToolResults] | None = None,
@@ -1957,6 +2055,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         in_unit: bool = False,
     ) -> _Ended:
         """Run one accepted delegation, announcing its start and how it ended.
+
+        `record` is the task the delegation runs as, of `owner`, for a delegation within an owner.
 
         `in_unit` is for a delegation running in a durable unit of its own, whose end the delegating side records.
 
@@ -1968,7 +2068,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         telemetry = self._telemetry(ctx)
         # Announced before the child coroutine exists, so an emit that does not return
         # (a cancellation landing on the await) leaves no never-awaited coroutine behind.
-        owner = DelegationTasks.current() if record is not None else None
+        owner = owner if record is not None else None
         emits = owner is not None or _emits_events(ctx)
         emit = partial(_emit_delegation, ctx, owner, record, emits)
 
@@ -2232,7 +2332,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         owner: DelegationTasks | None,
         record: DelegationTask | None,
     ) -> None:
-        # Installed only for a record, and a record exists only under the owner that `current` returns.
+        # Installed only for a record, and a record exists only under an owner, which the caller passes.
         assert owner is not None and record is not None
         record.messages = child_ctx.messages
         tools = child_ctx.tool_manager.tools if child_ctx.tool_manager is not None else None

@@ -426,8 +426,9 @@ workflow.reveal_permanently(fixer)
 
 The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a capability
 part whose `agent_name` field names the sub-agent) containing its signature. The tool description
-stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the
-announcement, it is sent again.
+stays fixed to preserve the prompt-cache prefix. A compaction during the run puts the announcement
+back where it records what the compaction dropped, and if a history processor removes it, it is sent
+again. A later run lists the agent in the tool description, so it isn't announced there.
 
 `reveal_permanently()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions
 raise `UserError` immediately.

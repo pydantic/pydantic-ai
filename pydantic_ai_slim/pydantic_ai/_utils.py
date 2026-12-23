@@ -1766,3 +1766,26 @@ def redact_url(url: str) -> str:
             value = f'REDACTED-{hashlib.sha256(hashed).hexdigest()[:8]}'
         params.append(f'{key}{separator}{value}')
     return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))
+
+
+def synthetic_capability_id(base_id: str, random_hex: str) -> str:
+    """The key the run gives a capability without an `id`: its base id and a per-instance suffix of `random_hex`.
+
+    Angle brackets say the framework named it. `stable_capability_id` takes the suffix back off, so keep the two in
+    step.
+    """
+    return f'<{base_id}:{random_hex[:6]}>'
+
+
+_SYNTHETIC_CAPABILITY_ID = re.compile(r'<([a-z0-9_]+):[0-9a-f]{6}>')
+"""What `synthetic_capability_id` returns: the base id is a class name in snake case."""
+
+
+def stable_capability_id(capability_id: str) -> str:
+    """`capability_id` without the per-instance suffix `synthetic_capability_id` adds, or as it is if it has none.
+
+    The same capability enqueueing again from a new agent gets another suffix, so code that recognizes its content
+    across runs compares this.
+    """
+    match = _SYNTHETIC_CAPABILITY_ID.fullmatch(capability_id)
+    return capability_id if match is None else f'<{match[1]}>'
