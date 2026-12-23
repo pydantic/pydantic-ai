@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 import pytest
@@ -774,7 +774,7 @@ def _outcome(output: str | DeferredToolRequests) -> str:
 
 
 def _rules_agent(
-    model: FunctionModel, rules: Sequence[PermissionRule], mode: PermissionMode = 'full', *tools: Tool[None]
+    model: FunctionModel, rules: Sequence[PermissionRule[None]], mode: PermissionMode = 'full', *tools: Tool[None]
 ) -> Agent[None, str | DeferredToolRequests]:
     return Agent[None, 'str | DeferredToolRequests'](
         model,
@@ -1714,7 +1714,7 @@ class TestPermissionRules:
 
     async def test_ask_and_deny_rules_match_unknown_and_path_arguments(self) -> None:
         """An ask or deny rule never misses a call for a misspelled name or a value validation turned into a non-string."""
-        cases: tuple[tuple[PermissionRule[Any], PermissionMode, tuple[str, Mapping[str, object]], str], ...] = (
+        cases: tuple[tuple[PermissionRule[None], PermissionMode, tuple[str, Mapping[str, object]], str], ...] = (
             # An argument the tool doesn't take, such as a misspelled name, matches for ask and deny rules naming it.
             (PermissionRule('deny', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
             (PermissionRule('ask', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ask'),

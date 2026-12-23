@@ -8,7 +8,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from textwrap import indent
-from typing import TypedDict
 
 import pytest
 from _pytest.mark import ParameterSet
@@ -16,6 +15,7 @@ from pydantic import TypeAdapter
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
 from ruff.__main__ import find_ruff_bin
+from typing_extensions import TypedDict
 
 import pydantic_ai.capabilities
 import pydantic_ai.durable_exec

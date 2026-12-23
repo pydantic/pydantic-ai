@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CombinedCapability, Thinking
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Thinking
 from pydantic_ai.capabilities.abstract import (
     _combine_duplicate_capabilities as combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     leaf_capabilities,
@@ -108,7 +108,7 @@ def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch:
 
 
 @cache
-def _shipped() -> dict[str, type[Any]]:
+def _shipped() -> dict[str, type[AbstractCapability[None]]]:
     shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
     return shipped
 
