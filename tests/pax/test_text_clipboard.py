@@ -64,7 +64,6 @@ def test_linux_prefers_wayland_then_x11_tools(installed: set[str], monkeypatch: 
     assert copy_command(platform='linux') == ClipboardCommand(argv=('/bin/wl-copy',))
 
 
-@pytest.mark.subprocess(reason='runs a Python script as the clipboard command')
 @pytest.mark.skipif(sys.platform == 'win32', reason='Windows copies through the system PowerShell, not `PATH`')
 def test_a_clipboard_command_in_a_relative_path_entry_is_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -85,6 +84,7 @@ def test_a_clipboard_command_in_a_relative_path_entry_is_skipped(
     assert copy_command(platform='linux') == ClipboardCommand(argv=(str(trusted / 'xclip'), '-selection', 'clipboard'))
 
 
+@pytest.mark.subprocess(reason='runs a Python script as the clipboard command')
 def test_run_copy_feeds_utf8_text_and_the_command_environment(tmp_path: Path) -> None:
     path = tmp_path / 'clipboard'
     script = f'import os, sys; open({str(path)!r}, "wb").write(os.environ["MARK"].encode() + sys.stdin.buffer.read())'
