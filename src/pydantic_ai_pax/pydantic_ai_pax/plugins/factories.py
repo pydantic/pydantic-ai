@@ -123,7 +123,8 @@ def _kind_of_an_earlier_import(exc: BaseException, folder: str, namespace: str) 
     so core takes the class an import defines again as a distinct class claiming the same kind, not a redefinition,
     and says to pass another name, which would change the kind saved histories hold (#19737). Core raises a plain
     `UserError`, so its message is matched, for the kind it names: only when the class registered for that kind came
-    from another import's private package of this folder is it this case, not a name two drop-ins both claim. Until
+    from another import's private package of this folder is it this case, not a name two drop-ins both claim. Two
+    different packages of one folder claiming a kind also match, which this can't tell apart from a reload. Until
     core matches a redefinition by its file (#19094), loading such a drop-in again needs a restart.
     """
     if not isinstance(exc, UserError) or (found := _DUPLICATE_KIND.match(str(exc))) is None:
