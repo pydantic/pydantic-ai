@@ -322,6 +322,36 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
         make()
 
 
+def _assigns_true(node: ast.stmt, name: str) -> bool:
+    """Whether `node` sets the class attribute `name` to `True`, annotated or not."""
+    targets: list[ast.expr]
+    if isinstance(node, ast.Assign):
+        targets, value = node.targets, node.value
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        targets, value = [node.target], node.value
+    else:
+        return False
+    named = any(isinstance(target, ast.Name) and target.id == name for target in targets)
+    return named and isinstance(value, ast.Constant) and value.value is True
+
+
+def test_a_suite_setting_is_found_however_it_is_assigned() -> None:
+    """`background_in_foreground` is read from a plain or an annotated assignment, and only when it's `True`.
+
+    It parses source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for source, expected in (
+        ('background_in_foreground = True', True),
+        ('background_in_foreground: ClassVar[bool] = True', True),
+        ('background_in_foreground = False', False),
+        ('background_in_foreground: bool', False),
+        ('other = True', False),
+        ('pass', False),
+    ):
+        [node] = ast.parse(source).body
+        assert _assigns_true(node, 'background_in_foreground') is expected, source
+
+
 @pytest.mark.parametrize('engine', tuple(SUITES))
 def test_background_in_foreground_agrees_with_the_tables(engine: Engine) -> None:
     """An engine's suite sets `background_in_foreground` exactly when its table runs
@@ -336,9 +366,7 @@ def test_background_in_foreground_agrees_with_the_tables(engine: Engine) -> None
     path, class_name = SUITES[engine]
     tree = ast.parse((REPO_ROOT / path).read_text())
     [suite] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
-    declared = any(
-        ast.unparse(node) == 'background_in_foreground = True' for node in suite.body if isinstance(node, ast.Assign)
-    )
+    declared = any(_assigns_true(node, 'background_in_foreground') for node in suite.body)
     cell = _table(engine).support.get('BackgroundTools.runs_in_background', Support('supported'))
     foreground = cell.level == 'limited' and cell.check is ran_in_foreground
     assert declared == foreground, (
