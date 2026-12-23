@@ -98,7 +98,7 @@ DECISION_SITES: dict[Site, str] = {
         '`effective_authority` then applies, and never raises what the file may do'
     ),
     (HARNESS + 'repo_context/_capability.py', 'RepoContext.for_run', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
-    (HARNESS + 'repo_context/_capability.py', 'RepoContext.before_run', AUTHORITY_READ): (
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._load_run_context', AUTHORITY_READ): (
         "UNVERIFIED: loads an instruction file into the operator's instructions only when its path is at "
         "`'operator'` in the workspace when it is read; the level comes from `authority_of`, as a `WorkspaceSource` "
         "would record it, not from the file's text (#18167 moves this onto one workspace primitive)"

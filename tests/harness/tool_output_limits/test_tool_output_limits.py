@@ -82,7 +82,7 @@ from tests.conftest import try_import
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import CountingModel, agent_run_names
 from tests.harness.tool_output_limits._spill_query import query_spill
 
 with try_import() as ag_ui_imports_successful:
@@ -1156,6 +1156,29 @@ class TestSummarize:
         await agent.run('call the tool', conversation_id='conversation-1')
 
         assert summary_conversations == {'conversation-1'}
+
+    async def test_a_summary_model_that_cant_count_tokens_still_summarizes(self):
+        """Under `count_tokens_before_request`, a summary model that can't count tokens summarizes uncounted."""
+
+        def large_output() -> str:
+            return 'x' * 100
+
+        agent = Agent(
+            CountingModel(TestModel(call_tools='all')),
+            capabilities=[ToolOutputLimits(bands=[Band(over=5, action=Summarize(model=_fixed_model('THE SUMMARY')))])],
+            toolsets=[FunctionToolset(tools=[large_output], id='large-output')],
+        )
+
+        result = await agent.run('call the tool', usage_limits=UsageLimits(count_tokens_before_request=True))
+
+        assert [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'large_output'
+        ] == [_summary('THE SUMMARY')]
+        # The run's two requests and the summary's.
+        assert result.usage.requests == 3
 
     async def test_model_summarizer_dispatches_as_durable_operation(self):
         def large_output() -> str:

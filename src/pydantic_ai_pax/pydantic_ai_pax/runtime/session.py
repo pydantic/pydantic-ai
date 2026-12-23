@@ -2427,8 +2427,10 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
-            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
+            # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
+            # from before this replacement, isn't refused as changed in another process.
+            self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
             self._unsaved_turn = False
         self._messages = list(messages)
         if self.write_diffs is not None:
@@ -2754,13 +2756,14 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
 
     async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
-        """Await a turn's store write, keeping the revision it committed if the turn is cancelled meanwhile.
+        """Await a store write of this conversation, keeping the revision it committed if cancelled meanwhile.
 
-        Esc and Ctrl+C cancel a turn with `Task.cancel`, which the shield around the store's worker thread doesn't
-        stop: the thread commits while the turn moves on. The session would then keep the revision from before that
-        commit, and every later save of the conversation would be refused as changed in another process.
+        Esc and Ctrl+C cancel a turn, or a command such as `/compact`, with `Task.cancel`, which the shield around the
+        store's worker thread doesn't stop: the thread commits while the caller moves on. The session would then keep
+        the revision from before that commit, and every later save of the conversation would be refused as changed in
+        another process.
 
-        So the write runs in a task of its own, and a cancelled turn cancels it through anyio instead: a write that
+        So the write runs in a task of its own, and a cancelled caller cancels it through anyio instead: a write that
         hasn't reached the worker thread, or that is stuck, ends at once, while the store's shield lets a commit in
         that thread finish, and its revision is kept.
         """

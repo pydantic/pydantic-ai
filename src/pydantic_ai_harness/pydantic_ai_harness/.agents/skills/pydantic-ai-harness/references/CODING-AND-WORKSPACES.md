@@ -205,9 +205,14 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
-  frees at least a quarter of the history or the history passes 90% of the window. To give your
-  `TieredCompaction` or `SummarizingCompaction` the first turn at a threshold both can serve, list it
-  before `Coder`. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  frees at least a quarter of the history or the history passes 90% of the window.
+  - By default, with `Coder` alone, its `ClearToolResults` also serves your threshold, `/compact` and
+    model-requested compaction.
+  - With your own `TieredCompaction` or `SummarizingCompaction` bound, that strategy takes those over.
+    `Coder` still clears at its own threshold and on a context overflow.
+  - Order decides what happens when your strategy declines: listed after `Coder`, `Coder` doesn't clear
+    in its place; listed before, `Coder` clears there.
+- `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
@@ -820,7 +825,7 @@ Below `'operator'` workspace authority, each walk-up or extra-source file is rea
 ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
-(again when it changes).
+(again when it changes; a compaction during the run keeps it, with `CompactionSurvival(lifetime='run')`).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
 (from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
 `position='before'`, framed so repository files below override them when trusted) or sub-repository directories after

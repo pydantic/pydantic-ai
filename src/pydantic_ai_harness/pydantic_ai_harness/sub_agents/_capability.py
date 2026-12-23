@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -45,11 +46,12 @@ from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from pydantic_ai_harness.sub_agents._tasks import (
-    RUN_OWNER,
-    DelegationTask,
+    DelegationReports,
     DelegationTasks,
     isolated,
     run_owned,
+    task_handle,
+    tasks_of_run,
 )
 from pydantic_ai_harness.sub_agents._toolset import (
     CONTROL_TOOL_NAMES,
@@ -796,27 +798,78 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """Run the parent agent with its task owner.
 
         With `task_control` set, the run gets a `DelegationTasks` owner unless the application bound one, and
-        the task events of its children are published into its event stream.
+        the task events of its children are published into its event stream. A copy loaded mid-run with
+        `defer_loading=True` gets the same in `on_activate`.
+        """
+        self._run_delegations(ctx).held_by_run = True
+        async with AsyncExitStack() as stack:
+            await self._set_up_run(ctx, stack, isolated)
+            return await handler()
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Set up a copy loaded mid-run with `defer_loading=True` as `wrap_run` sets up one active from the start.
+
+        Under durable execution a copy loaded mid-run isn't set up, as before it could be: a run an engine recorded
+        then replays the same way.
+        """
+        scope = self._run_delegations(ctx)
+        if scope.held_by_run or ctx.in_durable_context:
+            return
+        # The task events it publishes are the run's, not those of the `load_capability` call that loaded it.
+        run_ctx = dataclasses.replace(ctx, tool_call_id=None, tool_name=None)
+        async with AsyncExitStack() as stack:
+            await self._set_up_run(run_ctx, stack, lambda _owner: nullcontext())
+            scope.stack = stack.pop_all()
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Undo what `on_activate` set up, stopping any task still running, at the run's end or the copy's unload."""
+        scope = self._run_delegations(ctx)
+        stack, scope.stack = scope.stack, None
+        if stack is None:
+            return
+        if (error := ctx.run_error) is None:
+            await stack.aclose()
+        else:
+            # Closed with the error the run is ending with, as `wrap_run` closes its stack, so a task that won't stop
+            # is logged rather than replacing that error.
+            await stack.__aexit__(type(error), error, error.__traceback__)
+
+    async def _set_up_run(
+        self,
+        ctx: RunContext[AgentDepsT],
+        stack: AsyncExitStack,
+        bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
+    ) -> None:
+        """Set up what the run needs until `stack` closes.
+
+        With `task_control` set, the run gets an owner of its own unless the application bound one or the run is a
+        task, and the task events of its children are published into its event stream. The run's tools read that
+        owner from the run's state, and a task's run reads its owner and task from the `DelegationReports` its delegate
+        tool passed it. `bind` also binds the run's owner, or none, to the execution context, for
+        `DelegationTasks.current()`: `wrap_run` does, around the run, while `on_activate` can't, since its context
+        doesn't last until `on_deactivate`.
         """
         if self.include_self:
             self._require_bound_to(ctx.agent)
-        owner = DelegationTasks.current()
+        task = task_handle(ctx)
+        owner = task.owner if task is not None else DelegationTasks.current()
         if ctx.in_durable_context:
             self._require_durable_support(ctx, owner)
-        task = owner.delegation_of(ctx.run_id) if owner is not None else None
         if self.task_control is None or self._delegation_off:
-            return await self._run_plain(ctx, handler, owner, task)
+            self._set_up_plain(ctx, stack, bind, owner, task)
+            return
         self._require_single(ctx)
-        if owner is not None and task is not None:
-            with owner.publishing(conversation_id=task.conversation_id, parent_id=task.id, emit=ctx.emit):
-                return await handler()
-        if owner is not None and DelegationTasks.child_id() is None and not run_owned(owner):
+        if task is not None:
+            stack.enter_context(
+                task.owner.publishing(conversation_id=task.conversation_id, parent_id=task.task_id, emit=ctx.emit)
+            )
+        elif owner is not None and DelegationTasks.child_id() is None and not run_owned(owner):
             # A run of the application that bound the owner.
             conversation_id = ctx.conversation_id or ctx.run_id or ''
-            with owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit):
-                return await handler()
-        # Any other run, including one that a tool starts, gets an owner of its own.
-        return await self._run_owned(ctx, handler)
+            stack.enter_context(owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit))
+        else:
+            # Any other run, including one that a tool starts, gets an owner of its own.
+            await self._open_owner(ctx, stack, bind)
 
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:
@@ -839,46 +892,59 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'owner.'
             )
 
-    async def _run_plain(
+    def _set_up_plain(
         self,
         ctx: RunContext[AgentDepsT],
-        handler: WrapRunHandler,
+        stack: AsyncExitStack,
+        bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
         owner: DelegationTasks | None,
-        task: DelegationTask | None,
-    ) -> AgentRunResult[Any]:
-        """Run without task control, as without an owner unless the application bound one or the run is a task."""
+        task: DelegationReports | None,
+    ) -> None:
+        """Set up a run without task control, as without an owner unless the application bound one or it's a task."""
         if owner is None or not run_owned(owner):
-            return await handler()
+            return
         if task is None:
             # A run that a tool of a task-control run started is none of that run's business.
-            with isolated(None):
-                return await handler()
+            stack.enter_context(bind(None))
+            return
         # A task of a task-control run: its delegations' start and end events go to its event stream.
-        with owner.publishing(conversation_id=task.conversation_id, parent_id=task.id, emit=ctx.emit):
-            return await handler()
+        stack.enter_context(
+            owner.publishing(conversation_id=task.conversation_id, parent_id=task.task_id, emit=ctx.emit)
+        )
 
-    async def _run_owned(self, ctx: RunContext[AgentDepsT], handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run with an owner of the run's own, which stops every task still running when the run ends."""
-        owner = DelegationTasks(max_depth=self.max_depth)
+    async def _open_owner(
+        self,
+        ctx: RunContext[AgentDepsT],
+        stack: AsyncExitStack,
+        bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
+    ) -> None:
+        """Give the run an owner of its own, which stops every task still running when `stack` closes."""
+        owner = await DelegationTasks._open_for_run(stack, max_depth=self.max_depth)  # pyright: ignore[reportPrivateUsage]
         conversation_id = ctx.conversation_id or ctx.run_id or ''
         # A question waits for an answer, so the model sees it at its next request. Durable tasks ask none, and their
         # reports wait for the run to go idle, a point that replay reaches again however fast a recorded task returns.
         priority: Literal['asap', 'when_idle'] = 'when_idle' if ctx.in_durable_context else 'asap'
-        async with owner.opened():
-            with (
-                isolated(owner),
-                owner.receiving(
-                    conversation_id=conversation_id,
-                    parent_id=None,
-                    enqueue=lambda part: enqueue_while_open(ctx, part, priority=priority),
-                ),
-                owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit),
-            ):
-                token = RUN_OWNER.set((ctx.run_id or '', owner))
-                try:
-                    return await handler()
-                finally:
-                    RUN_OWNER.reset(token)
+        stack.enter_context(bind(owner))
+        stack.enter_context(
+            owner.receiving(
+                conversation_id=conversation_id,
+                parent_id=None,
+                enqueue=lambda part: enqueue_while_open(ctx, part, priority=priority),
+            )
+        )
+        stack.enter_context(owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit))
+        scope = self._run_delegations(ctx)
+        scope.owner = owner
+        stack.callback(setattr, scope, 'owner', None)
+
+    def _tasks_of(self, ctx: RunContext[AgentDepsT]) -> DelegationTasks | None:
+        """The owner this run's delegations go to, as the delegate tool finds it.
+
+        Only a `SubAgents` with `task_control` opens one for the run, and its tools run in workflow code, which can read
+        the run's state, so any other doesn't read it: its delegate tool may run in a durable unit, which can't.
+        """
+        opened = None if self.task_control is None else lambda: self._run_delegations(ctx).owner
+        return tasks_of_run(ctx, opened)[0]
 
     def _require_single(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse an agent where two `SubAgents` would register the same task-control tools."""
