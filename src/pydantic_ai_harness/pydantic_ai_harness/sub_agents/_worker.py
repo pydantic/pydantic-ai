@@ -322,19 +322,9 @@ class SubAgentWorker(Generic[AgentDepsT]):
                     capabilities=[delegated, link, serving_model],
                     cancellation_token=link.token,
                 )
-            except RunTimedOut as exc:
-                # Not stopped by the delegating model, which would otherwise read the task as one it stopped: with
-                # clock skew, this worker can reach the deadline before the delegating run does.
-                self._keep(task_id, exc.all_messages())
-                return TaskFailedEvent(
-                    task_id=task_id,
-                    agent_name=agent_name,
-                    error="The delegating run's deadline passed before the task finished.",
-                    usage=usage,
-                )
             except RunCancelled as exc:
                 self._keep(task_id, exc.all_messages())
-                return TaskCancelledEvent(task_id=task_id, agent_name=agent_name, forced=link.forced, usage=usage)
+                return _stopped_report(start, exc, forced=link.forced, usage=usage)
             except UserError:
                 raise
             except UsageLimitExceeded as exc:
@@ -354,6 +344,20 @@ class SubAgentWorker(Generic[AgentDepsT]):
         # Re-inserted, so the dict stays ordered from least to most recently used.
         self._histories.pop(task_id, None)
         self._histories[task_id] = messages
+
+
+def _stopped_report(start: TaskRequestEvent, exc: RunCancelled, *, forced: bool, usage: RunUsage) -> TaskSettledEvent:
+    """The report of a task whose run was stopped by `exc`."""
+    if isinstance(exc, RunTimedOut):
+        # Not stopped by the delegating model, which would otherwise read the task as one it stopped: with clock
+        # skew, this worker can reach the deadline before the delegating run does.
+        return TaskFailedEvent(
+            task_id=start.task_id,
+            agent_name=start.agent_name,
+            error="The delegating run's deadline passed before the task finished.",
+            usage=usage,
+        )
+    return TaskCancelledEvent(task_id=start.task_id, agent_name=start.agent_name, forced=forced, usage=usage)
 
 
 async def _report_result(
