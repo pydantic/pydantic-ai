@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 from collections import Counter
 from collections.abc import Callable
+from functools import cache
 from importlib.util import find_spec
 from typing import Any
 
@@ -106,31 +107,35 @@ def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch:
         shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
 
 
-@pytest.mark.parametrize('name', sorted(CASES))
-def test_capability_combine_policy_holds(name: str) -> None:
-    """Each capability composes -- or refuses to -- the way its policy says."""
-    policy = CASES[name].combine
+@cache
+def _shipped() -> dict[str, type[Any]]:
     shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
-    if name not in shipped:  # pragma: lax no cover
-        pytest.skip(f'{name} needs an optional dependency group that is not installed')
-    capability_type = shipped[name]
+    return shipped
 
-    if isinstance(policy, (Anonymous, Collides, Rejected)):
-        # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
-        return
 
-    if isinstance(policy, Narrows):
-        first, second = policy.make(capability_type)
-        assert first.id is not None and first.id == second.id
-        assert capability_type.combine([first, first]) is first
-        with pytest.raises(UserError, match='disagree on'):
-            capability_type.combine([first, second])
-        return
-    first, second = policy.make()
-    assert first.id is not None and first.id == second.id, (
-        f'{name} is declared `Combines` but two instances do not share an id'
-    )
-    policy.check(type(first).combine([first, second]))
+def test_capability_combine_policy_holds() -> None:
+    """Each capability composes -- or refuses to -- the way its policy says."""
+    shipped = _shipped()
+    for name in sorted(CASES):
+        policy = CASES[name].combine
+        if isinstance(policy, (Anonymous, Collides, Rejected)):
+            # Two never meet, as the `default_id_matches_combine` contract checks: there is nothing to combine.
+            continue
+        if name not in shipped:  # pragma: lax no cover
+            continue
+        capability_type = shipped[name]
+        if isinstance(policy, Narrows):
+            first, second = policy.make(capability_type)
+            assert first.id is not None and first.id == second.id
+            assert capability_type.combine([first, first]) is first
+            with pytest.raises(UserError, match='disagree on'):
+                capability_type.combine([first, second])
+            continue
+        first, second = policy.make()
+        assert first.id is not None and first.id == second.id, (
+            f'{name} is declared `Combines` but two instances do not share an id'
+        )
+        policy.check(type(first).combine([first, second]))
 
 
 # Asyncio only: `Agent.run` reaches `asyncio.create_task` for its lifecycle hooks.
@@ -145,7 +150,7 @@ async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backen
     because that is exactly the shape the reasons in this table used to claim was supported. It is
     not: the toolset's tool names are fixed, so the second registration conflicts with the first.
     """
-    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
+    shipped = _shipped()
     if name not in shipped:  # pragma: no cover
         pytest.skip(f'{name} needs an optional dependency group that is not installed')
     policy = CASES[name].combine

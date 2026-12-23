@@ -550,14 +550,34 @@ def test_every_table_entry_names_a_capability():
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
-@pytest.mark.parametrize('provider', PROVIDERS)
-@pytest.mark.parametrize(
-    'name',
+# Scenarios, variants, retries, provider-sensitive capabilities, and MCP run against all three providers; plain
+# default-scenario capabilities are provider-agnostic and run against one representative provider.
+_MULTI_PROVIDER_CASES: frozenset[str] = frozenset(
+    AGENT_FEATURES.keys()
+    | RETRY_CASES.keys()
+    | VARIANTS.keys()
+    | LOADED_CAPABILITY_CASES.keys()
+    | ALLOWED.keys()
+    | KNOWN.keys()
+    | {name for name, _ in UNSUPPORTED}
+    | {'MCP', 'Thinking', 'ToolSearch', 'ReinjectSystemPrompt'}
+)
+_ALL_CASE_NAMES: list[str] = (
     sorted(CAPABILITIES.keys() - UNBUILDABLE)
     + sorted(AGENT_FEATURES)
     + sorted(RETRY_CASES)
     + sorted(VARIANTS)
-    + sorted(LOADED_CAPABILITY_CASES),
+    + sorted(LOADED_CAPABILITY_CASES)
+)
+
+
+@pytest.mark.parametrize(
+    ('name', 'provider'),
+    [
+        pytest.param(name, provider, id=f'{name}-{provider}')
+        for name in _ALL_CASE_NAMES
+        for provider in (PROVIDERS if name in _MULTI_PROVIDER_CASES else ('anthropic',))
+    ],
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None

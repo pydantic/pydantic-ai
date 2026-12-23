@@ -22,12 +22,13 @@ import os
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import cache
-from typing import Literal, assert_never
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import pydantic_core
 import pytest
 from _pytest.mark import ParameterSet
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, given, settings
 from pydantic import JsonValue
 
 from pydantic_ai.messages import (
@@ -44,7 +45,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 
-from .conftest import try_import
 from .history_invariants import (
     WireBlock,
     WireMessage,
@@ -66,43 +66,25 @@ from .history_invariants import (
 )
 from .history_strategies import Damage, histories
 
-with try_import() as anthropic_imports_successful:
-    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-    from pydantic_ai.providers.anthropic import AnthropicProvider
-
-with try_import() as bedrock_imports_successful:
+if TYPE_CHECKING:
+    from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.bedrock import BedrockConverseModel
-    from pydantic_ai.providers.bedrock import BedrockProvider
-
-with try_import() as cohere_imports_successful:
     from pydantic_ai.models.cohere import CohereModel
-    from pydantic_ai.providers.cohere import CohereProvider
-
-with try_import() as google_imports_successful:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
-    from pydantic_ai.providers.google import GoogleProvider
-
-with try_import() as groq_imports_successful:
     from pydantic_ai.models.groq import GroqModel
-    from pydantic_ai.providers.groq import GroqProvider
-
-with try_import() as huggingface_imports_successful:
     from pydantic_ai.models.huggingface import HuggingFaceModel
-    from pydantic_ai.providers.huggingface import HuggingFaceProvider
-
-with try_import() as mistral_imports_successful:
     from pydantic_ai.models.mistral import MistralModel
-    from pydantic_ai.providers.mistral import MistralProvider
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
-with try_import() as openai_imports_successful:
-    from pydantic_ai.models.openai import (
-        OpenAIChatModel,
-        OpenAIChatModelSettings,
-        OpenAIResponsesModel,
-        OpenAIResponsesModelSettings,
-    )
-    from pydantic_ai.providers.openai import OpenAIProvider
+_HAS_ANTHROPIC = find_spec('anthropic') is not None
+_HAS_BEDROCK = find_spec('boto3') is not None
+_HAS_COHERE = find_spec('cohere') is not None
+_HAS_GOOGLE = find_spec('google.genai') is not None
+_HAS_GROQ = find_spec('groq') is not None
+_HAS_HUGGINGFACE = find_spec('huggingface_hub') is not None
+_HAS_MISTRAL = find_spec('mistralai') is not None
+_HAS_OPENAI = find_spec('openai') is not None
 
 # Hypothesis compares the global `random` state before and after each draw and notes this deprecation when it
 # changed. Its own `control.py` documents the false positive: a different thread touching `random` during a draw
@@ -163,10 +145,15 @@ def _body(system: object, messages: object) -> Body:
 
 @cache
 def _openai_chat_model() -> OpenAIChatModel:
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
     return OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(api_key='test-key'))
 
 
 async def _openai_chat_body(history: list[ModelMessage]) -> Body:
+    from pydantic_ai.models.openai import OpenAIChatModelSettings
+
     model = _openai_chat_model()
     parameters, messages = _prepare(model, history)
     mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
@@ -177,10 +164,15 @@ async def _openai_chat_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _openai_responses_model() -> OpenAIResponsesModel:
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
     return OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(api_key='test-key'))
 
 
 async def _openai_responses_body(history: list[ModelMessage]) -> Body:
+    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
+
     model = _openai_responses_model()
     parameters, messages = _prepare(model, history)
     instructions, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
@@ -191,12 +183,17 @@ async def _openai_responses_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _anthropic_model() -> AnthropicModel:
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
     # A model with the native mid-conversation `system` role, which the rejections below were probed against on
     # `claude-sonnet-5-5` before it moved to the sealed `<system>` rendering.
     return AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test-key'))
 
 
 async def _anthropic_body(history: list[ModelMessage]) -> Body:
+    from pydantic_ai.models.anthropic import AnthropicModelSettings
+
     model = _anthropic_model()
     parameters, messages = _prepare(model, history)
     system, mapped = await model._map_message(  # pyright: ignore[reportPrivateUsage]
@@ -207,6 +204,9 @@ async def _anthropic_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _google_model() -> GoogleModel:
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
     return GoogleModel('gemini-3.5-flash', provider=GoogleProvider(api_key='test-key'))
 
 
@@ -221,6 +221,9 @@ async def _google_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _google_interactions_model() -> GoogleInteractionsModel:
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.providers.google import GoogleProvider
+
     return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test-key'))
 
 
@@ -233,6 +236,9 @@ async def _google_interactions_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _bedrock_model() -> BedrockConverseModel:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
     return BedrockConverseModel(
         'us.anthropic.claude-sonnet-5', provider=BedrockProvider(api_key='test-key', region_name='us-east-1')
     )
@@ -249,6 +255,9 @@ async def _bedrock_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _groq_model() -> GroqModel:
+    from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.providers.groq import GroqProvider
+
     return GroqModel('openai/gpt-oss-120b', provider=GroqProvider(api_key='test-key'))
 
 
@@ -260,6 +269,9 @@ async def _groq_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _mistral_model() -> MistralModel:
+    from pydantic_ai.models.mistral import MistralModel
+    from pydantic_ai.providers.mistral import MistralProvider
+
     return MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test-key'))
 
 
@@ -271,6 +283,9 @@ async def _mistral_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _cohere_model() -> CohereModel:
+    from pydantic_ai.models.cohere import CohereModel
+    from pydantic_ai.providers.cohere import CohereProvider
+
     return CohereModel('command-r7b-12-2024', provider=CohereProvider(api_key='test-key'))
 
 
@@ -282,6 +297,9 @@ async def _cohere_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _huggingface_model() -> HuggingFaceModel:
+    from pydantic_ai.models.huggingface import HuggingFaceModel
+    from pydantic_ai.providers.huggingface import HuggingFaceProvider
+
     return HuggingFaceModel('Qwen/Qwen3-235B-A22B', provider=HuggingFaceProvider(api_key='test-key'))
 
 
@@ -319,8 +337,8 @@ class MapperCase:
     marks: tuple[pytest.MarkDecorator, ...] = ()
 
 
-def _needs(imports_successful: Callable[[], bool], package: str) -> tuple[pytest.MarkDecorator, ...]:
-    return (pytest.mark.skipif(not imports_successful(), reason=f'{package} not installed'),)
+def _needs(installed: bool, package: str) -> tuple[pytest.MarkDecorator, ...]:
+    return (pytest.mark.skipif(not installed, reason=f'{package} not installed'),)
 
 
 _BASELINE: list[ModelMessage] = [
@@ -349,7 +367,7 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='tool'),
         results_follow_their_call=True,
         takes_empty_user_turns=True,
-        marks=_needs(openai_imports_successful, 'openai'),
+        marks=_needs(_HAS_OPENAI, 'openai'),
     ),
     MapperCase(
         'openai-responses',
@@ -364,7 +382,7 @@ MAPPER_CASES = [
         ],
         takes_system_alone=True,
         takes_empty_user_turns=True,
-        marks=_needs(openai_imports_successful, 'openai'),
+        marks=_needs(_HAS_OPENAI, 'openai'),
     ),
     MapperCase(
         'anthropic',
@@ -373,14 +391,14 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='user'),
         results_follow_their_call=True,
         rejects_empty_text=True,
-        marks=_needs(anthropic_imports_successful, 'anthropic'),
+        marks=_needs(_HAS_ANTHROPIC, 'anthropic'),
     ),
     MapperCase(
         'google',
         _google_body,
         google_wire,
         _baseline_turns(assistant='model', results='user'),
-        marks=_needs(google_imports_successful, 'google-genai'),
+        marks=_needs(_HAS_GOOGLE, 'google-genai'),
     ),
     MapperCase(
         'google-interactions',
@@ -393,7 +411,7 @@ MAPPER_CASES = [
             WireMessage('function_result', [WireBlock('result', 'call_1')]),
             WireMessage('model_output', [WireBlock('text', 'Found it')]),
         ],
-        marks=_needs(google_imports_successful, 'google-genai'),
+        marks=_needs(_HAS_GOOGLE, 'google-genai'),
     ),
     MapperCase(
         'bedrock',
@@ -402,7 +420,7 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='user'),
         results_follow_their_call=True,
         rejects_empty_text=True,
-        marks=_needs(bedrock_imports_successful, 'boto3'),
+        marks=_needs(_HAS_BEDROCK, 'boto3'),
     ),
     MapperCase(
         'groq',
@@ -410,7 +428,7 @@ MAPPER_CASES = [
         chat_completions_wire,
         _baseline_turns(assistant='assistant', results='tool'),
         takes_empty_assistant_turns=True,
-        marks=_needs(groq_imports_successful, 'groq'),
+        marks=_needs(_HAS_GROQ, 'groq'),
     ),
     MapperCase(
         'mistral',
@@ -418,14 +436,14 @@ MAPPER_CASES = [
         chat_completions_wire,
         # Mistral takes only 9-character alphanumeric ids, so its profile rewrites `call_1` to a stable hash.
         _baseline_turns(assistant='assistant', results='tool', call_id='RksXkbv4v'),
-        marks=_needs(mistral_imports_successful, 'mistralai'),
+        marks=_needs(_HAS_MISTRAL, 'mistralai'),
     ),
     MapperCase(
         'cohere',
         _cohere_body,
         chat_completions_wire,
         _baseline_turns(assistant='assistant', results='tool'),
-        marks=_needs(cohere_imports_successful, 'cohere'),
+        marks=_needs(_HAS_COHERE, 'cohere'),
     ),
     MapperCase(
         'huggingface',
@@ -434,7 +452,7 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='tool'),
         takes_empty_user_turns=True,
         takes_empty_assistant_turns=True,
-        marks=_needs(huggingface_imports_successful, 'huggingface-hub'),
+        marks=_needs(_HAS_HUGGINGFACE, 'huggingface-hub'),
     ),
 ]
 
@@ -769,51 +787,44 @@ def test_repair_makes_tool_calls_pair_up(history: list[ModelMessage]):
 # inside an async test breaks the anyio test runner for every later example.
 
 
-def _check(checked: CheckedProperty, case: MapperCase, data: st.DataObject) -> list[str]:
-    """Draw a damaged history, less the damage of each known finding of `checked` on `case`, and check its body."""
-    known = [finding.damage for finding in KNOWN_FINDINGS if finding.fails == checked and case.id in finding.providers]
-    history = data.draw(histories(well_formed=False, without=frozenset[Damage]().union(*known)))
+async def _all_violations(case: MapperCase, history: list[ModelMessage]) -> dict[CheckedProperty, list[str]]:
+    """Evaluate every property on `case` against a single mapped body and wire projection."""
+    body = await case.body(history)
+    wire = case.wire(body.messages)
+    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+    results: dict[CheckedProperty, list[str]] = {
+        'results_answer_calls': call_pairing_violations(wire, results_follow_their_call=case.results_follow_their_call),
+        'messages_are_not_empty': empty_message_violations(
+            wire,
+            system_suffices=case.takes_system_alone and body.system is not None,
+            empty_assistant_turns_pass=case.takes_empty_assistant_turns,
+            empty_user_turns_pass=case.takes_empty_user_turns,
+        ),
+        'deterministic': body_changes(body, await case.body(history)) + body_changes(body, await case.body(stored)),
+    }
+    if case.id in REPEATED_CALL_ID_REJECTIONS:
+        results['call_ids_are_unique'] = duplicate_call_id_violations(
+            wire, across_messages=case.id in REPEATED_CALL_ID_ACROSS_RESPONSES_REJECTIONS
+        )
+    if case.rejects_empty_text:
+        results['text_is_not_empty'] = empty_text_violations(wire)
+    return results
+
+
+@pytest.mark.parametrize('case', _params(MAPPER_CASES))
+def test_mapped_body_properties(case: MapperCase):
+    """P1-P5: call id uniqueness, call/result pairing, non-empty messages/text, and mapping determinism.
+
+    Shares one `asyncio.Runner` and one mapped body per drawn history across all five properties.
+    """
+    without = frozenset[Damage]().union(*(finding.damage for finding in KNOWN_FINDINGS if case.id in finding.providers))
+
     with asyncio.Runner() as runner:
-        return runner.run(_violations(checked, case, history))
 
+        @PROPERTY_SETTINGS
+        @given(history=histories(well_formed=False, without=without))
+        def check(history: list[ModelMessage]) -> None:
+            violations = runner.run(_all_violations(case, history))
+            assert {prop: issues for prop, issues in violations.items() if issues} == {}
 
-@pytest.mark.parametrize('case', _params([case for case in MAPPER_CASES if case.id in REPEATED_CALL_ID_REJECTIONS]))
-@PROPERTY_SETTINGS
-@given(data=st.data())
-def test_mapped_call_ids_are_unique(case: MapperCase, data: st.DataObject):
-    """P2: no call id is sent twice in one message, nor in one body where the API rejects that too, on the APIs that
-    reject one sent twice."""
-    assert _check('call_ids_are_unique', case, data) == []
-
-
-@pytest.mark.parametrize('case', _params(MAPPER_CASES))
-@PROPERTY_SETTINGS
-@given(data=st.data())
-def test_mapped_results_answer_calls(case: MapperCase, data: st.DataObject):
-    """P2: every result answers an earlier call (where required, one of the message right before), and every call
-    is answered."""
-    assert _check('results_answer_calls', case, data) == []
-
-
-@pytest.mark.parametrize('case', _params(MAPPER_CASES))
-@PROPERTY_SETTINGS
-@given(data=st.data())
-def test_mapped_messages_are_not_empty(case: MapperCase, data: st.DataObject):
-    """P4: the body has a message, and every message has content, except what the API takes without."""
-    assert _check('messages_are_not_empty', case, data) == []
-
-
-@pytest.mark.parametrize('case', _params([case for case in MAPPER_CASES if case.rejects_empty_text]))
-@PROPERTY_SETTINGS
-@given(data=st.data())
-def test_mapped_text_is_not_empty(case: MapperCase, data: st.DataObject):
-    """P4: no text block is empty or whitespace-only, where the API rejects one."""
-    assert _check('text_is_not_empty', case, data) == []
-
-
-@pytest.mark.parametrize('case', _params(MAPPER_CASES))
-@PROPERTY_SETTINGS
-@given(data=st.data())
-def test_mapping_is_deterministic(case: MapperCase, data: st.DataObject):
-    """P5: mapping a history again, or after a JSON round trip, gives the same body."""
-    assert _check('deterministic', case, data) == []
+        check()

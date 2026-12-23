@@ -804,27 +804,59 @@ def test_every_table_entry_names_a_capability():
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
-@pytest.mark.parametrize('name', sorted(CAPABILITIES.keys() - UNBUILDABLE))
-def test_only_coder_repairs_tool_arguments_by_default(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_only_coder_repairs_tool_arguments_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """`Coder` is the one capability that turns `RepairToolArguments` on; every other one leaves arguments as sent."""
-    case = CASES[name]
-    skip_unless_installed(name, case.requires)
-    for key, value in case.env.items():
-        monkeypatch.setenv(key, value)
-    if name in CONVERSATIONS:
-        capabilities = CONVERSATIONS[name](tmp_path)[0]
-    else:
-        capabilities = build_capabilities(name, CAPABILITIES[name].load, CASES[name].fixture, tmp_path)
-    leaves = [leaf for capability in capabilities for leaf in leaf_capabilities(capability)]
-    repairs = any(isinstance(leaf, RepairToolArguments) for leaf in leaves)
-    assert repairs == (name in {'Coder', 'RepairToolArguments'})
+    for name in sorted(CAPABILITIES.keys() - UNBUILDABLE):
+        case = CASES[name]
+        try:
+            skip_unless_installed(name, case.requires)
+        except pytest.skip.Exception:  # pragma: lax no cover
+            continue
+        with monkeypatch.context() as mp:
+            for key, value in case.env.items():
+                mp.setenv(key, value)
+            case_dir = tmp_path / name
+            case_dir.mkdir()
+            if name in CONVERSATIONS:
+                capabilities = CONVERSATIONS[name](case_dir)[0]
+            else:
+                capabilities = build_capabilities(name, CAPABILITIES[name].load, CASES[name].fixture, case_dir)
+            leaves = [leaf for capability in capabilities for leaf in leaf_capabilities(capability)]
+            repairs = any(isinstance(leaf, RepairToolArguments) for leaf in leaves)
+            assert repairs == (name in {'Coder', 'RepairToolArguments'}), name
 
 
-@pytest.mark.parametrize('provider', PROVIDERS)
+# Capabilities with custom scenarios, provider-specific prefix behavior, or compaction/framing hooks run against all
+# three providers; plain default-scenario capabilities are provider-agnostic and run against one representative provider.
+_MULTI_PROVIDER_CASES: frozenset[str] = frozenset(
+    SCENARIOS.keys()
+    | VARIANTS.keys()
+    | CONVERSATIONS.keys()
+    | ALLOWED.keys()
+    | KNOWN.keys()
+    | {
+        'Coder',
+        'Researcher',
+        'ClearToolResults',
+        'ClampOversizedMessages',
+        'SlidingWindowCompaction',
+        'ResetCompaction',
+        'TieredCompaction',
+        'RelevanceCompaction',
+    }
+)
+_ALL_CASE_NAMES: list[str] = sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(
+    VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)
+)
+
+
 @pytest.mark.parametrize(
-    'name',
-    sorted(CAPABILITIES.keys() - UNBUILDABLE)
-    + sorted(VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)),
+    ('name', 'provider'),
+    [
+        pytest.param(name, provider, id=f'{name}-{provider}')
+        for name in _ALL_CASE_NAMES
+        for provider in (PROVIDERS if name in _MULTI_PROVIDER_CASES else ('anthropic',))
+    ],
 )
 async def test_conversation_only_appends(
     name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None

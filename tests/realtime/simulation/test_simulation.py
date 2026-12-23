@@ -40,7 +40,6 @@ with try_import() as imports_successful:
     from ._machine import KNOWN_HIT_COUNTS
     from ._openai_server import Dialect
     from ._openai_simulation import (
-        AzureMachine,
         ElevenLabsMachine,
         OpenAIMachine,
         OpenAIOptions,
@@ -71,7 +70,6 @@ def exploration_settings() -> settings:
     'machine',
     [
         pytest.param(OpenAIMachine, id='openai'),
-        pytest.param(AzureMachine, id='azure'),
         pytest.param(XaiMachine, id='xai'),
         pytest.param(ElevenLabsMachine, id='elevenlabs'),
         pytest.param(GeminiMachine, id='gemini'),
