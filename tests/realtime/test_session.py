@@ -10203,7 +10203,7 @@ async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None
     own, and the handler has to hold its approvals until the first call settled, which a recording can't arrange.
     """
     executed: list[str] = []
-    agent: Agent[None, str] = Agent()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
 
     @agent.tool_plain(requires_approval=True)
     async def transfer_funds() -> str:
@@ -10297,7 +10297,7 @@ async def test_an_approved_call_releases_its_budget_when_it_settles() -> None:
     own, and the handler has to hold the second approval until the first call settled, which a recording can't arrange.
     """
     executed: list[str] = []
-    agent: Agent[None, str] = Agent()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
 
     @agent.tool_plain(requires_approval=True)
     async def transfer_funds() -> str:
@@ -10341,7 +10341,7 @@ async def test_approved_call_that_raised_for_approval_is_counted_once() -> None:
     own to record.
     """
     executed: list[str] = []
-    agent: Agent[None, str] = Agent()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
 
     @agent.tool
     def transfer_funds(ctx: RunContext[None]) -> str:
