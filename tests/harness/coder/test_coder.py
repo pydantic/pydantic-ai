@@ -1644,6 +1644,49 @@ async def test_coder_alone_clears_for_any_request(tmp_path: Path) -> None:
         assert [record.handler for record in compacted.compactions] == ['clear_tool_results']
 
 
+@pytest.mark.parametrize('loaded', [pytest.param(False, id='not-loaded'), pytest.param(True, id='loaded')])
+@_COMPACTS
+async def test_coder_steps_aside_for_a_deferred_strategy_only_once_it_is_loaded(tmp_path: Path, loaded: bool) -> None:
+    """A deferred strategy that isn't loaded can't compact, so Coder's `ClearToolResults` still serves a manual request.
+
+    Once it's loaded, the strategy serves it instead.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls <= 8:
+            return ModelResponse(parts=[ToolCallPart('big', {'i': calls})])
+        if calls == 9 and loaded:
+            return ModelResponse(parts=[ToolCallPart('load_sliding', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    sliding = SlidingWindowCompaction[object](
+        keep_messages=4, id='sliding', description='Leaves out old messages.', defer_loading=True
+    )
+    agent = Agent[object](FunctionModel(respond), capabilities=[_small_coder(tmp_path), sliding])
+
+    @agent.tool_plain
+    def big(i: int) -> str:
+        return f'result {i} ' + 'x ' * 800
+
+    @agent.tool
+    def load_sliding(ctx: RunContext[object]) -> str:
+        ctx.load_capability('sliding')
+        return 'Loaded.'
+
+    history = (await agent.run('go')).all_messages()
+    compacted = await agent.compact_history(history, reason='manual')
+
+    assert [record.handler for record in compacted.compactions] == (
+        ['sliding_window'] if loaded else ['clear_tool_results']
+    )
+
+
 @_COMPACTS
 async def test_coder_clears_for_a_threshold_scoped_to_coder(tmp_path: Path) -> None:
     """A threshold scoped to the `Coder` instance is for the capabilities it bundles, its `ClearToolResults` among them.

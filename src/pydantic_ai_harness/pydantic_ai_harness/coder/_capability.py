@@ -18,6 +18,9 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.abstract import (
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.capabilities.combined import (
+    _ctx_for_active_cap,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -92,14 +95,17 @@ class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
         return await super().compact_history(ctx, request)
 
     def _another_strategy(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether a capability of the run other than this one, or a wrapper around it, has a `compact_history` hook.
+        """Whether a capability of the run other than this one, or a wrapper around it, would be asked to compact.
 
         `ctx.capabilities` holds the leaves of the run's capability tree, so a strategy bound next to `Coder`, on the
-        agent or the run, is one of them, while `Coder` itself and other containers are flattened away.
+        agent or the run, is one of them, while `Coder` itself and other containers are flattened away. A deferred
+        strategy counts once it's loaded, by the same rule core's dispatch applies.
         """
         return any(
             capability._has_compact_history  # pyright: ignore[reportPrivateUsage]
             and not _serves_compaction_for(capability, (self,))
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compact_history(cap_ctx)  # pyright: ignore[reportPrivateUsage]
             for capability in ctx.capabilities.values()
         )
 
