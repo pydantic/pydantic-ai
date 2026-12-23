@@ -1729,7 +1729,7 @@ def test_each_kind_a_package_loaded_again_defines_waits_for_a_restart(
     )
     first = import_file('reloaded', reloaded / '__init__.py')
     try:
-        with pytest.raises(RedefinedKindError, match='^Restart Pax to load reloaded again: '):
+        with pytest.raises(RedefinedKindError, match=r'^Restart Pax to load reloaded again: '):
             import_file('reloaded', reloaded / '__init__.py')
         assert registry['dropin_reloaded.kind'] is first.Kind
         with pytest.raises(UserError, match=f"^{duplicate} 'dropin_twice.kind'"):
