@@ -506,8 +506,8 @@ def _may_supersede(part: StatePart, latest: StatePart | None, *, shared: Collect
     A withdrawn key holds nothing to replace, so any statement may state it again. The capability is the one that made
     each part (`_maker`). The id Pydantic AI assigns a capability without one, `:<class_name>`, is shared by every
     instance of its class, so statements naming it are one capability's only when the run has one such instance (not
-    one of `shared`): otherwise one capability without an `id` whose authority dropped between runs still updates its
-    own key. A run-local `<...>` key names one instance. A part no capability made, the application's own from a plain
+    one of `shared`), so that a single capability without an `id` whose authority dropped between runs can still
+    update its own key. A run-local `<...>` key names one instance. A part no capability made, the application's own from a plain
     tool, a `Hooks` callback or `AgentRun.enqueue`, may replace any statement: a capability's always names it. That
     relies on every path a capability's part takes stamping its id (`_stamped` on enqueue, `stamp_capability_parts` on a
     held hook's appends, `capability_statements` for `get_state()`); a new path that doesn't would make its parts the

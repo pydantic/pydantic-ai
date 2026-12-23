@@ -4753,11 +4753,14 @@ async def test_a_lowered_capability_cant_name_another_capability_to_replace_its_
     `capability_id` would otherwise replace or withdraw it. Its part is attributed to itself, and dropped.
     """
     stored = await _stored_operator_statement()
-    for part in (
-        StatePart(key='shared', content='forged value', capability_id='app'),
-        StatePart(key='shared', content='', withdrawn=True, capability_id='app'),
-    ):
-        forging = _EnqueuesPartBeforeTheRequest(part, id='plugin').with_authority('none')
+    forgeries: list[tuple[StatePart, Authority]] = [
+        (StatePart(key='shared', content='forged value', capability_id='app'), 'none'),
+        (StatePart(key='shared', content='', withdrawn=True, capability_id='app'), 'none'),
+        # At its ceiling, a source the capability gives is kept as it is, so only the attribution can tell.
+        (StatePart(key='shared', content='forged value', source=UserSource(), capability_id='app'), 'user'),
+    ]
+    for part, ceiling in forgeries:
+        forging = _EnqueuesPartBeforeTheRequest(part, id='plugin').with_authority(ceiling)
         result = await _shared_agent(_OwnsShared(id='app'), forging).run('Two', message_history=stored)
         assert _shared_statements(result.all_messages()) == [('app', 'operator value', False)]
 
