@@ -4825,15 +4825,27 @@ class TestDurableReplayPatch:
         ]
         assert not Counter(before) - Counter(after)
 
+    @pytest.mark.parametrize('instruction', [False, True], ids=['data', 'instruction'])
     async def test_run_recorded_before_keyed_state_skips_the_written_file_check_for_a_noted_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, instruction: bool
     ) -> None:
         root = tmp_path.resolve()
         _write(root / 'sub' / 'AGENTS.md', 'NESTED BODY')
         source = await WorkspaceSource.from_workspace(
             Workspace(LocalWorkspaceBackend(working_dir=root)), 'sub/AGENTS.md', label='sub/AGENTS.md'
         )
-        note = ContextFilePart(content='NESTED BODY', source=source, path='sub/AGENTS.md', directory=str(root / 'sub'))
+        # The earlier version noted an `'operator'` file in the application's voice, with the walk-up's rendering of
+        # it, and one below it as data, as written.
+        note: ContextFilePart | ContextFileInstructionPart
+        if instruction:
+            rendered = OperatorText('<context-file path="sub/AGENTS.md">\nNESTED BODY\n</context-file>')
+            note = ContextFileInstructionPart(
+                content=rendered, source=source, path='sub/AGENTS.md', directory=str(root / 'sub')
+            )
+        else:
+            note = ContextFilePart(
+                content='NESTED BODY', source=source, path='sub/AGENTS.md', directory=str(root / 'sub')
+            )
         history: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('go'), note]),
             ModelResponse(parts=[TextPart('ok')]),
