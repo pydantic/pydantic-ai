@@ -729,6 +729,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai_harness.experimental.acp._adapter.PydanticAIACPAgent.session_history',
             'pydantic_ai_harness.experimental.acp._v2_adapter.PydanticAIACPv2Agent.session_history',
             'pydantic_ai_harness.conversation_search._source.SnapshotHistorySource.run_history',
+            'pydantic_ai_harness.conversation_search._source._merged_snapshots',
         ],
         _RECORD,
     ),
