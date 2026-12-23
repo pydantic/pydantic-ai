@@ -2882,6 +2882,9 @@ class TestIncrementalSummarization:
         history = [stacked, _assistant('ok'), _user('turn 4'), _assistant('ok')]
         await _continue(agent, ['turn 5'], history=history)
         assert '<previous-summary>\nNewest.\n</previous-summary>' in prompts[0]
+        # Rewriting the request drops only its summaries: the turns it held are summarized with the rest.
+        assert 'turn 1' in prompts[0]
+        assert 'turn 3' in prompts[0]
         assert not any('Oldest.' in prompt for prompt in prompts)
         assert _summary_text(sent[-1]) == 'Summary 1.'
         assert _request_shapes(sent[-1]) == snapshot(
