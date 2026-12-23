@@ -437,6 +437,7 @@ def test_usage_input_characters_serialization_and_arithmetic():
     adapter = TypeAdapter(RequestUsage)
     empty = RequestUsage()
     assert 'input_characters' not in adapter.dump_python(empty)
+    assert 'gen_ai.usage.details.input_characters' not in empty.opentelemetry_attributes()
 
     a = RequestUsage(input_characters=10)
     b = RequestUsage(input_characters=5)
@@ -444,6 +445,7 @@ def test_usage_input_characters_serialization_and_arithmetic():
     assert (a + b).input_characters == 15
     a.incr(b)
     assert a.input_characters == 15
+    assert a.opentelemetry_attributes() == {'gen_ai.usage.details.input_characters': 15}
 
 
 # ---------------------------------------------------------------------------

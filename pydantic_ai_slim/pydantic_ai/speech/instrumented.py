@@ -349,8 +349,6 @@ def _response_attributes(
         'pydantic_ai.speech.audio_bytes': summary.audio_bytes,
         'pydantic_ai.speech.timestamp_count': summary.timestamp_count,
     }
-    if summary.usage.input_characters:
-        attributes['gen_ai.usage.details.input_characters'] = summary.usage.input_characters
     if summary.sample_rate is not None:
         attributes['pydantic_ai.speech.sample_rate'] = summary.sample_rate
     if summary.duration_seconds is not None:

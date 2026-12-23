@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-import inspect
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Any
 
 from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
-from pydantic_ai.models import _within_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from ._helpers import validate_speech_settings
 from .profiles import (
@@ -30,12 +27,6 @@ class SpeechModel(ABC):
 
     _settings: SpeechSettings | None = None
     _profile: SpeechModelProfileSpec | None = None
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        generate = cls.__dict__.get('generate')
-        if inspect.iscoroutinefunction(generate):
-            setattr(cls, 'generate', _within_request_download_budget(generate))
 
     def __init__(
         self,

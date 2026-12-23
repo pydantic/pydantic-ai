@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, Protocol, cast
 
@@ -37,7 +37,7 @@ class SpeechHttpResponse(Protocol):
     def text(self) -> str: ...
 
     @property
-    def headers(self) -> Any: ...
+    def headers(self) -> Mapping[str, str]: ...
 
 
 class SpeechHttpStreamResponse(Protocol):
@@ -47,7 +47,7 @@ class SpeechHttpStreamResponse(Protocol):
     def status_code(self) -> int: ...
 
     @property
-    def headers(self) -> Any: ...
+    def headers(self) -> Mapping[str, str]: ...
 
     async def aread(self) -> bytes: ...
 

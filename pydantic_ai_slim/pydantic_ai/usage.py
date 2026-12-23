@@ -300,6 +300,8 @@ class UsageBase:
             details['cache_audio_read_tokens'] = self.cache_audio_read_tokens
         if self.output_audio_tokens:
             details['output_audio_tokens'] = self.output_audio_tokens
+        if self.input_characters:
+            details['input_characters'] = self.input_characters
         prefix = 'gen_ai.usage.details.'
         for key, value in details.items():
             # Never emit a `details` entry whose name collides with a first-class token attribute: the
