@@ -518,12 +518,15 @@ def test_close_httpx_clients_skips_plain_sync_tests_and_closes_tracked_clients(
     request: pytest.FixtureRequest,
 ) -> None:
     """Plain sync tests do not attach `close_httpx_clients`, and `track_httpx_clients` closes their clients."""
+    import asyncio
+
     import pydantic_ai.models
 
     assert 'close_httpx_clients' not in request.node.fixturenames
     assert 'anyio_backend' not in request.node.fixturenames
 
-    # Exercise `track_httpx_clients`'s sync cleanup directly on an unclosed client.
+    # Exercise `track_httpx_clients`'s sync cleanup directly on an unclosed client without disturbing the session loop.
+    loop_before = asyncio.get_event_loop()
     gen = conftest.track_httpx_clients._fixture_function(None)  # pyright: ignore[reportPrivateUsage]
     cache = next(gen)
     client = pydantic_ai.models.create_async_http_client()
@@ -532,6 +535,7 @@ def test_close_httpx_clients_skips_plain_sync_tests_and_closes_tracked_clients(
     with pytest.raises(StopIteration):
         next(gen)
     assert client.is_closed
+    assert asyncio.get_event_loop() is loop_before
 
 
 async def test_close_httpx_clients_attaches_to_async_tests(request: pytest.FixtureRequest) -> None:

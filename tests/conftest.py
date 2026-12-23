@@ -1888,7 +1888,13 @@ def track_httpx_clients(_install_httpx_client_tracker: None) -> Iterator[_HttpCl
                 for client in unclosed:
                     await client.aclose()
 
-            asyncio.run(_close_all())
+            # Use a temporary loop without calling `asyncio.run()`, which clears the thread's
+            # current event loop via `asyncio.set_event_loop(None)` and breaks the session `event_loop`.
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(_close_all())
+            finally:
+                loop.close()
 
 
 def _item_uses_anyio(item: pytest.Function) -> bool:
