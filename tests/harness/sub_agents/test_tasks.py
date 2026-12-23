@@ -1368,7 +1368,7 @@ async def test_an_existing_task_directory_and_its_files_are_made_owner_only(tmp_
 async def test_a_symlinked_task_file_and_one_another_user_owns_keep_their_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Not a VCR test: only files the current user owns are changed, and a symlink's target never is."""
+    """Not a VCR test: only regular files the current user owns are changed, never a symlink's target or a directory."""
     directory = tmp_path / 'tasks'
     directory.mkdir(mode=0o700)
     target = write_task(tmp_path, settled_task('a' * 32))
@@ -1376,6 +1376,8 @@ async def test_a_symlinked_task_file_and_one_another_user_owns_keep_their_modes(
     (directory / target.name).symlink_to(target)
     foreign = write_task(directory, settled_task('b' * 32))
     foreign.chmod(0o644)
+    named_like_a_task = directory / f'{"c" * 32}.json'
+    named_like_a_task.mkdir(mode=0o755)
     lstat = Path.lstat
 
     def owned_by_another_user(self: Path) -> os.stat_result:
@@ -1391,6 +1393,7 @@ async def test_a_symlinked_task_file_and_one_another_user_owns_keep_their_modes(
         assert sorted(owner.records) == ['a' * 32, 'b' * 32]
     assert S_IMODE(target.stat().st_mode) == 0o644
     assert S_IMODE(foreign.stat().st_mode) == 0o644
+    assert S_IMODE(named_like_a_task.stat().st_mode) == 0o755
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')

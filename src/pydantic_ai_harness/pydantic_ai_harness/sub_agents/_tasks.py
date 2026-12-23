@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from stat import S_IMODE, S_ISLNK, S_ISREG
+from stat import S_IMODE, S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from uuid import uuid4
 
@@ -518,10 +518,11 @@ def _remove_stale_temporaries(directory: Path, *, prefix: str = '') -> None:
                 path.unlink()
 
 
-def _make_owner_only(path: Path, mode: int) -> None:
+def _make_owner_only(path: Path, mode: int, *, directory: bool = False) -> None:
     """Remove group and other access from `path` when the current user owns it, logging rather than raising.
 
-    A file another user owns, or a symlink, is left as it is, so a shared or read-only directory still loads.
+    `path` must be a regular file, or a directory with `directory`: a symlink, a directory among the files, or a file
+    another user owns is left as it is, so a shared or read-only directory still loads.
     """
     try:
         status = path.lstat()
@@ -530,7 +531,8 @@ def _make_owner_only(path: Path, mode: int) -> None:
     except OSError:
         logging.getLogger(__name__).warning('Could not check the permissions of %r', str(path))
         return
-    if S_ISLNK(status.st_mode) or status.st_uid != os.geteuid() or not status.st_mode & 0o077:
+    is_expected_kind = S_ISDIR(status.st_mode) if directory else S_ISREG(status.st_mode)
+    if not is_expected_kind or status.st_uid != os.geteuid() or not status.st_mode & 0o077:
         return
     try:
         path.chmod(S_IMODE(status.st_mode) & mode)
@@ -546,7 +548,7 @@ def _tidy_directory(directory: Path) -> None:
     """
     if sys.platform != 'win32':  # pragma: no branch
         # The directory the owner was given is made owner-only even through a symlink, unlike an entry in it.
-        _make_owner_only(directory.resolve(), 0o700)
+        _make_owner_only(directory.resolve(), 0o700, directory=True)
         for path in [*directory.glob('*.json'), directory / _INDEX]:
             _make_owner_only(path, 0o600)
     _remove_stale_temporaries(directory)
