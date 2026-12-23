@@ -272,7 +272,12 @@ class GoogleSpeechModel(SpeechModel):
             provider_url=self.base_url,
         )
         streamed_response._event_stream = self._iter_stream_events(stream, stream_format, streamed_response)  # pyright: ignore[reportPrivateUsage]
-        yield streamed_response
+        try:
+            yield streamed_response
+        finally:
+            aclose = getattr(stream, 'aclose', None)
+            if aclose is not None:  # pragma: no branch
+                await aclose()
 
     async def _iter_stream_events(
         self,

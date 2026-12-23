@@ -278,3 +278,60 @@ async def test_google_edge_cases_and_errors():
         assert ver_model._prepare_request('Hi.', ver_settings)[1].get('http_options') == {'api_version': 'v1beta'}  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(UnexpectedModelBehavior, match='returned no audio data'):
         _extract_audio_bytes('gemini-2.5-flash-preview-tts', GenerateContentResponse(candidates=[Candidate()]))
+
+
+async def test_google_stream_closes_provider_stream_on_early_exit():
+    """Not a VCR test: verifies `generate_stream` closes the provider stream on early break and uniterated exit."""
+    from unittest.mock import AsyncMock, patch
+
+    from google.genai.types import Blob, Candidate, Content, GenerateContentResponse, Part
+
+    closed_count = 0
+    chunk = GenerateContentResponse(
+        candidates=[
+            Candidate(
+                content=Content(
+                    parts=[Part(inline_data=Blob(mime_type='audio/L16;codec=pcm;rate=24000', data=b'\x00\x00' * 120))]
+                )
+            )
+        ]
+    )
+
+    async def fake_stream():
+        nonlocal closed_count
+        try:
+            yield chunk
+        finally:
+            closed_count += 1
+
+    model = GoogleSpeechModel(
+        'gemini-2.5-flash-preview-tts',
+        provider=GoogleProvider(api_key='test-key'),
+    )
+    with patch.object(
+        model._client.aio.models,  # pyright: ignore[reportPrivateUsage]
+        'generate_content_stream',
+        new=AsyncMock(return_value=fake_stream()),
+    ):
+        async with model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}) as stream:
+            await anext(stream.stream_events())
+
+    assert closed_count == 1
+
+    class ClosableStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    uniterated = ClosableStream()
+    with patch.object(
+        model._client.aio.models,  # pyright: ignore[reportPrivateUsage]
+        'generate_content_stream',
+        new=AsyncMock(return_value=uniterated),
+    ):
+        async with model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}):
+            pass
+
+    assert uniterated.closed is True
