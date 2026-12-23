@@ -1498,10 +1498,11 @@ def _handler_content_held(results: DeferredToolResults, capability_id: str) -> D
 
     calls: dict[str, DeferredToolCallResult | Any] = {}
     for tool_call_id, result in results.calls.items():
-        if isinstance(result, ToolReturn) and result.content is not None:
-            result = replace(
-                result, content=NestedCallContent([NestedCallSegment(capability_id=capability_id, content=result.content)])
-            )
+        # `isinstance` doesn't narrow the generic's parameter.
+        tool_return = cast(ToolReturn[Any], result) if isinstance(result, ToolReturn) else None
+        if tool_return is not None and tool_return.content is not None:
+            segment = NestedCallSegment(capability_id=capability_id, content=tool_return.content)
+            result = replace(tool_return, content=NestedCallContent([segment]))
         calls[tool_call_id] = result
     return replace(results, calls=calls)
 
