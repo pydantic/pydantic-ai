@@ -297,8 +297,9 @@ nothing to handle it, which an owner reports as the task's failure."""
 def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
     """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, for the delegating call to raise.
 
-    The owner still records it as the task's failure. Not one raised once the task is released to the background: `owner.delegate` returns its receipt then, and may
-    still be cleaning up when the task fails, so the error is the task report's, not the delegating call's.
+    The owner still records it as the task's failure. Not one raised once the task is released to the background:
+    `owner.delegate` returns its receipt then, and may still be cleaning up when the task fails, so the error is the
+    task report's, not the delegating call's.
     """
     raised: list[Exception] = []
 
