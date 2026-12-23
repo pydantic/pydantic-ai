@@ -2195,11 +2195,8 @@ async def test_a_claude_agent_summarization_model_resolves_through_the_real_reso
             super().__init__()
             captured.update(model_name=name, provider=provider, settings=settings)
 
-    def fake_settings(**kwargs: object) -> dict[str, object]:
-        return kwargs
-
     models_mod = ModuleType('pydantic_ai.models.claude_agent')
-    vars(models_mod).update(ClaudeAgentModel=FakeModel, ClaudeAgentModelSettings=fake_settings)
+    vars(models_mod).update(ClaudeAgentModel=FakeModel, ClaudeAgentModelSettings=dict)
     providers_mod = ModuleType('pydantic_ai.providers.claude_agent')
     vars(providers_mod).update(ClaudeAgentProvider=FakeProvider)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', models_mod)
