@@ -385,18 +385,20 @@ async def test_run_level_plan_mode_replaces_the_agent_level_one(tmp_path: Path) 
     assert _plan_mode_records(off.all_messages()) == []
 
 
+@pytest.mark.moves_cache_prefix(reason='a history processor drops earlier requests by design')
 async def test_plan_mode_stays_on_when_a_history_processor_drops_its_load(tmp_path: Path) -> None:
     """A history processor that drops the request holding the guard's load doesn't switch plan mode off.
 
-    The response made from the history the load was dropped from has its calls denied by `PlanMode` itself, and the
-    guard is loaded again on the next request.
+    Every write is denied, and the guard is loaded again after the drop: its `exit_plan_mode` tool, which only the
+    loaded guard offers, is offered again on a request after the one made from the history the load was dropped from.
     """
     names = ['a.txt', 'b.txt', 'c.txt']
     queue = list(names)
     outcomes: list[str] = []
+    seen_tools: list[set[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del info
+        seen_tools.append({tool.name for tool in info.function_tools})
         # The processor keeps only the last two messages, so the return of the previous call is all that's left.
         outcomes.extend(part.outcome for part in _returns(messages[-1:]))
         if queue:
@@ -414,6 +416,11 @@ async def test_plan_mode_stays_on_when_a_history_processor_drops_its_load(tmp_pa
     await agent.run('go')
     assert outcomes == ['denied', 'denied', 'denied']
     assert not any((tmp_path / name).exists() for name in names)
+    assert len(seen_tools) == 4
+    assert EXIT_PLAN_MODE_TOOL_NAME in seen_tools[0]
+    # The second request is made from the history the load was dropped from; without the reload, no later one
+    # would offer the guard's tool.
+    assert any(EXIT_PLAN_MODE_TOOL_NAME in tools for tools in seen_tools[2:])
 
 
 async def test_run_level_bare_guard_is_not_started_by_the_agent_level_plan_mode(tmp_path: Path) -> None:
