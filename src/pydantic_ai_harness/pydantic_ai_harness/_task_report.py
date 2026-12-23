@@ -46,8 +46,10 @@ class TaskOutputPart(
     """Which run of the task this reports on. Never sent to the model."""
 
     _writes_tags: ClassVar[frozenset[str]] = frozenset({'partial_output'})
-    """The `<partial_output>` frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in, which is the
-    harness's own: core doesn't note the report for it, as it notes every other registered tag the child wrote."""
+    """The `<partial_output>` frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in.
+
+    It's the harness's own, so core doesn't note the report for it, as it does every other registered tag the child
+    wrote."""
 
 
 @dataclass(kw_only=True)
