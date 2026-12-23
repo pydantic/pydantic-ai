@@ -1300,8 +1300,8 @@ class TestUntrustedDiskAgents:
         ids: list[str | None] = []
 
         def record(node: AbstractToolset[object]) -> None:
-            if isinstance(node, RepositoryAgentsToolset):
-                ids.append(node.id)
+            assert isinstance(node, RepositoryAgentsToolset)
+            ids.append(node.id)
 
         @dataclass
         class ListingIds(AbstractCapability[object]):
