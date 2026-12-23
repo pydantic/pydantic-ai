@@ -1637,8 +1637,8 @@ def test_loading_a_drop_in_whose_kind_keeps_a_per_import_name_again_waits_for_a_
 
     A package drop-in's modules and a module a single-file drop-in imports keep their per-import names, so core takes
     the class the second import defines as another class claiming the kind and says to pass another name, which would
-    change the kind saved histories hold (#19737). The earlier import keeps the kind. A kind a file claims twice
-    itself still gets core's error.
+    change the kind saved histories hold (#19737). The earlier import keeps the kind. A kind two classes claim, even in
+    a folder that also holds such a package, still gets core's error.
 
     Not a VCR test: importing a drop-in file makes no model request.
     """
@@ -1653,7 +1653,8 @@ def test_loading_a_drop_in_whose_kind_keeps_a_per_import_name_again_waits_for_a_
     files.mkdir()
     (files / 'kinds.py').write_text(PACKAGE_KIND.replace("'dropin_package'", "'dropin_sibling'"))
     (files / 'main.py').write_text('from .kinds import ReportPart\n')
-    twice = tmp_path / 'twice.py'
+    # Beside the package, so it shares the folder's private packages.
+    twice = tmp_path / 'packages' / 'twice.py'
     twice.write_text(
         PACKAGE_KIND.replace("'dropin_package'", "'dropin_twice'")
         + '\n\n@dataclass(kw_only=True)\n'

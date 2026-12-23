@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import inspect
+import re
 import sys
 from collections.abc import Sequence
 from itertools import count
@@ -29,8 +30,14 @@ _holders: dict[str, list[ModuleType]] = {}
 """The live imports of each single-file drop-in by its stable name, oldest first; the newest holds the name."""
 _KIND_REGISTRIES: tuple[dict[str, type[Any]], ...] = (CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES, CAPABILITY_EVENT_TYPES)
 """Core's registries of part and event kinds, whose redefinitions core canonicalizes when it serializes them."""
-_DUPLICATE_KIND = ('Duplicate capability part kind ', 'Duplicate custom event name ', 'Duplicate capability event kind ')
-"""How core's `UserError` starts when a class claims a part or event kind another class registered."""
+_DUPLICATE_KIND = re.compile(r"^Duplicate (capability part kind|custom event name|capability event kind) '([^']*)': ")
+"""How core's `UserError` starts when a class claims a part or event kind another class registered, naming the kind."""
+_REGISTRY_OF = {
+    'capability part kind': CAPABILITY_PART_TYPES,
+    'custom event name': CUSTOM_EVENT_TYPES,
+    'capability event kind': CAPABILITY_EVENT_TYPES,
+}
+"""The registry each of core's duplicate-kind errors refers to."""
 
 
 class ChangedKindError(ImportError):
@@ -115,17 +122,14 @@ def _kind_of_an_earlier_import(exc: BaseException, folder: str, namespace: str) 
     A package drop-in, and a module a single-file drop-in imports, keep their per-import names (see `import_file`),
     so core takes the class an import defines again as a distinct class claiming the same kind, not a redefinition,
     and says to pass another name, which would change the kind saved histories hold (#19737). Core raises a plain
-    `UserError`, so its message is matched. Until core matches a redefinition by its file (#19094), loading such a
-    drop-in again needs a restart.
+    `UserError`, so its message is matched, for the kind it names: only when the class registered for that kind came
+    from another import's private package of this folder is it this case, not a name two drop-ins both claim. Until
+    core matches a redefinition by its file (#19094), loading such a drop-in again needs a restart.
     """
-    if not (isinstance(exc, UserError) and str(exc).startswith(_DUPLICATE_KIND)):
+    if not isinstance(exc, UserError) or (found := _DUPLICATE_KIND.match(str(exc))) is None:
         return False
-    earlier = f'{_FOLDER_PACKAGE}_{folder}_'
-    return any(
-        kind.__module__.startswith(earlier) and kind.__module__.partition('.')[0] != namespace
-        for registry in _KIND_REGISTRIES
-        for kind in registry.values()
-    )
+    module: str = getattr(_REGISTRY_OF[found[1]].get(found[2]), '__module__', '')
+    return module.startswith(f'{_FOLDER_PACKAGE}_{folder}_') and module.partition('.')[0] != namespace
 
 
 def _registered_kinds(stable: str) -> dict[tuple[int, str], type[Any]]:
