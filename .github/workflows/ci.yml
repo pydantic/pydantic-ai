@@ -1194,7 +1194,7 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         shard: [1, 2]
-        # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
+        # 3.11 collects coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
         # Python on a pull request, but not for that route, where this leg is the only 3.15
         # run of `tests/harness` and `tests/pax`. The merge queue runs every version here, as does a
@@ -1211,7 +1211,7 @@ jobs:
             python-version: "3.15"
     env:
       CI: true
-      # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
+      # Experiment: only 3.11 collects coverage, to compare the 3.14 `run tests` step with and without it.
       # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
