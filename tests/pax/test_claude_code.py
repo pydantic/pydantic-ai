@@ -356,7 +356,7 @@ def test_logout_signs_claude_code_out(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_claude_code_is_not_installed_says_how(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', no_program)
-    monkeypatch.setattr(claude_code.shutil, 'which', no_which)
+    monkeypatch.setattr(claude_code, 'absolute_program', no_which)
     monkeypatch.setattr(Path, 'is_file', not_a_file)
     with pytest.raises(UserError, match=r'Run /login claude-agent to install .* or install Claude Code itself'):
         claude_code.claude_command()
@@ -383,8 +383,9 @@ def test_other_login_blanks_what_core_blanks() -> None:
         from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
     if not sdk_available():
         pytest.skip('Claude Agent SDK not installed')  # pragma: lax no cover
-    core = {name for name, value in _ENV.items() if value == ''}
-    assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]
+    # Only a job with the Claude Agent SDK installed gets here, and a pull request's CI can skip that job.
+    core = {name for name, value in _ENV.items() if value == ''}  # pragma: lax no cover
+    assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]  # pragma: lax no cover
 
 
 def test_add_sdk_path_puts_sdk_dir_last_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -663,14 +664,34 @@ def test_authorization_url_times_out_when_no_link_is_printed() -> None:
 def test_claude_command_finds_the_users_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', which_claude)
-    monkeypatch.setattr(claude_code.shutil, 'which', which_claude)
+    monkeypatch.setattr(claude_code, 'absolute_program', which_claude)
     assert claude_code.claude_command() == ['/bin/claude']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows finds `claude` through `windows_program`')
+def test_claude_command_skips_relative_path_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    planted = tmp_path / 'repo'
+    trusted = tmp_path / 'bin'
+    for directory in (planted, trusted, planted / 'repo'):
+        directory.mkdir()
+        executable = directory / 'claude'
+        executable.write_text('')
+        executable.chmod(0o755)
+    monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
+    # The bundled and fixed-location fallbacks consult `Path.is_file`; keep them out of this test.
+    monkeypatch.setattr(Path, 'is_file', not_a_file)
+    monkeypatch.chdir(planted)
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', 'repo', '']))
+    with pytest.raises(UserError, match='Claude Code is not installed'):
+        claude_code.claude_command()
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(trusted)]))
+    assert claude_code.claude_command() == [str(trusted / 'claude')]
 
 
 def test_claude_command_finds_a_cli_in_its_usual_locations(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
     monkeypatch.setattr(claude_code, 'windows_program', no_program)
-    monkeypatch.setattr(claude_code.shutil, 'which', no_which)
+    monkeypatch.setattr(claude_code, 'absolute_program', no_which)
     monkeypatch.setattr(Path, 'is_file', always_a_file)
     (found,) = claude_code.claude_command()
     assert Path(found).name in ('claude', 'claude.exe')
@@ -682,7 +703,7 @@ def test_claude_command_looks_where_the_sdk_does(
     location: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', None)
-    monkeypatch.setattr(claude_code.shutil, 'which', no_which)
+    monkeypatch.setattr(claude_code, 'absolute_program', no_which)
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
 
     def is_file(self: Path) -> bool:
@@ -701,7 +722,7 @@ def test_bundled_cli_is_found_in_the_sdk_package(tmp_path: Path, monkeypatch: py
     package.__file__ = str(tmp_path / '__init__.py')
     monkeypatch.setitem(sys.modules, 'claude_agent_sdk', package)
     monkeypatch.setattr(claude_code, 'windows_program', which_claude)
-    monkeypatch.setattr(claude_code.shutil, 'which', which_claude)
+    monkeypatch.setattr(claude_code, 'absolute_program', which_claude)
     assert claude_code.claude_command() == [str(bundled)]
     bundled.unlink()
     assert claude_code.claude_command() == ['/bin/claude']
@@ -910,7 +931,8 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
             calls.update(name=name, provider=provider, settings=settings)
 
     class FakeProvider:
-        pass
+        def __init__(self, *, cli_path: str | None = None) -> None:
+            calls['cli_path'] = cli_path
 
     def fake_settings(**kwargs: object) -> dict[str, object]:
         return kwargs
@@ -921,8 +943,10 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
     vars(providers_mod).update(ClaudeAgentProvider=FakeProvider)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', models_mod)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.providers.claude_agent', providers_mod)
+    monkeypatch.setattr(claude_code, 'claude_command', lambda: ['/bin/claude'])
 
     claude_code.model('claude-agent@work:claude-opus-5-5')
+    assert calls['cli_path'] == '/bin/claude'
     assert calls['name'] == 'claude-opus-5-5'
     assert isinstance(calls['provider'], FakeProvider)
     assert calls['settings'] == {'claude_agent_config_dir': claude_code.profile_config_dir('work')}

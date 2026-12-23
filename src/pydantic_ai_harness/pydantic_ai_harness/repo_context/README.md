@@ -50,7 +50,7 @@ print(result.output)
 
 ### 1. Instruction autoload (on by default)
 
-Loads the working directory's instruction file at run start. Each directory contributes one file: the first of `filenames` that exists there, `AGENTS.md` and then `CLAUDE.md` by default, as Codex picks one per directory. Pass `filenames=('CLAUDE.md', 'AGENTS.md')` to prefer `CLAUDE.md`. Where the workspace can resolve symlinks, a same-directory symlink is labeled with its target's name, so `CLAUDE.md -> AGENTS.md` reaches the model as `AGENTS.md`. A `filenames` entry with a directory part, such as `.github/copilot-instructions.md`, loads only when that directory resolves inside the scanned one.
+Loads the working directory's instruction file at run start. Each directory contributes one file: the first of `filenames` that exists there, `AGENTS.md` and then `CLAUDE.md` by default, as Codex picks one per directory. Pass `filenames=('CLAUDE.md', 'AGENTS.md')` to prefer `CLAUDE.md`. Where the workspace can resolve symlinks, a same-directory symlink is labeled with its target's name, so `CLAUDE.md -> AGENTS.md` reaches the model as `AGENTS.md`. A `filenames` entry with a directory part, such as `.github/copilot-instructions.md`, loads only when that directory resolves inside the scanned one. A copy with `defer_loading=True` reads them when it's loaded instead, and they reach the model in the instructions the load reveals.
 
 A same-directory link loads only when it points to another instruction file,
 one named in `filenames` or `AGENTS.md`/`CLAUDE.md`: `CLAUDE.md -> AGENTS.md`
@@ -254,7 +254,9 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
 - An ancestor's or extra source's file below `'operator'` is sent as a
   `ContextFilePart` with the run's first request: repository data on
   the user channel, with a note saying who wrote it. It's sent again when its
-  text changed, and put back on the next request when a compaction drops it.
+  text changed. A compaction during the run puts it back where the compaction
+  records what it dropped, and one in a later run, or a history processor that
+  drops it, has it sent again with the next request.
 - When the workspace or an `authority` mapping entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested
@@ -306,7 +308,9 @@ escaped, so a file stays inside its own block.
 
 A `ContextFilePart` sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with
 the path HTML-escaped. The file goes out as written: an opening or closing
-`<pyai:data>` tag in it, or text that looks like one of Pydantic AI's frames,
+`<pyai:data>` tag in it, a tag another capability registered with
+[`register_tag`](https://pydantic.dev/docs/ai/api/pydantic-ai/framing/#pydantic_ai.framing.register_tag),
+such as `<plan_reminder>`, or text that looks like one of Pydantic AI's frames,
 such as a `<system>` tag, gets a note saying the file's author wrote it, so a
 file stays inside its own block. Find a note in history by its type.
 
@@ -405,9 +409,11 @@ Nested traversal now sends a nested instruction file again when it changed since
 
 Nested traversal now also skips a directory the working directory's `.gitmodules` lists as a submodule, even when its `.git` entry is a directory or missing; before, such a directory was surfaced as data or, without a `.git` entry, as an ordinary directory. With nested traversal on, each run reads `.gitmodules` once as it starts, one more workspace call. A durable run recorded before the upgrade replays without that read on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
 
+A `RepoContext` with `defer_loading=True` now reads its instruction files when it's loaded, as one that's always on does at run start, so a copy loaded mid-run makes the walk-up's workspace calls (and the `.gitmodules` read and authority lookups of nested traversal) at the load, and a deferred copy asks the prepare replay patch as each run starts, plus the two nested-traversal patches when `nested_traversal` is on, whether or not it's loaded. A durable run recorded before the upgrade replays a load without those calls on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch, and so loads no files at it. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use a deferred `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467). A `RepoContext` inside a deferred group, or wrapped by a capability that defers, asks them as each run starts too.
+
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans).
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run (or, for a copy with `defer_loading=True`, when it's loaded) it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans).
 
 ## Further reading
 

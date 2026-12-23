@@ -820,7 +820,7 @@ Below `'operator'` workspace authority, each walk-up or extra-source file is rea
 ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
-(again when it changes).
+(again when it changes; a compaction during the run keeps it, with `CompactionSurvival(lifetime='run')`).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
 (from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
 `position='before'`, framed so repository files below override them when trusted) or sub-repository directories after

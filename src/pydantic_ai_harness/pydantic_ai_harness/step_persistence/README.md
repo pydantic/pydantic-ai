@@ -135,7 +135,10 @@ snapshots carry deterministic per-run idempotency keys that every built-in store
 applies once; records created with `idempotency_key=None` are always appended.
 Snapshot keys combine a per-run save sequence with `step_index` and `state`, so
 replay reproduces them while distinct snapshots at the same step and state keep
-their order.
+their order. A tool call's event is keyed on `step_index`, its kind and the
+call's ID, not on the order parallel calls start or finish in, so a recovery that
+runs them again in another order, such as a retried Prefect flow, records each
+one once.
 
 > [!WARNING]
 > **Compatibility impact: recorded tool-failure operations.** Recording a tool
