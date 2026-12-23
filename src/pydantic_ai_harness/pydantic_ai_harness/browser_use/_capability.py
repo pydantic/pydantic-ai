@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.browser_use._model import ChatModelInput, resolve_chat_model
 from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
 from pydantic_ai_harness.browser_use._toolset import (
     BrowserAgentFactory,
     BrowserUseToolset,
+    copy_sensitive_data,
     default_browser_agent,
+    has_per_run_callables,
+    is_profile_resolver,
     normalize_allowed_domains,
     session_prohibited_domains,
+    validate_flat_secrets,
 )
 
 try:
@@ -46,22 +51,6 @@ _INSTRUCTIONS = (
     'or the task needs judgement. For deterministic, known flows, prefer scripted browser tools if available. '
     + _UNTRUSTED_CONTENT_INSTRUCTIONS
 )
-
-
-def _has_wildcard_hostname(domain_pattern: str) -> bool:
-    """Whether a browser-use domain pattern can match more than one hostname."""
-    hostname_with_port = domain_pattern.split('://', maxsplit=1)[-1].split('/', maxsplit=1)[0]
-    hostname = hostname_with_port.split(':', maxsplit=1)[0]
-    return '*' in hostname
-
-
-def _copy_sensitive_data(
-    sensitive_data: dict[str, str | dict[str, str]] | None,
-) -> dict[str, str | dict[str, str]] | None:
-    """Copy secret mappings before giving them to a cached toolset."""
-    if sensitive_data is None:
-        return None
-    return {key: value.copy() if isinstance(value, dict) else value for key, value in sensitive_data.items()}
 
 
 @dataclass
@@ -112,8 +101,16 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     by its `UsageLimits`; a browser-use chat model's calls are neither.
     """
 
-    browser_profile: BrowserProfile | None = field(default=None, repr=False)
+    browser_profile: (
+        BrowserProfile
+        | Callable[[RunContext[AgentDepsT]], BrowserProfile | None | Awaitable[BrowserProfile | None]]
+        | None
+    ) = field(default=None, repr=False)
     """Full browser configuration: proxy, `user_data_dir`, `storage_state`, viewport, and the rest.
+
+    Accepts a static `BrowserProfile`, or a sync/async callable `(ctx: RunContext) -> BrowserProfile | None`
+    resolved per `browse_web` call for multi-tenant runs (requires `session_scope='call'`). Resolved profiles
+    are deep-copied so per-call overrides cannot mutate caller-owned state.
 
     Kept out of `repr()` for the same reason as `sensitive_data`: a profile carries proxy
     credentials and `storage_state` cookies.
@@ -124,8 +121,13 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     passed fields.
     """
 
-    allowed_domains: list[str] | None = None
+    allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
     """Domains the sub-agent may navigate to; `None` means no restriction.
+
+    Accepts a static list, or a sync/async callable `(ctx: RunContext) -> list[str]`
+    resolved per `browse_web` call (requires `session_scope='call'`). A callable must
+    return a non-empty list of domain strings (returning `None` or `[]` raises `UserError`,
+    because browser-use treats an empty allowlist as unrestricted).
 
     Enforced by browser-use's `BrowserProfile`; navigation outside the list is
     blocked. Glob patterns like `'*.example.com'` are supported. A bare
@@ -176,8 +178,19 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     as a retry prompt to the host model.
     """
 
-    sensitive_data: dict[str, str | dict[str, str]] | None = field(default=None, repr=False)
+    sensitive_data: (
+        dict[str, str | dict[str, str]]
+        | Callable[
+            [RunContext[AgentDepsT]],
+            dict[str, str | dict[str, str]] | None | Awaitable[dict[str, str | dict[str, str]] | None],
+        ]
+        | None
+    ) = field(default=None, repr=False)
     """Secrets the sub-agent may type without the values entering its own messages.
+
+    Accepts a static mapping, or a sync/async callable `(ctx: RunContext) -> dict | None`
+    resolved per `browse_web` call so concurrent tenant runs use isolated secrets and output
+    redactors (requires `session_scope='call'`).
 
     Kept out of `repr()`, so the values do not reach a traceback, a log line, or a span
     attribute.
@@ -224,8 +237,14 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     `browser_profile` with a `user_data_dir` also works in `'call'` scope.
     """
 
-    cdp_url: str | None = field(default=None, repr=False)
+    cdp_url: str | Callable[[RunContext[AgentDepsT]], str | Awaitable[str]] | None = field(default=None, repr=False)
     """Attach to an existing Chromium over CDP instead of launching one locally.
+
+    Accepts a static URL, or a sync/async callable `(ctx: RunContext) -> str`
+    resolved per `browse_web` call so a single agent can route concurrent runs to
+    per-tenant remote browser sessions (requires `session_scope='call'`). A callable
+    must return a non-empty URL string (returning `None` or an empty string raises
+    `UserError`).
 
     Points the session at a remote browser, e.g. a container or a hosted
     browser service. When set, it overrides the `browser_profile`'s own
@@ -280,11 +299,23 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         """Require an effective navigation allowlist when flat secrets are configured.
 
-        Also reports a prohibited list browser-use would match by exact hostname at
-        construction rather than on the first `browse_web` call.
+        Also rejects per-run callables in `'agent'` scope and reports a prohibited list
+        browser-use would match by exact hostname at construction rather than on the
+        first `browse_web` call.
         """
+        if self.session_scope == 'agent' and has_per_run_callables(
+            browser_profile=self.browser_profile,
+            allowed_domains=self.allowed_domains,
+            sensitive_data=self.sensitive_data,
+            cdp_url=self.cdp_url,
+        ):
+            raise UserError(
+                "`BrowserUse(session_scope='agent')` shares one browser session across calls and cannot be combined "
+                'with per-run callable configuration (`cdp_url`, `browser_profile`, `allowed_domains`, '
+                "`sensitive_data`); use `session_scope='call'`."
+            )
         self._validate_sensitive_data()
-        if self.browser_profile is not None:
+        if isinstance(self.browser_profile, BrowserProfile) and not callable(self.allowed_domains):
             session_prohibited_domains(
                 self.browser_profile.prohibited_domains,
                 block_ip_addresses=self.block_ip_addresses,
@@ -294,10 +325,14 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
             )
 
     def _validate_sensitive_data(self) -> None:
-        """Validate the mutable secret configuration before creating its toolset."""
-        if self.allowed_domains is not None:
+        """Validate the static secret configuration before creating its toolset."""
+        if self.allowed_domains is not None and not callable(self.allowed_domains):
             self.allowed_domains = normalize_allowed_domains(self.allowed_domains)
-        elif self.browser_profile is not None and self.browser_profile.allowed_domains is not None:
+        elif (
+            self.allowed_domains is None
+            and isinstance(self.browser_profile, BrowserProfile)
+            and self.browser_profile.allowed_domains is not None
+        ):
             # Only when `allowed_domains` is absent: `BrowserSession` lets a non-`None`
             # one replace the profile's list, so validating an overridden profile
             # allowlist would reject a configuration whose effective allowlist is safe.
@@ -306,20 +341,19 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
                 self.browser_profile = self.browser_profile.model_copy(
                     update={'allowed_domains': normalized_allowed_domains}
                 )
-        effective_allowed_domains = self.allowed_domains
-        if effective_allowed_domains is None and self.browser_profile is not None:
-            effective_allowed_domains = self.browser_profile.allowed_domains
-        has_restrictive_allowlist = bool(effective_allowed_domains) and not any(
-            _has_wildcard_hostname(domain) for domain in effective_allowed_domains
-        )
-        has_flat_secrets = self.sensitive_data is not None and any(
-            isinstance(value, str) for value in self.sensitive_data.values()
-        )
-        if has_flat_secrets and not has_restrictive_allowlist:
-            raise ValueError(
-                'Flat `sensitive_data` values require a non-empty `allowed_domains` allowlist with explicit '
-                'hostnames on the capability or `browser_profile`; use domain-scoped nested values otherwise.'
+        if callable(self.sensitive_data):
+            return
+        if self.allowed_domains is not None:
+            if callable(self.allowed_domains):
+                return
+            effective_allowed_domains: list[str] | set[str] | None = self.allowed_domains
+        elif is_profile_resolver(self.browser_profile):
+            return
+        else:
+            effective_allowed_domains = (
+                self.browser_profile.allowed_domains if isinstance(self.browser_profile, BrowserProfile) else None
             )
+        validate_flat_secrets(self.sensitive_data, effective_allowed_domains)
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         """Static delegation guidance: when to hand a task to `browse_web`.
@@ -348,15 +382,22 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         """
         if self._toolset is None:
             self._validate_sensitive_data()
-            sensitive_data = _copy_sensitive_data(self.sensitive_data)
+            sensitive_data = (
+                self.sensitive_data if callable(self.sensitive_data) else copy_sensitive_data(self.sensitive_data)
+            )
             browser_profile = self.browser_profile
-            if sensitive_data is not None and browser_profile is not None:
+            if isinstance(browser_profile, BrowserProfile):
                 browser_profile = browser_profile.model_copy(deep=True)
+            allowed_domains = (
+                self.allowed_domains
+                if callable(self.allowed_domains)
+                else (list(self.allowed_domains) if self.allowed_domains is not None else None)
+            )
             self._toolset = BrowserUseToolset[AgentDepsT](
                 browser_agent=self.browser_agent if self.browser_agent is not None else default_browser_agent,
                 llm=resolve_chat_model(self.llm),
                 browser_profile=browser_profile,
-                allowed_domains=list(self.allowed_domains) if self.allowed_domains is not None else None,
+                allowed_domains=allowed_domains,
                 block_ip_addresses=self.block_ip_addresses,
                 headless=self.headless,
                 max_steps=self.max_steps,

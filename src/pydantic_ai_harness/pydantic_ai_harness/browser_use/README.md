@@ -301,6 +301,15 @@ domain, so add `allowed_domains` to bound where such a request can go.
   Ending a call disconnects from an attached browser rather than terminating
   it (browser-use only kills a browser process it launched itself), so a
   browser you manage survives `'call'` scope.
+- **Per-run / multi-tenant configuration.** `cdp_url`, `browser_profile`,
+  `allowed_domains`, and `sensitive_data` each also accept a sync or async
+  callable `(ctx: RunContext[Deps]) -> ...` resolved per `browse_web` call
+  (requires `session_scope='call'`), so a single `Agent` instance can serve
+  concurrent tenants with isolated CDP sessions, profiles, domain allowlists,
+  and secrets. Security-bearing callables fail closed: a `cdp_url` callable
+  must return a non-empty string, and an `allowed_domains` callable must return
+  a non-empty list of domain strings (because browser-use treats an empty list
+  as unrestricted).
 - **Telemetry.** browser-use reports every agent run to its PostHog project by
   default, including the task, the visited URLs, and the final result. The
   capability turns that per-run event off for its own agents without touching
