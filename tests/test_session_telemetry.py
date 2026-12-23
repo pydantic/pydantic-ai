@@ -44,8 +44,7 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, step_summary
     proc_self = pytester.mkdir('proc_self')
     (proc_self / 'stat').write_text('1 (py (test)) S 0 0 0 0 0 0 0 0 7 0\n')
     (proc_self / 'status').write_text(STATUS.format(rss=102400))
-    monkeypatch.setattr(session_telemetry, 'PROC_SELF', str(proc_self))
-    # `pytest-xdist` workers import the telemetry themselves, so the patch above doesn't reach them.
+    # In a conftest, because `pytest-xdist` workers import the telemetry themselves.
     pytester.makeconftest(
         f"""
         from tests import session_telemetry
@@ -56,7 +55,12 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, step_summary
 
     def run(source: str, *args: str) -> pytest.RunResult:
         pytester.makepyfile(test_measured=f'STATUS = {STATUS!r}\n{textwrap.dedent(source)}')
-        return pytester.runpytest_inprocess('-p', 'tests.session_telemetry', '-p', 'no:cacheprovider', *args)
+        # The inner session replaces these. In CI the telemetry also measures this test, teardown included, so they are
+        # restored before the test ends.
+        with monkeypatch.context() as restored:
+            for name in ('PROC_SELF', 'perf_counter'):
+                restored.setattr(session_telemetry, name, getattr(session_telemetry, name))
+            return pytester.runpytest_inprocess('-p', 'tests.session_telemetry', '-p', 'no:cacheprovider', *args)
 
     return run
 
@@ -112,22 +116,24 @@ def test_reports_memory_fixtures_and_modules(run: RunPytest, step_summary: Path)
     result.stdout.fnmatch_lines(['*session telemetry*', '| main | 3 | 150 MB | 250 MB | 300 MB |*'])
 
 
-def test_a_fixture_is_not_charged_for_one_it_requests_during_its_setup(
-    run: RunPytest, monkeypatch: pytest.MonkeyPatch, step_summary: Path
-):
-    # The inner test module replaces the clock; patching it with itself here restores it afterwards.
-    monkeypatch.setattr(session_telemetry, 'perf_counter', session_telemetry.perf_counter)
+CLOCK = """
+import pytest
+from tests import session_telemetry
+
+now = 0.0
+session_telemetry.perf_counter = lambda: now
+
+def advance(seconds):
+    global now
+    now += seconds
+"""
+
+
+def test_a_fixture_is_not_charged_for_one_it_requests_during_its_setup(run: RunPytest, step_summary: Path):
+    clock = session_telemetry.perf_counter
     result = run(
-        """
-        import pytest
-        from tests import session_telemetry
-
-        now = 0.0
-        session_telemetry.perf_counter = lambda: now
-
-        def advance(seconds):
-            global now
-            now += seconds
+        CLOCK
+        + textwrap.dedent("""
 
         @pytest.fixture
         def inner():
@@ -144,12 +150,31 @@ def test_a_fixture_is_not_charged_for_one_it_requests_during_its_setup(
 
         def test_uses_both(outer):
             pass
-        """
+        """)
     )
     result.assert_outcomes(passed=1)
+    assert session_telemetry.perf_counter is clock
     # Each is the only test's, so both are fixtures most tests set up.
     assert cells(step_summary, COMMON_FIXTURES, '`inner (test_measured.py)`')[2:4] == ['2.0s', '3.0s']
     assert cells(step_summary, COMMON_FIXTURES, '`outer (test_measured.py)`')[2:4] == ['10.0s', '20.0s']
+
+
+def test_a_shared_fixture_torn_down_in_a_setup_is_not_charged_as_a_teardown(run: RunPytest, step_summary: Path):
+    result = run(
+        CLOCK
+        + textwrap.dedent("""
+        @pytest.fixture(scope='module', params=[1, 2])
+        def shared(request):
+            yield
+            advance(request.param)
+
+        def test_uses_it(shared):
+            pass
+        """)
+    )
+    result.assert_outcomes(passed=2)
+    # Only the second value is torn down in a teardown, the last test's.
+    assert cells(step_summary, COMMON_FIXTURES, '`shared (test_measured.py)`')[1:4] == ['2', '0.0s', '2.0s']
 
 
 def shutdown_steps(stderr: str, process: str) -> list[str]:

@@ -9,8 +9,8 @@ run, meaning each `pytest-xdist` worker and the controller, measures itself:
 - memory after collection, after the last test and at its peak, and which test modules it grew in;
 - how long tests spent in setup, call and teardown, and which fixtures that went to;
 - each step between the last test and the end of pytest's cleanup, written to stderr as it ends so that the job log
-  timestamps it. A worker's exit after that, in which `coverage` saves its data, is part of the controller's
-  `session finish hooks`, which wait for it. The controller's own exit isn't measured.
+  timestamps it. A worker's exit after that is part of the controller's `session finish hooks`, which wait for it for
+  up to 10 seconds. The controller's own exit isn't measured.
 
 The controller adds the workers' numbers up in the terminal summary and the step summary.
 """
@@ -277,7 +277,8 @@ class SessionTelemetry:
             return (yield)
         finally:
             end = _snapshot()
-            # The controller stops its workers here and waits for them, so its step covers their exits.
+            # Workers save their coverage here. The controller stops its workers here and waits for them, so its step
+            # covers their exits.
             self._announce(self._add_phase('session finish hooks', start, end))
             self._report.peak_rss_kb = end.peak_rss_kb
             if self._worker_output is not None:
