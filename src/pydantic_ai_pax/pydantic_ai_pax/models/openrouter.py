@@ -81,8 +81,8 @@ async def connect(context: CommandContext, args: list[str], *, console: Console)
     if args:
         raise ValueError('Usage: /openrouter (choose browser login or enter an API key privately)')
 
-    async def served(connection: Connection) -> dict[str, int | None]:
-        return dict.fromkeys(await discover(connection))
+    async def served(connection: Connection) -> dict[str, ServedModel]:
+        return {name: ServedModel(id=name) for name in await discover(connection)}
 
     return await run_connect_flow(
         context,

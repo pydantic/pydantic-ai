@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Literal, Self, TypeVar
 
 from anyio import CancelScope, Lock, to_thread
 from rich.console import Console
@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai_pax.auth import CodexAuth
     from pydantic_ai_pax.models.accounts import Account
+
+SavedT = TypeVar('SavedT')
 
 
 def _parse(name: str) -> ModelRef:
@@ -91,6 +93,12 @@ def _saved_base_url(store: SettingsStore, name: str) -> str | None:
         if isinstance(value := store.model_settings(candidate).get('base_url'), str):
             return value
     return None
+
+
+def _saved_reasoning_efforts(store: SettingsStore, name: str) -> list[str] | None:
+    """The reasoning efforts the server declared for `name`, saved as its defaults when it connected."""
+    declared = store.model_settings(name).get('reasoning_efforts')
+    return [effort for effort in declared if isinstance(effort, str)] if isinstance(declared, list) else None
 
 
 def saved_key_names() -> frozenset[str]:
@@ -509,6 +517,10 @@ class ModelResolver:
             build = {'openrouter': openrouter.model, 'github-copilot': github_copilot.model}.get(
                 ref.provider, compatible.model
             )
+            if build is compatible.model and (efforts := await self._reasoning_efforts(name)):
+                return await to_thread.run_sync(
+                    partial(compatible.model, name, reasoning_efforts=efforts, **built), abandon_on_cancel=True
+                )
             return await to_thread.run_sync(partial(build, name, **built), abandon_on_cancel=True)
         if ref.provider == 'openai-codex':
             auth = self.codex_auth()
@@ -547,7 +559,11 @@ class ModelResolver:
         """The `/keys` entry saved for `name`, or for its plain `PROVIDER:NAME` on the default account it replaces."""
         return await self._read(_saved_api_key, name)
 
-    async def _read(self, read: Callable[[SettingsStore, str], str | None], name: str) -> str | None:
+    async def _reasoning_efforts(self, name: str) -> list[str] | None:
+        """The reasoning efforts the server declared for `name`, saved as its defaults when it connected."""
+        return await self._read(_saved_reasoning_efforts, name)
+
+    async def _read(self, read: Callable[[SettingsStore, str], SavedT | None], name: str) -> SavedT | None:
         """`read(store, name)` off the loop; `None` without a settings store."""
         if (store := self.store) is None:
             return None

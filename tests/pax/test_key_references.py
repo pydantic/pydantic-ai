@@ -39,7 +39,8 @@ async def test_reference_lifecycle(provider: str) -> None:
         transport = httpx.MockTransport(respond)
         if provider == 'openai-compatible':
             connection = compatible.Connection.model_validate_json(raw)
-            assert await compatible.discover(connection, transport=transport) == {'test': None}
+            served = await compatible.discover(connection, transport=transport)
+            assert served == {'test': compatible.ServedModel(id='test')}
             built = compatible.model('openai-compatible:test')
             assert isinstance(built, OpenAIChatModel)
             assert built.client.api_key == secret

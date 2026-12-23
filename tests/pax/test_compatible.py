@@ -1,12 +1,13 @@
 """OpenAI- and Anthropic-compatible connections without network or real credentials."""
 
 from pathlib import Path
+from typing import cast
 
 import httpx
 import httpx2
 import pytest
 from anthropic import AsyncAnthropic
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import ModelHTTPError, UserError
@@ -46,7 +47,7 @@ async def test_discovery(token: str) -> None:
         compatible.Connection(url='http://localhost:8000', token=SecretStr(token)),
         transport=httpx.MockTransport(response),
     )
-    assert served == {'a': None, 'b': None}
+    assert served == {'a': compatible.ServedModel(id='a'), 'b': compatible.ServedModel(id='b')}
     assert list(served) == ['a', 'b'], 'the picker lists them sorted'
 
 
@@ -85,8 +86,8 @@ async def test_connect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome:
         else [Type(text='http://localhost:8000'), Pick(value='enter'), Type(text='secret')],
     )
 
-    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
-        return {'my/model': None}
+    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, compatible.ServedModel]:
+        return {'my/model': compatible.ServedModel(id='my/model')}
 
     monkeypatch.setattr(compatible, 'discover', discovery)
 
@@ -125,9 +126,9 @@ async def test_saved_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         assert action == 'configure'
         return connection
 
-    async def discovery(saved: compatible.Connection, *, provider: str) -> dict[str, int | None]:
+    async def discovery(saved: compatible.Connection, *, provider: str) -> dict[str, compatible.ServedModel]:
         assert saved == connection
-        return {'my/model': None}
+        return {'my/model': compatible.ServedModel(id='my/model')}
 
     monkeypatch.setattr(compatible, 'prompt_connection', prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
@@ -283,9 +284,10 @@ async def test_discovery_keeps_the_served_context_length() -> None:
             },
         )
 
-    assert await compatible.discover(
+    served = await compatible.discover(
         compatible.Connection(url='http://localhost:8000'), transport=httpx.MockTransport(response)
-    ) == {
+    )
+    assert {name: model.context_window for name, model in served.items()} == {
         'base': 131072,
         'bool': None,
         'both': 65536,
@@ -311,8 +313,8 @@ async def test_connect_defaults_the_context_window_from_the_server(
     async def prompt(provider: str) -> compatible.Connection:
         return compatible.Connection(url='http://localhost:8000')
 
-    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
-        return {'my/model': served}
+    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, compatible.ServedModel]:
+        return {'my/model': compatible.ServedModel(id='my/model', context_length=served)}
 
     monkeypatch.setattr(compatible, 'prompt_connection', prompt)
     monkeypatch.setattr(compatible, 'discover', discovery)
@@ -322,6 +324,83 @@ async def test_connect_defaults_the_context_window_from_the_server(
     source = ModelSettingsSource(context.store, 'openai-compatible:my/model')
     source.reset(next(row for row in source.rows() if row.key == 'context_window'))
     assert 'context_window' not in context.store.model_settings('openai-compatible:my/model')
+
+
+async def test_discovery_keeps_declared_reasoning_efforts() -> None:
+    """A server's `reasoning` block is kept as declared; one that does not validate is dropped, not rejected."""
+
+    def response(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                'data': [
+                    {
+                        'id': 'declared',
+                        'context_length': 212144,
+                        'reasoning': {'supported_efforts': ['max', 'high', 'low', 'none'], 'default_effort': 'high'},
+                    },
+                    {'id': 'garbage', 'reasoning': 'yes'},
+                    {'id': 'odd-efforts', 'reasoning': {'supported_efforts': 'high'}},
+                    {'id': 'plain'},
+                ]
+            },
+        )
+
+    served = await compatible.discover(
+        compatible.Connection(url='http://localhost:8000'), transport=httpx.MockTransport(response)
+    )
+    assert served['declared'].reasoning == compatible.Reasoning(
+        supported_efforts=['max', 'high', 'low', 'none'], default_effort='high'
+    )
+    assert served['declared'].context_window == 212144
+    assert served['garbage'].reasoning is None
+    assert served['odd-efforts'].reasoning is None
+    assert served['plain'].reasoning is None
+
+
+@pytest.mark.parametrize(
+    ('supported', 'saved', 'expected'),
+    [
+        (['max', 'high', 'low', 'none'], None, ['high', 'low', 'max', 'none']),
+        (['high', 'ultra'], None, ['high']),
+        (['high'], ['medium'], ['medium']),
+    ],
+)
+async def test_connect_saves_declared_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    supported: list[str],
+    saved: JsonValue,
+    expected: list[str],
+) -> None:
+    """Declared efforts become the model's saved defaults, filtered to core's vocabulary, unless one is saved."""
+    context, _ = make_context(tmp_path)
+    if saved is not None:
+        context.store.save_model_settings('openai-compatible:my/model', {'reasoning_efforts': saved})
+
+    async def prompt(provider: str) -> compatible.Connection:
+        return compatible.Connection(url='http://localhost:8000')
+
+    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, compatible.ServedModel]:
+        reasoning = compatible.Reasoning(supported_efforts=supported)
+        return {'my/model': compatible.ServedModel(id='my/model', reasoning=reasoning)}
+
+    monkeypatch.setattr(compatible, 'prompt_connection', prompt)
+    monkeypatch.setattr(compatible, 'discover', discovery)
+    monkeypatch.setattr(connections, 'choose_discovered_model', first)
+    assert await compatible.connect(context, 'openai-compatible') == 'Saved model. Applied.'
+    assert context.store.model_settings('openai-compatible:my/model').get('reasoning_efforts') == expected
+
+
+def test_model_pins_declared_efforts() -> None:
+    """Declared efforts pin the profile so core clamps `thinking` to them; an undeclared server keeps defaults."""
+    save_token_connection(compatible.Connection(url='http://localhost:8000'), account='openai-compatible')
+    plain = compatible.model('openai-compatible:my/model')
+    assert plain.profile.get('may_tokenize_special_tokens_in_content') is True
+    assert 'openai_reasoning_efforts' not in plain.profile
+    declared = compatible.model('openai-compatible:my/model', reasoning_efforts=['none', 'low', 'high', 'max'])
+    pinned = cast('dict[str, object]', declared.profile)['openai_reasoning_efforts']
+    assert pinned == frozenset({'none', 'low', 'high', 'max'})
 
 
 async def test_saved_vllm_connection_keeps_working_and_migrates(
@@ -343,9 +422,9 @@ async def test_saved_vllm_connection_keeps_working_and_migrates(
     vllm = VLLMProvider(base_url='http://lab:8000/v1', api_key='lab-secret')
     assert legacy.profile == OpenAIChatModel('my/model', provider=vllm).profile
 
-    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, int | None]:
+    async def discovery(connection: compatible.Connection, *, provider: str) -> dict[str, compatible.ServedModel]:
         assert connection.token == KeyReference(name='LAB_KEY')
-        return {'my/model': None}
+        return {'my/model': compatible.ServedModel(id='my/model')}
 
     def browse(provider: str) -> str:
         return 'browse'
@@ -378,7 +457,7 @@ async def test_anthropic_discovery(token: str) -> None:
     connection = compatible.Connection(url='http://localhost:8000', token=SecretStr(token))
     transport = httpx.MockTransport(response)
     served = await compatible.discover(connection, provider='anthropic-compatible', transport=transport)
-    assert served == {'glm-5.3': None}
+    assert served == {'glm-5.3': compatible.ServedModel(id='glm-5.3')}
 
 
 def test_anthropic_model(monkeypatch: pytest.MonkeyPatch) -> None:

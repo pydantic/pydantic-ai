@@ -1,17 +1,19 @@
 """Connect to a trusted server with an OpenAI- or Anthropic-compatible API, such as vLLM, and list its `/v1/models`."""
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast, get_args
 
 import httpx
 import httpx2
 from anyio import to_thread
 from openai import AsyncOpenAI
 from pydantic import (
+    BaseModel,
     Field,
     HttpUrl,
+    JsonValue,
     SecretStr,
     TypeAdapter,
     ValidationError,
@@ -22,7 +24,7 @@ from typing_extensions import override
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.profiles.openai import OpenAIModelProfile, OpenAIReasoningEffort
 from pydantic_ai.providers.openai import OpenAIAPIKey
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.providers.vllm import VLLMProvider
@@ -87,6 +89,15 @@ class Connection(TokenConnection):
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
 
 
+class Reasoning(BaseModel):
+    """The `reasoning` block a server declares beside a model, when it declares one (Basalt does)."""
+
+    supported_efforts: list[str] = Field(default_factory=list)
+    """The reasoning effort values the server accepts, in its own vocabulary."""
+    default_effort: str | None = None
+    """The effort the server applies when a request names none."""
+
+
 class ServedModel(connections.ServedModel):
     """One OpenAI-compatible discovery result, with its context length when the server gives one."""
 
@@ -94,6 +105,8 @@ class ServedModel(connections.ServedModel):
     """The context length vLLM serves the model with; LoRA cards and other servers omit it."""
     context_length: int | None = None
     """The context length OpenAI-compatible proxies and gateways advertise when `max_model_len` is omitted."""
+    reasoning: Reasoning | None = None
+    """The server's declared reasoning support, dropped when the block does not validate."""
 
     @field_validator('max_model_len', 'context_length', mode='wrap')
     @classmethod
@@ -106,6 +119,15 @@ class ServedModel(connections.ServedModel):
         except ValidationError:
             return None
         return parsed if isinstance(parsed, int) and parsed > 0 else None
+
+    @field_validator('reasoning', mode='wrap')
+    @classmethod
+    def optional_reasoning(cls, value: object, handler: ValidatorFunctionWrapHandler) -> Reasoning | None:
+        """Drop a `reasoning` block that does not validate instead of rejecting the model list."""
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
 
     @property
     def context_window(self) -> int | None:
@@ -127,8 +149,11 @@ def api_url(value: str) -> str:
 
 async def discover(
     connection: Connection, *, provider: str = OPENAI, transport: httpx.AsyncBaseTransport | None = None
-) -> dict[str, int | None]:
-    """Each served model's name and context length; query only the requested endpoint, never across redirects."""
+) -> dict[str, ServedModel]:
+    """Each served model with what the server declared about it.
+
+    Query only the requested endpoint, never across redirects.
+    """
     token = await to_thread.run_sync(partial(resolve_key, token=connection.token), abandon_on_cancel=True)
     if provider == ANTHROPIC:
         # Anthropic's List Models API (https://docs.anthropic.com/en/api/models-list) requires `anthropic-version`
@@ -150,7 +175,23 @@ async def discover(
         raise UserError('The server returned an invalid model list.') from None
     if not served:
         raise UserError('The server returned no models.')
-    return {model.id: model.context_window for model in sorted(served, key=lambda model: model.id)}
+    return {model.id: model for model in sorted(served, key=lambda model: model.id)}
+
+
+_KNOWN_EFFORTS = frozenset(get_args(OpenAIReasoningEffort))
+"""The reasoning effort values core's profile accepts; a server declaring anything else cannot have it pinned."""
+
+
+def declared_defaults(served: ServedModel) -> dict[str, JsonValue]:
+    """What the server declared about `served`, as `/model settings` defaults: its context window and efforts."""
+    declared: dict[str, JsonValue] = {}
+    if (window := served.context_window) is not None and window > 0:
+        declared['context_window'] = window
+    if served.reasoning is not None:
+        efforts = _KNOWN_EFFORTS.intersection(served.reasoning.supported_efforts)
+        if efforts:
+            declared['reasoning_efforts'] = sorted(efforts)
+    return declared
 
 
 def _url_problem(value: str) -> str | None:
@@ -161,10 +202,28 @@ def _url_problem(value: str) -> str | None:
     return None
 
 
-def model(name: str, *, base_url: str | None = None, api_key: str | None = None) -> 'OpenAIChatModel | AnthropicModel':
+def _declared_profile(reasoning_efforts: Sequence[str] | None) -> OpenAIModelProfile:
+    """Core's OpenAI-compatible defaults, pinned to `reasoning_efforts` when the server declared any."""
+    profile: OpenAIModelProfile = {'may_tokenize_special_tokens_in_content': True}
+    if reasoning_efforts:
+        pinned = _KNOWN_EFFORTS.intersection(reasoning_efforts)
+        if pinned:
+            profile['openai_reasoning_efforts'] = cast('frozenset[OpenAIReasoningEffort]', pinned)
+    return profile
+
+
+def model(
+    name: str,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    reasoning_efforts: Sequence[str] | None = None,
+) -> 'OpenAIChatModel | AnthropicModel':
     """Build a saved connection's model, never with the environment's API keys.
 
     `api_key` names a `/keys` entry saved in `/model settings`, overriding the connection's token.
+    `reasoning_efforts` are the efforts the server declared at connect time, saved as its defaults; pinning
+    them lets core clamp `thinking` to the server's own vocabulary instead of its static map.
     """
     ref = parse_model(name)
     provider = DEPRECATED_CONNECTIONS.get(ref.provider, ref.provider)
@@ -207,11 +266,10 @@ def model(name: str, *, base_url: str | None = None, api_key: str | None = None)
         return AnthropicModel(ref.name, provider=CompatibleProvider(base_url=root, api_key=key))
     # A deprecated `vllm:` model keeps its provider name, which decides what its saved history sends back, and vLLM's
     # profile. Any other server gets core's OpenAI-compatible defaults, but may serve an open-weight model under a
-    # closed model's name, so its chat-template special tokens are still escaped.
+    # closed model's name, so its chat-template special tokens are still escaped. A server that declared its
+    # reasoning efforts also pins them, so core clamps `thinking` to the server's own vocabulary.
     profile = (
-        VLLMProvider.model_profile
-        if ref.provider in DEPRECATED_CONNECTIONS
-        else ModelProfile(may_tokenize_special_tokens_in_content=True)
+        VLLMProvider.model_profile if ref.provider in DEPRECATED_CONNECTIONS else _declared_profile(reasoning_efforts)
     )
     openai = RetryingProvider(ref.provider, base_url=endpoint, api_key=key, profile=profile)
     return OpenAIChatModel(ref.name, provider=openai)
@@ -233,6 +291,7 @@ async def connect(context: CommandContext, provider: str) -> str:
         saved=partial(_saved, provider),
         prompt=partial(prompt_connection, provider),
         discover=partial(discover, provider=provider),
+        declare=declared_defaults,
         save=partial(save_token_connection, account=provider),
     )
 

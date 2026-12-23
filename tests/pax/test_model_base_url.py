@@ -7,6 +7,7 @@ import json
 import time
 from importlib.util import find_spec
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
@@ -16,6 +17,7 @@ from rich.console import Console
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers import Provider, infer_provider_class
@@ -222,6 +224,17 @@ async def test_models_of_one_provider_use_their_own_base_url(tmp_path: Path, env
     chain = await models.resolve('chain:both')
     assert isinstance(chain, FallbackModel)
     assert [host(model) for model in chain.models] == ['one.example', 'two.example', 'env.example']
+
+
+async def test_a_compatible_model_is_built_with_the_efforts_its_server_declared(tmp_path: Path) -> None:
+    """Efforts saved as defaults at connect time pin the profile the resolver builds for a compatible model."""
+    store = SettingsStore(tmp_path / 'config.db')
+    save_credentials(account='openai-compatible', value='{"url": "http://localhost:8000/v1"}')
+    store.save_model_settings('openai-compatible:my/model', {'reasoning_efforts': ['none', 'high']})
+    built = await resolver(store).resolve('openai-compatible:my/model')
+    assert isinstance(built, OpenAIChatModel)
+    pinned = cast('dict[str, object]', built.profile)['openai_reasoning_efforts']
+    assert pinned == frozenset({'none', 'high'})
 
 
 async def test_every_account_of_a_model_uses_its_base_url(tmp_path: Path, environment: None) -> None:

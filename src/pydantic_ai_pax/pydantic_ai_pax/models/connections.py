@@ -6,7 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from anyio import to_thread
-from pydantic import BaseModel, Field, SecretStr, ValidationError
+from pydantic import BaseModel, Field, JsonValue, SecretStr, ValidationError
 from termflow.tui import MenuBuilder, MenuItem
 
 from pydantic_ai.exceptions import UserError
@@ -108,12 +108,14 @@ async def run_connect_flow(
     label: str,
     saved: Callable[[], ConnectionT | None],
     prompt: Callable[[], Awaitable[ConnectionT | None]],
-    discover: Callable[[ConnectionT], Awaitable[Mapping[str, int | None]]],
+    discover: Callable[[ConnectionT], Awaitable[Mapping[str, ServedT]]],
     save: Callable[[ConnectionT], None],
+    declare: Callable[[ServedT], Mapping[str, JsonValue]] | None = None,
 ) -> str:
     """Reuse or prompt for a connection, discover its models, then persist only after selection.
 
-    `discover` maps each model to its served context window, saved as the model's default when known.
+    `discover` maps each model to what the server declared about it; `declare`, when given, turns the
+    selected model's declaration into `/model settings` defaults, saved only for keys not already set.
     """
     try:
         connection = await to_thread.run_sync(saved, abandon_on_cancel=True)
@@ -135,13 +137,14 @@ async def run_connect_flow(
         return CANCELLED
     await to_thread.run_sync(partial(save, connection), abandon_on_cancel=True)
     name = f'{provider}:{selected}'
-    if (window := served[selected]) is not None and window > 0:
-        await to_thread.run_sync(partial(default_context_window, context.store, name, window), abandon_on_cancel=True)
+    if declare is not None and (declared := declare(served[selected])):
+        await to_thread.run_sync(partial(save_declared_defaults, context.store, name, declared), abandon_on_cancel=True)
     return context.set_setting(['model', name])
 
 
-def default_context_window(store: 'SettingsStore', model: str, window: int) -> None:
-    """Save `window` as `model`'s context window unless `/model settings` already holds one."""
+def save_declared_defaults(store: 'SettingsStore', model: str, declared: Mapping[str, JsonValue]) -> None:
+    """Save the server-declared `declared` defaults unless `/model settings` already holds each key."""
     saved = store.model_settings(model)
-    if 'context_window' not in saved:
-        store.save_model_settings(model, {**saved, 'context_window': window})
+    fresh = {key: value for key, value in declared.items() if key not in saved}
+    if fresh:
+        store.save_model_settings(model, {**saved, **fresh})
