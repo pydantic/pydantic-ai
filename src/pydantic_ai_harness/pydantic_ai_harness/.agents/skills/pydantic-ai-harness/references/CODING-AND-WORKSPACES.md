@@ -206,9 +206,10 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
   frees at least a quarter of the history or the history passes 90% of the window. With your own
-  `TieredCompaction` or `SummarizingCompaction` bound, wherever it's listed, that strategy serves your
-  threshold, `/compact` and model-requested compaction, and `Coder` clears only at its own threshold
-  and on a context overflow; with `Coder` alone, its `ClearToolResults` serves every request. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  `TieredCompaction` or `SummarizingCompaction` bound, before or after `Coder`, that strategy gets your
+  threshold, `/compact` and model-requested compaction first. Listed after `Coder`, `Coder` doesn't clear
+  where it declines; listed before, `Coder` clears there. `Coder` always clears at its own threshold and
+  on a context overflow, and with `Coder` alone, its `ClearToolResults` serves every request. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.

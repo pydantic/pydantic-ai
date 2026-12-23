@@ -231,9 +231,8 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   and are never rebuilt.
 - **Shipped plugins register first, in declared order.** The menu's alphabetical
   order is for scanning only. Registration order is the order instructions,
-  renderers, and status segments are consulted in. `compaction` is listed first, though its chain
-  would run in any position, since `coder`'s tool-result clearing leaves every request but its own threshold's and a
-  context overflow to another strategy when one is bound. It adds no instructions by default (its opt-in
+  renderers, and status segments are consulted in. `compaction` is listed first so its
+  chain answers before `coder`'s tool-result clearing; it adds no instructions by default (its opt-in
   `search_history`, which runs only while `coder`'s `conversation_search` is off, adds one ahead of `coder`'s), so
   `coder`'s guidance leads the prompt.
 - **Integrations are deferred.** Only the coding loop and run plumbing are eager.

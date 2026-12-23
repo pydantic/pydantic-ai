@@ -3365,9 +3365,8 @@ truncation, counted as the provider reported them, thinking included. `coder`'s 
 empties tool results older than its last three tool calls once that frees at least a quarter of the
 history, or the history passes 90% of the window. If there's too little to clear, `coder` waits.
 It doesn't trigger a summary before the threshold you set with `/auto-compact`.
-Past the `compaction` threshold, and for `/compact`, the `compaction` chain (native compaction first, where the model
-has it) compacts, and `coder` doesn't clear there even when the chain declines; it also clears when a request
-overflowed the model's context window. `ModelAPIError`,
+Past the `compaction` threshold the `compaction` chain (native compaction first, where the model has it), listed
+before `coder`, answers first, and clearing runs there only where the chain declines. `ModelAPIError`,
 `FallbackExceptionGroup`, and `UsageLimitExceeded` during summarisation fall
 back to truncation; other exceptions propagate. The summary request is billed
 to the current model unless `summarization_model` selects another.

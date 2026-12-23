@@ -1602,8 +1602,10 @@ async def test_coder_leaves_another_thresholds_request_to_its_strategy(tmp_path:
     assert set(handlers) == {'sliding_window'}
 
 
-async def test_coder_doesnt_rescue_a_declining_strategy_but_clears_on_a_context_overflow(tmp_path: Path) -> None:
-    """With another strategy bound, Coder's `ClearToolResults` leaves it the requests any capability may serve.
+async def test_coder_doesnt_rescue_a_declining_strategy_after_it_but_clears_on_a_context_overflow(
+    tmp_path: Path,
+) -> None:
+    """With a strategy bound after Coder, Coder's `ClearToolResults` leaves it the requests any capability may serve.
 
     It doesn't step in when that strategy declines, whatever the reason, except after the model rejected a request
     as too long: then it clears.
@@ -1623,6 +1625,32 @@ async def test_coder_doesnt_rescue_a_declining_strategy_but_clears_on_a_context_
         assert (await agent.compact_history(history, reason=reason)).compactions == []
     overflow = await agent.compact_history(history, reason='context_overflow')
     assert [record.handler for record in overflow.compactions] == ['clear_tool_results']
+
+
+@_COMPACTS
+async def test_coder_clears_where_a_strategy_before_it_declines(tmp_path: Path) -> None:
+    """A strategy listed before Coder is asked first, so Coder's `ClearToolResults` clears where it declines.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    # The window keeps every message, so the chain declines each request.
+    agent = _big_tool_agent(*_sliding_chain(keep_messages=100), _small_coder(tmp_path))
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    handlers = [record.handler for record in result.compactions]
+    assert handlers
+    assert set(handlers) == {'clear_tool_results'}
+
+    # Without a threshold of its own, nothing compacts during the run, so a manual compaction has results to clear.
+    chain = FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=100)])
+    agent = _big_tool_agent(chain, _small_coder(tmp_path))
+    history = (await agent.run('go')).all_messages()
+    for reason in ('manual', 'model_requested'):
+        compacted = await agent.compact_history(history, reason=reason)
+        assert [record.handler for record in compacted.compactions] == ['clear_tool_results']
 
 
 @_COMPACTS
