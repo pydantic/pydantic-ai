@@ -464,7 +464,8 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
         standing = _leading_standing_system_prompt(result.messages)
         allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
         hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
-        # The capability wrote the summary, so it stands for no more than the capability's authority.
+        # The capability wrote the summary, so it stands for no more than the capability's authority. In place, as the
+        # run then records it: the part is the one in `result.messages`, found there by identity, and only lowered.
         stated = result.part.replaced_authority
         result.part.replaced_authority = held[1] if stated is None else _lower_authority(stated, held[1])
     return result

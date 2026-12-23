@@ -1505,6 +1505,8 @@ def _record_replaced_authority(record: _messages.CompactionRecord, handed: Seque
     )
     if (stated := record.part.replaced_authority) is not None:
         recorded = _messages._lower_authority(recorded, stated)  # pyright: ignore[reportPrivateUsage]
+    # In place: the part is the one in the committed history, found there by identity, and it's only ever lowered,
+    # so a handler that hands back a part it was given (an earlier summary it reuses) can't have it raised.
     record.part.replaced_authority = recorded
 
 
