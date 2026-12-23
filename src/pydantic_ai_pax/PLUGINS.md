@@ -26,7 +26,7 @@ log in, or run a prompt. Once the prompt is ready, a background thread imports
 them, so the first prompt usually finds them loaded; if it arrives sooner, it waits
 for the rest of those imports. Enabled plugins still load before the first prompt;
 their initialization contributes to startup time.
-`/login` offers both Codex and GitHub Copilot without loading their integrations for
+`/login` offers Codex, GitHub Copilot and Claude Code without loading their integrations for
 completion. Copilot requests use your saved login through the lazy provider resolver.
 
 Once enabled plugins have loaded, the terminal prints a line for each loaded
@@ -1468,7 +1468,7 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
-| `freehand` (off until enabled) | `pydantic_ai_pax.builtin_plugins.freehand` | `{}` | minimal coding harness (`Freehand`): one `shell` tool, short descriptive prompt, self-managed `transcript.json` (in git-ignored `.pydantic-ai-harness/` with full prompts and tool output), and per-turn status meter; while it is on, every other plugin that changes what the model is sent stays off (`included in freehand`), so no file tools, skills, sub-agents, Review, conversation search, automatic compaction, instruction files, MCP servers, or integrations; display, telemetry, `workspace`, `hooks`, and `spend_limits` stay on. Code mode (`run.code_mode`, `run.speculative_code_mode`) reads off too, and turning it on is refused until `freehand` is off. With `ask_user` off, a command that needs approval is denied unless `/permissions full` is set. Nothing saved changes: turning it off restores the plugins and code mode as they were, and a plugin or code mode turned off meanwhile stays off |
+| `freehand` (off until enabled) | `pydantic_ai_pax.builtin_plugins.freehand` | `{}` | minimal coding harness (`Freehand`): one `shell` tool, short descriptive prompt, self-managed `transcript.json` (in git-ignored `.pydantic-ai-harness/` with full prompts and tool output), and per-turn status meter; while it is on, `coder` and `compaction` stay off (`included in freehand`), so no file tools, skills, sub-agents, Review, conversation search, or automatic compaction, and code mode (`run.code_mode`, `run.speculative_code_mode`) reads off: turning it on is refused until `freehand` is off. Its `purist` setting (off by default) holds off every other plugin that changes what the model is sent too (`included in freehand (purist mode)`), so no instruction files, MCP servers, or integrations; display, telemetry, `workspace`, `hooks`, and `spend_limits` stay on. With `ask_user` held off, a command that needs approval is denied unless `/permissions full` is set. Nothing saved changes: turning either off restores the plugins and code mode as they were, and a plugin or code mode turned off meanwhile stays off |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
 | `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": false, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and `search_conversation_history` recall over saved sessions; `pax`'s own agent turns on `sub_agents` |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{"questions": true, "question_timeout_seconds": null}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
@@ -3169,7 +3169,7 @@ each page the model sees, declare `KeenableSearch` under the same id, which take
 the built-in's place:
 
 ```text
-/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"num_results": 10}'
+/plugins add web_search pydantic_ai_harness.keenable:KeenableSearch '{"max_results": 10}'
 ```
 
 That declaration is not deferred: its tools are in every request.

@@ -820,6 +820,7 @@ class _AttemptBaseline:
         # definitions, the native tools and the output object, unless a `prepare_model_request` hook could edit them
         # in place.
         request_context.messages = list(self.messages)
+        request_context._attempt_messages = self.messages  # pyright: ignore[reportPrivateUsage]
         request_context.model_settings = _copy_settings(self.settings_for(request_context.model))
         parameters = self.model_request_parameters
         copy_tools = _copy_tool_definition if self.copy_tool_definitions else _same_tool_definition
@@ -1573,7 +1574,7 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
-    messages = keep_surviving_parts(original, messages, kept_from=kept_from)
+    messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -7637,6 +7638,12 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             message = _content_filter.content_filter_message(self.model_response.provider_details)
             raise exceptions.ContentFilterError(message, body=body)
 
+        # Anthropic ends a response this way when the output never matched the schema, and `AnthropicModel`
+        # discards its parts: the model tried to answer, so the empty response is retried, not a `None` result.
+        # Keyed on the raw reason because other providers' empty `error` finishes do end such a run with `None`.
+        if (self.model_response.provider_details or {}).get('finish_reason') == 'schema_enforcement_failed':
+            return None
+
         # If the output type allows `None`, a response with no text output is a valid result:
         # it signals that the model has nothing to say. Some models emit only thinking after
         # completing the task via a tool call, and forcing a retry just makes them produce
@@ -8306,6 +8313,7 @@ def _keep_loaded_state_across_response_compaction(
             history[:index],
             history,
             kept_from=len(history),
+            run_id=ctx.state.run_id,
             upcoming=[
                 message
                 for pending in list(ctx.state.pending_messages)
@@ -8422,7 +8430,11 @@ def _tool_change_of_load(
         return None
     if record.unloaded:
         return _messages.ToolAvailabilityDeltaPart(tools_removed=names)
-    return _messages.ToolAvailabilityDeltaPart(tools_added=names, tool_call_id=record.tool_call_id)
+    return _messages.ToolAvailabilityDeltaPart(
+        tools_added=names,
+        _private_tools=[name for name in names if tool_defs[name].ui_visibility == 'private'],
+        tool_call_id=record.tool_call_id,
+    )
 
 
 _PartT = TypeVar('_PartT', bound=_messages.ModelRequestPart)

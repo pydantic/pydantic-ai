@@ -32,7 +32,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from difflib import get_close_matches
 from functools import cache, cached_property, partial, wraps
 from types import TracebackType
@@ -824,6 +824,12 @@ class ModelRequestContext:
 
     Typed parts, such as a capability part, are still themselves here, and anything a hook removed from `messages`
     is gone, so a reader that needs both, such as a judge model, reads this instead of `RunContext.messages`.
+    """
+    _attempt_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, compare=False)
+    """The messages every attempt at the request starts from, as `before_model_request` left them.
+
+    `messages` is this attempt's copy, merged and rendered for the model, but it shares their parts, so a part an
+    `on_model_request_error` hook changes in place there is sent again with the next attempt, and held here.
     """
 
     @property
@@ -5411,6 +5417,9 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
+_UNDATED_SUMMARY_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time a local summary renders with when its request has none, such as one a caller built: fixed, like the request's."""
+
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
     """Whether `part` is a summary the application or a capability wrote, which no provider produced."""
@@ -5437,6 +5446,9 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                 _ConversationSummaryPart(
                     content=part.content or '',
                     source=_SUMMARIZER,
+                    # The summary's own time, so the part renders the same on every request: a model that continues
+                    # server-side state compares a digest of the history it was sent.
+                    timestamp=message.timestamp or _UNDATED_SUMMARY_TIME,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,
