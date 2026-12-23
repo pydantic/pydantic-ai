@@ -28,7 +28,14 @@ from pydantic import SerializerFunctionWrapHandler, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent, CapabilityEvent, RunContext, capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityState, NodeResult, WrapRunHandler, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentNode,
+    CapabilityState,
+    NodeResult,
+    WrapRunHandler,
+    on_event,
+)
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
