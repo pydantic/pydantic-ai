@@ -377,66 +377,80 @@ def test_fetch_without_a_complete_run():
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) is None
 
 
-def test_fetch_falls_back_to_largest_completed_contiguous_run_when_shard_count_increases():
+def test_fetch_falls_back_to_fullest_completed_contiguous_run_when_shard_count_increases():
     def api(path: str) -> bytes:
         if '/actions/workflows/' in path:
             return json.dumps(
                 {
                     'workflow_runs': [
-                        {'id': 400, 'status': 'in_progress', 'conclusion': None},
+                        {'id': 500, 'status': 'in_progress', 'conclusion': None},
+                        {'id': 400, 'status': 'completed', 'conclusion': 'success'},
                         {'id': 300, 'status': 'completed', 'conclusion': 'success'},
                         {'id': 200, 'status': 'completed', 'conclusion': 'success'},
                         {'id': 100, 'status': 'completed', 'conclusion': 'failure'},
                     ]
                 }
             ).encode()
+        if '/runs/500/' in path:
+            return json.dumps({'artifacts': [_artifact(50, f'{PREFIX}1'), _artifact(51, f'{PREFIX}2')]}).encode()
         if '/runs/400/' in path:
-            return json.dumps({'artifacts': [_artifact(40, f'{PREFIX}1'), _artifact(41, f'{PREFIX}2')]}).encode()
-        if '/runs/300/' in path:
-            # Fewer shards (e.g. a harness_only main run); prefer the 3-shard full run below it.
-            return json.dumps({'artifacts': [_artifact(30, f'{PREFIX}1'), _artifact(31, f'{PREFIX}2')]}).encode()
-        if '/runs/200/' in path:
+            # Newer `harness_only` run with more shards (3) but fewer modules than the older full run (2 shards).
             return json.dumps(
                 {
                     'artifacts': [
-                        _artifact(20, f'{PREFIX}1'),
-                        _artifact(21, f'{PREFIX}2'),
-                        _artifact(22, f'{PREFIX}3'),
+                        _artifact(40, f'{PREFIX}1'),
+                        _artifact(41, f'{PREFIX}2'),
+                        _artifact(42, f'{PREFIX}3'),
                     ]
                 }
             ).encode()
+        if '/runs/300/' in path:
+            # Older full run with fewer shards (2) but more distinct test modules.
+            return json.dumps({'artifacts': [_artifact(30, f'{PREFIX}1'), _artifact(31, f'{PREFIX}2')]}).encode()
+        if '/runs/200/' in path:
+            # Even older 2-shard run; skipped because run 300 already represents shard count 2.
+            return json.dumps({'artifacts': [_artifact(20, f'{PREFIX}1'), _artifact(21, f'{PREFIX}2')]}).encode()
         if '/runs/100/' in path:
-            return json.dumps(
-                {'artifacts': [_artifact(10 + i, f'{PREFIX}{i}') for i in range(1, 5)]}
-            ).encode()
-        if '/artifacts/20/' in path:
-            return _zip({'a': 1.0})
-        if '/artifacts/21/' in path:
-            return _zip({'b': 2.0})
-        if '/artifacts/22/' in path:
-            return _zip({'c': 3.0})
+            return json.dumps({'artifacts': [_artifact(10 + i, f'{PREFIX}{i}') for i in range(1, 5)]}).encode()
+        if '/artifacts/40/' in path:
+            return _zip({'tests/harness/test_a.py::t1': 1.0})
+        if '/artifacts/41/' in path:
+            return _zip({'tests/harness/test_a.py::t2': 1.0})
+        if '/artifacts/42/' in path:
+            return _zip({'tests/pax/test_b.py::t1': 1.0})
+        if '/artifacts/30/' in path:
+            return _zip({'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0})
+        if '/artifacts/31/' in path:
+            return _zip({'tests/test_c.py::t1': 3.0})
         raise AssertionError(path)
 
     assert shard_durations.fetch(REPO, PREFIX, 6, '2026-10-09T12:00:00Z', api) == (
-        200,
-        {'a': 1.0, 'b': 2.0, 'c': 3.0},
+        300,
+        {'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0, 'tests/test_c.py::t1': 3.0},
     )
 
 
-def test_contiguous_shard_count_rejects_gaps_and_non_numeric_suffixes():
-    assert shard_durations._contiguous_shard_count([], PREFIX) == 0  # pyright: ignore[reportPrivateUsage]
-    assert (
-        shard_durations._contiguous_shard_count(  # pyright: ignore[reportPrivateUsage]
-            [_artifact(1, f'{PREFIX}1'), _artifact(2, f'{PREFIX}3')], PREFIX
-        )
-        == 0
-    )
-    assert (
-        shard_durations._contiguous_shard_count(  # pyright: ignore[reportPrivateUsage]
-            [_artifact(1, f'{PREFIX}foo')], PREFIX
-        )
-        == 0
-    )
+def test_fetch_fallback_ignores_runs_with_gaps_or_non_numeric_suffixes():
+    def api(path: str) -> bytes:
+        if '/actions/workflows/' in path:
+            return json.dumps(
+                {
+                    'workflow_runs': [
+                        {'id': 300, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 200, 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 100, 'status': 'completed', 'conclusion': 'success'},
+                    ]
+                }
+            ).encode()
+        if '/runs/300/' in path:
+            return json.dumps({'artifacts': []}).encode()
+        if '/runs/200/' in path:
+            return json.dumps({'artifacts': [_artifact(20, f'{PREFIX}1'), _artifact(21, f'{PREFIX}3')]}).encode()
+        if '/runs/100/' in path:
+            return json.dumps({'artifacts': [_artifact(10, f'{PREFIX}foo')]}).encode()
+        raise AssertionError(path)
+
+    assert shard_durations.fetch(REPO, PREFIX, 6, '2026-10-09T12:00:00Z', api) is None
 
 
 def test_compare_flags_new_slow_and_slower_tests():

@@ -127,8 +127,9 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
     A run created before this one has either uploaded its artifacts or is still running; requiring all
     `shards` of them skips the latter, so a re-run (which keeps the run's creation time) picks the same
     baseline. When a shard count increases before `main` has uploaded the new count, falls back to the
-    newest completed successful `main` run with the largest contiguous `1..k` shard set so shard
-    balancing keeps using measured durations through the transition.
+    newest completed successful `main` run covering the most test modules across contiguous `1..k`
+    shards, so shard balancing keeps using a full measured baseline through the transition rather than
+    a narrower `harness_only` run.
     """
     runs: dict[str, list[dict[str, Any]]] = json.loads(
         api(
@@ -137,7 +138,8 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
         )
     )
     wanted = {f'{prefix}{shard}' for shard in range(1, shards + 1)}
-    best_fallback: tuple[int, int, list[dict[str, Any]]] | None = None
+    # Keep the newest completed successful run per contiguous shard count `k` in case no run has all `shards` yet.
+    fallback_by_count: dict[int, tuple[int, list[dict[str, Any]]]] = {}
     for run in runs.get('workflow_runs', []):
         data: dict[str, list[dict[str, Any]]] = json.loads(
             api(f'repos/{repo}/actions/runs/{run["id"]}/artifacts?per_page=100')
@@ -151,11 +153,18 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
             return run['id'], _merge_artifacts(api, repo, artifacts)
         if run.get('status') == 'completed' and run.get('conclusion') == 'success':
             count = _contiguous_shard_count(artifacts, prefix)
-            if count > 0 and (best_fallback is None or count > best_fallback[0]):
-                best_fallback = (count, run['id'], artifacts)
-    if best_fallback is not None:
-        _, run_id, artifacts = best_fallback
-        return run_id, _merge_artifacts(api, repo, artifacts)
+            if count > 0 and count not in fallback_by_count:
+                fallback_by_count[count] = (run['id'], artifacts)
+    if fallback_by_count:
+        best_result: tuple[int, Durations] | None = None
+        best_modules = -1
+        for run_id, artifacts in fallback_by_count.values():
+            durations = _merge_artifacts(api, repo, artifacts)
+            module_count = len({test.split('::', 1)[0] for test in durations})
+            if module_count > best_modules:
+                best_modules = module_count
+                best_result = (run_id, durations)
+        return best_result
     return None
 
 
