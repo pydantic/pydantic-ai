@@ -806,13 +806,13 @@ async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
         journal={'prompted__capability__managed-prompt-replayed_slug.resolve': {'value': recorded, 'usage_delta': {}}}
     )
     agent = Agent(TestModel(), name='prompted', capabilities=[capability, durability])
-    seen: list[tuple[str | None, int | None]] = []
+    seen: list[tuple[str | None, int | None, str]] = []
 
     @agent.tool_plain
     def grab() -> str:
         resolved = capability.resolved
         assert resolved is not None
-        seen.append((resolved.label, resolved.version))
+        seen.append((resolved.label, resolved.version, resolved.reason))
         return 'ok'
 
     # Resolving again would now give another version.
@@ -820,7 +820,7 @@ async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
         result = await agent.run('hello')
 
     assert instructions_seen(result.all_messages()) == ['The recorded prompt.', 'The recorded prompt.']
-    assert seen == [('production', 3)]
+    assert seen == [('production', 3, 'resolved')]
 
 
 async def test_a_durable_resolution_gets_the_label_targeting_key_and_attributes() -> None:
@@ -855,6 +855,8 @@ class _RecordedBeforeResolveDurability(RecordingDurability):
 async def test_a_durable_run_recorded_before_the_resolve_operation_resolves_inline() -> None:
     """Its replay resolves the variable inline, scheduling no `resolve` operation its history doesn't have."""
     capability = ManagedPrompt('inline_slug', default=DEFAULT)
+    # Declared, so the run asks it before the `for_run` gather, at the same point on every execution.
+    assert capability.durable_traits().replay_patches == ('pydantic_ai_harness.managed_prompt.durable_resolve',)
     agent = Agent(TestModel(), name='prompted', capabilities=[capability, _RecordedBeforeResolveDurability()])
 
     with capability._variable.override('The live prompt.'):  # pyright: ignore[reportPrivateUsage]
