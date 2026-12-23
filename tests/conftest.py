@@ -183,8 +183,20 @@ os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
 # for a missing module is a broken install: fail it instead.
 os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
+SHARD_IGNORE_FILE_ENV_VAR = 'PYTEST_SHARD_IGNORE_FILE'
+_SHARD_IGNORED_KEY = pytest.StashKey[frozenset[Path]]()
+
+
+def _load_shard_ignored_paths(rootpath: Path) -> frozenset[Path]:
+    ignore_file = os.environ.get(SHARD_IGNORE_FILE_ENV_VAR)
+    if not ignore_file:
+        return frozenset()
+    lines = Path(ignore_file).read_text(encoding='utf-8').splitlines()
+    return frozenset(Path(os.path.abspath(rootpath / stripped)) for line in lines if (stripped := line.strip()))
+
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.stash[_SHARD_IGNORED_KEY] = _load_shard_ignored_paths(config.rootpath)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
@@ -204,6 +216,15 @@ def pytest_configure(config: pytest.Config) -> None:
         'realtime_ws_unsent_heartbeat(reason): a replay may end before its final recorded `pong` or idle-audio frame '
         'goes out; reason required',
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Ignore other shards' modules in O(1) instead of pytest's per-file O(N) `--ignore` scan."""
+    ignored = config.stash.get(_SHARD_IGNORED_KEY, None)
+    if ignored and collection_path in ignored:
+        return True
+    return None
 
 
 @pytest.hookimpl(trylast=True)

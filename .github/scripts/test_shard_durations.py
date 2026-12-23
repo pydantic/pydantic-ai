@@ -480,6 +480,37 @@ def test_select_ignores_the_other_shards_modules(
     assert out.split() == ['--ignore=tests/test_fast.py']
     assert '* shard 1: 1 modules, estimated 10s' in err
 
+    ignore_file = tmp_path / 'shard-ignore.txt'
+    args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1', '--ignore-file', str(ignore_file)]
+    assert shard_durations.main(args) == 0
+    out, err = capsys.readouterr()
+    assert out == ''
+    assert ignore_file.read_text(encoding='utf-8') == 'tests/test_fast.py\n'
+    assert '* shard 1: 1 modules, estimated 10s' in err
+
+
+def test_compact_ignored_prunes_unowned_subdirectories():
+    kept = ['tests/test_root.py', 'tests/harness/memory/test_kept.py']
+    ignored = [
+        'tests/test_other.py',
+        'tests/harness/memory/test_ignored.py',
+        'tests/harness/pixeltable/test_store.py',
+        'tests/harness/pixeltable/sub/test_nested.py',
+        'tests/pax/test_cli.py',
+    ]
+    assert shard_durations.compact_ignored(kept, ignored) == [
+        'tests/harness/memory/test_ignored.py',
+        'tests/harness/pixeltable',
+        'tests/pax',
+        'tests/test_other.py',
+    ]
+    # Respects deeper `--path` roots so the root itself is never pruned.
+    assert shard_durations.compact_ignored(
+        ['tests/durable_exec/test_dbos.py'],
+        ['tests/durable_exec/test_prefect.py', 'tests/durable_exec/temporal/test_agent.py'],
+        root_path='tests/durable_exec',
+    ) == ['tests/durable_exec/temporal', 'tests/durable_exec/test_prefect.py']
+
 
 def test_find_test_modules_lists_this_repo():
     root = Path(__file__).parents[2]

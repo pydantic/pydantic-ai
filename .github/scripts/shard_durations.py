@@ -185,6 +185,24 @@ def assign(weights: Mapping[str, float], shards: int) -> list[list[str]]:
     return assigned
 
 
+def compact_ignored(kept: Sequence[str], ignored: Sequence[str], root_path: str = 'tests') -> list[str]:
+    """Collapse ignored modules under subdirectories with no kept modules into directory entries.
+
+    Skipping an entire unowned subdirectory stops pytest from walking its files and importing its
+    `conftest.py` during collection, while never pruning any ancestor of a kept module.
+    """
+    min_depth = len(PurePosixPath(root_path.rstrip('/')).parts) + 1
+    kept_dirs: set[PurePosixPath] = set()
+    for path in kept:
+        kept_dirs.update(PurePosixPath(path).parents)
+    compacted: set[str] = set()
+    for path in ignored:
+        ancestors = [d for d in reversed(PurePosixPath(path).parents) if len(d.parts) >= min_depth]
+        unowned = next((d for d in ancestors if d not in kept_dirs), None)
+        compacted.add(unowned.as_posix() if unowned is not None else path)
+    return sorted(compacted)
+
+
 @dataclass(frozen=True)
 class Report:
     new: list[tuple[str, float]]
@@ -271,6 +289,11 @@ def main(argv: list[str] | None = None) -> int:
         '--exclude', action='append', default=[], help='A directory or module pytest ignores anyway.'
     )
     select_parser.add_argument('--path', default='tests', help='The directory whose test modules to split.')
+    select_parser.add_argument(
+        '--ignore-file',
+        type=Path,
+        help='Write ignored module paths (one per line) to this file instead of printing `--ignore=` flags.',
+    )
 
     report_parser = subparsers.add_parser('report', help='Summarize new slow tests and slowdowns against a baseline.')
     report_parser.add_argument('--baseline', type=Path, required=True)
@@ -316,9 +339,14 @@ def main(argv: list[str] | None = None) -> int:
             marker = '*' if shard == args.shard else ' '
             total = sum(weights[path] for path in paths)
             print(f'{marker} shard {shard}: {len(paths)} modules, estimated {total:.0f}{unit}', file=sys.stderr)
-        for shard, paths in enumerate(assigned, start=1):
-            if shard != args.shard:
-                print('\n'.join(f'--ignore={path}' for path in paths))
+        kept_paths = assigned[args.shard - 1]
+        ignored_paths = [path for shard, paths in enumerate(assigned, start=1) if shard != args.shard for path in paths]
+        if args.ignore_file is not None:
+            compacted = compact_ignored(kept_paths, ignored_paths, args.path)
+            args.ignore_file.write_text('\n'.join(compacted) + ('\n' if compacted else ''), encoding='utf-8')
+        else:
+            for path in ignored_paths:
+                print(f'--ignore={path}')
         return 0
 
     baseline = _load(args.baseline)
