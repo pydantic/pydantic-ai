@@ -21,7 +21,7 @@ from pydantic_ai.capabilities import (
     ProcessHistory,
     on_event,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.messages import (
     DataCapabilityPart,
     ModelMessage,
@@ -1208,6 +1208,18 @@ def _approved(by: Literal['person', 'agent'] | None) -> DeferredToolResults:
     return DeferredToolResults(approvals={'c1': True}, metadata={'c1': approval_metadata(by)} if by else {})
 
 
+@dataclass
+class _ApproveDelegations(AbstractCapability[object]):
+    """An application's own approval gate on the delegate tool, ahead of the one for sub-agents at `'none'`."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        if tool_def.name == 'delegate_task' and not ctx.tool_call_approved:
+            raise ApprovalRequired
+        return args
+
+
 class TestUntrustedDiskAgents:
     """A definition at `'none'` authority: listed only by a tool, and run only once a person approves."""
 
@@ -1291,16 +1303,19 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert [call.tool_call_id for call in by_agent.output.approvals] == ['c1']
         assert seen.child == []
 
-        # Only a hold of its own counts: another instance, which didn't hold the call, asks again.
-        other = Agent(
-            _untrusted_model(_Seen()),
+        # The approval is decided from the call alone, so a rebuilt agent, as in another process, resumes the saved
+        # messages with a person's approval and runs the sub-agent.
+        rebuilt = Agent(
+            _untrusted_model(seen),
             output_type=[str, DeferredToolRequests],
-            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='none')],
+            capabilities=[
+                SubAgents(agent_folders='agents', shared_capabilities=[child_runs]),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
         )
-        elsewhere = await other.run(message_history=first.all_messages(), deferred_tool_results=_approved('person'))
-        assert isinstance(elsewhere.output, DeferredToolRequests)
-
-        by_person = await agent.run(message_history=by_agent.all_messages(), deferred_tool_results=_approved('person'))
+        by_person = await rebuilt.run(
+            message_history=by_agent.all_messages(), deferred_tool_results=_approved('person')
+        )
 
         assert by_person.output == 'all done'
         assert _delegate_returns(by_person) == ['found it']
@@ -1322,6 +1337,36 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # The approval was for that delegation only: the next one asks again.
         again = await agent.run('go')
         assert isinstance(again.output, DeferredToolRequests)
+        assert len(seen.child) == 1
+
+    async def test_a_persons_approval_through_another_gate_counts(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        agent = Agent(
+            _untrusted_model(seen),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                SubAgents(agent_folders='agents'),
+                _ApproveDelegations(),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
+        )
+        first = await agent.run('go')
+        # The application's gate held the call first, without this gate's reason.
+        assert isinstance(first.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in first.output.approvals] == ['c1']
+        assert not person_only_request(first.output.metadata.get('c1'))
+
+        # An agent's approval passes the application's gate, and this one holds the call for a person.
+        by_agent = await agent.run(message_history=first.all_messages(), deferred_tool_results=_approved('agent'))
+        assert isinstance(by_agent.output, DeferredToolRequests)
+        assert person_only_request(by_agent.output.metadata['c1'])
+        assert seen.child == []
+
+        # A person's approval counts, though the application's gate asked for it.
+        by_person = await agent.run(message_history=first.all_messages(), deferred_tool_results=_approved('person'))
+        assert by_person.output == 'all done'
+        assert _delegate_returns(by_person) == ['found it']
         assert len(seen.child) == 1
 
     async def test_an_approval_that_records_no_person_is_refused(self, tmp_path: Path) -> None:

@@ -527,59 +527,47 @@ _UNRECORDED_APPROVAL = (
 """Why a delegation to an `UntrustedSubAgent` approved without `approval_metadata('person')` is refused."""
 
 
-@dataclass
-class UntrustedDelegations:
-    """Holds each delegation to an `UntrustedSubAgent` until a person approves it.
+_approved_resume: ContextVar[str | None] = ContextVar('pydantic_ai_harness.sub_agents.approved_resume', default=None)
+"""The ID of the delegate call an approved `message_task` makes to resume a finished task, while it makes it."""
 
-    Only a hold of its own counts, so an approval given for another reason, such as an approval gate on the delegate
-    tool, can't stand in for it. Holds are kept by conversation and tool call, since the approval usually arrives in
-    the run that resumes the conversation, and each is dropped once answered: every delegation needs its own approval.
+
+@contextmanager
+def _resuming_approved(tool_call_id: str) -> Generator[None]:
+    """Let delegate call `tool_call_id`, made in this block for an approved `message_task`, run unasked."""
+    token = _approved_resume.set(tool_call_id)
+    try:
+        yield
+    finally:
+        _approved_resume.reset(token)
+
+
+def _check_untrusted_run(ctx: RunContext[Any], agent_name: str) -> str | None:
+    """`None` to start the run of `UntrustedSubAgent` `agent_name` that `ctx`'s call asks for, or why it's refused.
+
+    Decided from the call alone, so an approval works in whichever process resumes the run: the call must be approved,
+    and its approval recorded as a person's with `approval_metadata('person')`. Any person's approval of the call
+    counts, including one another approval gate on it asked for. Each call needs its own.
+
+    Raises:
+        ApprovalRequired: The run waits for a person.
     """
-
-    _held: dict[tuple[str, str], str] = dataclass_field(default_factory=dict[tuple[str, str], str])
-    """The delegate each held call names, by conversation ID and tool call ID."""
-    _granted: set[tuple[str, str]] = dataclass_field(default_factory=set[tuple[str, str]])
-    """The delegate calls a call a person approved makes, by conversation ID and tool call ID, while it makes them."""
-
-    @contextmanager
-    def granted(self, ctx: RunContext[Any], tool_call_id: str) -> Generator[None]:
-        """Let delegate call `tool_call_id`, which the approved call in `ctx` makes in this block, run unasked."""
-        key = (ctx.conversation_id or '', tool_call_id)
-        self._granted.add(key)
-        try:
-            yield
-        finally:
-            self._granted.discard(key)
-
-    def check(self, ctx: RunContext[Any], agent_name: str) -> str | None:
-        """`None` to run the delegation to `agent_name` that `ctx`'s tool call asks for, or why it is refused.
-
-        Raises:
-            ApprovalRequired: The delegation waits for a person, who approves it with `approval_metadata('person')`.
-        """
-        key = (ctx.conversation_id or '', ctx.tool_call_id or '')
-        if key in self._granted:
-            # Made by a call a person approved, such as `message_task` resuming a finished task.
+    if ctx.tool_call_id is not None and _approved_resume.get() == ctx.tool_call_id:
+        return None
+    if ctx.tool_call_approved:
+        by = approved_by(ctx.tool_call_metadata)
+        if by == 'person':
             return None
-        held = self._held.pop(key, None)
-        if ctx.tool_call_approved and held == agent_name:
-            by = approved_by(ctx.tool_call_metadata)
-            if by == 'person':
-                return None
-            if by is None:
-                # Refused rather than asked about again, so a handler that records no one ends visibly.
-                return _UNRECORDED_APPROVAL
-            # An agent's approval, such as an `ApprovalReviewer`'s, leaves the call for a person.
-        self._held[key] = agent_name
-        raise ApprovalRequired(
-            metadata={
-                # Escaped, so invisible marks in the name show.
-                'reason': (
-                    f'Runs the sub-agent {agent_name!r}, whose definition comes from a folder that is not trusted.'
-                ),
-                'permissions': {'person_only': True},
-            }
-        )
+        if by is None:
+            # Refused rather than asked about again, so a handler that records no one ends visibly.
+            return _UNRECORDED_APPROVAL
+        # An agent's approval, such as an `ApprovalReviewer`'s, leaves the call for a person.
+    raise ApprovalRequired(
+        metadata={
+            # Escaped, so invisible marks in the name show.
+            'reason': f'Runs the sub-agent {agent_name!r}, whose definition comes from a folder that is not trusted.',
+            'permissions': {'person_only': True},
+        }
+    )
 
 
 class RepositoryAgentsToolset(FunctionToolset[AgentDepsT]):
@@ -1002,12 +990,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         _record_delegation: RecordDelegation | None = None,
         _charged_by_capability: bool = False,
         _plain_delegation_gated: bool = False,
-        _untrusted: UntrustedDelegations | None = None,
     ) -> None:
         super().__init__(id=id)
-        # Shared by `SubAgents` with every run's toolset, since the approval usually arrives in the run that resumes
-        # the conversation.
-        self._untrusted = _untrusted if _untrusted is not None else UntrustedDelegations()
         if dynamic_agents is not None and created is None:
             raise ValueError(
                 '`dynamic_agents` needs a `created` mapping that is cleared as each run ends, as `SubAgents` does.'
@@ -1528,7 +1512,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         called = self._called_delegate(ctx, args)
         if called is None or not isinstance(called[1], UntrustedSubAgent):
             return None
-        return self._untrusted.check(ctx, called[0])
+        return _check_untrusted_run(ctx, called[0])
 
     def _resolve_agent(self, ctx: RunContext[AgentDepsT], agent_name: str) -> SubAgent[AgentDepsT]:
         """The delegate `agent_name` names, with the running agent resolved at call time for `include_self`.
@@ -1909,7 +1893,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         try:
             # `message_task` already had a person approve resuming a sub-agent at `'none'` authority, so this call
             # doesn't ask again.
-            with self._untrusted.granted(ctx, call.tool_call_id):
+            with _resuming_approved(call.tool_call_id):
                 result = await tool_manager.handle_call(call, wrap_validation_errors=False)
         except (ApprovalRequired, CallDeferred):
             raise ModelRetry(f'Resuming task {record.id} needs approval. Call `{names[0]}` {resume}') from None

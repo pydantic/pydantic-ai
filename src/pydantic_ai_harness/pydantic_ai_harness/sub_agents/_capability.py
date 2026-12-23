@@ -62,7 +62,6 @@ from pydantic_ai_harness.sub_agents._toolset import (
     RepositoryAgentsToolset,
     SubAgent,
     SubAgentToolset,
-    UntrustedDelegations,
     UntrustedSubAgent,
     UserSubAgent,
     WorkspaceResolver,
@@ -269,8 +268,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     - `'none'`: listed only by a `list_repository_agents` tool, as tool output, with its body framed in the sub-agent's
       user turn like a `'user'` one. Each delegation to it waits for a person's approval: the delegate call raises
       `ApprovalRequired` with `person_only` metadata (see `person_only_request`), and runs only on an approval
-      recorded with `approval_metadata('person')`. So does every new run of it, such as a `message_task` that
-      resumes a finished task of it; a message to a running task only steers a run that was approved.
+      of that call recorded with `approval_metadata('person')`, decided from the call alone, so in whichever
+      process resumes the run. Any person's approval of the call counts, including one another approval gate on it
+      asked for. Every new run of it asks the same way, such as a `message_task` that resumes a finished task of
+      it; a message to a running task only steers a run that was approved.
 
     On a name clash, a definition at a higher authority wins whatever folder each is in, and the lower one is skipped
     with a warning. Neither a `'user'` nor a `'none'` definition gets tools from `tool_resolver`, and `agent_overrides`
@@ -448,12 +449,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
 
     _combined_toolset: CombinedToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The delegate toolset and `_untrusted_toolset` together, the same instance for every step of the run."""
-
-    _untrusted_delegations: UntrustedDelegations = field(
-        default_factory=UntrustedDelegations, init=False, repr=False, compare=False
-    )
-    """The delegations to disk sub-agents at `'none'` authority held for a person, shared with every per-run copy,
-    since the approval usually arrives in the run that resumes the conversation."""
 
     _menu: dict[str, ModelOption] = field(default_factory=dict[str, ModelOption], init=False, repr=False, compare=False)
     """`models` normalized to `ModelOption` entries, built in `__post_init__`.
@@ -1040,7 +1035,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             _record_delegation=self._delegate,
             _charged_by_capability=True,
             _plain_delegation_gated=not self._records_every(),
-            _untrusted=self._untrusted_delegations,
         )
 
     def _records_every(self) -> bool:

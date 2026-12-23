@@ -195,7 +195,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   listed only by a `list_repository_agents` tool (tool output), and every `delegate_task` to it raises
   `ApprovalRequired` with `{'reason': ..., 'permissions': {'person_only': True}}`: it runs only on an approval
   recorded with `approval_metadata('person')` (an agent's approval re-holds it; one recording no one is refused;
-  a `message_task` resuming a finished task of it asks the same way, steering a running one doesn't),
+  a `message_task` resuming a finished task of it asks the same way, steering a running one doesn't; decided from
+  the call alone, so it works across processes, and any person's approval of the call counts, even one another
+  gate on it asked for),
   then like a `'user'` one, its body framed at `'none'`; `agent_overrides` doesn't apply to it. Give the folder
   `'operator'` authority (Pax: `/trust`) to give its definitions full authority.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
