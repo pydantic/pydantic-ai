@@ -124,6 +124,7 @@ from .capability_models import (
     simple_stream_function,
     tool_calling_model,
 )
+from .clock_utils import LONG_TIMEOUT, Clock
 from .conftest import IsDatetime, IsStr, iter_message_parts, message
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
@@ -1410,18 +1411,25 @@ class TestHooksCapability:
         assert exc_info.value.hook_name == 'before_model_request'
         assert exc_info.value.func_name == 'slow_sync_hook'
 
-    async def test_wrap_hook_timeout_excludes_handler(self):
+    async def test_wrap_hook_timeout_excludes_handler(self, monkeypatch: pytest.MonkeyPatch):
         """A wrap hook's timeout bounds only its own work, not the model request its handler runs.
 
-        Not a VCR test: a recorded response replays at once, so it can't outlast the hook's timeout.
+        Not a VCR test: a recorded response replays at once, so it can't outlast the hook's timeout. The model moves
+        the clock past the hook's deadline instead of waiting, so a loaded runner can't spend the hook's own budget.
         """
         hooks = Hooks()
+        clock = Clock()
+        clock.install(monkeypatch)
 
         async def slow_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            await anyio.sleep(0.05)  # real-wait: the model request must outlast the wrap hook's timeout
+            # The model request outlasts the wrap hook's timeout, which would cancel it if it counted.
+            clock.advance(2 * LONG_TIMEOUT)
+            # A deadline that has passed fires on the next loop iteration and cancels the following checkpoint.
+            await anyio.lowlevel.checkpoint()
+            await anyio.lowlevel.checkpoint()
             return make_text_response('slow response')
 
-        @hooks.on.model_request(timeout=0.01)
+        @hooks.on.model_request(timeout=LONG_TIMEOUT)
         async def wrap(
             ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
