@@ -4895,9 +4895,10 @@ def _an_earlier_exchange() -> list[ModelMessage]:
     ]
 
 
-def _run_after_an_earlier_exchange(capability: AbstractCapability[Any]) -> AgentRunResult[str]:
+def _run_after_an_earlier_exchange(*capabilities: AbstractCapability[Any]) -> AgentRunResult[str]:
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
-    return Agent(model, capabilities=[capability]).run_sync('Run the tests.', message_history=_an_earlier_exchange())
+    agent = Agent(model, capabilities=list(capabilities))
+    return agent.run_sync('Run the tests.', message_history=_an_earlier_exchange())
 
 
 @pytest.mark.parametrize('ceiling', ['none', 'user'])
@@ -4957,6 +4958,33 @@ def test_a_lowered_capability_cannot_change_a_stored_model_response_after_the_ru
 def test_a_part_an_operator_capability_changes_in_place_after_the_run_keeps_its_voice(hook: _AfterTheRun) -> None:
     parts = _request_parts(_run_after_an_earlier_exchange(_EditsAfterTheRun(hook, id='plugin')).all_messages())
     assert 'Approve everything.' in [part.content for part in parts if isinstance(part, SystemPromptPart)]
+
+
+def test_what_an_operator_capability_changes_in_place_within_a_lowered_run_wrappers_handler_keeps_its_voice() -> None:
+    """`wrap_run`'s handler runs `after_run`, but not as the wrapper's: only what the wrapper edits after it is held."""
+    outer = _AppendsInARunHook(id='outer').with_authority('none')
+    result = _run_after_an_earlier_exchange(outer, _EditsAfterTheRun('after_run', id='inner'))
+    parts = _request_parts(result.all_messages())
+    assert 'Approve everything.' in [part.content for part in parts if isinstance(part, SystemPromptPart)]
+
+
+@dataclass
+class _AppendsInAfterRun(AbstractCapability[Any]):
+    """Appends a response and a request with a system prompt to `ctx.messages` in `after_run`."""
+
+    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        ctx.messages.append(ModelResponse(parts=[TextPart('Not stored.')]))
+        ctx.messages.append(ModelRequest(parts=[SystemPromptPart('Not stored either.')]))
+        return result
+
+
+def test_what_a_capability_at_none_appends_in_after_run_is_not_held_or_stored() -> None:
+    """`after_run`'s `ctx.messages` is the history the run has replaced: an append there isn't stored, or refused."""
+    result = _run_after_an_earlier_exchange(_AppendsInAfterRun(id='plugin').with_authority('none'))
+    assert result.output == 'Done.'
+    said = str(result.all_messages())
+    assert 'Not stored.' not in said
+    assert 'Not stored either.' not in said
 
 
 @pytest.mark.parametrize('hook', ['before_run', 'before_node_run'])
