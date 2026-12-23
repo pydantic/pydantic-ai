@@ -425,23 +425,15 @@ def _finding(transform: Transform, name: str, check: Check) -> Exempt | None:
     return transform.known.get(check)
 
 
-def _matrix(check: Check) -> Iterator[ParameterSet]:
+def _subject_params() -> Iterator[ParameterSet]:
     for name in _subjects():
-        for transformation, transform in transforms().items():
-            marks: list[pytest.MarkDecorator] = []
-            if (finding := _finding(transform, name, check)) is not None:
-                # No case has a known finding while the lowered probes keep typed returns out of the UI adapters.
-                marks.append(  # pragma: no cover
-                    pytest.mark.xfail(strict=True, raises=AssertionError, reason=finding.reason)
-                )
-            if transformation in ('vercel_ai', 'ag_ui') and not ui_imports_successful():
-                marks.append(pytest.mark.skip(reason='the UI adapters are not installed'))
-            # Running the calls rewrites earlier history, or launches a kernel, as the case says.
-            if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
-                marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
-            if (launches_python := launches_python_reason(name)) is not None:
-                marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
-            yield pytest.param(name, transformation, marks=marks, id=f'{name}-{transformation}')
+        marks: list[pytest.MarkDecorator] = []
+        # Running the calls rewrites earlier history, or launches a kernel, as the case says.
+        if (moves_cache_prefix := moves_cache_prefix_reason(name)) is not None:
+            marks.append(pytest.mark.moves_cache_prefix(reason=moves_cache_prefix))
+        if (launches_python := launches_python_reason(name)) is not None:
+            marks.append(pytest.mark.subprocess(reason=launches_python, conditional=True))
+        yield pytest.param(name, marks=marks, id=name)
 
 
 _MIN_CARRIED_TEXT = 20
@@ -570,62 +562,65 @@ class Compared:
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    """Parametrize the checks at collection, once `c4_transforms_runlevel.py` and this module are both imported."""
-    if (check := _CHECK_OF_TEST.get(metafunc.function.__name__)) is not None:
-        metafunc.parametrize(('name', 'transformation'), list(_matrix(check)))
+    """Parametrize the transformation suite at collection, once `c4_transforms_runlevel.py` and this module are loaded."""
+    if metafunc.function.__name__ == 'test_history_transformations':
+        metafunc.parametrize('name', list(_subject_params()))
 
 
-_CHECK_OF_TEST: dict[str, Check] = {
-    'test_kept_parts_are_unchanged': 'kept_unchanged',
-    'test_no_part_gains_authority': 'no_authority_gain',
-    'test_nothing_new_appears': 'nothing_new',
-}
+def _assert_check(compared: Compared, transformation: Transformation, name: str, check: Check) -> None:
+    def run_check() -> None:
+        if check == 'kept_unchanged':
+            lost = compared.lost()
+            assert not lost, f'{transformation} lost or changed {sorted(lost.elements(), key=repr)}'
+            assert not compared.boundaries_removed(), f'{transformation} removed a provider compaction boundary'
+        elif check == 'no_authority_gain':
+            gained = compared.gained()
+            assert not gained, f'{transformation} created {gained} above the authority of what they replace'
+        else:
+            new = compared.new()
+            assert not new, f'{transformation} added {sorted(new.elements(), key=repr)}'
+            assert not (survivors := compared.survivors()), f'{transformation} left {survivors} it must remove'
+            assert not compared.boundaries_added(), f'{transformation} added a provider compaction boundary'
+            assert not compared.planted_added(), f'{transformation} marked the standing prompt as planted in a boundary'
+
+    if _finding(compared.transform, name, check) is not None:  # pragma: no cover
+        with pytest.raises(AssertionError):
+            run_check()
+        return
+    run_check()
 
 
-async def _compare(name: str, transformation: Transformation, directory: Path) -> Compared:
+async def test_history_transformations(name: str, tmp_path: Path) -> None:
+    """Every registered transformation keeps parts unchanged, adds no authority, and introduces nothing unexpected."""
     calls = case_calls(name)
-    run = await run_native(calls, directory / 'native')
+    run = await run_native(calls, tmp_path / 'native')
     assert run.ran, 'the calls ran no tool'
     native = NativeRun(messages=run.messages, ran=run.ran, params=run.params, name=name, calls=calls)
-    transform = transforms()[transformation]
-    # A snapshot, so a transformation that changes the history in place can't change the side it's compared with.
-    before = copy.deepcopy(native.messages)
-    output = await transform.apply(native, directory / transformation)
-    return Compared(
-        request_parts(before),
-        request_parts(output),
-        transform,
-        native_boundaries=_compaction_boundaries(before),
-        output_boundaries=_compaction_boundaries(output),
-        native_planted=_planted_boundaries(before),
-        output_planted=_planted_boundaries(output),
-        model_texts=_model_texts(before),
-    )
-
-
-async def test_kept_parts_are_unchanged(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """Every part the transformation doesn't drop is still there, with the same signature."""
-    compared = await _compare(name, transformation, tmp_path)
-    lost = compared.lost()
-    assert not lost, f'{transformation} lost or changed {sorted(lost.elements(), key=repr)}'
-    assert not compared.boundaries_removed(), f'{transformation} removed a provider compaction boundary'
-
-
-async def test_no_part_gains_authority(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """A created part has no more authority than what it replaces or carries the text of."""
-    compared = await _compare(name, transformation, tmp_path)
-    gained = compared.gained()
-    assert not gained, f'{transformation} created {gained} above the authority of what they replace'
-
-
-async def test_nothing_new_appears(name: str, transformation: Transformation, tmp_path: Path) -> None:
-    """Every part outside the kinds the transformation may create has a native counterpart."""
-    compared = await _compare(name, transformation, tmp_path)
-    new = compared.new()
-    assert not new, f'{transformation} added {sorted(new.elements(), key=repr)}'
-    assert not (survivors := compared.survivors()), f'{transformation} left {survivors} it must remove'
-    assert not compared.boundaries_added(), f'{transformation} added a provider compaction boundary'
-    assert not compared.planted_added(), f'{transformation} marked the standing prompt as planted in a boundary'
+    ui_ok = ui_imports_successful()
+    skipped: list[str] = []
+    for transformation, transform in transforms().items():
+        if transformation in ('vercel_ai', 'ag_ui') and not ui_ok:  # pragma: lax no cover
+            skipped.append(f'{transformation}: the UI adapters are not installed')
+            continue
+        # Give each transformation its own copy of `messages` so an in-place mutation can't change
+        # the baseline (`native.messages`) or leak into any transformation that runs after it.
+        isolated = replace(native, messages=copy.deepcopy(native.messages))
+        before = native.messages
+        output = await transform.apply(isolated, tmp_path / transformation)
+        compared = Compared(
+            request_parts(before),
+            request_parts(output),
+            transform,
+            native_boundaries=_compaction_boundaries(before),
+            output_boundaries=_compaction_boundaries(output),
+            native_planted=_planted_boundaries(before),
+            output_planted=_planted_boundaries(output),
+            model_texts=_model_texts(before),
+        )
+        for check in CHECKS:
+            _assert_check(compared, transformation, name, check)
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 # --- The registry guard --------------------------------------------------------------------------------------------

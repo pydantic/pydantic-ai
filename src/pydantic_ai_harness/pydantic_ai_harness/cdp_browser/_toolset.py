@@ -8,7 +8,6 @@ import hashlib
 import json
 import ntpath
 import os
-import re
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, fields
@@ -34,6 +33,7 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
+from pydantic_ai_harness._windows_drive import LOCAL_DRIVE
 from pydantic_ai_harness.cdp_browser._client import (
     CLOSED_ERRORS,
     SHUTDOWN_GRACE_SECONDS,
@@ -121,13 +121,9 @@ class OutsideUpload:
     """
 
 
-_LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
-"""A Windows drive on the machine itself, the same allow-list as `host_realpath` follows links on."""
-
-
 def _on_share(path: str) -> bool:
     """Whether `host_realpath` stopped at a Windows link to a network share, or to a device path that may reach one."""
-    return path.startswith('\\\\') and not _LOCAL_DRIVE.fullmatch(ntpath.splitdrive(path)[0])
+    return path.startswith('\\\\') and not LOCAL_DRIVE.fullmatch(ntpath.splitdrive(path)[0])
 
 
 async def uploads_outside(method: str, params: object, *, root: Path | None) -> list[OutsideUpload]:
