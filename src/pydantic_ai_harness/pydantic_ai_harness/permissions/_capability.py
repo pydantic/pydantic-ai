@@ -136,8 +136,9 @@ def _options_before_subcommand(
     """`program` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
 
     `value_options` lists the options whose value is the next word; any other option counts as taking no value.
-    A joined short-option word whose last letter is listed, as in `npm -gC /tmp`, takes the next word for that
-    letter.
+    A joined short-option word made of the program's no-value shorts and ending in a listed letter, as in
+    `npm -gC /tmp`, takes the next word for that letter; a value-taking letter ends the scan, so an attached
+    value such as apt's `-tunstable` is never re-read as more shorts.
     With `toolchain`, a bare `+word` such as cargo's `+nightly` is read out too. A dotted program name is a
     folder, not the program. Every repeat is possessive, so each word has one reading and a command is read once,
     in linear time. Short options in `value_options` are scoped `(?-i:...)`, so an option's other case, which
@@ -167,7 +168,7 @@ _PIP_VALUE_OPTIONS = (
 _PIP_GLOBAL_OPTIONS = _options_before_subcommand('pip3?', _PIP_VALUE_OPTIONS)
 
 _NPM_VALUE_OPTIONS = (
-    r'(?-i:-[A-Za-z]*[CcLmw])|--(?:prefix|location|call|cache|registry|userconfig|globalconfig|proxy|https-proxy|noproxy|'
+    r'(?-i:-[BDEHOPSadfghlnpqsvy]*[CcLmw])|--(?:prefix|location|call|cache|registry|userconfig|globalconfig|proxy|https-proxy|noproxy|'
     r'cafile|cert|key|ca|loglevel|workspace|include|omit|only|tag|before|save-prefix|fetch-retries|'
     r'fetch-retry-factor|fetch-retry-mintimeout|fetch-retry-maxtimeout|fetch-timeout|maxsockets|otp|editor|'
     r'shell|script-shell|message)'
@@ -176,7 +177,7 @@ _NPM_VALUE_OPTIONS = (
 _NPM_GLOBAL_OPTIONS = _options_before_subcommand('npm', _NPM_VALUE_OPTIONS)
 
 _PNPM_VALUE_OPTIONS = (
-    r'(?-i:-[A-Za-z]*[CF])|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
+    r'(?-i:-[hryv]*[CF])|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
     r'https-proxy|http-proxy|no-proxy|reporter|loglevel|filter-prod|test-pattern|changed-files-ignore-pattern|'
     r'workspace-concurrency|env-file)'
 )
@@ -184,13 +185,14 @@ _PNPM_VALUE_OPTIONS = (
 _PNPM_GLOBAL_OPTIONS = _options_before_subcommand('pnpm', _PNPM_VALUE_OPTIONS)
 
 _YARN_VALUE_OPTIONS = (
+    r'--(?:emoji|prod|production|scripts-prepend-node-path)(?!\s++(?:-|install\b))|'
     r'--(?:cache-folder|cwd|global-folder|https-proxy|link-folder|modules-folder|mutex|network-concurrency|'
-    r'network-timeout|otp|preferred-cache-folder|proxy|registry|use-yarnrc|emoji|prod|production|'
-    r'scripts-prepend-node-path)'
+    r'network-timeout|otp|preferred-cache-folder|proxy|registry|use-yarnrc)'
 )
 """`yarn`'s options before its subcommand whose value is the next word, as in `--cwd /tmp`. Its `--emoji`,
-`--prod`/`--production` and `--scripts-prepend-node-path` take an optional value, and yarn 1's parser binds the
-next word to them, so they count here too."""
+`--prod`/`--production` and `--scripts-prepend-node-path` take an optional value, which yarn 1's parser binds
+from the next word unless that word is another option; it never binds `install`, because with no command word
+left yarn runs its default `install` anyway. So those four bind a following non-option, non-`install` word only."""
 _YARN_GLOBAL_OPTIONS = _options_before_subcommand('yarn', _YARN_VALUE_OPTIONS)
 
 _GEM_VALUE_OPTIONS = r'(?-i:-C)|--config-file'
@@ -198,7 +200,7 @@ _GEM_VALUE_OPTIONS = r'(?-i:-C)|--config-file'
 separate value. `--install-dir`, `--user-install` and `-v VERSION` come after `install`."""
 _GEM_GLOBAL_OPTIONS = _options_before_subcommand('gem', _GEM_VALUE_OPTIONS)
 
-_CARGO_VALUE_OPTIONS = r'(?-i:-[A-Za-z]*[ZC])|--(?:color|config|explain)'
+_CARGO_VALUE_OPTIONS = r'(?-i:-[hqvV]*[ZC])|--(?:color|config|explain)'
 """`cargo`'s options before its subcommand whose value is the next word, as in `--color always` or `-Z flag`."""
 _CARGO_GLOBAL_OPTIONS = _options_before_subcommand('cargo', _CARGO_VALUE_OPTIONS, toolchain=True)
 
@@ -207,7 +209,7 @@ _BREW_GLOBAL_OPTIONS = _options_before_subcommand('brew', None)
 commands taking no value, and its other options follow the subcommand."""
 
 _APT_VALUE_OPTIONS = (
-    r'(?-i:-[A-Za-z]*[octaPSe])|--(?:option|config-file|target-release|default-release|host-architecture|build-profiles|'
+    r'(?-i:-[bdfhimqsuvyUV]*[octaPSe])|--(?:option|config-file|target-release|default-release|host-architecture|build-profiles|'
     r'snapshot|comment|cli-version|error-on|with-source)'
 )
 """`apt`'s and `apt-get`'s options before their subcommand whose value is the next word, as in `-o k=v`."""
@@ -511,10 +513,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
     `pnpm`, `yarn`, `gem`, `cargo`, `brew`, `apt`, `apt-get`, `uv`) take before their subcommands removed, so
     `git -C repo push` asks like `git push` and `npm --prefix /tmp install left-pad` asks like `npm install`.
     Removal knows a fixed list of each program's options that take a value. Any other option counts as taking
-    none, so a value it does take, as in `npm --scope @x install left-pad`, can still hide the subcommand. A
-    command
-    that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can still hide the
-    subcommand. A pattern that exempts a spelling with a negative lookahead, such as `^(?!git -C repo status$).+`,
+    none, so a value it does take, as in `npm --scope @x install left-pad`, can still hide the subcommand. A command
+    in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can still
+    hide the subcommand. A pattern that exempts a spelling with a negative lookahead, such as
+    `^(?!git -C repo status$).+`,
     does not exempt the command without the options, so that command asks.
     """
 
