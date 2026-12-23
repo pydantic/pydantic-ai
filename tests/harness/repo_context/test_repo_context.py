@@ -4334,13 +4334,14 @@ class TestDurableReplayPatch:
         # `realpath`s the lookups make, one of them above the working directory, which differs between machines.
         extra = Counter(after) - Counter(before)
         assert {name for name, _ in extra} == {'realpath'}
-        assert {path for _, path in extra if path.startswith('.')} == {
+        assert sorted(path for _, path in extra.elements() if path.startswith('.')) == [
             '.',
             './sub',
             './sub/.github',
             './sub/.github/copilot-instructions.md',
             './sub/dep/deep/copilot-instructions.md',
-        }
+            './sub/dep/deep/copilot-instructions.md',
+        ]
         assert not Counter(before) - Counter(after)
 
     async def test_run_recorded_before_keyed_state_skips_the_written_file_check_for_a_noted_file(
