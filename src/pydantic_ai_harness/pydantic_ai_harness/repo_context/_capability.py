@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -858,7 +858,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         working_dir = await self._working_dir(ctx.workspace)
         real_working_dir: Path | None = None
         git_states: dict[Path, _GitState] = {}
-        in_history = _notes_in_window(ctx.messages)
+        # The autoload's own parts share the type, but they aren't nested notes: a file extra source in a nested
+        # directory isn't one of `_loaded_dirs`, and a replayed run reads its contents as a note's.
+        preloaded = {(part.directory, part.path) for part in self._data_parts}
+        in_history = _notes_in_window(ctx.messages, preloaded)
         self._sync_pointers(ctx.messages, in_history)
         for current in self._chain_until_excluded(directory, working_dir):
             # Already surfaced, so it passed the check below then; skipping it first saves a `realpath`, which is a
@@ -1510,13 +1513,19 @@ def _latest_compaction(messages: Sequence[ModelMessage]) -> CompactionPart | Non
     return None
 
 
-def _notes_in_window(messages: Sequence[ModelMessage]) -> dict[str, str | None]:
-    """Each directory with a note in the post-compaction window, mapped to the contents its latest note inlined."""
+def _notes_in_window(messages: Sequence[ModelMessage], preloaded: Collection[tuple[str, str]]) -> dict[str, str | None]:
+    """Each directory with a note in the post-compaction window, mapped to the contents its latest note inlined.
+
+    A part whose `(directory, path)` is in `preloaded`, one the autoload sent, isn't a note.
+    """
     return {
         directory: content
         for message in post_compaction_window(messages)
         if isinstance(message, ModelRequest)
         for part in message.parts
+        if not (
+            isinstance(part, ContextFilePart | ContextFileInstructionPart) and (part.directory, part.path) in preloaded
+        )
         for directory, content in _notes(part)
     }
 
@@ -1526,8 +1535,7 @@ def _notes(part: ModelRequestPart) -> Iterator[tuple[str, str | None]]:
 
     A note is a `ContextFilePathPart`, which inlines nothing, or one an earlier version saved: a `ContextFilePart` or
     `ContextFileInstructionPart`, which inline their content, or user-channel text carrying the nested-note `origin`
-    metadata, counted as inlining nothing. A `ContextFilePart` the walk-up sent is one too, for a directory nested
-    traversal never surfaces.
+    metadata, counted as inlining nothing.
     """
     if isinstance(part, ContextFilePart | ContextFileInstructionPart):
         yield part.directory, part.content

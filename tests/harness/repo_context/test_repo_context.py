@@ -4861,6 +4861,76 @@ class TestDurableReplayPatch:
         assert sorted(extra.elements()) == [('realpath', './sub/AGENTS.md'), ('realpath', './sub/new.py')]
         assert not Counter(before) - Counter(after)
 
+    @pytest.mark.parametrize(
+        ('refused', 'replayed'),
+        [
+            pytest.param(
+                'pydantic_ai_harness:repo_context_nested_file_state',
+                [
+                    ('stat', './sub/.git'),
+                    ('stat', './sub/AGENTS.md'),
+                    ('realpath', './sub/AGENTS.md'),
+                    ('realpath', './sub'),
+                    ('realpath', './sub/AGENTS.md'),
+                    ('read_bytes', './sub/AGENTS.md'),
+                    ('realpath', './sub/AGENTS.md'),
+                    ('realpath', './sub/AGENTS.md'),
+                    ('realpath', './sub/new.py'),
+                    ('realpath', './sub/AGENTS.md'),
+                ],
+                id='keyed-state',
+            ),
+            pytest.param(
+                'pydantic_ai_harness:repo_context_nested_file_authority',
+                [
+                    ('stat', './sub/AGENTS.md'),
+                    ('realpath', './sub/AGENTS.md'),
+                    ('realpath', './sub'),
+                    ('read_bytes', './sub/AGENTS.md'),
+                    ('realpath', './sub/AGENTS.md'),
+                ],
+                id='authority',
+            ),
+        ],
+    )
+    async def test_a_replayed_run_does_not_take_a_file_extra_source_for_a_nested_note(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        refused: str,
+        replayed: list[tuple[str, str]],
+    ) -> None:
+        root = tmp_path.resolve()
+        _write(root / 'sub' / 'AGENTS.md', 'SUB BODY')
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            return patch_id != refused
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                args = '{"path":"sub/new.py","content":"n"}'
+                yield {0: DeltaToolCall(name='write_file', json_args=args, tool_call_id='write')}
+            else:
+                yield 'done'
+
+        # Below `'operator'`, the autoload sends the extra source as a `ContextFilePart` for `sub`, which isn't a
+        # nested note: the earlier versions a run replays went on to read and send `sub`'s file after the write.
+        workspace = _CallLog(
+            AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=root)), authority='none'), root
+        )
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[FileSystem(), RepoContext(extra_sources=['sub/AGENTS.md'])],
+        ).run('go', workspace=workspace)
+        written = workspace.calls.index(('write_bytes', './sub/new.py'))
+        traversal = workspace.calls.index(('realpath', './sub'), written) + 1
+        assert workspace.calls[traversal:] == replayed
+        assert [(_key(note), _voice(note)) for note in _note_parts(result.new_messages())] == [
+            ('repo_context/sub', 'data')
+        ]
+
     @staticmethod
     def _data_notes(messages: list[ModelMessage]) -> list[ContextFilePart]:
         return [
