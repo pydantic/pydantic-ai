@@ -1635,6 +1635,47 @@ async def test_lowering_a_deferred_capability_between_runs_opens_a_new_window():
 
 
 @pytest.mark.moves_cache_prefix(reason=AUTHORITY_LOWERED)
+async def test_lowering_a_deferred_capability_with_a_hashed_catalog_id_opens_a_new_window_without_the_note():
+    """An id that isn't a safe block id, such as an MCP server's `@scope/server`, keys its catalog block by a hash.
+
+    The window still opens without the operator's text, but the catalog statement names no capability, so it goes
+    without the note that it replaces what the capability said earlier.
+    """
+
+    def make_agent(model: FunctionModel) -> Agent[None, str]:
+        def server(ctx: RunContext[None]) -> Capability[None]:
+            lowered = _prompted(ctx, 'Lower it')
+            capability = Capability[None](
+                id='@scope/server',
+                defer_loading=True,
+                description='App-written line.' if lowered else 'Search the docs.',
+            )
+            return capability.with_authority('none') if lowered else capability
+
+        return Agent(
+            model,
+            deps_type=type(None),
+            instructions='Be brief.',
+            capabilities=[DynamicCapability[None](server, per_run_step=True)],
+        )
+
+    reference = await assert_restart_reproduces_every_request(make_agent, _done, ['Hi', 'Lower it', 'Again'])
+
+    before, change, after = reference.requests
+    assert '- @scope/server: Search the docs.' in (before.instructions or '')
+    stored = reference.history[2]
+    assert isinstance(stored, ModelRequest)
+    assert any(isinstance(part, InstructionBaselinePart) for part in stored.parts)
+    assert after.instructions == change.instructions
+    for request in (change, after):
+        assert 'Search the docs.' not in (request.instructions or '')
+        assert 'Search the docs.' not in repr([message.parts for message in request.messages])
+    texts = _sent_texts(change)
+    assert '<pyai:data kind="pydantic_ai.capability_instructions">@scope/server: App-written line.</pyai:data>' in texts
+    assert not any('said earlier is replaced' in text for text in texts)
+
+
+@pytest.mark.moves_cache_prefix(reason=AUTHORITY_LOWERED)
 async def test_lowering_a_deferred_capability_mid_run_opens_a_new_window():
     def make_agent(model: FunctionModel) -> Agent[None, str]:
         def docs(ctx: RunContext[None]) -> Capability[None]:
