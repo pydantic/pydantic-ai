@@ -49,10 +49,10 @@ _OPERATOR_SKILL_KEEPS_ITS_NAME = (
 _DEFINITION_FROM_WORKSPACE = (
     "UNVERIFIED: reads a disk sub-agent definition's level from the `WorkspaceSource` it just built with "
     "`WorkspaceSource.from_workspace`: below `'operator'` it keeps the source, so the definition stays out of the "
-    "instructions, and a file over the size limit is skipped; nothing is raised"
+    'instructions, and a file over the size limit is skipped; nothing is raised'
 )
 _DEFINITION_TIER = (
-    "UNVERIFIED: reads the level of the `WorkspaceSource` `load_definitions` built for a disk sub-agent definition "
+    'UNVERIFIED: reads the level of the `WorkspaceSource` `load_definitions` built for a disk sub-agent definition '
     "from the workspace, not from the file's text, to pick its tier: the precedence on a name clash, a `'user'` one "
     "listed as framed data, and a `'none'` one listed only by `list_repository_agents` and run only on a person's "
     'approval; a lower level only takes text out of the instructions, and nothing is raised'
