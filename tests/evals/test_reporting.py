@@ -1460,7 +1460,7 @@ async def test_render_shows_bracketed_text_verbatim(mock_evaluator: Evaluator[Ta
 async def test_render_table_result_shows_bracketed_text_verbatim():
     """A `TableResult` title, columns and cells containing square brackets are shown as written.
 
-    An unmatched closing tag like `[‍/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
+    An unmatched closing tag like `[/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
     like `[bold]...[/bold]` or `list[int]`, was parsed as markup and dropped.
     """
     report = EvaluationReport(
@@ -1477,17 +1477,28 @@ async def test_render_table_result_shows_bracketed_text_verbatim():
 
     output = report.render(width=120)
 
-    assert output.count('[/b]') == 3, output
-    assert 'Summary[/b]' in output
-    assert 'list[int]' in output
-    assert '[bold]Column[/bold]' in output
-    assert 'accuracy' in output
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+     table_report
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+            Summary[/b]
+┏━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
+┃ list[int] ┃ [bold]Column[/bold] ┃
+┡━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
+│ accuracy  │ [/b]                │
+├───────────┼─────────────────────┤
+│ [/b]      │                     │
+└───────────┴─────────────────────┘
+""")
 
 
 async def test_render_confusion_matrix_shows_bracketed_text_verbatim():
     """A `ConfusionMatrix` title, class labels and cells containing square brackets are shown as written.
 
-    An unmatched closing tag like `[‍/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
+    An unmatched closing tag like `[/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
     like `[bold]...[/bold]` or `list[int]`, was parsed as markup and dropped.
     """
     report = EvaluationReport(
@@ -1504,12 +1515,23 @@ async def test_render_confusion_matrix_shows_bracketed_text_verbatim():
 
     output = report.render(width=120)
 
-    assert output.count('[/b]') == 3, output
-    assert '[bold]Matrix[/bold][/b]' in output
-    assert output.count('list[int]') == 2
-    assert 'Expected \\ Predicted' in output
-    assert '2' in output
-    assert '3' in output
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+confusion_matrix_repor
+          t
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+          [bold]Matrix[/bold][/b]
+┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━┓
+┃ Expected \\ Predicted ┃ list[int] ┃ [/b] ┃
+┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━┩
+│ list[int]            │         2 │    1 │
+├──────────────────────┼───────────┼──────┤
+│ [/b]                 │         0 │    3 │
+└──────────────────────┴───────────┴──────┘
+""")
 
 
 async def test_render_diff_shows_bracketed_text_verbatim(sample_report_case: ReportCase):
