@@ -988,11 +988,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         its parts), which is where a message queued for the run is: one that merely shares the timestamp, with other
         text, is a new input.
         """
-        return (
-            isinstance(part, UserPromptPart)
-            and id(part) not in held
-            and part.timestamp in self._prompt_timestamps
-        )
+        return isinstance(part, UserPromptPart) and id(part) not in held and part.timestamp in self._prompt_timestamps
 
     async def _screen_entering_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
         """Screen each part at `'user'` authority in this request that the guard has not screened yet.
