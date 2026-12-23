@@ -1,9 +1,11 @@
 """Runs the real JavaScript UI clients for the round-trip tests in this directory.
 
 `driver.mjs` wraps the AI SDK's `AbstractChat` and `@ag-ui/client`'s `AbstractAgent`, pinned in
-`package.json`. Install them with `npm ci --ignore-scripts` in this directory. Without `node` or the
-installed packages, tests marked `ui_roundtrip` skip, unless `UI_ROUNDTRIP_REQUIRED` is set, as the
-`UI round trip` CI job does, which makes them fail instead.
+`package.json`. Install them with `npm ci --ignore-scripts` in this directory. Without the
+installed packages, `tests/conftest.py` leaves this directory out of collection unless
+`UI_ROUNDTRIP_REQUIRED` is set (as the `UI round trip` CI job does, which collects it and fails
+instead). When `node_modules` is present without `node`, tests marked `ui_roundtrip` skip unless
+`UI_ROUNDTRIP_REQUIRED` is set.
 """
 
 from __future__ import annotations

@@ -140,11 +140,15 @@ def find_test_modules(root: Path, exclude: Sequence[str], path: str = 'tests') -
     tracked = subprocess.run(
         ['git', 'ls-files', '-z', path], cwd=root, check=True, capture_output=True, text=True
     ).stdout.split('\0')
-    excluded = tuple(path.rstrip('/') + '/' for path in exclude)
+    excluded_files = {item.rstrip('/') for item in exclude}
+    excluded_dirs = tuple(item.rstrip('/') + '/' for item in exclude)
     return sorted(
-        path
-        for path in tracked
-        if PurePosixPath(path).name.startswith('test_') and path.endswith('.py') and not path.startswith(excluded)
+        p
+        for p in tracked
+        if PurePosixPath(p).name.startswith('test_')
+        and p.endswith('.py')
+        and p not in excluded_files
+        and not p.startswith(excluded_dirs)
     )
 
 
@@ -263,7 +267,9 @@ def main(argv: list[str] | None = None) -> int:
     select_parser.add_argument('--durations', type=Path, required=True)
     select_parser.add_argument('--shards', type=int, required=True)
     select_parser.add_argument('--shard', type=int, required=True, help='1-based.')
-    select_parser.add_argument('--exclude', action='append', default=[], help='A directory pytest ignores anyway.')
+    select_parser.add_argument(
+        '--exclude', action='append', default=[], help='A directory or module pytest ignores anyway.'
+    )
     select_parser.add_argument('--path', default='tests', help='The directory whose test modules to split.')
 
     report_parser = subparsers.add_parser('report', help='Summarize new slow tests and slowdowns against a baseline.')
