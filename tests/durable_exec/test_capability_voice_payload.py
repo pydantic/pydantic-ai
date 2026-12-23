@@ -12,7 +12,7 @@ model API involved.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
@@ -73,7 +73,7 @@ async def _payload() -> tuple[Agent[None, str], dict[str, Any]]:
 
 
 @contextmanager
-def _unit_scope(unit_ctx: RunContext[Any]) -> Iterator[None]:
+def _unit_scope(unit_ctx: RunContext[Any]) -> Generator[None]:
     """The scope a unit rebuilt on a worker runs its tool in, as a recovered DBOS child workflow or a Hatchet task does.
 
     The shared `_durable_run_context_scope`, through the `_tool_run_context_scope` engines without their own use.
