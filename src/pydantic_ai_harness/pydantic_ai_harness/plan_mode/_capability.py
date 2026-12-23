@@ -13,7 +13,7 @@ from typing_extensions import deprecated
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability, WrapperCapability
-from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     CompactionSurvival,
@@ -102,7 +102,7 @@ class _PlanApprovedForRunPart(
     when `active` next returns `True`, in the same run too.
     """
 
-    plan_mode_id: str | None
+    plan_mode_id: str
     """The id the approved `PlanModeGuard` is registered under. Never sent to the model."""
 
     run_id: str | None
@@ -174,14 +174,24 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     on_approve: Callable[[RunContext[AgentDepsT]], None | Awaitable[None]] | None = None
     """Optional sync or async callback run when `exit_plan_mode` is approved."""
 
-    id: str | None = 'plan_mode'
-    """Stable capability ID, which history records the loads and unloads of plan mode under. Required."""
+    # Narrower than `AbstractCapability.id`: the guard is deferred, so it can't go without one.
+    id: str = 'plan_mode'  # pyright: ignore[reportIncompatibleVariableOverride]
+    """Stable capability ID, which history records the loads and unloads of plan mode under. Can't be `None`."""
 
     defer_loading: bool = field(default=True, init=False)
     model_loadable: bool = field(default=False, init=False)
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     _started: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether a `_PlanModeStart` loads this guard as a run starts, as in `PlanMode`."""
+
+    def __post_init__(self) -> None:
+        # Untyped code and specs can still pass `id=None`, which core would refuse with a message about
+        # `defer_loading`, an argument the user never passed.
+        if not isinstance(self.id, str):
+            raise UserError(
+                'Plan mode needs an `id` to record its loads and unloads in message history under: '
+                "pass a string `id`, or leave it at its default `'plan_mode'`, instead of `id=None`."
+            )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -220,9 +230,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         return plan_mode_loaded(self, ctx)
 
     def _is_exit_plan_mode(self, tool_def: ToolDefinition) -> bool:
-        return tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id or (
-            self.id is not None and tool_def.capability_id == self.id
-        )
+        return tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id or tool_def.capability_id == self.id
 
     def get_instructions(self) -> str:
         """State `instructions` while plan mode is on."""
@@ -287,7 +295,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         # From a tool hook, which runs outside durable units, so the unload is recorded on the next request, or at the
         # end of the history if the run ends first. The calls of this response that run after this one still run under
         # plan mode: the model made them before it knew the plan was approved.
-        ctx.unload_capability(capability_id or self)
+        ctx.unload_capability(capability_id)
 
     async def before_tool_execute(
         self,
@@ -457,7 +465,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         planning: bool | Planning[AgentDepsT] = True,
         instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS,
         on_approve: Callable[[RunContext[AgentDepsT]], None | Awaitable[None]] | None = None,
-        id: str | None = 'plan_mode',
+        id: str = 'plan_mode',
     ) -> None:
         """Build `PlanMode`, optionally bundling `Planning` alongside the read-only guard.
 
@@ -469,7 +477,8 @@ class PlanMode(CombinedCapability[AgentDepsT]):
                 or omitted.
             instructions: Guidance stated while plan mode is active.
             on_approve: Optional sync or async callback invoked when the user approves `exit_plan_mode`.
-            id: Stable capability ID for the guard and its `exit_plan_mode` toolset.
+            id: Stable capability ID for the guard and its `exit_plan_mode` toolset, which history records the
+                loads and unloads of plan mode under. Can't be `None`.
         """
         guard = PlanModeGuard[AgentDepsT](active, instructions=instructions, on_approve=on_approve, id=id)
         capabilities: list[AbstractCapability[AgentDepsT]] = [guard, _PlanModeStart[AgentDepsT](guard)]
@@ -491,7 +500,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         *,
         planning: bool = True,
         instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS,
-        id: str | None = 'plan_mode',
+        id: str = 'plan_mode',
     ) -> PlanMode[AgentDepsT]:
         """Build the serializable configuration of `PlanMode`."""
         return cls(active, planning=planning, instructions=instructions, id=id)
@@ -619,8 +628,7 @@ def _deny_as_plan_mode(ctx: RunContext[Any], tool_def: ToolDefinition, args: dic
 
 def plan_mode_loaded(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
     """Whether `guard` is active in `ctx`, which is whether plan mode is on."""
-    capability_id = _registered_id(guard, ctx)
-    return capability_id is not None and capability_id in ctx.active_capability_ids
+    return _registered_id(guard, ctx) in ctx.active_capability_ids
 
 
 def plan_mode_started(guard: PlanModeGuard[Any]) -> bool:
@@ -628,7 +636,7 @@ def plan_mode_started(guard: PlanModeGuard[Any]) -> bool:
     return guard._started  # pyright: ignore[reportPrivateUsage]
 
 
-def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str | None:
+def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str:
     """The id `guard` is registered under in `ctx`: that of a wrapper standing in for it, or its own.
 
     A wrapper such as `PrefixTools` given an `id` of its own is registered in place of the deferred guard, so it's what
@@ -652,7 +660,7 @@ def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) ->
     agent-level one's guard, but not its `_PlanModeStart`, which has no `id`. Following its own guard's `active`, that
     starter would load or unload the guard that replaced it against the run's configuration.
     """
-    registered = ctx.capabilities.get(_registered_id(guard, ctx) or '')
+    registered = ctx.capabilities.get(_registered_id(guard, ctx))
     found = plan_mode_guards((registered,)) if registered is not None else ()
     run_guard = found[0] if found else guard
     # This starter's own `guard` is started, and so is a copy of it, such as `with_authority` makes, which keeps it.
@@ -669,7 +677,7 @@ def _stays_on(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
     """
     return (
         bool(guard.active)
-        and (_registered_id(guard, ctx) or '') not in ctx.unloaded_capability_ids
+        and _registered_id(guard, ctx) not in ctx.unloaded_capability_ids
         and not _approved_in(ctx.messages)
     )
 

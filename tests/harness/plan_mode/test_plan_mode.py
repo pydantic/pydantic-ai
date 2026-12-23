@@ -27,7 +27,7 @@ from pydantic_ai.capabilities import (
     PrefixTools,
     ProcessHistory,
 )
-from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     InstructionBaselinePart,
@@ -1630,6 +1630,17 @@ def test_plan_mode_serialization_names_and_custom_id() -> None:
     cap = PlanMode[None](planning=False, id='custom')
     [guard] = plan_mode_guards([cap])
     assert guard.id == 'custom'
+
+
+def test_plan_mode_without_id_says_plan_mode_needs_one() -> None:
+    """`id=None` from untyped code or a spec is refused with plan mode's reason, not core's `defer_loading` one."""
+    message = 'Plan mode needs an `id` to record its loads and unloads in message history under'
+    with pytest.raises(UserError, match=message):
+        PlanMode[None](id=None)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(UserError, match=message):
+        PlanMode[None].from_spec(id=None)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(UserError, match=message):
+        PlanModeGuard[None](active=False, id=None)  # pyright: ignore[reportArgumentType]
 
 
 async def test_approval_is_recorded_when_run_ends_without_next_request(tmp_path: Path) -> None:
