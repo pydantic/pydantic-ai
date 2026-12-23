@@ -1097,7 +1097,11 @@ def _recorded_statements(ctx: RunContext[None]) -> list[StatePart]:
 
 def test_a_capability_operations_unit_context_enqueues_a_statement():
     """A durable operation's context names the capability it runs as, as `call_declaration` builds it, so it can state
-    a key: the container attributes the statement when it applies the unit's result."""
+    a key: the container attributes the statement when it applies the unit's result.
+
+    Not a VCR test: the unit's context is rebuilt directly, with no model exchange. The Temporal workflow test
+    `test_durability_activity_enqueues_a_statement_without_a_source` covers this end to end.
+    """
     # How `call_declaration` names the capability on the operation's context.
     ctx = replace(_unit_context(), _capability=_Reporter().with_authority('none'))
     [statement] = _recorded_statements(ctx)
@@ -1106,12 +1110,20 @@ def test_a_capability_operations_unit_context_enqueues_a_statement():
 
 def test_an_application_tools_unit_context_needs_a_source_for_a_statement():
     """A tool the dispatch names as no capability's is the application's: as in-process, no capability's authority
-    stands behind its statement, so it must say where the value came from."""
+    stands behind its statement, so it must say where the value came from.
+
+    Not a VCR test: the unit's context is rebuilt directly, with no model exchange.
+    """
     with pytest.raises(UserError, match='has no `source`, and no capability is enqueueing it'):
         _recorded_statements(_unit_context(_tool_capability_id=None))
 
 
 def test_a_unit_context_that_names_no_caller_refuses_to_attribute_an_enqueue():
-    """Neither the capability nor the tool it runs for: what it enqueues isn't taken for the application's."""
+    """Neither the capability nor the tool it runs for: what it enqueues isn't taken for the application's.
+
+    Not a VCR test: the unit's context is rebuilt directly, with no model exchange. An engine run reaches this only
+    through a payload that leaves the tool out, such as one from an older worker or a custom `serialize_run_context`,
+    which a workflow test can't produce through the public API.
+    """
     with pytest.raises(UserError, match="what it enqueues can't be attributed"):
         _recorded_statements(_unit_context())
