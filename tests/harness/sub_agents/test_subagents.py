@@ -548,8 +548,8 @@ class TestDelegation:
         # With nothing selected, the read-only wrapper has no workspace to wrap, so the run is refused rather than left
         # with a writable one.
         @dataclass
-        class Declining(AbstractCapability[Any]):
-            def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+        class Declining(AbstractCapability[object]):
+            def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
                 return None
 
         worker: Agent[object, str] = Agent(TestModel(), name='worker', capabilities=[Declining()])
