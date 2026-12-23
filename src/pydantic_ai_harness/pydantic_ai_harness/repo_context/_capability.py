@@ -634,6 +634,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         source = await WorkspaceSource.from_workspace(
             autoload_view, context_file.path.as_posix(), label=item.label if item.source != 'walk_up' else None
         )
+        # This lookup comes after the read, so a link retargeted since could find more authority: the level the file
+        # was read at caps it, as a statement at `'operator'` would speak in the application's voice.
+        source = source.lowered(item.authority)
         key = _autoload_key(item.label, directory, taken=self._data_state.keys())
         self._data_state[key] = ContextFileState(
             content=context_file_part_content(context_file), source=source, description=_AUTOLOAD_DESCRIPTION
