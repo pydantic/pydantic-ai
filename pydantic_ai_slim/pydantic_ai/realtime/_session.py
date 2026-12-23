@@ -2887,17 +2887,8 @@ class RealtimeSession:
                 continue
             task, call_part = pending
             task.cancel()
-            cancelled_part = ToolReturnPart(
-                tool_name=call_part.tool_name,
-                content=INTERRUPTED_TOOL_RETURN_CONTENT,
-                tool_call_id=call_part.tool_call_id,
-                tool_kind=call_part.tool_kind,
-                ui_visibility=call_part.ui_visibility,
-                outcome='interrupted',
-                # Still held: the call's own task only lets it go once the cancellation reaches it.
-                answered_by=self._calls_answered_by.get(call_part.tool_call_id),
-            )
-            events.extend(self._complete_tool_call(call_part, cancelled_part))
+            # `answered_by` is still held: the call's own task only lets it go once the cancellation reaches it.
+            events.extend(self._complete_tool_call(call_part, self._interrupted_return(call_part)))
         return events
 
     def _handle_control_event(
@@ -3503,17 +3494,10 @@ class RealtimeSession:
             # response is recorded, and no result goes out, so the model isn't asked for another response. The limit is
             # raised to the application, as a standard run raises it, once: sibling calls that pass it too are stopped
             # the same way.
-            interrupted = ToolReturnPart(
-                tool_name=call_part.tool_name,
-                content=INTERRUPTED_TOOL_RETURN_CONTENT,
-                tool_call_id=call_part.tool_call_id,
-                tool_kind=call_part.tool_kind,
-                ui_visibility=call_part.ui_visibility,
-                outcome='interrupted',
-                answered_by=self._calls_answered_by.get(call_part.tool_call_id),
-            )
             self._emit_tool_events(
-                self._complete_tool_call(call_part, interrupted), order_index=order_index, ordered_events=ordered_events
+                self._complete_tool_call(call_part, self._interrupted_return(call_part)),
+                order_index=order_index,
+                ordered_events=ordered_events,
             )
             self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
             if not any(isinstance(error, UsageLimitExceeded) for error in (*self._parked_errors, self._pump_error)):
@@ -3622,6 +3606,18 @@ class RealtimeSession:
                 await self._dispatch_tool_call(event)
             return False
         return await self._handle_non_tool_pump_event(event)
+
+    def _interrupted_return(self, call_part: ToolCallPart) -> ToolReturnPart:
+        """The return a call gets when it's stopped before it settled, naming who answered its deferral, if anyone."""
+        return ToolReturnPart(
+            tool_name=call_part.tool_name,
+            content=INTERRUPTED_TOOL_RETURN_CONTENT,
+            tool_call_id=call_part.tool_call_id,
+            tool_kind=call_part.tool_kind,
+            ui_visibility=call_part.ui_visibility,
+            outcome='interrupted',
+            answered_by=self._calls_answered_by.get(call_part.tool_call_id),
+        )
 
     def _reserve_for_approval(self, call_part: ToolCallPart, results: DeferredToolResults) -> bool:
         """Reserve `tool_calls_limit` budget for a call if the handler approved it, and return whether it did.
