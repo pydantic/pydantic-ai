@@ -857,9 +857,5 @@ async def test_conversation_only_appends(
                 result = await run_conversation(provider, capabilities, scenario, clock)
             if check is not None:
                 check(result)
-            check_provider(
-                provider,
-                lambda result=result: check_conversation(
-                    name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name)
-                ),
-            )
+            with check_provider(provider):
+                check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))

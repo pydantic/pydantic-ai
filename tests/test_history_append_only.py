@@ -597,12 +597,10 @@ async def test_conversation_only_appends(
             with monkeypatch.context() as mp:
                 clock = inject_clock(mp)
                 result = await run_conversation(provider, capabilities, scenario, clock)
-            check_provider(
-                provider,
-                lambda result=result, scenario=scenario: check_conversation(
+            with check_provider(provider):
+                check_conversation(
                     name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids
-                ),
-            )
+                )
 
 
 def _chat_tool(name: str) -> dict[str, Any]:
@@ -1115,24 +1113,32 @@ def test_collect_provider_xfails_runs_all_providers():
     seen: list[Provider] = []
     with collect_provider_xfails() as check_provider:
         for provider in PROVIDERS:
-            check_provider(provider, lambda p=provider: seen.append(p))
+            with check_provider(provider):
+                seen.append(provider)
     assert seen == list(PROVIDERS)
 
     seen.clear()
     with pytest.raises(pytest.xfail.Exception, match='anthropic: known-a; openai-chat: known-c'):
         with collect_provider_xfails() as check_provider:
-            check_provider('anthropic', lambda: (seen.append('anthropic'), pytest.xfail('known-a'))[0])
-            check_provider('openai-responses', lambda: seen.append('openai-responses'))
-            check_provider('openai-chat', lambda: (seen.append('openai-chat'), pytest.xfail('known-c'))[0])
+            with check_provider('anthropic'):
+                seen.append('anthropic')
+                pytest.xfail('known-a')
+            with check_provider('openai-responses'):
+                seen.append('openai-responses')
+            with check_provider('openai-chat'):
+                seen.append('openai-chat')
+                pytest.xfail('known-c')
     assert seen == list(PROVIDERS)
 
     seen.clear()
     with pytest.raises(pytest.fail.Exception, match='unexpected-regression'):
         with collect_provider_xfails() as check_provider:
-            check_provider('anthropic', lambda: (seen.append('anthropic'), pytest.xfail('known-a'))[0])
-            check_provider(
-                'openai-responses', lambda: (seen.append('openai-responses'), pytest.fail('unexpected-regression'))[0]
-            )
+            with check_provider('anthropic'):
+                seen.append('anthropic')
+                pytest.xfail('known-a')
+            with check_provider('openai-responses'):
+                seen.append('openai-responses')
+                pytest.fail('unexpected-regression')
     assert seen == ['anthropic', 'openai-responses']
 
 
