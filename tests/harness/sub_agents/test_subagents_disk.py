@@ -40,8 +40,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ThinkingLevel
 from pydantic_ai.tools import RunContext, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     FileEntry,
@@ -59,12 +58,6 @@ from pydantic_ai_harness.sub_agents import (
     TaskControl,
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
-from pydantic_ai_harness.sub_agents._toolset import (
-    RepositoryAgentsToolset,
-    _approved_resume,  # pyright: ignore[reportPrivateUsage]
-    _check_untrusted_run,  # pyright: ignore[reportPrivateUsage]
-    _resume_exemption,  # pyright: ignore[reportPrivateUsage]
-)
 from tests.harness.conftest import Instrumented
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import call, scripted, task_id_in, text as reply, tool_returns
@@ -1299,17 +1292,14 @@ class TestUntrustedDiskAgents:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         ids: list[str | None] = []
 
-        def record(node: AbstractToolset[object]) -> None:
-            assert isinstance(node, RepositoryAgentsToolset)
-            ids.append(node.id)
-
         @dataclass
         class ListingIds(AbstractCapability[object]):
             async def before_tool_execute(
                 self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
             ) -> dict[str, object]:
                 assert ctx.tool_manager is not None
-                (ctx.tool_manager.tools or {})[call.tool_name].toolset.apply(record)
+                # Found by the tool's name: the toolset that provides `list_repository_agents`.
+                ids.append((ctx.tool_manager.tools or {})[call.tool_name].toolset.id)
                 return args
 
         agent = Agent(
@@ -1599,11 +1589,10 @@ def _answering(
     return handle
 
 
-def _resuming(child_answers: list[int], child_exemptions: list[tuple[str, str] | None] | None = None) -> FunctionModel:
+def _resuming(child_answers: list[int]) -> FunctionModel:
     """As the parent, delegates to `researcher`, messages the finished task, then repeats what that returned.
 
-    As the sub-agent, which inherits it, answers with how many times it has run, recording in `child_exemptions` the
-    resume exemption each of its runs sees.
+    As the sub-agent, which inherits it, answers with how many times it has run.
     """
 
     def respond(messages: list[ModelMessage]) -> ModelResponse:
@@ -1611,8 +1600,6 @@ def _resuming(child_answers: list[int], child_exemptions: list[tuple[str, str] |
         assert isinstance(first, ModelRequest)
         if not any(isinstance(part, UserPromptPart) and part.content == 'Go.' for part in first.parts):
             child_answers.append(len(messages))
-            if child_exemptions is not None:
-                child_exemptions.append(_approved_resume.get())
             return reply(f'answer {len(child_answers)}')
         returns = tool_returns(messages)
         if not returns:
@@ -1625,19 +1612,23 @@ def _resuming(child_answers: list[int], child_exemptions: list[tuple[str, str] |
 
 
 @dataclass
-class _ExemptionProbe(AbstractCapability[object]):
-    """Records, for each delegate call, its run ID and call ID and the resume exemption it runs under."""
+class _DelegateCalls(AbstractCapability[object]):
+    """Records the ID of each delegate call that runs."""
 
-    seen: list[tuple[str | None, str | None, tuple[str, str] | None]] = field(
-        default_factory=list[tuple[str | None, str | None, tuple[str, str] | None]]
-    )
+    call_ids: list[str] = field(default_factory=list[str])
 
-    async def before_tool_execute(
-        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
-    ) -> dict[str, object]:
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, object],
+        result: object,
+    ) -> object:
         if tool_def.name == 'delegate_task':
-            self.seen.append((ctx.run_id, call.tool_call_id, _approved_resume.get()))
-        return args
+            self.call_ids.append(call.tool_call_id)
+        return result
 
 
 class TestResumingUntrustedTasks:
@@ -1694,57 +1685,45 @@ class TestResumingUntrustedTasks:
         )
         assert len(child_answers) == 1
 
-    async def test_an_approved_resume_exempts_only_its_own_call(self, tmp_path: Path) -> None:
+    async def test_the_resume_an_approved_message_makes_is_not_asked_about_again(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         child_answers: list[int] = []
-        child_exemptions: list[tuple[str, str] | None] = []
-        probe = _ExemptionProbe()
+        asked: list[tuple[str, object]] = []
+        delegations = _DelegateCalls()
         agent = Agent(
-            _resuming(child_answers, child_exemptions),
+            _resuming(child_answers),
             output_type=[str, DeferredToolRequests],
             capabilities=[
                 SubAgents(agent_folders='agents', untrusted_agents='ask', task_control=TaskControl()),
-                probe,
-                HandleDeferredToolCalls(handler=_answering(['person', 'person'], [])),
+                delegations,
+                HandleDeferredToolCalls(handler=_answering(['person', 'person'], asked)),
                 LocalWorkspace(tmp_path, authority='none'),
             ],
         )
         result = await agent.run('Go.')
 
         assert isinstance(result.output, str) and result.output.endswith('answer 2')
-        *delegations, (run_id, call_id, exemption) = probe.seen
-        assert [exempt for _, _, exempt in delegations] == [None] * len(delegations)
-        # The resume call made for the approved `message_task` is exempt, bound to the run that made it.
-        assert run_id is not None and call_id is not None and call_id.endswith('-resume')
-        assert exemption == (run_id, call_id)
-        # The resumed sub-agent's run doesn't inherit it, so no delegation it makes could use it.
-        assert child_exemptions == [None, None]
+        # The delegate call `message_task` makes to resume the task ran once, and a person was asked only about the
+        # delegation and the message.
+        resumes = [call_id for call_id in delegations.call_ids if call_id.endswith('-resume')]
+        assert resumes == [delegations.call_ids[-1]]
+        assert [tool_name for tool_name, _ in asked] == ['delegate_task', 'message_task']
+        assert len(child_answers) == 2
 
-    async def test_resuming_a_trusted_task_sets_no_exemption(self, tmp_path: Path) -> None:
+    async def test_resuming_a_trusted_task_asks_no_one(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         child_answers: list[int] = []
-        probe = _ExemptionProbe()
+        delegations = _DelegateCalls()
         agent = Agent(
             _resuming(child_answers),
             capabilities=[
                 SubAgents(agent_folders='agents', task_control=TaskControl()),
-                probe,
+                delegations,
                 LocalWorkspace(tmp_path, authority='operator'),
             ],
         )
         result = await agent.run('Go.')
 
+        # A plain `str` run can't surface an approval, so it finishing shows no call was held.
         assert result.output.endswith('answer 2')
-        assert [exempt for _, _, exempt in probe.seen] == [None, None]
-
-    def test_an_exemption_applies_only_in_the_run_that_made_it(self) -> None:
-        def call_in(run_id: str) -> RunContext[object]:
-            return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, tool_call_id='c1-resume')
-
-        with _resume_exemption(('parent', 'c1-resume')):
-            # A sub-agent's run that reproduces the call ID is asked, as for any call.
-            with pytest.raises(ApprovalRequired):
-                _check_untrusted_run(call_in('child'), 'researcher')
-            assert _check_untrusted_run(call_in('parent'), 'researcher') is None
-        with pytest.raises(ApprovalRequired):
-            _check_untrusted_run(call_in('parent'), 'researcher')
+        assert len(delegations.call_ids) == 2 and delegations.call_ids[-1].endswith('-resume')
