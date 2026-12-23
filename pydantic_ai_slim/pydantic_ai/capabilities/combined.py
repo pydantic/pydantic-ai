@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -926,6 +927,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         *,
         error: BaseException,
     ) -> AgentRunResult[Any]:
+        # The agent re-raises the run's own cancellation after these hooks, whatever they return, so a refusal can't
+        # replace it. A recovery from any other error stands, so a refusal a cancelled hook left pending is raised.
+        ending = isinstance(error, asyncio.CancelledError)
+        refused: UserError | None = None
         for capability in reversed(self._dispatch):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
@@ -938,11 +943,14 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             try:
                 recovered = await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
-                _hold_added_on_run_error(history, new_error)
+                refused = _hold_added_on_run_error(history, new_error) or refused
                 error = new_error
                 continue
-            _hold_added_on_run_error(history, error)
+            if (refused := _hold_added_on_run_error(history, error) or refused) is not None and not ending:
+                raise refused
             return recovered
+        if refused is not None and isinstance(error, Exception):
+            raise refused
         raise error
 
     # --- Node run lifecycle hooks ---
@@ -2423,19 +2431,23 @@ async def _error_hook_held(hook: Awaitable[_HookResultT], history: _RunHistory |
         raise
 
 
-def _hold_added_on_run_error(history: _RunHistory | None, error: BaseException) -> None:
+def _hold_added_on_run_error(history: _RunHistory | None, error: BaseException) -> UserError | None:
     """Hold what an `on_run_error` hook added to the run's history, when it's held.
 
-    A refusal is raised from `error`, the one the hook raised or recovered from, so the run's error keeps its traceback,
-    unless `error` is a cancellation, which a refusal mustn't replace (see `_hold_unwinding`).
+    A refusal is raised from `error`, the one the hook raised or recovered from, so the run's error keeps its traceback.
+    When `error` is a cancellation, or another error that isn't an `Exception`, raising the refusal would replace it
+    while it's in flight: it's added to the error's notes and returned instead, for `on_run_error` to raise if a hook
+    recovers the run after all.
     """
-    if not isinstance(error, Exception):
-        _hold_unwinding(partial(_hold_added_to, history), error)
-        return
     try:
         _hold_added_to(history)
     except UserError as refused:
-        raise refused from error
+        if isinstance(error, Exception):
+            raise refused from error
+        error.add_note(f'Holding what a capability added to the history as the run ended was refused: {refused}')
+        refused.__cause__ = error
+        return refused
+    return None
 
 
 async def _request_hook_held(
