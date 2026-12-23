@@ -1,13 +1,13 @@
 """A project file's `instructions` before you approve them: stated as the repository's data, not as Pax's own."""
 
 import hashlib
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Self
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority, DataCapabilityPart, StatePart, WorkspaceSource
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
@@ -15,10 +15,6 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 
 _KEY_PREFIX = 'project_instructions'
 """What every key `ProjectInstructions` states a `ProjectInstructionsState` under starts with."""
-
-_STATE_KEY = re.compile(r'[A-Za-z0-9_.:/-]{1,128}')
-"""What a `StatePart.key` may hold, so a path that doesn't fit is keyed by its digest instead."""
-
 
 class ProjectInstructionsState(
     StatePart,
@@ -45,9 +41,12 @@ def project_instructions_key(path: str) -> str:
     """
     posix = PurePath(path).as_posix()
     key = f'{_KEY_PREFIX}{posix if posix.startswith("/") else f"/{posix}"}'
-    if _STATE_KEY.fullmatch(key):
-        return key
-    return f'{_KEY_PREFIX}/{hashlib.sha256(path.encode()).hexdigest()[:16]}'
+    try:
+        # The framework's own key rule decides, so this can't drift from it.
+        ProjectInstructionsState(key=key, content='')
+    except UserError:
+        return f'{_KEY_PREFIX}/{hashlib.sha256(path.encode()).hexdigest()[:16]}'
+    return key
 
 
 @dataclass(kw_only=True)
