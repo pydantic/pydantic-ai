@@ -7,6 +7,7 @@ import json
 import re
 import warnings
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, Final, Literal, Required
 
 import pydantic_core
@@ -22,6 +23,7 @@ from ...messages import (
     ToolPartKind,
     ToolRetryCause,
     _part_without_provider_state,  # pyright: ignore[reportPrivateUsage]
+    _replayed_provider_details,  # pyright: ignore[reportPrivateUsage]
     _tool_return_text,  # pyright: ignore[reportPrivateUsage]
     parse_tool_kind,
     tool_return_content_ta,
@@ -181,7 +183,8 @@ def thinking_encrypted_metadata(part: ThinkingPart, *, canonical_system: str | N
         encrypted['id'] = part.id
     if part.signature is not None:
         encrypted['signature'] = part.signature
-    encrypted.update(part_provider_metadata(part, canonical_system=canonical_system, as_client_held=True))
+    replayed = replace(part, provider_details=_replayed_provider_details(part.part_kind, part.provider_details))
+    encrypted.update(part_provider_metadata(replayed, canonical_system=canonical_system))
     return encrypted
 
 

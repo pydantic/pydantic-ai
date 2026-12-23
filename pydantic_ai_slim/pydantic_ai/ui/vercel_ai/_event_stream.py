@@ -23,7 +23,6 @@ from ...messages import (
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
-    NativeToolSearchCallPart,
     OutputToolCallEvent,
     OutputToolResultEvent,
     TextPart,
@@ -258,6 +257,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
 
     async def handle_text_start(self, part: TextPart, follows_text: bool = False) -> AsyncIterator[BaseChunk]:
         provider_metadata = dump_provider_metadata(
+            part_kind=part.part_kind,
             id=part.id,
             provider_name=part.provider_name,
             provider_details=part.provider_details,
@@ -276,7 +276,9 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     async def handle_text_delta(self, delta: TextPartDelta) -> AsyncIterator[BaseChunk]:
         if delta.content_delta:  # pragma: no branch
             provider_metadata = dump_provider_metadata(
-                provider_name=delta.provider_name, provider_details=delta.provider_details
+                part_kind=delta.part_delta_kind,
+                provider_name=delta.provider_name,
+                provider_details=delta.provider_details,
             )
             yield TextDeltaChunk(id=self.message_id, delta=delta.content_delta, provider_metadata=provider_metadata)
 
@@ -296,6 +298,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     ) -> AsyncIterator[BaseChunk]:
         message_id = self.new_message_id()
         provider_metadata = dump_provider_metadata(
+            part_kind=part.part_kind,
             id=part.id,
             signature=part.signature,
             provider_name=part.provider_name,
@@ -309,6 +312,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
     async def handle_thinking_delta(self, delta: ThinkingPartDelta) -> AsyncIterator[BaseChunk]:
         if delta.content_delta:  # pragma: no branch
             provider_metadata = dump_provider_metadata(
+                part_kind=delta.part_delta_kind,
                 provider_name=delta.provider_name,
                 signature=delta.signature_delta,
                 provider_details=delta.provider_details,
@@ -321,6 +325,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         self, part: ThinkingPart, followed_by_thinking: bool = False
     ) -> AsyncIterator[BaseChunk]:
         provider_metadata = dump_provider_metadata(
+            part_kind=part.part_kind,
             id=part.id,
             signature=part.signature,
             provider_name=part.provider_name,
@@ -347,7 +352,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             tool_name=part.tool_name,
             provider_executed=provider_executed,
             provider_metadata=dump_provider_metadata(
-                tool_search=isinstance(part, NativeToolSearchCallPart),
+                part_kind=part.part_kind,
                 id=part.id,
                 tool_kind=part.tool_kind,
                 provider_name=part.provider_name,
@@ -397,6 +402,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             tool_name=part.tool_name,
             input=part.args_as_dict(),
             provider_metadata=dump_provider_metadata(
+                part_kind=part.part_kind,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -418,6 +424,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             tool_name=part.tool_name,
             input=part.args_as_dict(),
             provider_metadata=dump_provider_metadata(
+                part_kind=part.part_kind,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -469,7 +476,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             input=part.args_as_dict(),
             provider_executed=True,
             provider_metadata=dump_provider_metadata(
-                tool_search=isinstance(part, NativeToolSearchCallPart),
+                part_kind=part.part_kind,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,

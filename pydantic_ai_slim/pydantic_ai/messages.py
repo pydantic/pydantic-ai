@@ -9664,8 +9664,72 @@ _KEPT_PART_DETAILS_KEYS = frozenset({'phase', 'tool_plan', 'type', 'format', 'in
 
 OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and Gemini's
 `thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept too, by
-`_replay_provider_details`.
+`_kept_provider_details`. A client may send these, and is sent them.
 """
+
+_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
+    # OpenAI Responses' raw reasoning text and persistent-reasoning timing item.
+    'thinking': frozenset({'raw_content', 'timing_item'}),
+    'tool-call': frozenset(
+        {
+            # OpenAI Responses' tool namespace and `computer_call` item, and a Chat Completions `extra_content`.
+            'namespace',
+            'computer_call',
+            'extra_content',
+            # Anthropic's `computer` block and the tool version it came from.
+            'computer_block',
+            'computer_tool_version',
+            # Gemini's computer use call, with the display size and held modifiers its actions were mapped with.
+            'gemini_call',
+            'display_size',
+            'held_modifiers',
+        }
+    ),
+    'builtin-tool-call': frozenset(
+        {
+            # Anthropic's server tool caller, code execution tool name, and tool search variant and extra input.
+            'anthropic_caller',
+            'anthropic_tool_name',
+            'strategy',
+            'extra_input',
+            # OpenAI Responses' tool search call identity and status, and persistent-reasoning timing item.
+            'call_id',
+            'status',
+            'timing_item',
+            # xAI's function name and DeepSeek's web tool details.
+            'function_name',
+            'deepseek_web_tool',
+        }
+    ),
+    'builtin-tool-return': frozenset(
+        {
+            # Anthropic's server tool caller, code execution tool name, and tool search error.
+            'anthropic_caller',
+            'anthropic_tool_name',
+            'error_code',
+            # OpenAI Responses' tool search output identity and status, and persistent-reasoning timing item.
+            # `status` is Bedrock's code interpreter result status and xAI's failed call marker too.
+            'call_id',
+            'id',
+            'status',
+            'timing_item',
+            # xAI's failed call message and encrypted result, and DeepSeek's web tool details.
+            'error',
+            'encrypted_content',
+            'deepseek_web_tool',
+        }
+    ),
+}
+"""Part `provider_details` keys, by `part_kind`, that a request builder reads besides `_KEPT_PART_DETAILS_KEYS`.
+
+They name provider state or repeat what the provider said, so `sanitize_messages` doesn't take them from a client.
+The UI adapters do send them, so a server that reloads a history it dumped sends the model the request it would have
+sent before the dump. Every key a model reads from a response part's `provider_details` to build a request is here or
+in `_KEPT_PART_DETAILS_KEYS`: add a key in the change that makes a model read it.
+"""
+
+_INTERACTIONS_STEP_KEY = 'google_interactions_step_index'
+"""Marks a native tool part's `provider_details` as a Google Interactions step, which is sent back whole."""
 
 _PartWithProviderStateT = TypeVar(
     '_PartWithProviderStateT', bound='TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart'
@@ -9677,28 +9741,33 @@ def _part_without_provider_state(part: _PartWithProviderStateT) -> _PartWithProv
     # A client can send any JSON as the id, so check it's a string before the set lookup, which hashes it.
     keeps_id = isinstance(part, ThinkingPart) and isinstance(part.id, str) and part.id in _KIND_THINKING_PART_IDS
     return replace(
-        part, id=part.id if keeps_id else None, provider_details=_replay_provider_details(part.provider_details)
+        part, id=part.id if keeps_id else None, provider_details=_kept_provider_details(part.provider_details)
     )
 
 
-def _replay_provider_details(details: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The `details` keys models send back, which are the only ones a client needs to see or may send."""
+def _kept_provider_details(
+    details: dict[str, Any] | None, replayed: frozenset[str] = frozenset()
+) -> dict[str, Any] | None:
+    """`details` reduced to `_KEPT_PART_DETAILS_KEYS`, the `replayed` keys and a thought signature `extra_content`."""
     if not details:
         return None
-    kept = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS}
-    if _is_thought_signature_extra_content(details.get('extra_content')):
+    kept = {key: value for key, value in details.items() if key in _KEPT_PART_DETAILS_KEYS or key in replayed}
+    if 'extra_content' not in kept and _is_thought_signature_extra_content(details.get('extra_content')):
         kept['extra_content'] = details['extra_content']
     return kept or None
 
 
-def _tool_search_provider_details(details: dict[str, Any] | None) -> dict[str, Any] | None:
-    """A native tool search part's `details` reduced to Anthropic's `strategy`, the search variant to replay it as.
+def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
+    part_kind: str | None, details: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """A response part's `details` as a UI adapter sends them to the client: only the keys a request builder reads.
 
-    The one rule for these parts, inbound (`sanitize_messages`) and outbound (the UI adapters): a client-held
-    history keeps only the variant, so a regex search doesn't replay as bm25.
+    Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`. The rest, such as a
+    provider's raw citations, stay on the server.
     """
-    strategy = (details or {}).get('strategy')
-    return {'strategy': strategy} if strategy in ('bm25', 'regex') else None
+    if details and part_kind in ('builtin-tool-call', 'builtin-tool-return') and _INTERACTIONS_STEP_KEY in details:
+        return details
+    return _kept_provider_details(details, _REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset()))
 
 
 def _tool_search_part_without_provider_state(
@@ -9709,7 +9778,8 @@ def _tool_search_part_without_provider_state(
     Its provider `id` and every `provider_details` key but Anthropic's `strategy`, the search variant to replay it
     as, are dropped, and so are any keys of `args` or `content` besides the typed ones, which the typed parts allow.
     """
-    provider_details = _tool_search_provider_details(part.provider_details)
+    strategy = (part.provider_details or {}).get('strategy')
+    provider_details = {'strategy': strategy} if strategy in ('bm25', 'regex') else None
     if isinstance(part, NativeToolSearchCallPart):
         return replace(part, args={'queries': part.queries}, id=None, provider_details=provider_details)
     content: ToolSearchReturnContent = {

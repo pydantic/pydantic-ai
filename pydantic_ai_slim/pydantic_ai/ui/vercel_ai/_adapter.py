@@ -38,8 +38,6 @@ from ...messages import (
     MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
-    NativeToolSearchCallPart,
-    NativeToolSearchReturnPart,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
@@ -878,6 +876,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                         ui_parts.append(TextUIPart(text=part.content, state='done'))
                 case ThinkingPart():
                     provider_metadata = dump_provider_metadata(
+                        part_kind=part.part_kind,
                         id=part.id,
                         signature=part.signature,
                         provider_name=part.provider_name,
@@ -893,6 +892,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                             url=part.content.data_uri,
                             media_type=part.content.media_type,
                             provider_metadata=dump_provider_metadata(
+                                part_kind=part.part_kind,
                                 id=part.id,
                                 provider_name=part.provider_name,
                                 provider_details=part.provider_details,
@@ -954,7 +954,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
             call_meta = dump_provider_metadata(
                 wrapper_key=None,
-                tool_search=isinstance(part, NativeToolSearchCallPart),
+                part_kind=part.part_kind,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -963,7 +963,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             )
             return_meta = dump_provider_metadata(
                 wrapper_key=None,
-                tool_search=isinstance(builtin_return, NativeToolSearchReturnPart),
+                part_kind=builtin_return.part_kind,
                 provider_name=builtin_return.provider_name,
                 provider_details=builtin_return.provider_details,
                 tool_kind=builtin_return.tool_kind,
@@ -1010,7 +1010,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 )
         else:
             call_provider_metadata = dump_provider_metadata(
-                tool_search=isinstance(part, NativeToolSearchCallPart),
+                part_kind=part.part_kind,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -1059,6 +1059,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             else None
         )
         call_provider_metadata = dump_provider_metadata(
+            part_kind=part.part_kind,
             id=part.id,
             provider_name=part.provider_name,
             provider_details=part.provider_details,
@@ -1193,7 +1194,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
         A part's `provider_details` keep only the keys a provider needs to continue its response, such as
         Gemini's `thought_signature`; the rest, which can hold retrieval or citation data, never reach the client.
-        A provider's raw `provider_details['citations']` is among what is dropped.
+        A provider's raw `provider_details['citations']` is among what is dropped. A `CompactionPart`'s go whole,
+        since replay needs its `signature` and `encrypted_content`.
 
         A response's [`canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system] rides in the
         `providerMetadata` of each part with the response's `provider_name`, and comes back on the loaded response

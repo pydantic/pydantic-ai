@@ -205,6 +205,7 @@ with try_import() as starlette_import_successful:
         SourceDocumentChunk,
         SourceUrlChunk,
         TextEndChunk,
+        ToolInputAvailableChunk,
         ToolInputStartChunk,
     )
 
@@ -2573,7 +2574,7 @@ async def test_event_stream_thinking_end_with_full_metadata():
             id='thinking_456',
             signature='sig_xyz789',
             provider_name='anthropic',
-            provider_details={'phase': 'final_answer'},
+            provider_details={'model': 'claude-3', 'tokens': 100},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -2606,7 +2607,6 @@ async def test_event_stream_thinking_end_with_full_metadata():
                         'signature': 'sig_xyz789',
                         'provider_name': 'anthropic',
                         'id': 'thinking_456',
-                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -2619,7 +2619,6 @@ async def test_event_stream_thinking_end_with_full_metadata():
                         'signature': 'sig_xyz789',
                         'provider_name': 'anthropic',
                         'id': 'thinking_456',
-                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -2630,7 +2629,6 @@ async def test_event_stream_thinking_end_with_full_metadata():
                     'pydantic_ai': {
                         'signature': 'sig_xyz789',
                         'provider_name': 'anthropic',
-                        'provider_details': {'phase': 'final_answer'},
                         'id': 'thinking_456',
                     }
                 },
@@ -7854,14 +7852,14 @@ async def test_adapter_dump_messages_with_builtin_tools():
                     args={'query': 'test'},
                     tool_call_id='tool_456',
                     provider_name='openai',
-                    provider_details={'type': 'web_search_preview'},
+                    provider_details={'tool_type': 'web_search_preview'},
                 ),
                 NativeToolReturnPart(
                     tool_name='web_search',
                     content={'status': 'completed'},
                     tool_call_id='tool_456',
                     provider_name='openai',
-                    provider_details={'index': 150},
+                    provider_details={'execution_time_ms': 150},
                 ),
             ]
         ),
@@ -7895,11 +7893,9 @@ async def test_adapter_dump_messages_with_builtin_tools():
                             'pydantic_ai': {
                                 'call_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'type': 'web_search_preview'},
                                 },
                                 'return_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'index': 150},
                                 },
                             }
                         },
@@ -10042,7 +10038,7 @@ async def test_adapter_dump_messages_thinking_with_metadata():
                     id='thinking_123',
                     signature='sig_abc',
                     provider_name='anthropic',
-                    provider_details={'phase': 'final_answer'},
+                    provider_details={'model': 'claude-3'},
                 ),
                 TextPart(content='Here is my answer.'),
             ]
@@ -10068,7 +10064,6 @@ async def test_adapter_dump_messages_thinking_with_metadata():
                                 'id': 'thinking_123',
                                 'signature': 'sig_abc',
                                 'provider_name': 'anthropic',
-                                'provider_details': {'phase': 'final_answer'},
                             }
                         },
                     },
@@ -10081,6 +10076,8 @@ async def test_adapter_dump_messages_thinking_with_metadata():
     # Test roundtrip - verify metadata is preserved when loading back
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(original_messages, reloaded_messages)
+    # The unread `provider_details` key doesn't come back.
+    original_messages[0].parts[0].provider_details = None
     assert reloaded_messages == original_messages
 
 
@@ -10184,7 +10181,7 @@ async def test_adapter_text_part_with_provider_metadata():
                     content='Hello with metadata',
                     id='text_123',
                     provider_name='openai',
-                    provider_details={'phase': 'final_answer'},
+                    provider_details={'model': 'gpt-4', 'finish_reason': 'stop'},
                 ),
             ]
         ),
@@ -10208,7 +10205,6 @@ async def test_adapter_text_part_with_provider_metadata():
                             'pydantic_ai': {
                                 'id': 'text_123',
                                 'provider_name': 'openai',
-                                'provider_details': {'phase': 'final_answer'},
                             }
                         },
                     }
@@ -10220,6 +10216,8 @@ async def test_adapter_text_part_with_provider_metadata():
     # Verify roundtrip
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
+    # The unread `provider_details` keys don't come back.
+    cast(ModelResponse, messages[0]).parts[0].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -10543,7 +10541,7 @@ async def test_adapter_file_part_with_provider_metadata():
                     content=BinaryImage(data=b'file_data', media_type='image/png'),
                     id='file_123',
                     provider_name='openai',
-                    provider_details={'phase': 'final_answer'},
+                    provider_details={'generation_id': 'gen_abc'},
                 ),
             ]
         ),
@@ -10568,7 +10566,6 @@ async def test_adapter_file_part_with_provider_metadata():
                             'pydantic_ai': {
                                 'id': 'file_123',
                                 'provider_name': 'openai',
-                                'provider_details': {'phase': 'final_answer'},
                             }
                         },
                     }
@@ -10580,6 +10577,8 @@ async def test_adapter_file_part_with_provider_metadata():
     # Verify roundtrip
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
+    # The unread `provider_details` key doesn't come back.
+    cast(ModelResponse, messages[0]).parts[0].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -10790,14 +10789,14 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
                     tool_call_id='bt_123',
                     id='call_456',
                     provider_name='openai',
-                    provider_details={'type': 'web_search_preview'},
+                    provider_details={'tool_type': 'web_search_preview'},
                 ),
                 NativeToolReturnPart(
                     tool_name='web_search',
                     content='{"results":[]}',  # JSON string for roundtrip compatibility
                     tool_call_id='bt_123',
                     provider_name='openai',
-                    provider_details={'index': 150},
+                    provider_details={'execution_time_ms': 150},
                 ),
             ]
         ),
@@ -10832,11 +10831,9 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
                                 'call_meta': {
                                     'id': 'call_456',
                                     'provider_name': 'openai',
-                                    'provider_details': {'type': 'web_search_preview'},
                                 },
                                 'return_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'index': 150},
                                 },
                             }
                         },
@@ -10852,6 +10849,9 @@ async def test_adapter_builtin_tool_part_with_provider_metadata():
     # Verify roundtrip
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
+    # The unread `provider_details` keys don't come back.
+    cast(ModelResponse, messages[1]).parts[0].provider_details = None
+    cast(ModelResponse, messages[1]).parts[1].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -10867,14 +10867,14 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
                     tool_call_id='bt_err_123',
                     id='call_err_456',
                     provider_name='openai',
-                    provider_details={'type': 'web_search_preview'},
+                    provider_details={'tool_type': 'web_search_preview'},
                 ),
                 NativeToolReturnPart(
                     tool_name='web_search',
                     content='Search failed: rate limit exceeded',
                     tool_call_id='bt_err_123',
                     provider_name='openai',
-                    provider_details={'index': 429},
+                    provider_details={'error_code': 'RATE_LIMIT'},
                     outcome='failed',
                 ),
             ]
@@ -10911,11 +10911,10 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
                                 'call_meta': {
                                     'id': 'call_err_456',
                                     'provider_name': 'openai',
-                                    'provider_details': {'type': 'web_search_preview'},
                                 },
                                 'return_meta': {
                                     'provider_name': 'openai',
-                                    'provider_details': {'index': 429},
+                                    'provider_details': {'error_code': 'RATE_LIMIT'},
                                 },
                             }
                         },
@@ -10930,6 +10929,8 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
     # Verify roundtrip
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
+    # The call's unread `provider_details` key doesn't come back; the return's `error_code` does.
+    cast(ModelResponse, messages[1]).parts[0].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -11131,7 +11132,7 @@ async def test_adapter_dump_messages_tool_error_with_provider_metadata():
                     tool_call_id='tc_fail',
                     id='call_fail_id',
                     provider_name='google',
-                    provider_details={'phase': 'final_answer'},
+                    provider_details={'attempt': 1},
                 ),
             ]
         ),
@@ -11175,7 +11176,6 @@ async def test_adapter_dump_messages_tool_error_with_provider_metadata():
                             'pydantic_ai': {
                                 'id': 'call_fail_id',
                                 'provider_name': 'google',
-                                'provider_details': {'phase': 'final_answer'},
                                 'outcome': 'retried',
                             }
                         },
@@ -11203,7 +11203,7 @@ async def test_event_stream_text_with_provider_metadata():
             content='Hello with details',
             id='text_event_id',
             provider_name='openai',
-            provider_details={'phase': 'final_answer'},
+            provider_details={'model': 'gpt-4', 'tokens': 10},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartEndEvent(index=0, part=part)
@@ -11235,7 +11235,6 @@ async def test_event_stream_text_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'text_event_id',
                         'provider_name': 'openai',
-                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -11247,7 +11246,6 @@ async def test_event_stream_text_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'text_event_id',
                         'provider_name': 'openai',
-                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -11258,7 +11256,6 @@ async def test_event_stream_text_with_provider_metadata():
                     'pydantic_ai': {
                         'id': 'text_event_id',
                         'provider_name': 'openai',
-                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -12022,7 +12019,7 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
             id='think_delta',
             signature='initial_sig',
             provider_name='anthropic',
-            provider_details={'phase': 'final_answer'},
+            provider_details={'model': 'claude'},
         )
         yield PartStartEvent(index=0, part=part)
         yield PartDeltaEvent(
@@ -12031,7 +12028,7 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
                 content_delta='thinking...',
                 signature_delta='updated_sig',
                 provider_name='anthropic',
-                provider_details={'index': 1},
+                provider_details={'chunk': 1},
             ),
         )
         yield PartEndEvent(
@@ -12072,7 +12069,6 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
                         'id': 'think_delta',
                         'signature': 'initial_sig',
                         'provider_name': 'anthropic',
-                        'provider_details': {'phase': 'final_answer'},
                     }
                 },
             },
@@ -12084,7 +12080,6 @@ async def test_event_stream_thinking_delta_with_provider_metadata():
                     'pydantic_ai': {
                         'provider_name': 'anthropic',
                         'signature': 'updated_sig',
-                        'provider_details': {'index': 1},
                     }
                 },
             },
@@ -18508,3 +18503,613 @@ def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: 
         (part.content, part.context_id, part.dynamic_ref)
         for part in iter_message_parts(loaded, ModelRequest, SystemPromptPart)
     ] == [('Be brief.', *expected)]
+
+
+_UNREAD_KEY = 'unread_probe_key'
+_UNREAD_VALUE = 'retrieved chunk text'
+
+
+def _native_pair(call_details: dict[str, Any], return_details: dict[str, Any] | None = None) -> list[ModelResponsePart]:
+    return [
+        NativeToolCallPart(
+            'web_search', {'q': 'x'}, tool_call_id='srv_1', provider_name='anthropic', provider_details=call_details
+        ),
+        NativeToolReturnPart(
+            'web_search',
+            {'ok': True},
+            tool_call_id='srv_1',
+            provider_name='anthropic',
+            provider_details=return_details if return_details is not None else {_UNREAD_KEY: _UNREAD_VALUE},
+        ),
+    ]
+
+
+def _search_pair(call_details: dict[str, Any], return_details: dict[str, Any] | None = None) -> list[ModelResponsePart]:
+    return [
+        NativeToolSearchCallPart(
+            args={'queries': ['w']},
+            tool_call_id='srv_1',
+            provider_name='anthropic',
+            provider_details=call_details,
+        ),
+        NativeToolSearchReturnPart(
+            content={'discovered_tools': [{'name': 'f'}]},
+            tool_call_id='srv_1',
+            provider_name='anthropic',
+            provider_details=return_details if return_details is not None else {_UNREAD_KEY: _UNREAD_VALUE},
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ('part_id', 'parts', 'find_type', 'key', 'value'),
+    [
+        pytest.param(
+            'text.phase',
+            [
+                TextPart(
+                    'hi', provider_name='openai', provider_details={'phase': 'commentary', _UNREAD_KEY: _UNREAD_VALUE}
+                )
+            ],
+            TextPart,
+            'phase',
+            'commentary',
+            id='text.phase',
+        ),
+        pytest.param(
+            'text.thought_signature',
+            [
+                TextPart(
+                    'hi',
+                    provider_name='google',
+                    provider_details={'thought_signature': 'sig', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            TextPart,
+            'thought_signature',
+            'sig',
+            id='text.thought_signature',
+        ),
+        pytest.param(
+            'thinking.tool_plan',
+            [
+                ThinkingPart(
+                    'hmm', provider_name='cohere', provider_details={'tool_plan': 'plan', _UNREAD_KEY: _UNREAD_VALUE}
+                )
+            ],
+            ThinkingPart,
+            'tool_plan',
+            'plan',
+            id='thinking.tool_plan',
+        ),
+        pytest.param(
+            'thinking.type',
+            [
+                ThinkingPart(
+                    'hmm', provider_name='openrouter', provider_details={'type': 'thinking', _UNREAD_KEY: _UNREAD_VALUE}
+                )
+            ],
+            ThinkingPart,
+            'type',
+            'thinking',
+            id='thinking.type',
+        ),
+        pytest.param(
+            'thinking.format',
+            [
+                ThinkingPart(
+                    'hmm',
+                    provider_name='openrouter',
+                    provider_details={'format': 'anthropic-claude-v1', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ThinkingPart,
+            'format',
+            'anthropic-claude-v1',
+            id='thinking.format',
+        ),
+        pytest.param(
+            'thinking.index',
+            [
+                ThinkingPart(
+                    'hmm', provider_name='openrouter', provider_details={'index': 3, _UNREAD_KEY: _UNREAD_VALUE}
+                )
+            ],
+            ThinkingPart,
+            'index',
+            3,
+            id='thinking.index',
+        ),
+        pytest.param(
+            'thinking.thought_signature',
+            [
+                ThinkingPart(
+                    'hmm',
+                    provider_name='google',
+                    provider_details={'thought_signature': 'sig', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ThinkingPart,
+            'thought_signature',
+            'sig',
+            id='thinking.thought_signature',
+        ),
+        pytest.param(
+            'thinking.raw_content',
+            [
+                ThinkingPart(
+                    'hmm',
+                    provider_name='openai',
+                    provider_details={'raw_content': 'raw reasoning', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ThinkingPart,
+            'raw_content',
+            'raw reasoning',
+            id='thinking.raw_content',
+        ),
+        pytest.param(
+            'thinking.timing_item',
+            [
+                ThinkingPart(
+                    'hmm',
+                    provider_name='openai',
+                    provider_details={'timing_item': {'type': 'current_time_reminder'}, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ThinkingPart,
+            'timing_item',
+            {'type': 'current_time_reminder'},
+            id='thinking.timing_item',
+        ),
+        pytest.param(
+            'file.thought_signature',
+            [
+                FilePart(
+                    BinaryImage(data=b'img', media_type='image/png'),
+                    provider_name='google',
+                    provider_details={'thought_signature': 'sig', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            FilePart,
+            'thought_signature',
+            'sig',
+            id='file.thought_signature',
+        ),
+        pytest.param(
+            'tool-call.thought_signature',
+            [
+                ToolCallPart(
+                    'f',
+                    {'a': 1},
+                    'c1',
+                    provider_name='google',
+                    provider_details={'thought_signature': 'sig', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'thought_signature',
+            'sig',
+            id='tool-call.thought_signature',
+        ),
+        pytest.param(
+            'tool-call.extra_content',
+            [
+                ToolCallPart(
+                    'f',
+                    {'a': 1},
+                    'c1',
+                    provider_name='google',
+                    provider_details={'extra_content': {'custom': {'a': 1}}, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'extra_content',
+            {'custom': {'a': 1}},
+            id='tool-call.extra_content',
+        ),
+        pytest.param(
+            'tool-call.namespace',
+            [
+                ToolCallPart(
+                    'f',
+                    {'a': 1},
+                    'c1',
+                    provider_name='openai',
+                    provider_details={'namespace': 'ns', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'namespace',
+            'ns',
+            id='tool-call.namespace',
+        ),
+        pytest.param(
+            'tool-call.computer_call',
+            [
+                ToolCallPart(
+                    'computer',
+                    {},
+                    'c1',
+                    provider_name='openai',
+                    provider_details={'computer_call': {'id': 'cu_1'}, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'computer_call',
+            {'id': 'cu_1'},
+            id='tool-call.computer_call',
+        ),
+        pytest.param(
+            'tool-call.computer_block',
+            [
+                ToolCallPart(
+                    'computer',
+                    {},
+                    'c1',
+                    provider_name='anthropic',
+                    provider_details={'computer_block': {'id': 'b1'}, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'computer_block',
+            {'id': 'b1'},
+            id='tool-call.computer_block',
+        ),
+        pytest.param(
+            'tool-call.computer_tool_version',
+            [
+                ToolCallPart(
+                    'computer',
+                    {},
+                    'c1',
+                    provider_name='anthropic',
+                    provider_details={'computer_tool_version': 'computer_20250124', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'computer_tool_version',
+            'computer_20250124',
+            id='tool-call.computer_tool_version',
+        ),
+        pytest.param(
+            'tool-call.gemini_call',
+            [
+                ToolCallPart(
+                    'computer',
+                    {},
+                    'c1',
+                    provider_name='google',
+                    provider_details={'gemini_call': {'name': 'click_at'}, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'gemini_call',
+            {'name': 'click_at'},
+            id='tool-call.gemini_call',
+        ),
+        pytest.param(
+            'tool-call.display_size',
+            [
+                ToolCallPart(
+                    'computer',
+                    {},
+                    'c1',
+                    provider_name='google',
+                    provider_details={'display_size': [1000, 1000], _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'display_size',
+            [1000, 1000],
+            id='tool-call.display_size',
+        ),
+        pytest.param(
+            'tool-call.held_modifiers',
+            [
+                ToolCallPart(
+                    'computer',
+                    {},
+                    'c1',
+                    provider_name='google',
+                    provider_details={'held_modifiers': ['shift'], _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'held_modifiers',
+            ['shift'],
+            id='tool-call.held_modifiers',
+        ),
+        pytest.param(
+            'builtin-call.anthropic_caller',
+            _native_pair(
+                {'anthropic_caller': {'type': 'code_execution_20250825', 'tool_id': 't1'}, _UNREAD_KEY: _UNREAD_VALUE}
+            ),
+            NativeToolCallPart,
+            'anthropic_caller',
+            {'type': 'code_execution_20250825', 'tool_id': 't1'},
+            id='builtin-call.anthropic_caller',
+        ),
+        pytest.param(
+            'builtin-call.anthropic_tool_name',
+            _native_pair({'anthropic_tool_name': 'bash_code_execution', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolCallPart,
+            'anthropic_tool_name',
+            'bash_code_execution',
+            id='builtin-call.anthropic_tool_name',
+        ),
+        pytest.param(
+            'builtin-call.timing_item',
+            _native_pair({'timing_item': {'type': 'x'}, _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolCallPart,
+            'timing_item',
+            {'type': 'x'},
+            id='builtin-call.timing_item',
+        ),
+        pytest.param(
+            'builtin-call.function_name',
+            _native_pair({'function_name': 'browse_page', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolCallPart,
+            'function_name',
+            'browse_page',
+            id='builtin-call.function_name',
+        ),
+        pytest.param(
+            'builtin-call.deepseek_web_tool',
+            _native_pair({'deepseek_web_tool': {'kind': 'search'}, _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolCallPart,
+            'deepseek_web_tool',
+            {'kind': 'search'},
+            id='builtin-call.deepseek_web_tool',
+        ),
+        pytest.param(
+            'builtin-call.thought_signature',
+            _native_pair({'thought_signature': 'sig', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolCallPart,
+            'thought_signature',
+            'sig',
+            id='builtin-call.thought_signature',
+        ),
+        pytest.param(
+            'search-call.strategy',
+            _search_pair({'strategy': 'regex', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchCallPart,
+            'strategy',
+            'regex',
+            id='search-call.strategy',
+        ),
+        pytest.param(
+            'search-call.extra_input',
+            _search_pair({'extra_input': {'limit': 3}, _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchCallPart,
+            'extra_input',
+            {'limit': 3},
+            id='search-call.extra_input',
+        ),
+        pytest.param(
+            'search-call.call_id',
+            _search_pair({'call_id': 'call_x', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchCallPart,
+            'call_id',
+            'call_x',
+            id='search-call.call_id',
+        ),
+        pytest.param(
+            'search-call.status',
+            _search_pair({'status': 'incomplete', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchCallPart,
+            'status',
+            'incomplete',
+            id='search-call.status',
+        ),
+        pytest.param(
+            'builtin-return.anthropic_caller',
+            _native_pair(
+                {}, {'anthropic_caller': {'type': 'web_search_20250305', 'tool_id': 't1'}, _UNREAD_KEY: _UNREAD_VALUE}
+            ),
+            NativeToolReturnPart,
+            'anthropic_caller',
+            {'type': 'web_search_20250305', 'tool_id': 't1'},
+            id='builtin-return.anthropic_caller',
+        ),
+        pytest.param(
+            'builtin-return.anthropic_tool_name',
+            _native_pair({}, {'anthropic_tool_name': 'bash_code_execution', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'anthropic_tool_name',
+            'bash_code_execution',
+            id='builtin-return.anthropic_tool_name',
+        ),
+        pytest.param(
+            'builtin-return.timing_item',
+            _native_pair({}, {'timing_item': {'type': 'x'}, _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'timing_item',
+            {'type': 'x'},
+            id='builtin-return.timing_item',
+        ),
+        pytest.param(
+            'builtin-return.status',
+            _native_pair({}, {'status': 'success', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'status',
+            'success',
+            id='builtin-return.status',
+        ),
+        pytest.param(
+            'builtin-return.error',
+            _native_pair({}, {'error': 'boom', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'error',
+            'boom',
+            id='builtin-return.error',
+        ),
+        pytest.param(
+            'builtin-return.encrypted_content',
+            _native_pair({}, {'encrypted_content': 'enc', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'encrypted_content',
+            'enc',
+            id='builtin-return.encrypted_content',
+        ),
+        pytest.param(
+            'builtin-return.deepseek_web_tool',
+            _native_pair({}, {'deepseek_web_tool': {'kind': 'search'}, _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'deepseek_web_tool',
+            {'kind': 'search'},
+            id='builtin-return.deepseek_web_tool',
+        ),
+        pytest.param(
+            'builtin-return.thought_signature',
+            _native_pair({}, {'thought_signature': 'sig', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolReturnPart,
+            'thought_signature',
+            'sig',
+            id='builtin-return.thought_signature',
+        ),
+        pytest.param(
+            'search-return.error_code',
+            _search_pair({}, {'error_code': 'max_uses_exceeded', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchReturnPart,
+            'error_code',
+            'max_uses_exceeded',
+            id='search-return.error_code',
+        ),
+        pytest.param(
+            'search-return.call_id',
+            _search_pair({}, {'call_id': 'call_x', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchReturnPart,
+            'call_id',
+            'call_x',
+            id='search-return.call_id',
+        ),
+        pytest.param(
+            'search-return.id',
+            _search_pair({}, {'id': 'out_1', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchReturnPart,
+            'id',
+            'out_1',
+            id='search-return.id',
+        ),
+        pytest.param(
+            'search-return.status',
+            _search_pair({}, {'status': 'completed', _UNREAD_KEY: _UNREAD_VALUE}),
+            NativeToolSearchReturnPart,
+            'status',
+            'completed',
+            id='search-return.status',
+        ),
+    ],
+)
+def test_dump_load_keeps_each_replayed_provider_details_key(
+    part_id: str, parts: list[ModelResponsePart], find_type: type[ModelResponsePart], key: str, value: Any
+) -> None:
+    """One case per replay read in `messages.py`'s per-kind table: the read key survives a Vercel dump and load,
+    and the unread key beside it does not.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('q')]),
+        ModelResponse(parts=parts),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    found = next(part for message in reloaded for part in message.parts if isinstance(part, find_type))
+    details = found.provider_details or {}
+    assert details.get(key) == value, part_id
+    assert _UNREAD_KEY not in details, part_id
+
+
+def test_dump_load_keeps_a_google_interactions_step_whole():
+    """A native part marked as a Google Interactions step replays its whole `provider_details` dict, so every key
+    survives, including one no key list names.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    step = {
+        'type': 'google_search_call',
+        'id': 'srv_1',
+        'signature': 'c2ln',
+        'google_interactions_step_index': 0,
+        'custom_field': 'kept whole',
+    }
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('q')]),
+        ModelResponse(parts=_native_pair(step)),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    found = next(part for message in reloaded for part in message.parts if isinstance(part, NativeToolCallPart))
+    assert found.provider_details == step
+
+
+async def test_event_stream_keeps_only_replayed_keys_of_thinking_provider_details():
+    """The stream's thinking chunks carry the keys replay reads and drop the rest, as `dump_messages` does.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    part = ThinkingPart(
+        'hmm',
+        provider_name='openai',
+        provider_details={'raw_content': 'raw reasoning', 'timing_item': {'type': 'x'}, _UNREAD_KEY: _UNREAD_VALUE},
+    )
+
+    async def events():
+        yield PartStartEvent(index=0, part=part)
+        yield PartEndEvent(index=0, part=part)
+
+    chunks = [chunk async for chunk in VercelAIEventStream().transform_stream(events())]
+    payload = json.dumps([chunk.model_dump(mode='json', by_alias=True) for chunk in chunks])
+    assert 'raw reasoning' in payload
+    assert _UNREAD_VALUE not in payload
+
+
+async def test_builtin_tool_call_stream_keeps_only_replayed_keys_of_provider_details():
+    """The stream's builtin tool call chunk carries the keys replay reads and drops the rest.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    part = NativeToolCallPart(
+        'code_execution',
+        {'code': '1+1'},
+        tool_call_id='srv_1',
+        provider_name='anthropic',
+        provider_details={
+            'anthropic_caller': {'type': 'code_execution_20250825', 'tool_id': 't1'},
+            _UNREAD_KEY: _UNREAD_VALUE,
+        },
+    )
+    chunks = [chunk async for chunk in VercelAIEventStream().handle_builtin_tool_call_end(part)]
+    payload = json.dumps([chunk.model_dump(mode='json', by_alias=True) for chunk in chunks])
+    assert _UNREAD_VALUE not in payload
+    [chunk] = chunks
+    assert isinstance(chunk, ToolInputAvailableChunk)
+    assert chunk.provider_metadata == snapshot(
+        {
+            'pydantic_ai': {
+                'provider_name': 'anthropic',
+                'provider_details': {'anthropic_caller': {'type': 'code_execution_20250825', 'tool_id': 't1'}},
+            }
+        }
+    )
+
+
+async def test_tool_call_stream_keeps_only_replayed_keys_of_provider_details():
+    """The stream's tool call chunk carries the keys replay reads and drops the rest.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    part = ToolCallPart(
+        'f',
+        {'a': 1},
+        'c1',
+        provider_name='openai',
+        provider_details={'namespace': 'ns', _UNREAD_KEY: _UNREAD_VALUE},
+    )
+    chunks = [chunk async for chunk in VercelAIEventStream().handle_tool_call_start(part)]
+    payload = json.dumps([chunk.model_dump(mode='json', by_alias=True) for chunk in chunks])
+    assert _UNREAD_VALUE not in payload
+    [chunk] = [c for c in chunks if isinstance(c, ToolInputStartChunk)]
+    assert chunk.provider_metadata == snapshot(
+        {'pydantic_ai': {'provider_name': 'openai', 'provider_details': {'namespace': 'ns'}}}
+    )

@@ -18,8 +18,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolReturnPart,
     WebCitationSource,
-    _replay_provider_details,  # pyright: ignore[reportPrivateUsage]
-    _tool_search_provider_details,  # pyright: ignore[reportPrivateUsage]
+    _replayed_provider_details,  # pyright: ignore[reportPrivateUsage]
     tool_return_ta,
 )
 from pydantic_ai.ui._utils import (
@@ -125,15 +124,15 @@ def load_provider_metadata(provider_metadata: ProviderMetadata | None) -> dict[s
 def dump_provider_metadata(
     wrapper_key: str | None = PROVIDER_METADATA_KEY,
     *,
-    tool_search: bool = False,
+    part_kind: str | None = None,
     **kwargs: ProviderDetailsDelta | ForceDownloadMode | str | list[Any] | None,
 ) -> dict[str, Any] | None:
     """Dump provider metadata from keyword arguments.
 
     Args:
         wrapper_key: The key to wrap the metadata in. Defaults to 'pydantic_ai'.
-        tool_search: Whether the `provider_details` are a native tool search part's, which keep only the search
-            `strategy` replay needs, as `sanitize_messages` keeps inbound.
+        part_kind: The `part_kind` of the response part the `provider_details` are from, which sets the keys replay
+            needs.
         **kwargs: The keyword arguments to dump. `provider_details` keeps only the keys replay needs.
 
     Returns:
@@ -153,8 +152,10 @@ def dump_provider_metadata(
         # Only the keys replay needs go to the client. The rest, such as a provider's retrieved citation text, stay
         # server-side, as `ui_visibility` hides a tool's result but not the text it fed.
         details = kwargs['provider_details']
-        keep_details = _tool_search_provider_details if tool_search else _replay_provider_details
-        kwargs['provider_details'] = keep_details(details) if is_str_dict(details) else None
+        # A callable `ProviderDetailsDelta` (a streamed delta's transient merge callback, which resolves to a
+        # concrete dict only once applied to its part) is not a dict, so it drops here as it does in JSON
+        # serialization, where `_serialize_provider_details_delta` emits it as `null`.
+        kwargs['provider_details'] = _replayed_provider_details(part_kind, details) if is_str_dict(details) else None
     filtered = {k: v for k, v in kwargs.items() if v is not None}
     if wrapper_key:
         return {wrapper_key: filtered} if filtered else None
@@ -225,6 +226,7 @@ def dump_text_metadata(
     first = parts[0]
     provider_name = first.provider_name or next((part.provider_name for part in parts if part.citations), None)
     return dump_provider_metadata(
+        part_kind=first.part_kind,
         id=first.id,
         provider_name=provider_name,
         provider_details=first.provider_details,

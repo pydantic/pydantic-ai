@@ -1,0 +1,106 @@
+--- expected
++++ actual
+@@ -26,25 +25,0 @@
+-    {
+-     "id": "srv_1",
+-     "type": "server_tool_use",
+-     "name": "web_search",
+-     "input": {
+-      "query": "weather"
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
+-     "tool_use_id": "srv_1",
+-     "type": "web_search_tool_result",
+-     "content": {
+-      "results": [
+-       "sunny"
+-      ]
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+@@ -144,25 +118,0 @@
+-     "id": "srv_1",
+-     "type": "server_tool_use",
+-     "name": "web_search",
+-     "input": {
+-      "query": "weather"
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
+-     "tool_use_id": "srv_1",
+-     "type": "web_search_tool_result",
+-     "content": {
+-      "results": [
+-       "sunny"
+-      ]
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
+@@ -295,25 +244,0 @@
+-     "id": "srv_1",
+-     "type": "server_tool_use",
+-     "name": "web_search",
+-     "input": {
+-      "query": "weather"
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
+-     "tool_use_id": "srv_1",
+-     "type": "web_search_tool_result",
+-     "content": {
+-      "results": [
+-       "sunny"
+-      ]
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
+@@ -463,25 +387,0 @@
+-     "id": "srv_1",
+-     "type": "server_tool_use",
+-     "name": "web_search",
+-     "input": {
+-      "query": "weather"
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
+-     "tool_use_id": "srv_1",
+-     "type": "web_search_tool_result",
+-     "content": {
+-      "results": [
+-       "sunny"
+-      ]
+-     },
+-     "caller": {
+-      "type": "web_search_20250305",
+-      "tool_id": "srv_1"
+-     }
+-    },
+-    {
