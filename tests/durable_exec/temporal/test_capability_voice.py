@@ -23,6 +23,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    ModelHTTPError,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -37,6 +38,7 @@ from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import Authority, CapabilitySource
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
@@ -248,6 +250,14 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
     ], list(inputs)
     assert _tool_voice == in_process
 
+    replay = await Replayer(
+        workflows=[LookupWorkflow],
+        plugins=[AgentPlugin(_lookup_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
 
 # --- What the capability's durable operation enqueues is held to its authority ---
 
@@ -349,6 +359,95 @@ async def test_a_statement_a_lowered_durable_operation_enqueues_is_the_capabilit
     replay = await Replayer(
         workflows=[StatusWorkflow],
         plugins=[AgentPlugin(_status_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+# --- An agent run the capability's code starts is its own conversation, on the worker too ---
+
+
+_nested_seen: list[list[ModelMessage]] = []
+
+
+def _unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    raise ModelHTTPError(status_code=503, model_name='primary', body='unavailable')
+
+
+def _backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _nested_seen.append(messages)
+    return ModelResponse(parts=[TextPart('summary')])
+
+
+# `FallbackModel` prepares the history again for each model it tries, inside the model request's activity, where only
+# the run's conversation owner says the capability's own system prompt is the conversation's.
+_nested_agent = Agent(
+    FallbackModel(FunctionModel(_unavailable, model_name='primary'), FunctionModel(_backup, model_name='backup')),
+    name='capability_voice_nested',
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+class _Delegator(AbstractCapability[Any]):
+    """Starts an agent run of its own from its hook, with a system prompt it built."""
+
+    id = 'delegator'
+    authority = 'none'
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        # Built in the capability's hook, so it carries the capability's source.
+        history = [ModelRequest(parts=[SystemPromptPart(OWN_PROMPT)])]
+        await _nested_agent.run('Summarise the run.', message_history=history)
+
+
+_delegator_agent = Agent(
+    FunctionModel(_answer),
+    name='capability_voice_delegator',
+    capabilities=[_Delegator(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class DelegatorWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _delegator_agent.run(prompt)).output
+
+
+async def test_an_agent_run_a_lowered_capability_starts_keeps_its_own_system_prompt_in_the_model_activity(
+    client: Client,
+):
+    """The run's model requests are the capability's conversation in their activity too, as in-process.
+
+    No capability's code runs there, so only the run's conversation owner carries it.
+    Not a VCR test: it pins what the nested run's model is sent; the models are `FunctionModel`s.
+    """
+    _nested_seen.clear()
+    await _delegator_agent.run('Hi')
+    assert _system_prompts(_nested_seen[-1]) == [OWN_PROMPT]
+
+    _nested_seen.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DelegatorWorkflow],
+        plugins=[AgentPlugin(_delegator_agent), AgentPlugin(_nested_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            DelegatorWorkflow.run,
+            args=['Hi'],
+            id=f'{DelegatorWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+    assert _system_prompts(_nested_seen[-1]) == [OWN_PROMPT]
+
+    replay = await Replayer(
+        workflows=[DelegatorWorkflow],
+        plugins=[AgentPlugin(_delegator_agent), AgentPlugin(_nested_agent)],
         workflow_runner=UnsandboxedWorkflowRunner(),
         data_converter=pydantic_data_converter,
     ).replay_workflow(history)
