@@ -317,7 +317,7 @@ def _lowered_refunds_agent(model: FunctionModel) -> Agent[object, str]:
 def _call_through_the_gate_around_an_unload(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Load `refunds`, call `refund_status` through its gate, unload it from a tool, then call through the gate again."""
     gated_call = {'tool_name': 'refund_status', 'args_json': '{"order_id": "A1"}'}
-    calls = [
+    calls: list[tuple[str, dict[str, str]]] = [
         ('load_capability', {'id': 'refunds'}),
         (_REFUNDS_GATE, gated_call),
         ('close_case', {}),
@@ -364,7 +364,7 @@ async def test_unload_from_a_tool_call_keeps_the_gate_tool_of_a_lowered_capabili
         (index, part.content)
         for index, message in enumerate(messages)
         for part in message.parts
-        if isinstance(part, InstructionDeltaPart) and part.id.source == _REFUNDS_BLOCK.source
+        if isinstance(part, InstructionDeltaPart) and part.id is not None and part.id.source == _REFUNDS_BLOCK.source
     ]
     assert withdrawn == (unload, None)
     assert [index < unload and _REFUNDS_GATE in str(content) for index, content in stated] == [True]
@@ -391,7 +391,7 @@ async def test_unloading_an_operator_group_withdraws_the_catalog_of_its_lowered_
             ]
 
     group_gate = 'call_toolset_ad936fcb_tool'
-    calls = [
+    calls: list[tuple[str, dict[str, str]]] = [
         ('load_capability', {'id': 'group'}),
         ('close_group', {}),
         (group_gate, {'tool_name': 'refund_status', 'args_json': '{"order_id": "A1"}'}),
