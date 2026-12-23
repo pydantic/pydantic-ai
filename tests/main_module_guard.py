@@ -18,7 +18,6 @@ import sys
 from collections.abc import Generator
 from importlib.machinery import ModuleSpec
 from types import ModuleType
-from typing import NoReturn
 
 import pytest
 
@@ -37,25 +36,28 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, object, object]:
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, object, object]:
-    result = yield
-    main, spec = item.stash[_FOUND]
-    after = sys.modules.get('__main__')
-    if after is not main or getattr(after, '__spec__', None) is not spec:
-        _restore_and_fail(main, spec, after)
+    try:
+        result = yield
+    finally:
+        # Even when a fixture's teardown raised, so what the test left never reaches the next one.
+        left_behind = _restore(*item.stash[_FOUND])
+    if left_behind is not None:
+        pytest.fail(left_behind)
     return result
 
 
-def _restore_and_fail(
-    main: ModuleType | None, spec: ModuleSpec | None, after: ModuleType | None
-) -> NoReturn:
-    """Put back the `__main__` module and spec the test found, then fail it, naming what it left behind."""
+def _restore(main: ModuleType | None, spec: ModuleSpec | None) -> str | None:
+    """Put back the `__main__` module and spec the test found if it changed them, saying what it left behind."""
+    after = sys.modules.get('__main__')
     left = getattr(after, '__spec__', None)
+    if after is main and left is spec:
+        return None
     if main is None:
         sys.modules.pop('__main__', None)
     else:
         sys.modules['__main__'] = main
         main.__spec__ = spec
-    pytest.fail(
+    return (
         f'The test left `sys.modules["__main__"]` changed: {after!r} with `__spec__` {left!r}, '
         f'where it found {main!r} with `__spec__` {spec!r}. Restore it, as `monkeypatch.setitem` would.'
     )

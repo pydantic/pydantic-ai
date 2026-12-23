@@ -265,7 +265,33 @@ def test_main_module_guard_passes_a_test_that_leaves_main_as_it_found_it() -> No
     _teardown_after(_set_up(), lambda: None)
 
 
-def test_main_module_guard_fails_a_test_that_replaces_main_and_puts_it_back(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_module_guard_passes_a_test_whose_fixtures_put_main_back() -> None:
+    """A swap a fixture undoes as it's torn down, as `monkeypatch.setitem` does, is undone before the check."""
+    main = sys.modules['__main__']
+    item = _set_up()
+
+    def swap_and_put_back() -> None:
+        sys.modules['__main__'] = ModuleType('__main__')
+        sys.modules['__main__'] = main
+
+    _teardown_after(item, swap_and_put_back)
+
+
+def test_main_module_guard_restores_main_when_a_fixture_teardown_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The teardown's own error is the one reported, but what the test left is still put back."""
+    main = sys.modules['__main__']
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    item = _set_up()
+    teardown = main_module_guard.pytest_runtest_teardown(item)
+    next(teardown)
+    sys.modules['__main__'] = ModuleType('__main__')
+
+    with pytest.raises(RuntimeError, match='finalizer failed'):
+        teardown.throw(RuntimeError('finalizer failed'))
+    assert sys.modules['__main__'] is main
+
+
+def test_main_module_guard_fails_and_restores_a_test_that_leaves_main_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
     main = sys.modules['__main__']
     monkeypatch.setitem(sys.modules, '__main__', main)
     item = _set_up()
@@ -278,7 +304,7 @@ def test_main_module_guard_fails_a_test_that_replaces_main_and_puts_it_back(monk
     assert sys.modules['__main__'] is main
 
 
-def test_main_module_guard_fails_a_test_that_changes_main_spec_and_puts_it_back(
+def test_main_module_guard_fails_and_restores_a_test_that_leaves_main_spec_changed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     main = sys.modules['__main__']
@@ -294,7 +320,7 @@ def test_main_module_guard_fails_a_test_that_changes_main_spec_and_puts_it_back(
     assert main.__spec__ is spec
 
 
-def test_main_module_guard_removes_a_main_the_test_added(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_module_guard_fails_and_removes_a_main_the_test_added(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
     item = cast(pytest.Item, SimpleNamespace(stash=pytest.Stash()))
     item.stash[main_module_guard._FOUND] = (None, None)  # pyright: ignore[reportPrivateUsage]
