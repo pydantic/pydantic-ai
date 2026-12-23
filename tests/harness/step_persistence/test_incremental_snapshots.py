@@ -829,9 +829,9 @@ class TestSnapshotDeltas:
     whole, as it was when saved.
     """
 
-    # Each size doubles both the initial history and the steps of the run, so the history and the
-    # snapshot count grow together: full copies (snapshots times history) roughly quadruple at
-    # each step, while references roughly double with the history alone.
+    # Each size doubles both the initial history and the steps of the run. References stay at one per
+    # message plus one per earlier snapshot, so they roughly double from one size to the next, while full
+    # copies (snapshots times history) grow about 3x, approaching 4x as the sizes grow.
     @pytest.mark.parametrize(
         ('turns', 'steps', 'message_count', 'full_copies', 'references'),
         [
