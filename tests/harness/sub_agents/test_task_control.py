@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 import anyio
@@ -338,12 +338,16 @@ class TestSubAgentsTaskControl:
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
 
-    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(self) -> None:
+    @pytest.mark.parametrize('settle', ['continuing_run', 'held_in_history'])
+    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(
+        self, settle: Literal['continuing_run', 'held_in_history']
+    ) -> None:
         """A report a failed run took into its request reaches a run continuing from it once (#19163).
 
         The run takes the settled task's report into its first request, then fails in `before_model_request`, before
         acknowledging it, so the owner still holds the report undelivered. Continuing from the failed run's messages
-        would otherwise deliver it again next to the copy the history holds.
+        would otherwise deliver it again next to the copy the history holds. Code can also settle it through the owner
+        with `held_in_history`, which runs no longer call.
         """
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
@@ -396,6 +400,10 @@ class TestSubAgentsTaskControl:
                     await owner.held_in_history([ModelRequest(parts=[stale, replace(held, task_id='unknown')])])
                     assert not record.delivered
 
+                    if settle == 'held_in_history':
+                        await owner.held_in_history(messages)
+                        assert record.delivered
+                        return
                     result = await agent().run(None, message_history=list(messages), conversation_id='session')
         assert len(reports(result.all_messages())) == 1
         assert record.delivered
