@@ -140,14 +140,14 @@ def keeps_canonical_registration() -> bool:
 def _redefined_with_other_fields(event_cls: type, value: object) -> bool:
     """Whether `value` is an instance of an earlier definition of `event_cls` that declared other fields.
 
-    Such as one made before an edited class was defined again by `importlib.reload`. Compares the field names, and
-    whether the constructor takes each, which is what `_canonicalize` reads.
+    Such as one made before an edited class was defined again by `importlib.reload`. Compares the field names, which
+    is what `_canonicalize` reads off the instance.
     """
     value_type = type(value)
     if value_type is event_cls or not is_redefinition(event_cls, value_type):
         return False
-    fields = {f.name: f.init for f in dataclasses.fields(event_cls)}
-    return fields != {f.name: f.init for f in dataclasses.fields(value_type)}
+    names = {f.name for f in dataclasses.fields(event_cls)}
+    return names != {f.name for f in dataclasses.fields(value_type)}
 
 
 def _canonicalize(value: object, event_cls: type) -> Any:

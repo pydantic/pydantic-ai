@@ -591,6 +591,7 @@ def test_an_event_made_before_its_class_was_redefined_with_other_fields_is_saved
     """An event whose class was defined again with an added field is saved with its own fields, as parts are (#19736).
 
     Custom events go through a family schema with no late-registration config, so this covers that path too.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
     """
     old_fields: dict[str, Any] = {'note': 'kept'}
     old = _define_report_event({'note': str}, {})(**old_fields)

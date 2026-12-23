@@ -443,6 +443,7 @@ def test_a_part_made_before_its_class_was_redefined_with_other_fields_is_saved_a
 
     Before #19736, saving it rebuilt it as the new class by reading the new class's fields off it: a field the new
     class added raised `AttributeError`, and one it removed was dropped from the saved history.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
     """
     old = _report_part(_define_report_part(old_fields, {}), **{name: saved[name] for name in old_fields})
     new_cls = _define_report_part(new_fields, new_defaults)
@@ -471,6 +472,7 @@ def test_a_part_whose_class_was_defined_again_with_the_same_fields_is_saved_as_t
 
     Redefined, as a re-run notebook cell does, the registered class is the newer one. In a durable engine's isolated
     replay, such as Temporal's workflow sandbox, it stays the host's, and the replay's copy is saved as the host's.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
     """
     first = _define_report_part({'note': str}, {})
     if isolated:
