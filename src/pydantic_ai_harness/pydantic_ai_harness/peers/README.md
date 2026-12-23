@@ -87,7 +87,7 @@ For receive-only agents that accept messages delivered by the host (for example 
 
 ## Multi-process and custom networks
 
-`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode (Linux, macOS, and Windows). Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
+`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode (Linux, macOS, and Windows). Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks, group- or world-writable directories even with the sticky bit, such as `/tmp`, and files another user owns), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python
 from pydantic_ai import Agent
@@ -137,10 +137,6 @@ For multi-worker servers across machines (such as a Postgres-backed service) or 
 
 Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
-### Deprecations
-
-The older split types `PeerConnection`, `PeerInbox`, and `LocalPeerInbox`, along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
-
 ### Wire format
 
 `TypeAdapter(PeerMessage)` is the harness-neutral message format, so an adapter for an agent outside Pydantic AI can exchange messages with a host network:
@@ -173,6 +169,7 @@ Find peer messages in history by type or with `read_peer_message(part)`, which r
 - Each `take` passes a deterministic per-step `read_key`, so a crash after the backend commits a batch replays the exact same batch on retry.
 - Each `send` passes an `idempotency_key` (`run_id:run_step:tool_call_id`), so a retried send does not deliver a duplicate message.
 - When a durable engine suspends or evicts a run while waiting on an external event or timer, `Peers` leaves the inbox claim held until the run resumes and finishes. Terminal errors release the claim so the next run can read pending messages. On engines that suspend or evict by cancelling the run (`keeps_tasks_across_waits=False`, such as Hatchet, AWS Lambda, Absurd, and pgtask), `Peers` cannot distinguish idle eviction from terminal cancellation, so a `CancelledError` also leaves the claim held until `claim_ttl_seconds` reaps it.
+- A `Peers(..., defer_loading=True)` the model loads mid-run follows the same rules, releasing its claim when the run ends, or earlier if it is unloaded. A durable run recorded before that release existed replays without it, through a replay patch on engines that support one, and leaves the claim for `claim_ttl_seconds` to reap.
 - `claimed_at` is refreshed only on `take()`. On backends with a finite `claim_ttl_seconds` (such as `SqlitePeerNetwork` and `LocalSocketPeerNetwork`, both defaulting to `300.0` seconds), if a run suspends or a single active step (such as a slow tool call) runs longer than `claim_ttl_seconds` while holding unacknowledged messages, another run can reap the claim and receive those messages (at-least-once delivery), and the first run's late `acknowledge`/`release` is fenced off. Set `claim_ttl_seconds=None` (or higher than your maximum wait or step duration) when runs can stay between `take()` calls longer than 5 minutes. `InMemoryPeerNetwork` defaults to `claim_ttl_seconds=None`; if you use it under an engine whose `keeps_tasks_across_waits` is `False`, pass a finite `claim_ttl_seconds` so a cancelled run does not hold the mailbox claim indefinitely.
 - Use a persistent `PeerNetwork` (such as `SqlitePeerNetwork` on one machine or a database-backed network across workers) when runs can recover in a new process.
 

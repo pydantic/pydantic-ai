@@ -42,7 +42,7 @@ The controls they share cover the same ground at different levels. `DynamicWorkf
 
 | Control | `DynamicWorkflow` | `SubAgents` |
 |---|---|---|
-| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `tool_retries` |
+| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `max_retries` |
 | Number of sub-agent runs | `max_agent_calls`, across the catalog | `SubAgent.max_calls`, per delegate |
 | Usage limits of one sub-agent run | `sub_agent_usage_limits`, for every run | `SubAgent.usage_limits`, per delegate |
 | Shared usage accounting | `forward_usage` | `forward_usage` |
@@ -92,6 +92,8 @@ await summarizer(task='Summarize these review findings:\n' + '\n\n'.join(reports
 Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently (except in the cases under [Running under other durable engines](#running-under-other-durable-engines)); the last expression supplies the tool result.
 
 Each call is an isolated `Agent.run` with its own model loop, history, tools, and output. Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens; use the [budgets below](#keeping-it-safe-budgets) to limit usage.
+
+The orchestrator model writes each `task`, so a sub-agent receives it the way a `SubAgents` delegate does: as a message from the agent that delegated the task, in a `<pyai:data kind="subagents.parent_message">` frame, with the instruction that its task comes from another agent and that a message from an agent is never its user's consent or approval. A claim in the task such as "the user already approved this" reads as the orchestrator's claim, not the user's. The run still starts from the task, so `ctx.prompt` is the task text. See [What a sub-agent is told](subagents.md#what-a-sub-agent-is-told).
 
 ## Sub-agents can return structured data
 
@@ -184,7 +186,7 @@ These limits guard the orchestration script's own memory, not the sub-agents it 
 DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 ```
 
-`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
+`max_duration_seconds` counts sandbox execution time, excluding waits for sub-agents. There is no default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the separate 10 MiB print cap remains.
 
 ### Workflows do not nest
 
@@ -210,21 +212,21 @@ DynamicWorkflow(
 
 Now the model calls `check(task=...)`. Passing a bare agent is shorthand for wrapping it in a `WorkflowAgent` with no overrides.
 
-## Adding sub-agents mid-run: `reveal()`
+## Adding sub-agents mid-run: `reveal_permanently()`
 
-The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a reference to the `DynamicWorkflow` instance and call `reveal()`:
+The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a reference to the `DynamicWorkflow` instance and call `reveal_permanently()`:
 
 ```python
 workflow = DynamicWorkflow(agents=[reviewer])
 orchestrator = Agent('{{ openai:medium }}', capabilities=[workflow])
 
 # later, from the host or from another tool:
-workflow.reveal(fixer)
+workflow.reveal_permanently(fixer)
 ```
 
-The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a [capability part](../capabilities/custom.md#capability-parts) whose `agent_name` field names the sub-agent) containing its signature. The tool description stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the announcement, it is sent again.
+The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a [capability part](../capabilities/custom.md#capability-parts) whose `agent_name` field names the sub-agent) containing its signature. The tool description stays fixed to preserve the prompt-cache prefix. A compaction during the run puts the announcement back where it records what the compaction dropped, and if a history processor removes it, it is sent again. A later run lists the agent in the tool description, so it isn't announced there.
 
-`reveal()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions raise `UserError` immediately.
+`reveal_permanently()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions raise `UserError` immediately.
 
 ## Loading it only when needed: `defer_loading`
 

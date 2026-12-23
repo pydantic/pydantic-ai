@@ -312,7 +312,17 @@ domain, so add `allowed_domains` to bound where such a request can go.
 
 ## Session reuse
 
-`session_scope` controls how long a browser lives:
+`session_scope` controls how long a browser lives, in words the three browser capabilities share: `'call'` is
+one tool call, `'run'` is one agent run, and `'agent'` is across the agent's runs until `aclose()` is called or the
+`async with` block ends. Which values each supports:
+
+| Capability | `'call'` | `'run'` | `'agent'` |
+| --- | --- | --- | --- |
+| [`PlaywrightBrowser`](../playwright/README.md) | not available | always (no `session_scope` parameter) | not available |
+| [`CDPBrowser`](../cdp_browser/README.md) | not available | default | supported |
+| `BrowserUse` | default | not available | supported |
+
+For `BrowserUse`:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
   when the call ends when cleanup succeeds. No browser state carries over, and

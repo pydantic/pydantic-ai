@@ -1,22 +1,78 @@
-"""The MCP Apps (SEP-1865) record `MCPToolset` attaches to a tool return.
+"""MCP metadata records (`'mcp_app'` and `'mcp_result'`) `MCPToolset` attaches to tool returns.
 
-This module has no `mcp` dependency, so the UI adapters can read the record without the `mcp` extra.
+This module has no `mcp` dependency, so instrumentation and UI adapters can read and redact
+these records without the `mcp` extra.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final, cast
+import json
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypeAlias, cast
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
-from ._utils import is_str_dict
+from ._utils import is_list, is_str_dict
 
 if TYPE_CHECKING:
     from .tools import ToolDefinition
 
 MCP_APP_METADATA_KEY: Final = 'mcp_app'
-"""Key under which the record sits in `ToolReturnPart.metadata`."""
+"""Key under which the MCP Apps record sits in `ToolReturnPart.metadata`."""
+
+MCP_RESULT_METADATA_KEY: Final = 'mcp_result'
+"""Key under which `MCPToolset` stores tool-result `_meta` and `audience=['user']` blocks in `ToolReturnPart.metadata`.
+
+The value is an `MCPResultMetadataWire` encoded as one JSON string: a server controls how deep its `_meta` nests,
+and a string keeps that nesting out of every serializer and parser message history goes through.
+"""
+
+MCPContentBlockType: TypeAlias = Literal['text', 'image', 'audio', 'resource', 'resource_link']
+
+
+class MCPContentMetaWire(TypedDict):
+    """Wire entry for an assistant-visible MCP content block carrying `_meta` (JSON-encoded with the record)."""
+
+    index: int
+    """Zero-based index of the block in `CallToolResult.content`."""
+
+    assistant_index: int
+    """Zero-based index of the block among assistant-visible content blocks."""
+
+    type: MCPContentBlockType
+    """MCP content block discriminator (`'text'`, `'image'`, `'audio'`, `'resource'`, or `'resource_link'`)."""
+
+    meta: NotRequired[dict[str, Any]]
+    """Outer `_meta` on the content block."""
+
+    resource_meta: NotRequired[dict[str, Any]]
+    """Inner `resource._meta` when `type == 'resource'` (`EmbeddedResource`)."""
+
+    uri: NotRequired[str]
+    """Resource URI when `type` is `'resource'` or `'resource_link'`."""
+
+
+class MCPUserBlockWire(TypedDict):
+    """Wire entry for an `annotations.audience == ['user']` MCP content block (JSON-encoded with the record)."""
+
+    index: int
+    """Zero-based index of the block in `CallToolResult.content`."""
+
+    block: dict[str, Any]
+    """MCP `ContentBlock` in wire format (`model_dump(by_alias=True, exclude_none=True)`, JSON-encoded with the record)."""
+
+
+class MCPResultMetadataWire(TypedDict, total=False):
+    """Record stored, JSON-encoded as a string, under `ToolReturnPart.metadata['mcp_result']`."""
+
+    meta: dict[str, Any]
+    """Cleaned top-level `CallToolResult._meta`."""
+
+    content_meta: list[MCPContentMetaWire]
+    """Self-describing per-block `_meta` entries for assistant-visible blocks that carry `_meta`."""
+
+    user_content: list[MCPUserBlockWire]
+    """`annotations.audience == ['user']` blocks in MCP wire format."""
 
 
 class MCPAppToolResult(TypedDict):
@@ -69,6 +125,28 @@ def redact_mcp_app_binary(metadata: Any) -> Any:
         return metadata
     blocks = [_redact_wire_block(block) for block in cast(list[Any], content)]
     return {**metadata, MCP_APP_METADATA_KEY: {**app, 'result': {**result, 'content': blocks}}}
+
+
+def redact_mcp_metadata_binary(metadata: Any) -> Any:
+    """Return tool return metadata with binary payloads in MCP Apps and MCP result wire blocks dropped.
+
+    An MCP result record that can't be decoded is dropped whole, as it can't be shown to hold no binary data.
+    """
+    metadata = redact_mcp_app_binary(metadata)
+    if not (is_str_dict(metadata) and isinstance(encoded := metadata.get(MCP_RESULT_METADATA_KEY), str)):
+        return metadata
+    try:
+        mcp_result = json.loads(encoded)
+        if not (is_str_dict(mcp_result) and is_list(user_content := mcp_result.get('user_content'))):
+            return metadata
+        redacted: list[Any] = [
+            {**entry, 'block': _redact_wire_block(entry['block'])} if is_str_dict(entry) and 'block' in entry else entry
+            for entry in user_content
+        ]
+        encoded = json.dumps({**mcp_result, 'user_content': redacted})
+    except (ValueError, RecursionError):
+        return {key: value for key, value in metadata.items() if key != MCP_RESULT_METADATA_KEY}
+    return {**metadata, MCP_RESULT_METADATA_KEY: encoded}
 
 
 def _redact_wire_block(block: Any) -> Any:

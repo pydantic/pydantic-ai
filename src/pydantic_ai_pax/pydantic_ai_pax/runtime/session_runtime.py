@@ -806,7 +806,8 @@ def _register_builtin_commands(
         Command(
             name='login',
             description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+                'Sign in: openai-codex, github-copilot, claude-agent, or one a plugin adds; '
+                'NAME@PROFILE adds another account'
             ),
             handler=models.login,
             complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
@@ -1421,7 +1422,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         where = '' if out is self.console else f' in session {self.session.conversation_id}'
         return out, where
 
-    def _report_unread_steering(self, unread: Sequence[str]) -> bool:
+    def _report_unread_steering(self, unread: Sequence[str]) -> None:
         out, where = self._dropped_console()
         preview = ', '.join(one_line(text) for text in unread[:_DROPPED_SHOWN])
         if len(unread) > _DROPPED_SHOWN:
@@ -1433,9 +1434,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 markup=False,
                 highlight=False,
             )
-            # Keep the divider until the next prompt. Only suppress a repeat at close after a successful print.
-            return True
-        return False
 
     async def _close_tools(self) -> None:
         """Persist any running or undelivered detached tool outcomes into history, then close the handle."""
@@ -1449,9 +1447,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
-        unread = () if self.session.steering_reported else self.session.unread_steering
         dropped = [
-            *((text, ' (steering)') for text in unread),
+            *((text, ' (steering)') for text in self.session.unread_steering),
             *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]

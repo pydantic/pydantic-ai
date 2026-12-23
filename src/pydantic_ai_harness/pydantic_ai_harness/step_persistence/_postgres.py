@@ -408,10 +408,18 @@ class PostgresStepStore:
     ) -> None:
         """Insert the rows `table` lacks, keyed by SHA-256.
 
-        In key order, so two saves sharing rows wait on each other's rows
-        in the same order instead of deadlocking.
+        Only rows the table doesn't hold yet are sent: a run's next snapshot repeats its whole history, so sending
+        every row again would resend the history on every save. A row another save inserts after the lookup is still
+        skipped by `ON CONFLICT`. In key order, so two saves sharing rows wait on each other's rows in the same order
+        instead of deadlocking.
         """
-        rows = sorted(values_by_key.items())
+        if not values_by_key:
+            return
+        stored = await connection.fetch(
+            f'SELECT sha256 FROM {table} WHERE sha256 = ANY($1::text[])', sorted(values_by_key)
+        )
+        held = {str(sha256) for (sha256,) in stored}
+        rows = sorted((key, value) for key, value in values_by_key.items() if key not in held)
         for start in range(0, len(rows), _MESSAGES_PER_INSERT):
             chunk = rows[start : start + _MESSAGES_PER_INSERT]
             values = ', '.join(f'(${2 * i + 1}, ${2 * i + 2})' for i in range(len(chunk)))
