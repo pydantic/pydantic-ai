@@ -7570,7 +7570,9 @@ ends with &lt;/pyai:tool_result</summary_part>
             if isinstance(message, ModelRequest)
             for part in message.parts
         )
-        assert ('keep me' in _user_texts(result)) == with_user_turn
+        # Migrated first, the summary is a compaction boundary, so a user turn in its request is summarized with it.
+        assert 'keep me' not in _user_texts(result)
+        assert ('keep me' in prompts[0]) == with_user_turn
         assert _summary_text(result) == 'NEW'
 
     async def test_a_summary_saved_by_an_earlier_release_is_extended_as_data(self):
@@ -7605,7 +7607,7 @@ ends with &lt;/pyai:tool_result</summary_part>
         The run goes on as before, with the summary still a system prompt.
         """
         seen: list[list[ModelMessage]] = []
-        lowered = SlidingWindowCompaction[None](keep_messages=100).with_authority('user')
+        lowered = SlidingWindowCompaction(keep_messages=100).with_authority('user')
         agent = Agent(_recording_model(seen), capabilities=[lowered])
         legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Newest.'), *_user('a').parts])
 
@@ -7641,7 +7643,7 @@ ends with &lt;/pyai:tool_result</summary_part>
         sends it the same way. Not a VCR test: what's under test is the history the model is handed, which a
         `FunctionModel` records exactly.
         """
-        capability: AbstractCapability[None] = (
+        capability: AbstractCapability[Any] = (
             ClearToolResults() if strategy == 'clear-tool-results' else SlidingWindowCompaction(keep_messages=100)
         )
         seen: list[list[ModelMessage]] = []
