@@ -41,7 +41,7 @@ pip:
 pip install "pydantic-ai-harness[coder]"
 ```
 
-The extra installs `ripgrep==14.1.0` except on Android, where `rg` must be supplied separately on `PATH`.
+The extra installs `ripgrep==14.1.0` on Linux, macOS and Windows only. On other platforms, such as the BSDs and Android, the package has no wheel and would build from source with Rust, so the extra skips it. There, `rg` must be supplied separately on `PATH`, for example from the system package manager.
 Add a provider extra such as `[coder,anthropic]` when needed.
 `Coder` works in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/). Here that is the current directory on your machine:
 
