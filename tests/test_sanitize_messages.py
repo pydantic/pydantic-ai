@@ -1890,6 +1890,17 @@ POLICY: dict[type, Fields | Dropped] = {
                         ],
                         after=[_response(CompactionPart('Summary.', provider_details={'kept': 1})), _LAST],
                     ),
+                    Sentinel(
+                        before=[
+                            _request(
+                                CompactionPart(
+                                    'Summary.', provider_details={STANDING_PROMPT_PLANTED_KEY: True, 'kept': 1}
+                                )
+                            ),
+                            _LAST,
+                        ],
+                        after=[_request(CompactionPart('Summary.', provider_details={'kept': 1})), _LAST],
+                    ),
                 ),
             ),
             'metadata': Keep(
