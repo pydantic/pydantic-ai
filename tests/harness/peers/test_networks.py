@@ -1000,7 +1000,11 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
         Peers(sqlite_net, tools='list_peers')
     with pytest.raises(UserError, match='Unknown peer tool'):
         Peers(sqlite_net, tools=['unknown_tool'])
-    assert Peers(sqlite_net, defer_loading=True).defer_loading is True
+    with pytest.raises(UserError, match='requires at least one tool'):
+        Peers(sqlite_net, tools=(), receive=False)
+    with pytest.warns(UserWarning, match='receive=False'):
+        assert Peers(sqlite_net, defer_loading=True).defer_loading is True
+    assert Peers(sqlite_net, receive=False, defer_loading=True).defer_loading is True
     with pytest.raises(UserError, match='resolver returned an empty address'):
         agent = Agent(
             FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
@@ -1256,3 +1260,75 @@ async def test_sqlite_explicit_registration_and_bounded_dedup(tmp_path: Path) ->
         contender = await ep_eph.take('other-run', read_key='1')
         assert contender.claim_token is None
         await ep_eph.release('same-run', claim_token=b_new.claim_token)
+
+
+async def test_sqlite_migrates_v1_schema_for_expect_reply(tmp_path: Path) -> None:
+    """Opening an existing v1 SQLite database without `expect_reply` adds the column and preserves old rows."""
+    db_path = tmp_path / 'legacy.sqlite'
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
+            """
+            PRAGMA user_version=1;
+            CREATE TABLE peer_addresses (
+                address TEXT PRIMARY KEY,
+                handle TEXT NOT NULL,
+                registered INTEGER NOT NULL DEFAULT 1,
+                title TEXT NOT NULL DEFAULT '',
+                workspace TEXT NOT NULL DEFAULT '',
+                branch TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'idle',
+                waiting_for TEXT NOT NULL DEFAULT '',
+                status_since TEXT,
+                accepting INTEGER NOT NULL DEFAULT 1,
+                owner_run_id TEXT,
+                owner_epoch INTEGER NOT NULL DEFAULT 0,
+                claimed_at REAL
+            );
+            CREATE TABLE peer_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                sender_handle TEXT NOT NULL,
+                sender_workspace TEXT NOT NULL DEFAULT '',
+                text TEXT NOT NULL,
+                sent_at TEXT NOT NULL,
+                reply_to TEXT,
+                taken_by TEXT,
+                taken_key TEXT,
+                acked_at TEXT,
+                UNIQUE(recipient, message_id)
+            );
+            CREATE TABLE peer_take_batches (
+                recipient TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                read_key TEXT NOT NULL,
+                message_ids_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (recipient, run_id, read_key)
+            );
+            CREATE TABLE peer_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            INSERT INTO peer_addresses (address, handle, registered) VALUES ('bob', 'bob', 1);
+            INSERT INTO peer_messages (recipient, message_id, sender_id, sender_handle, text, sent_at)
+            VALUES ('bob', 'old-1', 'alice', 'alice', 'legacy', '2026-12-23T00:00:00+00:00');
+            """
+        )
+        conn.commit()
+    db_path.chmod(0o600)
+
+    net = SqlitePeerNetwork(db_path)
+    await net.deliver(
+        sender=PeerSender(id='alice', handle='alice'),
+        recipient='bob',
+        text='needs reply',
+        idempotency_key='k2',
+        expect_reply=True,
+    )
+    await net.register('alice')
+    await net.endpoint('alice').send('bob', 'from send', idempotency_key='k3', expect_reply=True)  # pyright: ignore[reportCallIssue]
+    pending = await net.list_pending('bob')
+    assert [(m.text, m.expect_reply) for m in pending] == [
+        ('legacy', False),
+        ('needs reply', True),
+        ('from send', True),
+    ]

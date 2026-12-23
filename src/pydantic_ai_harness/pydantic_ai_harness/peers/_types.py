@@ -73,6 +73,8 @@ class PeerMessage:
     """The sending host's timestamp."""
     reply_to: str | None = None
     """Identifier of an earlier message this one answers, if any."""
+    expect_reply: bool = False
+    """Whether the sender asked for an async reply via `send_message(..., reply_to=...)`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,14 +102,13 @@ class PeerMessageBatch:
 
 
 @runtime_checkable
-class PeerEndpoint(Protocol):
-    """One authenticated address's bound handle for peer discovery, sending, and inbox reading.
+class PeerOutbox(Protocol):
+    """Outbound-only peer handle for discovery and sending, without inbox reading.
 
-    The host constructs an endpoint through `PeerNetwork.endpoint(address)` (using
-    `Peers(network, address=lambda ctx: ...)` when addresses vary per run), binding sender identity
-    and recipient mailbox together so a run can only read its own inbox and send as itself.
-    Delivery is at-least-once: if a worker crashes, loses its claim after `claim_ttl_seconds`, or
-    exits before `acknowledge`, unacknowledged messages may be delivered again to a later run.
+    Hosts that drain inbound messages through their own unified inbox (using `Peers(network,
+    receive=False)`) only need to implement `PeerOutbox` and `PeerOutboxNetwork`. Full peer
+    transports implement `PeerEndpoint`, which extends `PeerOutbox` with `take`, `acknowledge`,
+    and `release`.
     """
 
     async def list_peers(self) -> Sequence[PeerInfo]:
@@ -122,8 +123,46 @@ class PeerEndpoint(Protocol):
         `idempotency_key` identifies this send: a retried send with the same key must not deliver a
         second message. `Peers` passes `run_id:run_step:tool_call_id` of the tool call that sends it.
         Return the recipient's result. Raise `LookupError` if the recipient has disappeared.
+
+        Hosts that enable `Peers(..., expect_reply=True)` also accept `expect_reply: bool = False`
+        as a keyword argument on `send`. Hosts that wake idle recipients should commit any wake
+        signal atomically with the message write so crashes cannot drop a wakeup.
         """
         ...
+
+
+@runtime_checkable
+class PeerLookup(Protocol):
+    """Optional scalable lookup protocol implemented alongside `PeerOutbox` or `PeerEndpoint`.
+
+    When an endpoint implements `PeerLookup`, `Peers` calls `search` for `list_peers` and `resolve`
+    for `send_message` instead of loading all reachable peers through `list_peers()`. Backends
+    must enforce discovery authorization before applying `limit`.
+    """
+
+    async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
+        """Return up to `limit` reachable peers matching `query` (or the most relevant when empty)."""
+        ...
+
+    async def resolve(self, to: str) -> Sequence[PeerInfo]:
+        """Resolve a model-supplied target `to` (handle, id, or host-defined alias) to matching peers.
+
+        Return an empty sequence if no reachable peer matches, a single-element sequence if resolved
+        unambiguously, or multiple matches to ask the model to disambiguate.
+        """
+        ...
+
+
+@runtime_checkable
+class PeerEndpoint(PeerOutbox, Protocol):
+    """One authenticated address's bound handle for peer discovery, sending, and inbox reading.
+
+    The host constructs an endpoint through `PeerNetwork.endpoint(address)` (using
+    `Peers(network, address=lambda ctx: ...)` when addresses vary per run), binding sender identity
+    and recipient mailbox together so a run can only read its own inbox and send as itself.
+    Delivery is at-least-once: if a worker crashes, loses its claim after `claim_ttl_seconds`, or
+    exits before `acknowledge`, unacknowledged messages may be delivered again to a later run.
+    """
 
     async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
         """Claim this address's inbox for `run_id` and return the recorded batch for `(run_id, read_key)`.
@@ -133,19 +172,37 @@ class PeerEndpoint(Protocol):
         the same `(run_id, read_key)` after a crash returns the exact same ordered messages. While
         another run holds an unexpired claim, return an empty batch.
         """
-        ...
+        ...  # pragma: no cover
 
     async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
         """Mark `message_ids` acknowledged if `run_id` and `claim_token` still own the inbox."""
-        ...
+        ...  # pragma: no cover
 
     async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
-        """End `run_id`'s claim if `claim_token` still owns the inbox; unacknowledged messages stay pending."""
+        """End `run_id`'s claim if `claim_token` still owns the inbox; unacknowledged messages stay pending.
+
+        Hosts that wake idle recipients must check for remaining pending messages after `release`
+        (and sweep expired claims after crashes): a message arriving after a run's final `take`
+        and before `release` still sees the held claim and is not read by the ending run.
+        """
+        ...  # pragma: no cover
+
+
+@runtime_checkable
+class PeerOutboxNetwork(Protocol):
+    """A shared peer network that returns one bound `PeerOutbox` per authenticated address.
+
+    Sufficient for send-only `Peers(network, receive=False)`; full peer networks implement
+    `PeerNetwork`, which extends `PeerOutboxNetwork`.
+    """
+
+    def endpoint(self, address: str) -> PeerOutbox:
+        """Return a `PeerOutbox` bound to `address` (sender identity, discovery, and send)."""
         ...
 
 
 @runtime_checkable
-class PeerNetwork(Protocol):
+class PeerNetwork(PeerOutboxNetwork, Protocol):
     """A shared peer network that returns one bound `PeerEndpoint` per authenticated address.
 
     One `Agent` can serve many conversations or tenants concurrently by resolving each run's
@@ -154,4 +211,4 @@ class PeerNetwork(Protocol):
 
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address` (sender identity, discovery, send, and inbox)."""
-        ...
+        ...  # pragma: no cover

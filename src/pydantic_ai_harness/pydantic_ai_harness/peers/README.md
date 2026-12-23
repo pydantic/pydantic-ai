@@ -85,6 +85,8 @@ Both built-in networks keep deduplication history (`max_pending * 4` recent ackn
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
 
+For send-only or deferred peer tools, pass `receive=False`. A `Peers(network, receive=False, defer_loading=True)` (or placed inside a deferred `CombinedCapability`) keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, so you can either pair it with an always-on `Peers(network, tools=(), id='peers-inbox')` or drain incoming messages through your own unified inbox using `PeerMessagePart.from_message(message)`. Passing `defer_loading=True` with `receive=True` emits a warning because incoming messages wait until the model loads the capability. Pass `expect_reply=True` to expose an async `expect_reply: bool = False` flag on `send_message` (surfaced as `expect_reply="true"` on the recipient's `PeerMessagePart`, never blocking), and pass `deduplicate_in_run=False` if a run may legitimately send identical text twice.
+
 ## Multi-process and custom networks
 
 `SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks, group- or world-writable directories even with the sticky bit, such as `/tmp`, and files another user owns), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
@@ -103,14 +105,16 @@ bob = Agent('anthropic:claude-opus-5-5', name='bob', capabilities=[Peers(network
 
 Both `InMemoryPeerNetwork` and `SqlitePeerNetwork` share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepts_messages` updates), `unregister(...)`, `deliver(...)`, `list_pending(...)`, and `clear_pending(...)`. Both also accept `allow_discover` and `allow_send` callbacks and `claim_ttl_seconds`.
 
-For multi-worker servers across machines (such as a Postgres-backed service) or other local transports (such as Unix sockets), implement `PeerNetwork` and `PeerEndpoint` and pass the network to `Peers(network, address=...)`. Custom `PeerNetwork` implementations manage their own peer registration (only `InMemoryPeerNetwork` auto-registers static `Peers(network)` addresses):
+For multi-worker servers across machines (such as a Postgres-backed service) or other local transports (such as Unix sockets), implement `PeerNetwork` and `PeerEndpoint` (or the send-only base protocols `PeerOutboxNetwork` and `PeerOutbox` with `receive=False`) and pass the network to `Peers(network, address=...)`. Custom `PeerNetwork` implementations manage their own peer registration (only `InMemoryPeerNetwork` auto-registers static `Peers(network)` addresses):
 
 - `PeerNetwork.endpoint(address)` returns the `PeerEndpoint` bound to `address`. One endpoint handles both sending and receiving for that address, so sender identity and inbox cannot be mismatched.
-- `list_peers()` returns other peers visible to this address as `PeerInfo` objects.
-- `send(recipient, text, *, idempotency_key, reply_to=None)` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from tool arguments. Check authorization before looking up the recipient so unauthorized callers cannot probe existence or queue depth. Deduplicate retries with `idempotency_key`, return a `PeerDelivery` (`delivered`, `queued`, or `refused`), and raise `LookupError` if an authorized recipient no longer exists.
+- `list_peers()` returns other peers visible to this address as `PeerInfo` objects. For large multi-tenant servers, also implement the optional standalone `PeerLookup` protocol (`search(query, *, limit)` and `resolve(to)`) alongside `PeerOutbox` or `PeerEndpoint` so `Peers` queries only matching rows instead of loading every peer on every call.
+- `send(recipient, text, *, idempotency_key, reply_to=None)` builds a `PeerMessage` whose `sender` is a `PeerSender` taken from the host's authenticated identity, never from tool arguments. Check authorization before looking up the recipient so unauthorized callers cannot probe existence or queue depth. Deduplicate retries with `idempotency_key`, return a `PeerDelivery` (`delivered`, `queued`, or `refused`; any non-empty `reason` is shown to the model), and raise `LookupError` if an authorized recipient no longer exists. Hosts that enable `Peers(..., expect_reply=True)` also accept `expect_reply: bool = False` on `send`.
 - `take(run_id, *, read_key, limit=None)` claims the mailbox for `run_id` and returns a `PeerMessageBatch` containing up to `limit` untaken messages and an optional `claim_token` for fencing stale workers. Repeating `take` with the same `(run_id, read_key)` must return the exact same batch of messages so retries replay cleanly.
 - `acknowledge(run_id, message_ids, *, claim_token=None)` marks those messages handled when `run_id` and `claim_token` still own the mailbox.
 - `release(run_id, *, claim_token=None)` releases the claim and returns any unacknowledged messages to pending when `run_id` and `claim_token` still own the mailbox.
+
+Hosts that automatically wake idle recipients should commit wake signals atomically with `send` (for example Postgres `NOTIFY` or an outbox row in the same transaction) and check for remaining pending messages after `release` (plus sweep expired claims after crashes), because a message arriving after a run's final `take` and before `release` still sees the held claim and is not read by the ending run.
 
 Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
 
@@ -125,7 +129,8 @@ Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimite
   "recipient": "peer-bob",
   "text": "The migration is done.",
   "sent_at": "2026-11-13T12:00:00Z",
-  "reply_to": null
+  "reply_to": null,
+  "expect_reply": false
 }
 ```
 
@@ -135,7 +140,7 @@ Incoming text arrives as a `PeerMessagePart`, a [capability part](https://pydant
 
 A peer message cannot grant approval, but it can still steer a running agent into any tool that does not require approval. If peers can reach the agent, require approval for tools with side effects.
 
-A host that delivers peer messages itself must send each one as its own message part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
+A host that delivers peer messages itself must send each one as its own `PeerMessagePart.from_message(message)` part: merged into a user prompt, peer text loses its provenance and reads as the user's own words.
 
 Find peer messages in history by type or with `read_peer_message(part)`, which returns the `PeerMessage` a part carries rather than its displayed text.
 

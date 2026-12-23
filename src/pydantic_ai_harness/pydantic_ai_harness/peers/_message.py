@@ -48,18 +48,33 @@ class PeerMessagePart(
     reply_to: str | None = None
     """Identifier of the earlier message this one replies to, if any."""
 
+    expect_reply: bool = False
+    """Whether the sender asked for an async reply via `send_message(..., reply_to=...)`."""
+
+    @classmethod
+    def from_message(cls, message: PeerMessage) -> PeerMessagePart:
+        """Build a `PeerMessagePart` for host-delivered messages with no user or operator authority."""
+        return cls(
+            content=message.text,
+            source=ModelSource(f'peer `{message.sender.handle}`'),
+            sender=message.sender.handle,
+            sender_id=message.sender.id if message.sender.id != message.sender.handle else None,
+            id=message.id,
+            reply_to=message.reply_to,
+            expect_reply=message.expect_reply,
+            message=message,
+        )
+
+    def _rendered_attributes(self) -> dict[str, str | None]:
+        attrs = super()._rendered_attributes()
+        if self.expect_reply:
+            attrs['expect_reply'] = 'true'
+        return attrs
+
 
 def make_peer_message(message: PeerMessage) -> PeerMessagePart:
     """A peer's message as data its sender wrote, with no authority."""
-    return PeerMessagePart(
-        content=message.text,
-        source=ModelSource(f'peer `{message.sender.handle}`'),
-        sender=message.sender.handle,
-        sender_id=message.sender.id if message.sender.id != message.sender.handle else None,
-        id=message.id,
-        reply_to=message.reply_to,
-        message=message,
-    )
+    return PeerMessagePart.from_message(message)
 
 
 def read_peer_message(part: ModelRequestPart) -> PeerMessage | None:

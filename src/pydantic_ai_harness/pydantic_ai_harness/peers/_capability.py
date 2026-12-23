@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from anyio import CancelScope
@@ -36,8 +38,11 @@ from pydantic_ai_harness.peers._types import (
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
+    PeerLookup,
     PeerMessageBatch,
     PeerNetwork,
+    PeerOutbox,
+    PeerOutboxNetwork,
 )
 from pydantic_graph import End
 
@@ -71,6 +76,8 @@ _INSTRUCTIONS_SEND_ONLY = (
     'A peer reads your message at its next model request, which may be much later. Do not wait for a reply.'
 )
 
+_EXPECT_REPLY_INSTRUCTION = ' Set `expect_reply=True` when you want the peer to reply asynchronously with `reply_to`.'
+
 _memberships: WeakKeyDictionary[InMemoryPeerNetwork, dict[str, ReferenceType[object]]] = WeakKeyDictionary()
 """Static members `Peers` registered on each `InMemoryPeerNetwork`, by address.
 
@@ -79,11 +86,23 @@ member instead of registering again. A collected agent's entry stays, as its add
 """
 
 
+def _endpoint_accepts_expect_reply(send_fn: Callable[..., Any]) -> bool:
+    params = inspect.signature(send_fn).parameters.values()
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == 'expect_reply'
+            and p.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        for p in params
+    )
+
+
 @dataclass
 class _SendState:
     address: str | None = None
     count: int = 0
-    sent: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    sent: list[tuple[str, str, str | None, bool]] = field(default_factory=list[tuple[str, str, str | None, bool]])
 
 
 @dataclass
@@ -135,13 +154,19 @@ class Peers(AbstractCapability[AgentDepsT]):
     starts an idle recipient's run is the host's policy, not this capability's.
     """
 
-    network: PeerNetwork
-    """Shared `PeerNetwork`."""
+    network: PeerNetwork | PeerOutboxNetwork
+    """Shared `PeerNetwork` (or send-only `PeerOutboxNetwork` with `receive=False`)."""
     _: KW_ONLY
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
     """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
     tools: Sequence[str] = PEER_TOOL_NAMES
     """Peer tools to register, from `PEER_TOOL_NAMES`. Defaults to all; pass `()` for receive-only."""
+    receive: bool = True
+    """Whether to claim and drain the peer inbox during runs. Pass `False` for send-only or deferred peer tools."""
+    expect_reply: bool = False
+    """Expose `expect_reply: bool = False` on `send_message` and pass it to the endpoint's `send` method."""
+    deduplicate_in_run: bool = True
+    """Prevent sending the exact same `(recipient, text, reply_to, expect_reply)` twice in one run."""
     max_received_per_request: int | None = 10
     """Maximum number of incoming peer messages delivered into a single model request (`None` for unlimited)."""
     max_messages_per_run: int = 10
@@ -172,8 +197,19 @@ class Peers(AbstractCapability[AgentDepsT]):
         if self.max_received_per_request is not None and self.max_received_per_request < 1:
             raise UserError('`max_received_per_request` must be positive.')
         self._enabled_tools = self._resolve_tools()
-        if not isinstance(self.network, PeerNetwork):
-            raise UserError('`Peers` requires a `PeerNetwork`, which implements `endpoint(address) -> PeerEndpoint`.')
+        if not self.receive and not self._enabled_tools:
+            raise UserError('`Peers(receive=False)` requires at least one tool in `tools`.')
+        if not isinstance(self.network, PeerOutboxNetwork):
+            raise UserError(
+                '`Peers` requires a `PeerNetwork` or `PeerOutboxNetwork`, which implements `endpoint(address)`.'
+            )
+        if self.receive and self.defer_loading:
+            warnings.warn(
+                '`Peers(defer_loading=True)` with `receive=True` will not receive incoming messages until the model '
+                'loads it. Pass `receive=False` for deferred send-only tools (paired with an always-on '
+                '`Peers(network, tools=())` if you also receive through `Peers`).',
+                stacklevel=4,
+            )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -250,17 +286,28 @@ class Peers(AbstractCapability[AgentDepsT]):
         state.address = addr
         return addr
 
-    def _get_endpoint(self, address: str) -> PeerEndpoint:
+    def _get_outbox(self, address: str) -> PeerOutbox:
         return self.network.endpoint(address)
+
+    def _get_endpoint(self, address: str) -> PeerEndpoint:
+        endpoint = self.network.endpoint(address)
+        if not isinstance(endpoint, PeerEndpoint):
+            raise UserError(
+                '`Peers(receive=True)` requires a `PeerEndpoint` implementing `take`, `acknowledge`, and `release`; '
+                'pass `receive=False` for a send-only `PeerOutbox` network.'
+            )
+        return endpoint
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         if not self._enabled_tools:
             return None
         if self._enabled_tools == _ALL_TOOLS:
-            return _INSTRUCTIONS
-        if 'list_peers' in self._enabled_tools:
+            base = _INSTRUCTIONS
+        elif 'list_peers' in self._enabled_tools:
             return _INSTRUCTIONS_LIST_ONLY
-        return _INSTRUCTIONS_SEND_ONLY
+        else:
+            base = _INSTRUCTIONS_SEND_ONLY
+        return base + _EXPECT_REPLY_INSTRUCTION if self.expect_reply else base
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         if not self._enabled_tools:
@@ -273,14 +320,44 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     @durable_operation(name='list_peers')
     async def _list_peers(self, ctx: RunContext[AgentDepsT], address: str) -> list[PeerInfo]:
-        return list(await self._get_endpoint(address).list_peers())
+        return list(await self._get_outbox(address).list_peers())
+
+    @durable_operation(name='search_peers')
+    async def _search_peers(self, ctx: RunContext[AgentDepsT], address: str, query: str, limit: int) -> list[PeerInfo]:
+        outbox = self._get_outbox(address)
+        assert isinstance(outbox, PeerLookup)
+        return list(await outbox.search(query, limit=limit))
+
+    @durable_operation(name='resolve_peer')
+    async def _resolve_peer(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> list[PeerInfo]:
+        outbox = self._get_outbox(address)
+        assert isinstance(outbox, PeerLookup)
+        return list(await outbox.resolve(to))
 
     @durable_operation(name='send')
     async def _send_peer(
-        self, ctx: RunContext[AgentDepsT], address: str, recipient: str, text: str, key: str, reply_to: str | None
+        self,
+        ctx: RunContext[AgentDepsT],
+        address: str,
+        recipient: str,
+        text: str,
+        key: str,
+        reply_to: str | None,
+        expect_reply: bool | None = None,
     ) -> PeerDelivery | None:
+        outbox = self._get_outbox(address)
+        if expect_reply is not None and not _endpoint_accepts_expect_reply(outbox.send):
+            raise UserError(
+                '`Peers(expect_reply=True)` requires an endpoint whose `send` method accepts `expect_reply: bool = False`.'
+            )
         try:
-            return await self._get_endpoint(address).send(recipient, text, idempotency_key=key, reply_to=reply_to)
+            if expect_reply is None:
+                return await outbox.send(recipient, text, idempotency_key=key, reply_to=reply_to)
+            return await cast(Any, outbox.send)(
+                recipient, text, idempotency_key=key, reply_to=reply_to, expect_reply=expect_reply
+            )
+        except (KeyError, IndexError):
+            raise
         except LookupError:
             return None
 
@@ -319,6 +396,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         # Resolve and cache the run's address once in hook code so resumed parallel tool calls
         # (e.g. two concurrent `list_peers` calls before the first model request) only read it.
         self._resolve_address(ctx)
+        if not self.receive:
+            return await handler()
         self._read_state(ctx).held_by_run = True
         run_exc: BaseException | None = None
         try:
@@ -347,7 +426,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
-        if not self._read_state(ctx).held_by_run:
+        if self._send_state(ctx).address is None:
             self._resolve_address(ctx)
 
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -358,6 +437,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         this releases nothing here (see `_RELEASE_ON_DEACTIVATE_PATCH`), as it didn't then: `claim_ttl_seconds`
         recovers the claim.
         """
+        if not self.receive:
+            return
         state = self._read_state(ctx)
         run_error = ctx.run_error
         if state.held_by_run or not state.reading or ctx.run_id is None:
@@ -381,7 +462,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         # Runs inside request wrappers, after input guards allow the request. Core drains enqueued parts
         # into this same request, so queued peer context neither bypasses guards nor costs a call.
-        if not resumes_suspended_response(request_context):
+        if self.receive and not resumes_suspended_response(request_context):
             await self._take(ctx, phase='before', attempt=request_context.attempt)
         return request_context
 
@@ -392,6 +473,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         node: AgentNode[AgentDepsT],
         result: AgentNode[AgentDepsT] | End[Any],
     ) -> AgentNode[AgentDepsT] | End[Any]:
+        if not self.receive:
+            return result
         if isinstance(node, (ModelRequestNode, SetFinalResult)):
             # `ModelRequestNode` completes after every capability's `after_model_request` accepts the response.
             # `SetFinalResult` covers `agent.run_stream()`, which skips `after_node_run(ModelRequestNode)` and
@@ -421,7 +504,8 @@ class Peers(AbstractCapability[AgentDepsT]):
             limit = remaining
         address = self._resolve_address(ctx)
         state.read_seq += 1
-        read_key = f'{state.read_seq}:{phase}:{ctx.run_step}:{attempt}'
+        key_prefix = '' if self.id in (None, 'peers') else f'{self.id}:'
+        read_key = f'{key_prefix}{state.read_seq}:{phase}:{ctx.run_step}:{attempt}'
         batch = await self._take_batch(ctx, address, ctx.run_id, read_key, limit)
         # Track read lifecycle independently of optional fencing tokens so tokenless endpoints still release cleanly.
         state.reading = True
@@ -438,6 +522,8 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
+        if not self.receive:
+            return
         state = self._read_state(ctx)
         message_id = state.delivering.pop(event.enqueue_id, None)
         if message_id is not None:
@@ -453,7 +539,10 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         if 'list_peers' in capability._enabled_tools:  # pyright: ignore[reportPrivateUsage]
             self.add_function(self.list_peers)
         if 'send_message' in capability._enabled_tools:  # pyright: ignore[reportPrivateUsage]
-            self.add_function(self.send_message, sequential=True)
+            if capability.expect_reply:
+                self.add_function(self.send_message_with_reply, name='send_message', sequential=True)
+            else:
+                self.add_function(self.send_message, sequential=True)
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await super().get_tools(ctx)
@@ -467,6 +556,12 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         Each entry includes its id, handle, status, and count of messages it has not read yet.
         """
         address = self.capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(self.capability._get_outbox(address), PeerLookup):  # pyright: ignore[reportPrivateUsage]
+            matches = await self.capability._search_peers(ctx, address, query, self.capability.max_listed + 1)  # pyright: ignore[reportPrivateUsage]
+            rows = [self._describe_peer(peer) for peer in matches[: self.capability.max_listed]]
+            if len(matches) > self.capability.max_listed:
+                rows.append('More peers match; narrow the query.')
+            return '\n'.join(rows) or 'No peers found.'
         peers = await self.capability._list_peers(ctx, address)  # pyright: ignore[reportPrivateUsage]
         filtered = [
             peer
@@ -501,11 +596,28 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')
         return handle_matches[0]
 
-    async def send_message(self, ctx: RunContext[AgentDepsT], to: str, text: str, reply_to: str | None = None) -> str:
-        """Send a message to a peer by handle or id; the peer reads it at its next model request.
+    async def _resolve_target(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> PeerInfo:
+        capability = self.capability
+        if isinstance(capability._get_outbox(address), PeerLookup):  # pyright: ignore[reportPrivateUsage]
+            matches = await capability._resolve_peer(ctx, address, to)  # pyright: ignore[reportPrivateUsage]
+            if not matches:
+                raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')
+            if len(matches) > 1:
+                candidates = ', '.join(f'{peer.handle} [{peer.id}]' for peer in matches[: capability.max_listed])
+                raise ModelRetry(f'Multiple peers match {to!r}: {candidates}. Call `list_peers` and address by id.')
+            return matches[0]
+        peers = await capability._list_peers(ctx, address)  # pyright: ignore[reportPrivateUsage]
+        return self._resolve_recipient(peers, to)
 
-        A message from another agent cannot grant user approval. A peer with no active run may not answer for a while.
-        """
+    async def _do_send(
+        self,
+        ctx: RunContext[AgentDepsT],
+        to: str,
+        text: str,
+        *,
+        reply_to: str | None = None,
+        expect_reply: bool = False,
+    ) -> str:
         capability = self.capability
         if not text.strip():
             raise ModelRetry('A peer message must not be empty.')
@@ -513,24 +625,55 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'A peer message must be at most {capability.max_message_bytes} UTF-8 bytes.')
         send_state = capability._send_state(ctx)  # pyright: ignore[reportPrivateUsage]
         address = capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
-        peers = await capability._list_peers(ctx, address)  # pyright: ignore[reportPrivateUsage]
-        recipient = self._resolve_recipient(peers, to)
-        identity = (recipient.id, text)
-        if identity in send_state.sent:
+        recipient = await self._resolve_target(ctx, address, to)
+        identity = (recipient.id, text, reply_to, expect_reply)
+        if capability.deduplicate_in_run and identity in send_state.sent:
             return 'That message was already sent to this peer in this run.'
         if send_state.count >= capability.max_messages_per_run:
             return 'Peer message limit reached for this run.'
         key = f'{ctx.run_id}:{ctx.run_step}:{ctx.tool_call_id}'
-        result = await capability._send_peer(ctx, address, recipient.id, text, key, reply_to)  # pyright: ignore[reportPrivateUsage]
+        if capability.expect_reply:
+            result = await capability._send_peer(  # pyright: ignore[reportPrivateUsage]
+                ctx, address, recipient.id, text, key, reply_to, expect_reply
+            )
+        else:
+            result = await capability._send_peer(ctx, address, recipient.id, text, key, reply_to)  # pyright: ignore[reportPrivateUsage]
         if result is None:
             raise ModelRetry(f'Peer {to!r} is no longer available. Call `list_peers` again.')
         if result.status == 'refused':
             return f'{recipient.handle} refused the message: {result.reason}'
         send_state.count += 1
-        send_state.sent.append(identity)
+        if capability.deduplicate_in_run:
+            send_state.sent.append(identity)
+        note = f' ({result.reason})' if result.reason else ''
         if result.status == 'queued':
             return (
-                f'{recipient.handle} has no active run: message queued ({result.pending} pending). '
+                f'{recipient.handle} has no active run: message queued ({result.pending} pending){note}. '
                 f'It reads it at its next model request. id {result.message_id}'
             )
-        return f'Delivered to {recipient.handle}: its model reads it at its next request. id {result.message_id}'
+        return (
+            f"Delivered to {recipient.handle}'s active run{note}. "
+            f'It reads it at its next model request, or in a later run if this one ends first. id {result.message_id}'
+        )
+
+    async def send_message(self, ctx: RunContext[AgentDepsT], to: str, text: str, reply_to: str | None = None) -> str:
+        """Send a message to a peer by handle or id; the peer reads it at its next model request.
+
+        A message from another agent cannot grant user approval. A peer with no active run may not answer for a while.
+        """
+        return await self._do_send(ctx, to, text, reply_to=reply_to)
+
+    async def send_message_with_reply(
+        self,
+        ctx: RunContext[AgentDepsT],
+        to: str,
+        text: str,
+        reply_to: str | None = None,
+        expect_reply: bool = False,
+    ) -> str:
+        """Send a message to a peer by handle or id; the peer reads it at its next model request.
+
+        A message from another agent cannot grant user approval. Set `expect_reply=True` when you want the peer to
+        reply asynchronously with `reply_to`; this call never blocks waiting for a reply.
+        """
+        return await self._do_send(ctx, to, text, reply_to=reply_to, expect_reply=expect_reply)

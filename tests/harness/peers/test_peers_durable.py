@@ -15,7 +15,16 @@ from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers, PeerSender, SqlitePeerNetwork, read_peer_message
+from pydantic_ai_harness.peers import (
+    InMemoryPeerNetwork,
+    PeerDelivery,
+    PeerInfo,
+    PeerOutbox,
+    Peers,
+    PeerSender,
+    SqlitePeerNetwork,
+    read_peer_message,
+)
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
@@ -186,7 +195,8 @@ async def test_a_copy_loaded_mid_run_keeps_its_claim_through_an_eviction() -> No
         yield 'unreachable'  # pragma: no cover
 
     # Receive-only, as the eviction test below: the claim is what's under test.
-    peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
+    with pytest.warns(UserWarning, match='receive=False'):
+        peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
     agent = Agent(
         FunctionModel(stream_function=stream), name='bob', capabilities=[peers, _HatchetLikeEvictingDurability()]
     )
@@ -465,3 +475,49 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
     assert r2 == ['s:BETA']
     assert await net.list_pending('acme:c1') == []
     assert await net.list_pending('beta:c1') == []
+
+
+async def test_send_only_lookup_records_search_resolve_send_and_no_inbox_ops() -> None:
+    class _LookupOutbox:
+        async def list_peers(self) -> list[PeerInfo]:  # pragma: no cover
+            raise AssertionError('not reached')
+
+        async def search(self, query: str, *, limit: int) -> list[PeerInfo]:
+            return [PeerInfo(id='bob', handle='bob')]
+
+        async def resolve(self, to: str) -> list[PeerInfo]:
+            return [PeerInfo(id='bob', handle='bob')]
+
+        async def send(
+            self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+        ) -> PeerDelivery:
+            return PeerDelivery(message_id='m1', status='queued', pending=1)
+
+    class _LookupNet:
+        def endpoint(self, address: str) -> PeerOutbox:
+            return _LookupOutbox()
+
+    calls = [
+        ToolCallPart('list_peers', {'query': 'b'}, tool_call_id='tc1'),
+        ToolCallPart('send_message', {'to': 'bob', 'text': 'hi'}, tool_call_id='tc2'),
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(m, ModelResponse) for m in messages)
+        return ModelResponse(parts=[calls[step]]) if step < len(calls) else ModelResponse(parts=[TextPart('done')])
+
+    durability = RecordingDurability()
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+        name='alice',
+        capabilities=[Peers(_LookupNet(), address='alice', receive=False), durability],
+    )
+    assert (await agent.run('go')).output == 'done'
+    op_names = [name for name, _ in durability.calls]
+    assert any('peers.search_peers' in name for name in op_names)
+    assert any('peers.resolve_peer' in name for name in op_names)
+    assert any('peers.send' in name for name in op_names)
+    assert not any(
+        any(op in name for op in ('peers.list_peers', 'peers.take', 'peers.acknowledge', 'peers.release'))
+        for name in op_names
+    )
