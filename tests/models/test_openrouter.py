@@ -969,18 +969,23 @@ def _thinking_part(content: str) -> ThinkingPart:
     [
         pytest.param(
             [('text', 'One '), ('reasoning', 'Hmm.'), ('text', 'two.')],
-            [TextPart('One '), _thinking_part('Hmm.'), TextPart('two.')],
+            snapshot([TextPart('One '), _thinking_part('Hmm.'), TextPart('two.')]),
             id='text-reasoning-text',
         ),
         pytest.param(
             [('reasoning', 'Hmm.'), ('text', 'One.'), ('reasoning', 'Oh.')],
-            [_thinking_part('Hmm.'), TextPart('One.'), _thinking_part('Oh.')],
+            snapshot([_thinking_part('Hmm.'), TextPart('One.'), _thinking_part('Oh.')]),
             id='reasoning-text-reasoning',
         ),
         pytest.param(
             [('reasoning', 'Hmm'), ('reasoning', ' more'), ('text', 'Answer.')],
-            [_thinking_part('Hmm more'), TextPart('Answer.')],
+            snapshot([_thinking_part('Hmm more'), TextPart('Answer.')]),
             id='consecutive-reasoning-merges',
+        ),
+        pytest.param(
+            [('reasoning', 'A'), ('text', '<'), ('reasoning', 'B')],
+            snapshot([_thinking_part('A'), TextPart('<'), _thinking_part('B')]),
+            id='reasoning-held-text-reasoning',
         ),
     ],
 )
@@ -1023,7 +1028,7 @@ async def test_openrouter_reasoning_details_interleaved_with_text(
             elif isinstance(event, PartEndEvent):
                 ended.add(event.index)
 
-    assert stream.get().parts == snapshot(expected_parts)
+    assert stream.get().parts == expected_parts
 
 
 async def test_openrouter_stream_raw_file_annotation_is_serialized(allow_model_requests: None) -> None:
