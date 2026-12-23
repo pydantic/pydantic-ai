@@ -595,8 +595,7 @@ def test_an_event_made_before_its_class_was_redefined_with_other_fields_is_saved
     Custom events go through a family schema with no late-registration config, so this covers that path too.
     Not a VCR test: it's about class registration and schema building, and makes no model request.
     """
-    old_fields: dict[str, Any] = {'note': 'kept'}
-    old = _define_report_event({'note': str}, {})(**old_fields)
+    old = _define_report_event({'note': str}, {})(note='kept')  # pyright: ignore[reportCallIssue]
     new_cls = _define_report_event({'note': str, 'count': int}, {'count': 0})
     try:
         adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
