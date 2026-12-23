@@ -2266,8 +2266,9 @@ _kept_run_history: ContextVar[list[ModelMessage] | None] = ContextVar(
 def _keeping_run_history(history: list[ModelMessage] | None) -> Generator[None]:
     """Around the run's `on_run_error` hooks: `history` is the one the run keeps, `None` when it keeps none here.
 
-    Their `ctx.messages` is the history the run started from, which the run's first node replaces with a new list. So
-    what they append there is only stored, and held, while it's still `history`: when the run failed before that node.
+    Their `ctx.messages` is the history the run started from. The run's first node replaces it with a new list, and a
+    realtime session keeps its own once it opens, so what they append there is only stored, and held, while it's still
+    `history`: when the run failed before its first node, or the session before it opened.
     """
     token = _kept_run_history.set(history)
     try:

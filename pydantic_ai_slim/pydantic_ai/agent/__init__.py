@@ -386,7 +386,7 @@ class _WrapRunHandoff:
     result_ready: Callable[[], bool] | None
     outer_context: contextvars.Context
     """The caller's context as `wrap_run` is entered, which `wrap_context` is measured against."""
-    kept_history: Callable[[], list[_messages.ModelMessage]] | None = None
+    kept_history: Callable[[], list[_messages.ModelMessage] | None] | None = None
     """The history the run keeps, so `on_run_error` holds what its hooks append to it (see `_keeping_run_history`)."""
     run_ready: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_done: anyio.Event = dataclasses.field(default_factory=anyio.Event)
@@ -443,8 +443,7 @@ class _WrapRunHandoff:
             if isinstance(error, _SHUTDOWN_EXCEPTIONS):
                 raise error
             try:
-                with _keeping_run_history(self.kept_history() if self.kept_history is not None else None):
-                    result = await self.run_capability.on_run_error(self.run_ctx, error=error)
+                result = await self.on_run_error(error)
             except BaseException as exc:
                 self.handler_errors.append(exc)
                 raise
@@ -466,6 +465,11 @@ class _WrapRunHandoff:
         except BaseException as exc:
             self.handler_errors.append(exc)
             raise
+
+    async def on_run_error(self, error: BaseException) -> AgentRunResult[Any]:
+        """Run `on_run_error`, its hooks holding what they append to the history the run keeps, if any."""
+        with _keeping_run_history(self.kept_history() if self.kept_history is not None else None):
+            return await self.run_capability.on_run_error(self.run_ctx, error=error)
 
     def extract(self, error: BaseException) -> BaseException:
         return self.extract_error(error) if self.extract_error is not None else error
@@ -545,7 +549,7 @@ async def _run_lifecycle_hooks(
     finalize: Callable[[AgentRunResult[Any]], Awaitable[None]],
     extract_error: Callable[[BaseException], BaseException] | None = None,
     result_ready: Callable[[], bool] | None = None,
-    kept_history: Callable[[], list[_messages.ModelMessage]] | None = None,
+    kept_history: Callable[[], list[_messages.ModelMessage] | None] | None = None,
     restore_context_on: AsyncExitStack | None = None,
 ) -> AsyncGenerator[_RunLifecycle]:
     """Dispatch run hooks around a caller-owned run body.
@@ -5205,6 +5209,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                         run_context,
                         build_result=run_edge.build_result,
                         finalize=run_edge.finalize,
+                        kept_history=run_edge.kept_history,
                     )
                 )
                 context_values = lifecycle.context_values
@@ -6357,6 +6362,13 @@ class _RealtimeRunEdge:
             self.lifecycle_state.short_result = result
         else:
             self.lifecycle_state.session._result = result  # pyright: ignore[reportPrivateUsage]
+
+    def kept_history(self) -> list[_messages.ModelMessage] | None:
+        """The history the run keeps: before the session opens, the seed a cancellation hands back.
+
+        Once it opens, the session's own history is the one kept, and nothing appended to the run's context is stored.
+        """
+        return self.run_context.messages if self.lifecycle_state.session is None else None
 
     def _run_cancelled(self, message: str) -> exceptions.RunCancelled:
         session = self.lifecycle_state.session
