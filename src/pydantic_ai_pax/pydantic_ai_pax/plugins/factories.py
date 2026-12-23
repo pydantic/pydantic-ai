@@ -116,7 +116,9 @@ def _refuse_changed_kinds(stable: str, before: dict[tuple[int, str], type[Any]],
     The stable name makes core take the new class as the same kind (`is_redefinition`), and serializing a history
     that holds a part or event made by the earlier class rebuilds it as the new one, field by field: an added field
     would raise there, at save time, and a removed one would be dropped (#19736). Refusing keeps the failure at the
-    reload, where it says what to do. The fields compared are the effective ones, inherited ones included. The
+    reload, where it says what to do. Only field names are compared, the effective ones, inherited ones included: a
+    type can't be compared across imports, since a class the drop-in defines is a new object on each one, so a
+    change to a field's type alone still goes through. The
     earlier classes are registered again and this import is forgotten. Relax this once #19736 makes core serialize
     such a value as itself.
 
