@@ -508,7 +508,10 @@ def _may_supersede(part: StatePart, latest: StatePart | None, *, shared: Collect
     instance of its class, so statements naming it are one capability's only when the run has one such instance (not
     one of `shared`): otherwise one capability without an `id` whose authority dropped between runs still updates its
     own key. A run-local `<...>` key names one instance. A part no capability made, the application's own from a plain
-    tool, a `Hooks` callback or `AgentRun.enqueue`, may replace any statement: a capability's always names it.
+    tool, a `Hooks` callback or `AgentRun.enqueue`, may replace any statement: a capability's always names it. That
+    relies on every path a capability's part takes stamping its id (`_stamped` on enqueue, `stamp_capability_parts` on a
+    held hook's appends, `capability_statements` for `get_state()`); a new path that doesn't would make its parts the
+    application's.
     """
     if latest is None or latest.withdrawn or part.capability_id is None:
         return True
