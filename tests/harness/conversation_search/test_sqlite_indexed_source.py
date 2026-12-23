@@ -748,6 +748,25 @@ class TestRewrittenState:
         assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
         assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret', run_id='r2')
 
+    async def test_a_value_a_later_run_withdrew_is_not_found(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        withdrawal = StatePart(
+            key='secret', content='', withdrawn=True, on_change='rewrite', source=UserSource(), timestamp=_started(0)
+        )
+        later = [*first, ModelRequest(parts=[withdrawal, UserPromptPart('go')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        assert 'start' in await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        # The withdrawal itself isn't shown either.
+        assert 'secret' not in await _same_as_the_scan(memory, sqlite, 'go', context_lines=1)
+
     async def test_a_value_replaced_in_the_same_run_is_not_shown_around_another_match(self, tmp_path: Path) -> None:
         memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
         messages: list[ModelMessage] = [
