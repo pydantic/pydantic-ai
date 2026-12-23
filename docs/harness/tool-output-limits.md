@@ -12,8 +12,6 @@ what stays in history.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_output_limits/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Tool Output Limits: reduce large tool results once, when they arrive
@@ -134,7 +132,7 @@ the fallback runs.
 ### Per-tool overrides and filtering
 
 `per_tool` replaces the global band list for named tools (file reads to `head`, logs to
-`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all. `tool_filter` is its deprecated name and still works, with a warning.
+`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all.
 
 ```python
 from pydantic_ai import Agent
@@ -486,9 +484,9 @@ A fallback is recorded even when it cut nothing; the failed action's error is lo
 When no fallback produces a result, the return is unchanged and only `fallback_from` is recorded.
 
 A `Summarize` action without its own `summarize` callable makes an extra model call through a
-nested agent named `tool_output_limits`. It has its own `invoke_agent` and model spans only when agents
-are instrumented globally, with `Agent.instrument_all()`; an `Instrumentation` capability on your
-agent does not reach it.
+nested agent named `tool_output_limits`. It's traced under your run's instrumentation and
+`include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an
+`Instrumentation` capability, since its prompt is the whole tool output.
 
 ## Edge cases
 

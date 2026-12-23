@@ -196,7 +196,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
-from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, unloaded_gate_names
+from ..toolsets._definition_gate import DefinitionGate, gate_catalogs, reject_realtime_gates, unloaded_gate_names
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -1371,7 +1371,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             '_override_output_retries', default=None
         )
         self._override_tool_retries: ContextVar[_utils.Option[int]] = ContextVar('_override_tool_retries', default=None)
-        self._override_workspace: ContextVar[_utils.Option[WorkspaceBackend | WorkspaceRef | Literal['new']]] = (
+        self._override_workspace: ContextVar[_utils.Option[WorkspaceBackend | WorkspaceRef | Literal['new'] | None]] = (
             ContextVar('_override_workspace', default=None)
         )
         # The override's root, and the ids of the infrastructure capabilities it injected itself (see
@@ -4976,6 +4976,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """
         check_realtime_durability([self.root_capability])
 
+    def _has_workspace_override(self) -> bool:
+        """Whether `override(workspace=...)` names a workspace; `None` only drops the run's own `workspace=`."""
+        return (override := self._override_workspace.get()) is not None and override.value is not None
+
     @asynccontextmanager
     async def _resolve_realtime_session(
         self,
@@ -5096,7 +5100,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
-        if run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        if run_capability._has_get_workspace or self._has_workspace_override():  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
             run_context.workspace = Workspace(UnavailableWorkspace('Realtime sessions do not support workspaces yet.'))
         # Read back off the resolved tree, as `iter` does, so an `Instrumentation` only a `for_run`
@@ -5276,6 +5280,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
             await _reject_realtime_gated_tools(tool_manager.toolset, run_context)
+            # As the graph activates after a step's `for_run_step`, before it resolves the step's instructions: so an
+            # instruction function reads what `on_activate` set up. On the session's stack, so the capabilities are
+            # deactivated before the toolset exits.
+            await session_stack.enter_async_context(_activated(run_context, context_values, enabled=run_lifecycle))
             tool_defs = tool_manager.tool_defs
 
             # Resolve authored instructions, then fold in toolset-contributed
@@ -5320,9 +5328,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 model_request_parameters, model_profile, unsupported_settings=model.unsupported_native_tool_settings
             )
             _reject_realtime_withheld_tools(model_request_parameters, model, deferred_capability_ids)
-            # Realtime codecs read `function_tools` directly, so hidden tools are dropped from the
-            # connect-time advertisement entirely — the same physical removal this path applied
-            # before visibility became a resolved table.
+            # The session reads `function_tools` as the tools the connection opened with, so hidden
+            # tools are dropped from it entirely, as the connection leaves them out of what it
+            # advertises.
             model_request_parameters = dataclasses.replace(
                 model_request_parameters,
                 function_tools=model_request_parameters.declared_function_tools,
@@ -5359,13 +5367,12 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 },
                 context_values=context_values,
             )
-            async with _activated(run_context, context_values, enabled=run_lifecycle):
-                setup_user.close()
-                setup_run.close()
-                try:
-                    yield resolution
-                finally:
-                    yielded = True
+            setup_user.close()
+            setup_run.close()
+            try:
+                yield resolution
+            finally:
+                yielded = True
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
@@ -6462,19 +6469,12 @@ async def _reject_realtime_gated_tools(
     without the catalog that says which tools it calls. Rejected up front rather than advertising a tool the model
     can't use. That includes the tools of a deferred capability not yet loaded, which a model that takes new tools
     mid-session (see `_realtime_deferred_capability_ids`) would otherwise be told it loaded without getting any of:
-    one the history loaded is listed here already.
+    one the history loaded is listed here already. One whose tools are only known to be gated once listed after the
+    load is refused by the session when `load_capability` loads it (see `RealtimeSession._unadvertised_tools`).
     """
-    # TODO(#14458): send the catalogs to a realtime session as framed data, and offer the gate tools.
     names = [group.name for group, _, _ in await gate_catalogs(toolset, run_context)]
     names += await unloaded_gate_names(toolset, run_context)
-    if names:
-        namespaces = ', '.join(repr(name) for name in names)
-        raise exceptions.UserError(
-            f'The tools of {namespaces} have definitions written below operator authority, which a realtime session '
-            "can't offer: a standard run states their catalog as framed data in the message history, which a session "
-            'has no channel for yet. Use an agent without them for realtime sessions. '
-            'See https://github.com/pydantic/pydantic-ai/issues/14458.'
-        )
+    reject_realtime_gates(names)
 
 
 def _warn_realtime_uncalled_hooks(run_capability: AbstractCapability[Any]) -> None:
@@ -6559,12 +6559,18 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
 
 
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
-    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run.
+
+    A capability's `deferred_replay_patches` are asked too when it's deferred: with its own `defer_loading`, through
+    a wrapper's, or as a member of a deferred group, whose own `defer_loading` is `False`.
+    """
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
+    # Everything under a deferred capability is: a group's members, also under a wrapper standing in for the group.
+    deferred = {id(cap) for leaf in leaves if leaf.defer_loading is True for cap in leaf_capabilities(leaf)}
     patch_ids = [
         patch_id
         for leaf in leaves
-        for patch_id in leaf.durable_traits().replay_patches
+        for patch_id in _declared_replay_patches(leaf, deferred=id(leaf) in deferred)
         if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
@@ -6574,6 +6580,12 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
 
     for patch_id in dict.fromkeys(patch_ids):
         await replay_patched(ctx, patch_id)
+
+
+def _declared_replay_patches(capability: AbstractCapability[Any], *, deferred: bool) -> tuple[str, ...]:
+    """The replay patches `capability` declares for the run's start, with its `deferred_replay_patches` if deferred."""
+    traits = capability.durable_traits()
+    return (*traits.replay_patches, *traits.deferred_replay_patches) if deferred else traits.replay_patches
 
 
 def _without_bundled_defaults(
@@ -7057,9 +7069,11 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """A key for a capability the user never named, shaped so nobody mistakes it for a name.
 
     Every capability in a run needs a key, including the ones with no `id`, or `ctx.capabilities`
-    could not list them. Nothing carries such a key out of the run: the paths that persist one --
+    could not list them. Nothing relies on such a key outside the run: the paths that persist one --
     the load records progressive disclosure reads back out of message history -- all require
-    `defer_loading=True`, which in turn requires an explicit `id`. So this is a run-local handle,
+    `defer_loading=True`, which in turn requires an explicit `id`. A capability part it enqueues does
+    carry the key in history, and the drain that recognizes such a part from an earlier run compares
+    it without the suffix (`_utils.stable_capability_id`). So this is a run-local handle,
     and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
     exactly like an `id` somebody chose.
 
@@ -7075,7 +7089,7 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """
     base_id = to_snake(cls.__name__)
     while True:
-        candidate = f'<{base_id}:{uuid4().hex[:6]}>'
+        candidate = _utils.synthetic_capability_id(base_id, uuid4().hex)
         if candidate not in taken:
             return candidate
 

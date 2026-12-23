@@ -7,6 +7,15 @@
 > [!WARNING]
 > **Not a sandbox: do not serve it from a webserver.** Model-written code runs as a full Python process with the permissions of the user running the agent: it can read and write files, reach the network, read environment variables and credentials, and start processes. Do not run `IPythonCodeMode` in a webserver, or anywhere it handles untrusted input such as user prompts, documents, or web pages, unless the whole agent runs inside a sandbox (a container or VM with only the access it needs). For production and web-facing agents, use the Monty-based [Code Mode](../code_mode/).
 
+The kernel always runs on this machine. A run whose workspace is not this machine's own writable folder is refused with `UserError` before any code runs, until the kernel can run through the workspace. Use `IPythonCodeMode` with a local or windows, writable workspace (`LocalWorkspace`, or `WindowsWorkspace` on Windows) or no workspace at all, and [Code Mode](../code_mode/) where the workspace is not this machine's own folder.
+
+Refused, with the reason named:
+
+- another provider's workspace (not local or windows: container, VM, remote sandbox), bubblewrap-wrapped, attached with no ref, read-only, an explicit `UnavailableWorkspace`, or a workspace that reports no environment;
+- a realtime session whose agent has a workspace capability or runs under `override(workspace=...)`, since realtime sessions do not support workspaces yet.
+
+Not detected: a custom wrapper of your own that confines commands over a local workspace; a backend of your own whose ref names the provider `local` or `windows` but runs elsewhere; a run or realtime session continuing a history that names a sandbox workspace, with no workspace capability or override.
+
 ```mermaid
 flowchart TB
     accTitle: IPython Code Mode: run_code in a local IPython kernel
@@ -182,6 +191,10 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 
 Deferred like Code Mode, with `IPythonCodeMode(id='code', defer_loading=True)`, its wrapper is skipped until the model loads it: the agent's tools are offered and called directly, and move behind `run_code` on the request after the load. See [Wrapper toolsets](https://pydantic.dev/docs/ai/capabilities/on-demand/#wrapper-toolsets).
+
+## Two of them
+
+`IPythonCodeMode` declares the default `id` `'ipython_code_mode'`. Two on one agent that share it are one configuration stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them would keep one of two kernels and widen what one of them moves behind `run_code`. To keep two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `run_code`.
 
 ## Telemetry
 

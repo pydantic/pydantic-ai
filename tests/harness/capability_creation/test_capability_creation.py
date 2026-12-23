@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import anyio.to_thread
 import pytest
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext
+from pydantic_ai import Agent, DeferredToolRequests, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, PrefixTools
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -36,6 +37,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -966,6 +968,49 @@ class TestCapabilityStore:
         assert store.list_all() == [good]
         assert [capability.get_instructions() for capability in store.load_active()] == ['V1']
 
+    @pytest.mark.parametrize('dangling', [False, True])
+    def test_failed_manifest_save_keeps_a_linked_previous_source_a_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dangling: bool
+    ) -> None:
+        # Restoring a `<name>.py` that links elsewhere puts the link back, not a copy of its target in the directory.
+        # A dangling link is put back too, rather than the new source being removed.
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        if dangling:
+            target.unlink()
+        real_replace = os.replace
+
+        def _boom(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if Path(dst).name == 'manifest.json':
+                raise OSError('replace failed')
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, 'replace', _boom)
+        with pytest.raises(OSError, match='replace failed'):
+            store.write('marker', _marker_code('Bar', 'V2'))
+        assert (directory / 'marker.py').is_symlink()
+        assert (directory / 'marker.py').resolve() == target.resolve()
+        if dangling:
+            assert not (directory / 'marker.py').exists()
+        else:
+            assert 'V1' in target.read_text(encoding='utf-8')
+
+    def test_write_replaces_a_linked_source_without_changing_its_target(self, tmp_path: Path) -> None:
+        directory = tmp_path / 'authored'
+        store = CapabilityStore(directory)
+        store.write('marker', _marker_code('Foo', 'V1'))
+        target = tmp_path / 'vendor.py'
+        (directory / 'marker.py').rename(target)
+        (directory / 'marker.py').symlink_to(target)
+        store.write('marker', _marker_code('Bar', 'V2'))
+        assert not (directory / 'marker.py').is_symlink()
+        assert 'V2' in (directory / 'marker.py').read_text(encoding='utf-8')
+        assert 'V1' in target.read_text(encoding='utf-8')
+
     def test_load_active_skips_entry_that_failed_validation(self, tmp_path: Path) -> None:
         # A getter with a wrong return type fails at authoring and must not be loaded into the next run.
         store = CapabilityStore(tmp_path)
@@ -1248,6 +1293,23 @@ class TestEndToEnd:
         with pytest.raises(UserError, match='imports model-written Python into the agent process'):
             await agent.run('go', workspace=backends[workspace])
 
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but authored code would run outside `bwrap`.
+        workspace: Workspace | None = None
+        if via == 'run':
+            agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            agent = Agent(
+                _authoring_model(tmp_path),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), CapabilityCreation(tmp_path / 'store')],
+            )
+        with pytest.raises(UserError, match='imports model-written Python into the agent process'):
+            await agent.run('go', workspace=workspace)
+        assert not (tmp_path / 'store').exists()
+        assert not (tmp_path / 'ran').exists()
+
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_a_store_directory_below_operator_authority(
         self, tmp_path: Path, authority: Authority
@@ -1490,7 +1552,7 @@ def _authoring_model(tmp_path: Path) -> FunctionModel:
 
 
 class TestDeferredLoading:
-    """A capability loaded mid-run with `load_capability` skips `before_run`, so its tools check for themselves."""
+    """A capability loaded mid-run with `load_capability` checks the workspace in `on_activate`, failing the run."""
 
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_authoring_below_operator_authority(self, tmp_path: Path, authority: Authority) -> None:
@@ -1516,17 +1578,7 @@ class TestDeferredLoading:
             await agent.run('go', workspace=backends[workspace])
         assert not (tmp_path / 'ran').exists()
 
-    @pytest.mark.parametrize('tool', ['list_authored_capabilities', 'disable_authored_capability'])
-    async def test_refuses_the_other_authoring_tools(self, tmp_path: Path, tool: str) -> None:
-        args = {'name': 'authored'} if tool == 'disable_authored_capability' else {}
-        agent = Agent(
-            _loading_model(tmp_path, ToolCallPart(tool, args)),
-            capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
-        )
-        with pytest.raises(UserError, match="has `'none'` authority"):
-            await agent.run('go')
-
-    async def test_refuses_authoring_under_a_prefixed_tool_name(self, tmp_path: Path) -> None:
+    async def test_refuses_loading_under_a_tool_name_prefix(self, tmp_path: Path) -> None:
         agent = Agent(
             _loading_model(tmp_path, tool_prefix='creation_'),
             capabilities=[
@@ -1552,6 +1604,62 @@ class TestDeferredLoading:
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go on', message_history=history)
 
+    async def test_a_run_recorded_before_the_patch_checks_at_the_authoring_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A replayed run keeps the earlier path: the load makes no workspace calls, and the authoring call refuses.
+        async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        agent = Agent(
+            _loading_model(tmp_path),
+            capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
+        )
+        with capture_run_messages() as messages, pytest.raises(UserError, match="has `'none'` authority"):
+            await agent.run('go')
+        loaded = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert [part.tool_name for part in loaded] == ['load_capability']
+        assert not (tmp_path / 'ran').exists()
+
+    @pytest.mark.parametrize('defer_loading', [True, False], ids=['deferred', 'always-on'])
+    async def test_only_a_deferred_copy_asks_its_patch_as_the_run_starts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_loading: bool
+    ) -> None:
+        # Asked before the first step, so on pgtask a load after the run suspended finds the first attempt's answer.
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        asked_before_first_request: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            asked_before_first_request.extend(asked)
+            return ModelResponse(parts=[TextPart('done')])
+
+        creation = CapabilityCreation[None](
+            directory=tmp_path / 'store', defer_loading=defer_loading, description='Author capabilities.'
+        )
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), creation])
+        await agent.run('go')
+
+        patch = 'pydantic_ai_harness:capability_creation_check_on_activate'
+        assert asked_before_first_request.count(patch) == asked.count(patch) == (1 if defer_loading else 0)
+
+    async def test_refuses_at_the_load_before_any_authoring_tool_is_offered(self, tmp_path: Path) -> None:
+        # `on_activate` refuses inside the `load_capability` call, so no load result or authoring call follows it.
+        agent = Agent(
+            _loading_model(tmp_path),
+            capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
+        )
+        with capture_run_messages() as messages, pytest.raises(UserError, match="has `'none'` authority"):
+            await agent.run('go')
+        assert [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)] == []
+        assert not (tmp_path / 'ran').exists()
+
     async def test_authors_at_operator_authority(self, tmp_path: Path) -> None:
         agent = Agent(
             _loading_model(tmp_path),
@@ -1560,25 +1668,48 @@ class TestDeferredLoading:
         await agent.run('go')
         assert (tmp_path / 'ran').exists()
 
-    async def test_other_tools_are_not_checked(self, tmp_path: Path) -> None:
-        # The loaded capability's hook sees every tool call in the run, not only its own.
+    @pytest.mark.parametrize('tool', ['author_capability', 'list_authored_capabilities', 'disable_authored_capability'])
+    @pytest.mark.parametrize('prefix', ['', 'creation_'])
+    async def test_rechecks_before_each_authoring_tool_call_but_not_other_tools(
+        self, tmp_path: Path, prefix: str, tool: str
+    ) -> None:
+        # The directory, or a parent, could be replaced after activation, so each authoring call checks again, under
+        # whatever name a wrapper gives it.
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
                 return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'capability_creation'})])
             if len(messages) == 3:
+                # Replaced after activation: the other tool still runs, the authoring tool is refused.
+                (tmp_path / 'store').symlink_to(tmp_path / 'vendor', target_is_directory=True)
                 return ModelResponse(parts=[ToolCallPart('other', {})])
-            return ModelResponse(parts=[TextPart('done')])
+            if len(messages) == 5:
+                return ModelResponse(parts=[ToolCallPart(f'{prefix}{tool}', authoring_args[tool])])
+            return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
 
+        authoring_args: dict[str, dict[str, object]] = {
+            'author_capability': _author_call(tmp_path).args_as_dict(),
+            'list_authored_capabilities': {},
+            'disable_authored_capability': {'name': 'authored'},
+        }
+        (tmp_path / 'vendor').mkdir()
+        creation = _deferred(tmp_path / 'store')
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
+            capabilities=[
+                LocalWorkspace(tmp_path, authority={'.': 'operator', 'vendor': 'none'}),
+                PrefixTools(wrapped=creation, prefix=prefix.rstrip('_')) if prefix else creation,
+            ],
         )
 
         @agent.tool_plain
         def other() -> str:
             return 'ok'
 
-        assert (await agent.run('go')).output == 'done'
+        with capture_run_messages() as messages, pytest.raises(UserError, match="has `'none'` authority"):
+            await agent.run('go')
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        assert [(part.tool_name, part.content) for part in returns][1:] == [('other', 'ok')]
+        assert not (tmp_path / 'ran').exists()
 
 
 def _deferred(directory: Path) -> CapabilityCreation[Any]:

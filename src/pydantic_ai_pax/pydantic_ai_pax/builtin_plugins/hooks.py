@@ -213,6 +213,8 @@ def _approved(workspace: Path, settings: HooksSettings) -> bool:
 class HooksPlugin(Plugin[HooksSettings, DepsT]):
     """Run commands you configure, or a project's `hooks` table, before and after tools and turns."""
 
+    shapes_context = False
+
     def __init__(self, host: PluginHost[DepsT], settings: HooksSettings) -> None:
         super().__init__(host, settings)
         self.root = None if settings.project is None else Path(settings.project)
@@ -312,7 +314,7 @@ class HooksPlugin(Plugin[HooksSettings, DepsT]):
         On Windows, a `.bat` or `.cmd` program, or `cmd` itself, takes only filled values that `_BATCH_VALUE`
         matches whole. A project file the command runs, by `command_files`, runs only with the bytes
         `/plugins enable` approved. The approval is read each time, so `/plugins enable` takes effect at once.
-        An argv's project program or script runs from a private copy of the bytes checked, made in `copies`.
+        An argv's project program or script runs from a copy of the bytes checked, made in `copies`.
         Like an argument the OS cannot take, a refusal stops a `before_tool` call, so editing a guard does not skip it.
         """
         refused: HookOutcome = 'blocked' if event == 'before_tool' else 'failed'

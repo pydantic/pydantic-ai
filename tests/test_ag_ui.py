@@ -81,7 +81,13 @@ from pydantic_ai import (
 from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    PrepareTools,
+    ReinjectSystemPrompt,
+    WrapModelRequestHandler,
+)
 from pydantic_ai.computer_use import COMPUTER_KIND, ComputerCallPart
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
@@ -92,6 +98,7 @@ from pydantic_ai.messages import (
     NativeToolSearchCallPart,
     NativeToolSearchReturnPart,
     OperatorSource,
+    ToolSearchCallPart,
     _clean_message_history,  # pyright: ignore[reportPrivateUsage]
     sanitize_messages,
 )
@@ -12358,6 +12365,7 @@ async def test_run_timeout_finishes_like_cancellation() -> None:
             timestamp=IsDatetime(),
             run_id=IsStr(),
             conversation_id=IsStr(),
+            metadata={'__pydantic_ai__': {'after_model_request_skipped': True}},
             state='interrupted',
         )
     )
@@ -15657,3 +15665,302 @@ async def test_resent_run_input_run_id_fails_the_run():
 
     errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
     assert errors == [IsStr(regex=r"^`run_id='run-1'` already appears in `message_history`\..*")]
+
+
+async def test_builtin_tool_search_return_from_previous_request() -> None:
+    """A native tool return reported in a later request than its call is skipped, not a stream error.
+
+    Run 1 emits a native `tool_search` call and then calls a frontend tool, so it ends on deferred
+    requests with the search result not yet reported. Run 2 continues from the server-stored history
+    plus the frontend result, and its response opens with the search result, which run 2's stream
+    never announced. Server-held history is what carries the waiting search call across: client-held
+    sanitizing drops an unpaired native search call (see `sanitize_messages`). This is the
+    cross-request boundary from https://github.com/pydantic/pydantic-ai/issues/18619.
+
+    Not VCR-backed: this pins local AG-UI stream handling with a `FunctionModel` and makes no model request.
+    """
+    response_count = 0
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[BuiltinToolCallsReturns | DeltaToolCalls | str]:
+        nonlocal response_count
+        response_count += 1
+        seen.append(list(messages))
+        if response_count == 1:
+            yield {
+                0: NativeToolSearchCallPart(
+                    tool_call_id='srv_1', args='{"queries": ["location"]}', provider_name='anthropic'
+                )
+            }
+            yield {1: DeltaToolCall(name='get_location', json_args='{}', tool_call_id='toolu_2')}
+        else:
+            yield {
+                0: NativeToolSearchReturnPart(
+                    tool_call_id='srv_1',
+                    content={'discovered_tools': []},
+                    provider_name='anthropic',
+                )
+            }
+            yield 'You are in Ghent.'
+
+    agent = Agent(model=FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+    frontend_tool = Tool(
+        name='get_location',
+        description='Get the current location',
+        parameters={'type': 'object', 'properties': {}},
+    )
+    thread_id = uuid_str()
+    results: list[AgentRunResult[Any]] = []
+
+    async def turn(run_input: RunAgentInput, message_history: list[ModelMessage] | None) -> list[dict[str, Any]]:
+        adapter = AGUIAdapter(agent, run_input, manage_message_history='server')
+        return [
+            json.loads(event.removeprefix('data: '))
+            async for event in adapter.encode_stream(
+                adapter.run_stream(message_history=message_history, on_complete=results.append)
+            )
+        ]
+
+    first_events = await turn(
+        create_input(UserMessage(id='msg_1', content='Where am I?'), tools=[frontend_tool], thread_id=thread_id),
+        None,
+    )
+    assert [event['type'] for event in first_events][-1] == 'RUN_FINISHED'
+    assert 'pyd_ai_builtin|anthropic|srv_1' in [
+        event.get('toolCallId') for event in first_events if event['type'] == 'TOOL_CALL_START'
+    ]
+    stored = results[-1].all_messages()
+
+    second_events = await turn(
+        create_input(
+            ToolMessage(id='msg_3', content='Ghent', tool_call_id='toolu_2'),
+            tools=[frontend_tool],
+            thread_id=thread_id,
+        ),
+        stored,
+    )
+
+    # Run 2's model request still carries the waiting search call from run 1, in the non-native
+    # `ToolSearchCallPart` view the agent presents to the model.
+    assert [
+        part.tool_call_id for message in seen[1] for part in message.parts if isinstance(part, ToolSearchCallPart)
+    ] == ['srv_1']
+    # The skipped return still reaches model history.
+    assert [
+        part.tool_call_id
+        for message in results[-1].all_messages()
+        for part in message.parts
+        if isinstance(part, NativeToolSearchReturnPart)
+    ] == ['srv_1']
+    # No result frame for the search call: run 2's stream never announced it, so the return is skipped
+    # and the text still reaches the client.
+    assert second_events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': (run_id := IsSameStr()),
+                **run_started_protocol_version(),
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {
+                'type': 'TEXT_MESSAGE_CONTENT',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+                'delta': 'You are in Ghent.',
+            },
+            {
+                'type': 'TEXT_MESSAGE_END',
+                'timestamp': IsInt(),
+                'messageId': message_id,
+            },
+            {
+                'type': 'RUN_FINISHED',
+                'timestamp': IsInt(),
+                'threadId': thread_id,
+                'runId': run_id,
+                **run_finished_outcome(),
+            },
+        ]
+    )
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize('manage_system_prompt', ['server', 'client'])
+async def test_appending_system_prompt_keeps_its_identity_through_client_held_history(
+    manage_system_prompt: Literal['server', 'client'],
+) -> None:
+    """An `on_change='append'` system prompt keeps its link to its function when the client holds the history (#19349).
+
+    Over three requests the prompt is set, withdrawn and changed, and each time the client sends back the history as
+    `dump_messages` wrote it, with the prompt's `context_id` and `dynamic_ref` in its own `SystemMessage`'s
+    `encrypted_value`. With `manage_system_prompt='client'` (and `ReinjectSystemPrompt`, so the agent's prompt is sent
+    at all), the reloaded statements are still the prompt's, so the withdrawal and the change are each appended as the
+    replacement of the one before. With `'server'`, a reloaded copy is recognized as a stale rendering of the agent's
+    own prompt and replaced by the current one, rather than sent to the model as user text.
+    """
+    sent: list[list[ModelMessage]] = []
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.append(messages)
+        yield 'Noted.'
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function, profile=ModelProfile(supports_inline_system_prompts=True)),
+        deps_type=str | None,
+        capabilities=[ReinjectSystemPrompt()] if manage_system_prompt == 'client' else [],
+    )
+
+    @agent.system_prompt(on_change='append')
+    def user_name(ctx: RunContext[str | None]) -> str | None:
+        return f"The user's name is {ctx.deps}." if ctx.deps else None
+
+    async def turn(messages: list[Message], deps: str | None) -> list[ModelMessage]:
+        adapter = AGUIAdapter(
+            agent=agent,
+            run_input=create_input(*messages),
+            manage_system_prompt=manage_system_prompt,
+            ag_ui_version='0.1.11',
+        )
+        results: list[AgentRunResult[str]] = []
+        async for _ in adapter.encode_stream(adapter.run_stream(deps=deps, on_complete=results.append)):
+            pass
+        [result] = results
+        return result.all_messages()
+
+    async def turn_with_history(history: list[ModelMessage], prompt: str, deps: str | None) -> list[ModelMessage]:
+        messages = [*AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'), UserMessage(id=prompt, content=prompt)]
+        if manage_system_prompt == 'client':
+            return await turn(messages, deps)
+        # The client's copies are still client-sent system messages, so they're lowered with the usual warning.
+        with pytest.warns(UserWarning, match='System prompts in the client-submitted messages were lowered'):
+            return await turn(messages, deps)
+
+    def dumped_prompts(history: list[ModelMessage]) -> list[tuple[str, object]]:
+        return [
+            (message.content, json.loads(message.encrypted_value or 'null'))
+            for message in AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11')
+            if isinstance(message, SystemMessage)
+        ]
+
+    def model_view(messages: list[ModelMessage]) -> list[tuple[str, str]]:
+        return [
+            (part.part_kind, part.content)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart | UserPromptPart) and isinstance(part.content, str)
+        ]
+
+    def statements(messages: list[ModelMessage]) -> list[tuple[str, str | None, str | None]]:
+        return [
+            (part.content, part.context_id, part.dynamic_ref)
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart)
+        ]
+
+    identity = ('system_prompt:user_name', user_name.__qualname__)
+    claim = {'pydantic_ai': {'system_prompt': {'context_id': identity[0], 'dynamic_ref': identity[1]}}}
+    rule = (
+        'A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced '
+        'again.'
+    )
+    frank = f'<pyai:context id="system_prompt:user_name">\nThe user\'s name is Frank.\n</pyai:context>\n{rule}'
+    withdrawn = '<pyai:context id="system_prompt:user_name">\nThis context has been withdrawn.\n</pyai:context>'
+    bob = '<pyai:context id="system_prompt:user_name">\nThe user\'s name is Bob.\n</pyai:context>'
+
+    first = await turn([UserMessage(id='Hi!', content='Hi!')], 'Frank')
+    assert dumped_prompts(first) == [("The user's name is Frank.", claim)]
+
+    second = await turn_with_history(first, 'Hi again!', None)
+    if manage_system_prompt == 'client':
+        # The statement the client sent back keeps its identity, so the withdrawal is appended as its replacement.
+        assert dumped_prompts(second) == [("The user's name is Frank.", claim), ('', claim)]
+        assert model_view(sent[-1]) == [
+            ('system-prompt', frank),
+            ('user-prompt', 'Hi!'),
+            ('system-prompt', withdrawn),
+            ('user-prompt', 'Hi again!'),
+        ]
+    else:
+        # The withdrawal replaces the stale copy, so the model gets no statement of the prompt at all.
+        assert dumped_prompts(second) == [('', claim)]
+        assert model_view(sent[-1]) == [('user-prompt', 'Hi!'), ('user-prompt', 'Hi again!')]
+        assert 'Frank' not in repr(sent[-1])
+
+    third = await turn_with_history(second, 'Bye!', 'Bob')
+    if manage_system_prompt == 'client':
+        # The withdrawal loaded back as one, so the change is appended after it rather than Frank coming back.
+        assert statements(third) == [
+            ("The user's name is Frank.", *identity),
+            ('', *identity),
+            ("The user's name is Bob.", *identity),
+        ]
+        assert model_view(sent[-1]) == [
+            ('system-prompt', frank),
+            ('user-prompt', 'Hi!'),
+            ('system-prompt', withdrawn),
+            ('user-prompt', 'Hi again!'),
+            ('system-prompt', bob),
+            ('user-prompt', 'Bye!'),
+        ]
+    else:
+        # The withdrawal's `dynamic_ref` marks it as a rendering of the agent's prompt, so the current one replaces it.
+        assert statements(third) == [("The user's name is Bob.", *identity)]
+        assert model_view(sent[-1]) == [
+            ('system-prompt', f'{bob}\n{rule}'),
+            ('user-prompt', 'Hi!'),
+            ('user-prompt', 'Hi again!'),
+            ('user-prompt', 'Bye!'),
+        ]
+        assert 'Frank' not in repr(sent[-1])
+
+
+@requires_ag_ui('0.1.11')
+@pytest.mark.parametrize(
+    ('claim', 'expected'),
+    [
+        pytest.param({'pydantic_ai': {'system_prompt': 'system_prompt:user_name'}}, (None, None), id='not-an-object'),
+        pytest.param(
+            {'pydantic_ai': {'system_prompt': {'context_id': 1, 'dynamic_ref': []}}}, (None, None), id='wrong-types'
+        ),
+        pytest.param(
+            {'pydantic_ai': {'system_prompt': {'context_id': 'app:page', 'dynamic_ref': 1}}},
+            ('app:page', None),
+            id='only-context-id-valid',
+        ),
+        pytest.param(
+            {'pydantic_ai': {'system_prompt': {'context_id': ['app:page'], 'dynamic_ref': 'user_name'}}},
+            (None, 'user_name'),
+            id='only-dynamic-ref-valid',
+        ),
+    ],
+)
+def test_load_malformed_system_prompt_identity(claim: dict[str, Any], expected: tuple[str | None, str | None]) -> None:
+    """A system prompt identity the client mangled loads without the fields it got wrong, and the prompt still loads.
+
+    It is a unit test on hand-built messages: the claim is client-echoed, so no run produces a mangled one.
+    """
+    loaded = AGUIAdapter.load_messages(
+        [
+            SystemMessage(id='system-1', content='Be brief.', encrypted_value=json.dumps(claim)),
+            UserMessage(id='user-1', content='Hi!'),
+        ]
+    )
+    assert [
+        (part.content, part.context_id, part.dynamic_ref)
+        for message in loaded
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart)
+    ] == [('Be brief.', *expected)]

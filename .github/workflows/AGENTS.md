@@ -15,6 +15,12 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
 Text after the object or the closing fence still fails.
 
+The review jobs hand the result to the publisher as an artifact, never a job output: GitHub drops a job output
+whose value contains any secret's value, even by coincidence, and the publisher then got an empty result.
+The publisher fails with a message naming the cause when the artifact is missing or empty.
+Before uploading, both review jobs run the default branch's `douwebot_secret_guard.py` on the result, with each
+secret the job can see passed as a `GUARD_*` variable, because an artifact and a PR review are not scrubbed.
+
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
 Cancellation keeps ordinary-label cleanup and comments that the review did not finish, naming no cause and saying per label how to run it again. Report actual review or publisher failures separately.
@@ -123,8 +129,10 @@ the labelling jobs and `PR Review Checks` skip it. After each Dependabot push, a
 and reapplies `trusted:ci-run`. Until then the head has no `PR Review Checks` status.
 
 The review and report labels check their own sender instead. `douwebot`,
-`douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
-the sender's `write` or `admin` permission. The triage role, below write, can apply labels.
+`douwebot:review-agent-config`, `trigger:docs-preview`, `trigger:ci-duration-report` and
+`trigger:latest-versions` each require the sender's `write` or `admin` permission. The triage role,
+below write, can apply labels. `latest-versions-canary-pr.yml` handles `trigger:latest-versions` with
+`contents: read` only, so it leaves the label on the PR.
 
 ## A douwebot review of a PR that changes `bots.yml` uses that PR's `bots.yml`
 
@@ -585,7 +593,10 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   private triage Slack webhook, escaped and quoted in a code block because the model wrote it. Result
   artifacts are public, so they carry no private report. A
   review job also leaves out a finding on a file outside its check or on a line the pull request did
-  not add or remove, and its result keeps only how many it dropped of each severity.
+  not add or remove, and its result keeps only how many it dropped of each severity. The
+  `tests-and-dependencies` review job also leaves out, uncounted, a finding that claims a syntax
+  error in a changed `with pytest.raises(..., match=f'...')` line by quoting it as `mat'...'`, when
+  that line in the head has no such text and the file compiles.
 - `publish` validates every finding against its check's files, and drops a finding on a line outside
   GitHub's patch for its file, unless GitHub returned no patch for that file, such as a diff too
   large to show. The review body carries every finding on such a file. The job log counts every
@@ -909,8 +920,8 @@ The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and o
 it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-integration` and
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
 that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
-they run, so it also moves the build that `pax-bleeding.yml` publishes and the scheduled canary of
-`latest-versions-canary-nightly.yml`. A fork or other copy sets it when GitHub's standard runners
+they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.

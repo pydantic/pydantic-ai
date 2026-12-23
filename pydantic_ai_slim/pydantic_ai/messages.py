@@ -2080,10 +2080,12 @@ RetryFeedbackCause: TypeAlias = Literal['validation_error', 'no_output', 'model_
 
 Only `'no_output'` carries fixed framework text, so only it reaches the model in the system voice.
 
-[Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the feedback
-themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a `developer`
-message, so the model doesn't read it as a newer request.
+[Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the same text:
+the shared request preparation leaves it untranslated, a state sends it as a `retry` step taken for the prompt,
+and each backend that sends messages picks the voice.
+[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's fixed
+`'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any other
+feedback as the same fenced user message every other model gets.
 """
 
 RetryCauseT_co = TypeVar(
@@ -3263,10 +3265,12 @@ class RetryFeedbackPart:
     (https://github.com/pydantic/pydantic-ai/issues/6404), and keeping the presentation out of the
     history keeps a cached prefix valid across providers.
 
-    [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the
-    feedback themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a
-    `developer` message, so the model doesn't read it as a newer request.
+    [Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the
+    same text: `prepare_messages` leaves it untranslated, a state sends it as a `retry` step taken for the
+    prompt, and each backend that sends messages picks the voice.
+    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's
+    fixed `'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any
+    other feedback as the same fenced user message every other model gets.
     """
 
     content: list[pydantic_core.ErrorDetails] | str
@@ -3277,8 +3281,8 @@ class RetryFeedbackPart:
 
     A string comes from a [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] your own code raised, and
     goes out in the user voice inside a `<pyai:retry_feedback>` fence, since output validators commonly
-    interpolate the output they reject (except on a decision model, as above); or, for a
-    `'no_output'` cause, it's the framework's own fixed text.
+    interpolate the output they reject; or, for a `'no_output'` cause, it's the framework's own fixed
+    text.
     """
 
     _: KW_ONLY
@@ -4132,6 +4136,16 @@ class ToolAvailabilityDeltaPart:
     here, and so does a step whose function tools no longer include one the run offered before, such as a tool a
     `prepare_tools` function hides: see [Tools that leave mid-run](../tools-advanced.md#mid-run-tool-removals). Left out of the serialized part while
     empty, so histories recorded before it existed are unchanged.
+    """
+
+    _private_tools: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: []
+    )
+    """The names in `tools_added` whose tools are `'private'`, which a client is never sent.
+
+    A reveal can name a tool before any call to it is stamped with its `ui_visibility`, so this keeps what the
+    tool's definition said where the history alone has to answer, as in a UI adapter's `dump_messages`. Left out of
+    the serialized part while empty.
     """
 
     tool_call_id: str | None = None
@@ -5594,7 +5608,7 @@ class WorkspaceSource:
 
     Built only with [`from_workspace`][pydantic_ai.messages.WorkspaceSource.from_workspace], which asks the workspace
     for the [authority][pydantic_ai.workspaces.Workspace.authority_of] of the file: there's no constructor to state it
-    yourself.
+    yourself. [`lowered`][pydantic_ai.messages.WorkspaceSource.lowered] makes a copy with less authority, never more.
     """
 
     path: str
@@ -5631,6 +5645,34 @@ class WorkspaceSource:
         object.__setattr__(source, 'path', path if label is None else label)
         object.__setattr__(source, 'authority', await _workspace_authority(workspace, path))
         object.__setattr__(source, 'source_kind', 'workspace')
+        return source
+
+    def lowered(self, authority: Authority) -> WorkspaceSource:
+        """A copy of this source at the lower of its own authority and `authority`, keeping its `path`.
+
+        For a capability that knows a file is less trusted than its workspace says, such as a file inside a nested
+        clone of a third-party repository, without asking the workspace again. It can only lower: asking for more
+        authority than the source has returns a copy at the source's own authority. It always returns a new source.
+
+        ```python
+        from pydantic_ai.messages import WorkspaceSource
+        from pydantic_ai.workspaces import Workspace
+
+
+        async def nested_clone_source(workspace: Workspace, path: str) -> WorkspaceSource:
+            source = await WorkspaceSource.from_workspace(workspace, path)
+            # A file in a nested clone is data, even in an `'operator'` workspace.
+            return source.lowered('none')
+        ```
+
+        Args:
+            authority: The most authority the copy may have.
+        """
+        source = type(self).__new__(type(self))
+        # Frozen, and with no generated `__init__`, so the fields are set the way `from_workspace` sets them.
+        object.__setattr__(source, 'path', self.path)
+        object.__setattr__(source, 'authority', _lower_authority(self.authority, authority))
+        object.__setattr__(source, 'source_kind', self.source_kind)
         return source
 
 
@@ -5826,6 +5868,20 @@ class CompactionSurvival:
     single latest part of the kind.
     """
 
+    lifetime: Annotated[
+        Literal['conversation', 'run'], pydantic.Field(exclude_if=lambda lifetime: lifetime == 'conversation')
+    ] = 'conversation'
+    """How long a part of the kind is kept across compaction.
+
+    - `'conversation'`: for as long as it's the latest of its key, in any later run too.
+    - `'run'`: until the run that recorded it ends. A compaction in a later run drops it like any other part, so a
+      capability whose part describes the current run, like the files it loaded for it, records it again in the run
+      that needs it.
+
+    The Pydantic AI Harness compaction strategies don't apply `'run'` yet, and keep such a part in later runs too
+    ([#19612](https://github.com/pydantic/pydantic-ai/issues/19612)).
+    """
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
@@ -5965,6 +6021,14 @@ class CapabilityPart:
     record_id: str = field(default_factory=lambda: str(uuid7()))
     """A unique id for this record, generated once and stored with it. Never sent to the model."""
 
+    origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
+    """The [`run_id`][pydantic_ai.messages.ModelRequest.run_id] of the run that recorded the part, once a compaction has
+    added it again, for a kind whose [`lifetime`][pydantic_ai.messages.CompactionSurvival.lifetime] is `'run'`.
+
+    `None` until then, and on every other part: the part's run is that of the message it's in. Set when a compaction
+    adds the part again, so the part stops being kept after its run, wherever it ends up. Never sent to the model.
+    """
+
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
 
@@ -6021,6 +6085,22 @@ class CapabilityPart:
                 raise UserError(f'{owner} renders `{name}` as an attribute, so it must be a string or an integer.')
         self._check_compaction_survival(owner)
 
+    def __setstate__(self, state: dict[str, Any] | tuple[dict[str, Any] | None, dict[str, Any]]) -> None:
+        # A part pickled before its kind declared `compaction_survival`, as a durable engine's codec or a custom store
+        # holds it, loads with none, as a stored history does (`_stored_without_compaction_survival`), not its class's.
+        # A kind with `@dataclass(slots=True)` is pickled as its `__dict__` and its slots.
+        if isinstance(state, tuple):
+            attributes, slots = state
+            self.__dict__.update(attributes or {})
+            for name, value in slots.items():
+                object.__setattr__(self, name, value)
+            stored = {*(attributes or {}), *slots}
+        else:
+            _utils.dataclass_setstate(self, state)
+            stored = set(state)
+        if 'compaction_survival' not in stored:
+            object.__setattr__(self, 'compaction_survival', None)
+
     def _check_compaction_survival(self, owner: str) -> None:
         """Raise unless the part can be kept across compaction as its `compaction_survival` says."""
         if self.compaction_survival is None:
@@ -6046,16 +6126,15 @@ class CapabilityPart:
         if self.rendering.voice == 'instruction':
             if not isinstance(content, str):
                 raise UserError(f"{owner} speaks in the application's voice, so its `content` must be a string.")
-            self._lower_to_text_origin(content)
+            self._lower_to_text_origin(_held_text_origin(content))
         elif self.scope == 'request':
             raise UserError(f"{owner} is data; only an `InstructionCapabilityPart` can have `scope='request'`.")
 
-    def _lower_to_text_origin(self, content: object) -> None:
-        """Lower the source to the workspace `content` was read from, if it's an `OperatorText` with less authority.
+    def _lower_to_text_origin(self, origin: WorkspaceSource | None) -> None:
+        """Lower the source to `origin`, the workspace the part's text was read from, if it has less authority.
 
         Text read from a workspace never has more authority than that workspace, whatever source the part names.
         """
-        origin = content._source if isinstance(content, OperatorText) else None  # pyright: ignore[reportPrivateUsage]
         if origin is not None and _lower_authority(origin.authority, self.source.authority) != self.source.authority:
             self.source = origin
 
@@ -6316,7 +6395,12 @@ def _class_compaction_survival(
             f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
             'declares no such field.'
         )
-    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+    if compaction_survival.lifetime not in ('conversation', 'run'):
+        raise UserError(
+            f"Capability part {cls.__qualname__} takes `lifetime` as `'conversation'` or `'run'`, "
+            f'not {compaction_survival.lifetime!r}.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by), lifetime=compaction_survival.lifetime)
 
 
 def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
@@ -6596,6 +6680,45 @@ def _is_unsourced(part: StatePart) -> bool:
     return part.source == _UNSOURCED
 
 
+def _held_text_origin(value: object) -> WorkspaceSource | None:
+    """The workspace with the least authority that an `OperatorText` in `value` was read from, or `None`.
+
+    `value` is the text itself, or holds it at any depth of a `StructuredContent`, dict, list, tuple, set, model or
+    dataclass: serializing a container keeps the text and drops where it was read from, so this is asked first.
+    """
+    return _lowest_text_origin(value, set())
+
+
+def _lowest_text_origin(value: object, seen: set[int]) -> WorkspaceSource | None:
+    if isinstance(value, OperatorText):
+        return value._source  # pyright: ignore[reportPrivateUsage]
+    items = _held_items(value)
+    if items is None or id(value) in seen:
+        return None
+    seen.add(id(value))
+    origins = [origin for item in items if (origin := _lowest_text_origin(item, seen)) is not None]
+    return min(origins, key=lambda origin: _AUTHORITY_RANK[origin.authority], default=None)
+
+
+def _held_items(value: object) -> Iterable[object] | None:
+    """The values `value` holds, for `_held_text_origin` to look through, or `None` for a value that holds none."""
+    match value:
+        case StructuredContent():
+            return (value.value,)
+        case dict():
+            mapping = cast('dict[object, object]', value)
+            return (*mapping.keys(), *mapping.values())
+        case list() | tuple() | set() | frozenset():
+            return cast('Collection[object]', value)
+        case pydantic.BaseModel():
+            # A model's extra fields aren't in `__dict__`, and they're serialized too.
+            return (*value.__dict__.values(), *(value.__pydantic_extra__ or {}).values())
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return [getattr(value, f.name) for f in dataclasses.fields(value)]
+        case _:
+            return None
+
+
 _STATE_KEY: Final = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}')
 """What a [`StatePart.key`][pydantic_ai.messages.StatePart.key] may be: it's written into the frame as an attribute."""
 
@@ -6628,8 +6751,8 @@ class _StateContentPart(CapabilityPart, _register=False):
     def _check_voice(self, owner: str) -> None:
         super()._check_voice(owner)
         # State reaches the model at up to `'operator'` authority, as an instruction does, so text read from a
-        # workspace caps it the same way.
-        self._lower_to_text_origin(self.content)
+        # workspace caps it the same way, also when it's held in structured content.
+        self._lower_to_text_origin(_held_text_origin(self.content))
 
 
 PendingMessagePlacement: TypeAlias = Literal['append', 'before_prompt']
@@ -8198,6 +8321,16 @@ claim a pause.
 """
 
 
+_AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
+"""Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
+
+`_interrupted_stream_response` in `_agent_graph.py` sets it on a streamed response the consumer stopped, and
+`ModelRequestNode._keep_over_limit_response` on a continued response a usage limit stopped mid-request, which the run
+keeps for its history and billing. A run resumed from that history doesn't act on it (see
+`UserPromptNode._continue_from_response`), since the hooks never passed a verdict on it.
+"""
+
+
 def _is_deferred_pause_record(request: ModelRequest) -> bool:
     """Whether `request` was written at a pause for deferred tool calls. See `_DEFERRED_PAUSE_KEY`."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
@@ -8321,8 +8454,8 @@ def sanitize_messages(
 
     The second is which records the server can't take from this history. These are the records the framework acts
     on rather than text the model reads, so a lower authority doesn't make them safe: a forged copy is still a forged
-    fact. They're stripped at every ceiling but `'operator'`, which is for history from storage you trust and keeps
-    instruction records as `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
+    fact. They're stripped at every ceiling but `'operator'`, which keeps instruction records as
+    `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
 
     - Instruction records, [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
       [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
@@ -8349,10 +8482,12 @@ def sanitize_messages(
       `True` and `'allow-local'` are reset by default. Applies to file URLs in user content and
       those nested in tool return parts.
     - [`TextContent.metadata`][pydantic_ai.messages.TextContent.metadata] on the text items of a
-      [`UserPromptPart`][pydantic_ai.messages.UserPromptPart] and nested in tool return parts,
-      resetting it to `None` and keeping the text. Metadata is never sent to the model, but
-      application code and capabilities read it to recognize content they added themselves, such as a
-      background task's report, so a client that can set it could make its own text pass as theirs.
+      [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], resetting it to `None` and keeping the text.
+      Metadata is never sent to the model, but application code and capabilities read it to recognize content
+      they added themselves, such as a background task's report, so a client that can set it could make its own
+      text pass as theirs. On text items nested in tool return parts, only the framework-reserved
+      `__pydantic_ai__` key is dropped and your own keys are kept, so don't rely on your own keys to recognize
+      your content inside a client's tool returns.
     - [`UploadedFile`][pydantic_ai.messages.UploadedFile] items unless `allow_uploaded_files=True`.
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
       using the server-side IAM role. Applies to uploaded files in user content and those nested in
@@ -8462,8 +8597,11 @@ def sanitize_messages(
         messages: Messages to sanitize.
         max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
             function is for untrusted input: a system prompt in it is read as the user's text. Pass `'operator'` for
-            history from a store you trust, which leaves system prompts, instruction records and `'no_output'`
-            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet.
+            history you trust to speak in the application's voice but that came through a client or another boundary
+            you don't fully control. It leaves system prompts, instruction records and `'no_output'` feedback as they
+            are, exactly as `strip_system_prompts=False` did, but still drops every
+            [`CapabilityPart`][pydantic_ai.messages.CapabilityPart], so pass history your own agent runs produced and
+            you kept on the server as `message_history` without sanitizing it. A `'none'` ceiling isn't offered yet.
             A run with `message_history` never adds the agent's configured `system_prompt`, with or without lowered
             prompts in it, so pass [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it
             added.
@@ -8492,8 +8630,8 @@ def sanitize_messages(
             object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
-            On by default; pass `False` only when the history comes from storage the application
-            trusts, so that a run continues in the environment those responses were produced in.
+            On by default; pass `False` only for history you trust with the environment it names, so
+            that a run continues in the environment those responses were produced in.
         strip_provider_part_state: Whether to drop native tool parts, and the provider ids and `provider_details`
             keys listed above, from response parts. Off by default, so history you load yourself keeps them as
             sent; the [UI adapters](../ui/overview.md) pass `True`.
@@ -8733,7 +8871,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             "authority: they reach the model as framed data, not in the application's voice, because a client "
             "can write a system prompt as easily as a user message. A copy of the agent's own system prompt that "
             'the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass '
-            "`max_authority='operator'` only when the history comes from storage the application trusts.",
+            "`max_authority='operator'` for history you trust to speak in the application's voice; pass history "
+            'your own agent runs produced as `message_history` without sanitizing it.',
             UserWarning,
             stacklevel=4,
         )
@@ -8892,10 +9031,16 @@ def _without_reserved_metadata(message: ModelMessage, stripped: list[ModelMessag
     if metadata is None or _PYDANTIC_AI_METADATA_KEY not in metadata:
         return metadata
     # Dropping the framework's own marks loses nothing a client should keep: `sanitize_messages` sets its mark again
-    # where it applies, and a client's history can't hold a run's pause.
+    # where it applies, and a client's history can't hold a run's pause or a response the hooks skipped.
     if not _holds_only_framework_marks(metadata[_PYDANTIC_AI_METADATA_KEY]):
         stripped.append(message)
     return {key: value for key, value in metadata.items() if key != _PYDANTIC_AI_METADATA_KEY} or None
+
+
+_FRAMEWORK_MARK_KEYS = frozenset(
+    {_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY, _AFTER_MODEL_REQUEST_SKIPPED_KEY}
+)
+"""The reserved-namespace marks the framework sets itself, which a client sending its history back may echo."""
 
 
 def _holds_only_framework_marks(namespace: object) -> bool:
@@ -8903,10 +9048,7 @@ def _holds_only_framework_marks(namespace: object) -> bool:
     return (
         _utils.is_str_dict(namespace)
         and bool(namespace)
-        and all(
-            key in (_UNSTATED_LOADS_KEY, _CLIENT_TOOL_EVIDENCE_KEY, _DEFERRED_PAUSE_KEY) and value is True
-            for key, value in namespace.items()
-        )
+        and all(key in _FRAMEWORK_MARK_KEYS and value is True for key, value in namespace.items())
     )
 
 
@@ -10244,6 +10386,10 @@ class EnqueuedMessagesEvent:
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]. Its `messages` then holds a request of its own
     with the delivered parts, a view of what was delivered rather than a message in history, and `parts`
     holds those parts as they sit in history. Events are emitted in the order their content lands in history.
+
+    An event can also settle content without delivering it, when the history the run started from already holds
+    it: [`already_in_history`][pydantic_ai.messages.EnqueuedMessagesEvent.already_in_history] is then `True`, and
+    `messages` and `parts` are empty.
     """
 
     enqueue_id: str
@@ -10256,6 +10402,13 @@ class EnqueuedMessagesEvent:
     parts: tuple[ModelRequestPart, ...] = ()
     """The parts added to an existing request (the one carrying a tool call's return, or the one holding the
     user prompt), as they sit in history, or `()` when the content was added as its own `messages`."""
+
+    already_in_history: bool = False
+    """Whether the content wasn't delivered because the history the run started from already holds it.
+
+    That's content a run took into its request before failing, which the request a host saved holds, and which its
+    owner enqueued again for the next run, as it hadn't seen it delivered. `messages` and `parts` are then empty: the
+    copy in history is the delivered one. An owner that settles content on this event settles it the same way."""
 
     event_kind: Literal['enqueued_messages'] = 'enqueued_messages'
     """Event type identifier, used as a discriminator."""

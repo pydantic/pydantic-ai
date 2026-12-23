@@ -174,11 +174,12 @@ and is then callable only from `run_code`.
 
 The catalog text is each sandboxed tool's name, description, and schema as its toolset defines them,
 and the instructions give it the application's authority. A tool whose definition was written below
-`'operator'` stays a regular tool call, as listed above, so its text isn't in the catalog. An MCP
-server at the default `'operator'`
-authority, or a non-MCP capability lowered with `with_authority()`, still has its tool definitions in
-the catalog as written, as the model already receives them in its tool definitions; connect only MCP
-servers you trust, or lower them.
+`'operator'`, such as one from an
+[`MCP`](https://pydantic.dev/docs/ai/capabilities/mcp/#lowering-an-untrusted-server) capability or any
+other capability lowered with `with_authority()`, stays a regular tool call, as listed above, so its
+text isn't in the catalog. An MCP server or another capability at the default `'operator'` authority
+still has its tool definitions in the catalog as written, as the model already receives them in its
+tool definitions; connect only MCP servers you trust, or lower them.
 
 Two setups still move the cached prefix on discovery, as with `dynamic_catalog=False`:
 
@@ -328,8 +329,6 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
-`max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
-warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
@@ -666,9 +665,8 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
-`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
-load.
+A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
+`closed_statement_count` and `sandbox_function_name`.
 
 ### Why isn't a call speculating?
 
@@ -1060,8 +1058,7 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`. The deprecated positional form,
-`my_os(name, args, kwargs)`, works until the next breaking release.
+The callback takes keyword arguments and may be `async`.
 
 The return value decides the call's fate:
 

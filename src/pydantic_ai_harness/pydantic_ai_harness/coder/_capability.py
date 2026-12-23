@@ -12,11 +12,10 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Val
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._coding_helpers import _DefaultCaching, _SetToolStrict
 from pydantic_ai_harness._from_spec import use_default_from_spec
-from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
@@ -60,39 +59,6 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     def get_toolset(self) -> None:
         """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
-
-
-@dataclass
-class _DefaultCaching(AbstractCapability[AgentDepsT]):
-    """`Caching()` that yields to a `cache` value set before it, by the model, the agent, or a capability.
-
-    Without `Caching`'s fixed id, so a `Caching` bound next to `Coder` is not combined away.
-    """
-
-    def get_model_settings(self) -> Callable[[RunContext[AgentDepsT]], ModelSettings]:
-        def unless_configured(ctx: RunContext[AgentDepsT]) -> ModelSettings:
-            return ModelSettings() if 'cache' in (ctx.model_settings or {}) else ModelSettings(cache=True)
-
-        return unless_configured
-
-
-@dataclass
-class _SetToolStrict(AbstractCapability[AgentDepsT]):
-    """Sets `strict` on the named tools that leave it unset.
-
-    Tool names are unique within an agent, so the names select `Coder`'s own tools and no tool bound next to it.
-    """
-
-    strict: bool
-    tool_names: frozenset[str]
-
-    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        return [
-            replace(tool_def, strict=self.strict)
-            if tool_def.strict is None and tool_def.name in self.tool_names
-            else tool_def
-            for tool_def in tool_defs
-        ]
 
 
 @dataclass
@@ -324,7 +290,6 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
         working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
             on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
             at its start.
@@ -398,7 +363,6 @@ class Coder(CombinedCapability[AgentDepsT]):
 
     def __init__(
         self,
-        workspace: str | Path | None = None,
         *,
         working_dir: str | Path | None = None,
         instructions: str | None = None,
@@ -418,14 +382,6 @@ class Coder(CombinedCapability[AgentDepsT]):
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
         delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
-        if workspace is not None:
-            warn_argument_ignored(
-                'Coder',
-                'workspace',
-                "the project directory is the workspace's working directory; pass "
-                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
-                stacklevel=3,
-            )
         bundled_repo_context = (
             repo_context
             if isinstance(repo_context, RepoContext)
@@ -473,7 +429,10 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
-        clear_tool_results = ClearToolResults[AgentDepsT]()
+        # Clearing a few results rewrites the cached prompt only to cross the threshold again soon. Wait until
+        # clearing frees a quarter of the history: at Anthropic's 1h cache-write price, reading a quarter less from
+        # cache repays a whole-prompt rewrite in about 76 requests. Past 90% of the window, clear whatever we can.
+        clear_tool_results = ClearToolResults[AgentDepsT](min_clear_fraction=0.25)
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
             # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
@@ -499,14 +458,14 @@ class Coder(CombinedCapability[AgentDepsT]):
         super().__init__(capabilities)
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
-    # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
-    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A configured
-    # part passed here from Python still loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `**kwargs`, which the schema
+    # leaves out, still passes a Python spec's `task_control` on. A configured part passed here from Python still
+    # loads, but is typed only on the constructor, so build `Coder(...)` for that.
     # A subclass loads through the default `from_spec`.
     @classmethod
     def from_spec(
         cls,
-        *args: Any,
+        *,
         working_dir: str | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
@@ -524,7 +483,6 @@ class Coder(CombinedCapability[AgentDepsT]):
     ) -> Coder[Any]:
         """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
         return cls(
-            *args,
             working_dir=working_dir,
             instructions=instructions,
             autonomy=autonomy,

@@ -100,6 +100,12 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     A file that doesn't fit in what is left is not checked on that request.
     """
 
+    id: str | None = field(default='report_stale_files', kw_only=True)
+    """Fixed, so two `ReportStaleFiles` on one agent combine into one instead of each sending its own notice.
+
+    A run-level instance replaces the agent's. Pass a distinct `id` to keep them apart.
+    """
+
     _conversations: OrderedDict[str, _Observations] = field(
         default_factory=OrderedDict[str, _Observations], init=False, repr=False, compare=False
     )

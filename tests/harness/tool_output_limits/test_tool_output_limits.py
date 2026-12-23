@@ -18,10 +18,11 @@ import anyio
 import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
+from pydantic import TypeAdapter
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import Capability, CompactionThreshold
+from pydantic_ai.capabilities import Capability, CompactionThreshold, Instrumentation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -39,6 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -127,6 +129,9 @@ def _make_ctx(
         # The run's capability state, which the hook keeps its spill names in, taken from a hand-built `RunContext`.
         _run_state: object = dataclasses.field(default_factory=_fresh_capability_state)
         instrumentation: _UntracedInstrumentation = dataclasses.field(default_factory=_UntracedInstrumentation)
+        # No resolved capabilities, like a context outside an instrumented run: the summarizer follows the global
+        # instrumentation.
+        root_capability: None = None
 
         def tool_name_for_kind(self, kind: object) -> str | None:
             return None
@@ -1110,6 +1115,29 @@ class TestSummarize:
 
         assert 'tool_output_limits' in agent_run_names(capfire)
 
+    @pytest.mark.usefixtures('instrument_all_agents')
+    async def test_summarizer_run_follows_the_parents_content_setting(self, capfire: CaptureLogfire):
+        """A parent that records no content keeps the tool output out of the summary run's spans too, whatever the
+        process-wide instrumentation records."""
+
+        def large_output() -> str:
+            return 'the secret output ' * 10
+
+        agent = Agent(
+            TestModel(call_tools='all'),
+            name='outer',
+            capabilities=[
+                ToolOutputLimits(bands=[Band(over=5, action=Summarize(model=_fixed_model('THE SUMMARY')))]),
+                Instrumentation(settings=InstrumentationSettings(include_content=False)),
+            ],
+            toolsets=[FunctionToolset(tools=[large_output], id='large-output')],
+        )
+        await agent.run('call the tool')
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        assert 'tool_output_limits' in agent_run_names(capfire)
+        assert not [span['name'] for span in spans if 'the secret output' in repr(span['attributes'])]
+
     async def test_summarizer_run_belongs_to_the_tool_caller_conversation(self):
         summary_conversations: set[str | None] = set()
 
@@ -1233,7 +1261,11 @@ class TestSummarize:
             assert await _run(cap, 'x' * 100, ctx=ctx) == _summary('FROM NAMED MODEL')
 
         agent_type.assert_called_once_with(
-            'test:summary', name='tool_output_limits', instructions='You summarize oversized tool output.'
+            'test:summary',
+            name='tool_output_limits',
+            instructions='You summarize oversized tool output.',
+            # The fake context is outside an instrumented run, so the summarizer follows the global instrumentation.
+            capabilities=[],
         )
 
     async def test_realtime_run_without_a_model_raises(self):
@@ -2204,3 +2236,28 @@ class TestAgentIntegration:
         assert tool_runs == []
         assert await store.read(handles[0]) == b'first payload\n' * 100
         assert await store.read(handles[1]) == b'second payload\n' * 100
+
+
+class TestActionTypeAdapter:
+    """Exported band and action dataclasses resolve under standalone `TypeAdapter` validation.
+
+    Not a VCR test: standalone `TypeAdapter` construction makes no provider request to record.
+    """
+
+    def test_validate_actions_and_band(self) -> None:
+        assert TypeAdapter(Passthrough).validate_python({}) == Passthrough()
+        assert TypeAdapter(Truncate).validate_python({'max_chars': 100}) == Truncate(max_chars=100)
+        assert TypeAdapter(Spill).validate_python({'preview_chars': 50, 'then': {'max_chars': 100}}) == Spill(
+            preview_chars=50, then=Truncate(max_chars=100)
+        )
+        assert TypeAdapter(Summarize).validate_python({}) == Summarize()
+        model = TestModel()
+        assert TypeAdapter(Summarize).validate_python({'model': model}) == Summarize(model=model)
+        assert TypeAdapter(Band).validate_python({'over': 1000, 'action': {'max_chars': 100}}) == Band(
+            over=1000, action=Truncate(max_chars=100)
+        )
+
+    def test_rebuild_truncate_adapter(self) -> None:
+        adapter = TypeAdapter(Truncate)
+        assert adapter.rebuild(force=True) is True
+        assert adapter.validate_python({'max_chars': 100}) == Truncate(max_chars=100)

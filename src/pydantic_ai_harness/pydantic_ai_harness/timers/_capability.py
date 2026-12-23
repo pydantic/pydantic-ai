@@ -6,16 +6,17 @@ import math
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Self
 
 import anyio
 
-from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, WrapRunHandler, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import EnqueuedMessagesEvent
+from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
@@ -23,6 +24,7 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness.timers._timers import (
     ScheduledTimer,
+    TimerFiredPart,
     TimerRegistry,
     TimerRunBinding,
     bind_timer_run,
@@ -30,7 +32,6 @@ from pydantic_ai_harness.timers._timers import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai import AgentRunResult
     from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.durable_exec import DurabilityEngineSpec
 
@@ -89,6 +90,8 @@ class Timers(AbstractCapability[AgentDepsT]):
         default_factory=dict[InFlightWork[None], Callable[[], None]], init=False, repr=False, compare=False
     )
     """This run's live `'drain'` timer work, with the callback that stops settling it."""
+    _bound: ExitStack | None = field(default=None, init=False, repr=False, compare=False)
+    """Exits this run's registry binding, from `on_activate` to `on_deactivate`."""
 
     def __post_init__(self) -> None:
         if self.max_timers < 1:
@@ -124,7 +127,8 @@ class Timers(AbstractCapability[AgentDepsT]):
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         return _TimersToolset(self, self._require_registry, id=self.id)
 
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Bind this run to the timer registry, also for a copy loaded mid-run, until `on_deactivate`."""
         start = None
         if self.registry is not None:
             registry = self.registry
@@ -144,24 +148,45 @@ class Timers(AbstractCapability[AgentDepsT]):
 
             start = start_local
 
-        with bind_timer_run(
-            registry,
-            conversation_id=self.conversation_id,
-            enqueue=lambda part, priority: enqueue_while_open(ctx, part, priority=priority),
-            dequeue=ctx.dequeue,
-            track=partial(self._track, ctx),
-            start=start,
-        ) as binding:
-            self._binding = binding
+        with ExitStack() as stack:
+            if self.registry is None:
+                # Nothing else holds the run-local registry, so a timer it still has once this binding ends could
+                # never be listed or cancelled again. After the run there are none; an unload mid-run can leave one.
+                stack.callback(registry.cancel_all, all_conversations=True)
+            self._binding = stack.enter_context(
+                bind_timer_run(
+                    registry,
+                    conversation_id=self.conversation_id,
+                    enqueue=lambda part, priority: enqueue_while_open(ctx, part, priority=priority),
+                    dequeue=ctx.dequeue,
+                    track=partial(self._track, ctx),
+                    start=start,
+                    held=_held_wakeups(ctx.messages),
+                )
+            )
+            stack.callback(self._unbind)
             for record in registry.list_timers(conversation_id=self.conversation_id):
                 self._track(ctx, record)
-            try:
-                return await handler()
-            finally:
-                self._binding = None
-                for unsubscribe in self._draining.values():
-                    unsubscribe()
-                self._draining.clear()
+            self._bound = stack.pop_all()
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Unbind the run, returning its unacknowledged wake-ups to the registry's pending queue.
+
+        That's at the run's end, or earlier when the capability is unloaded: then the run stops waiting for this
+        binding's timers, and a run-local registry's timers are cancelled.
+        """
+        bound, self._bound = self._bound, None
+        assert bound is not None, '`on_deactivate` only follows an `on_activate` that returned'
+        bound.close()
+
+    def _unbind(self) -> None:
+        # At the run's end its in-flight timer work has already settled. An unload mid-run stops waiting for what's
+        # left, as a pause does: unsubscribed, external timer work would never settle and keep the run waiting.
+        self._binding = None
+        for work, unsubscribe in self._draining.items():
+            unsubscribe()
+            work.cancel()
+        self._draining.clear()
 
     async def after_node_run(
         self,
@@ -213,8 +238,23 @@ class Timers(AbstractCapability[AgentDepsT]):
 
     def _require_registry(self) -> TimerRegistry:
         if self._binding is None:
-            raise UserError('Timer tools require an active run wrapped by `Timers`.')
+            raise UserError('Timer tools require an active run with `Timers` loaded.')
         return self._binding.registry
+
+
+def _held_wakeups(messages: Sequence[ModelMessage]) -> set[str]:
+    """The `record_id` of each timer wake-up `messages` already hold.
+
+    A run that fails before its queued wake-up is acknowledged leaves it in the request it saved; queuing it again on
+    each retry would add another copy to that request every time.
+    """
+    return {
+        part.record_id
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TimerFiredPart)
+    }
 
 
 class _TimersToolset(FunctionToolset[AgentDepsT]):

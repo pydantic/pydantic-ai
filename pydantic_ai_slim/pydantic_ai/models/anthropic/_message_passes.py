@@ -2,6 +2,7 @@
 
 from __future__ import annotations as _annotations
 
+from collections.abc import Sequence
 from typing import Any, cast
 
 from anthropic.types.beta import BetaContentBlockParam, BetaMessageParam, BetaTextBlockParam
@@ -49,7 +50,8 @@ def end_tool_results_before_system_messages(anthropic_messages: list[BetaMessage
     Runs on final positions, after the slide and the anchors, since only then is it known which turn a `system`
     entry follows. Each placement is fixed once an assistant turn follows it, so the block renders the same on
     every later request and the cached prefix holds. A native call left unpaired ahead of the turn is already
-    gone: the `system` entry after it was enough for `drop_unpaired_native_tool_calls` to drop it.
+    gone when the following section carries text — that entry ended the trailing run for
+    `drop_unpaired_native_tool_calls`. Behind a text-less entry the call was kept, and this pass adds nothing.
     """
     for index in range(len(anthropic_messages) - 1, 0, -1):
         message = anthropic_messages[index]
@@ -59,9 +61,7 @@ def end_tool_results_before_system_messages(anthropic_messages: list[BetaMessage
         while section_end < len(anthropic_messages) and anthropic_messages[section_end]['role'] == 'system':
             section_end += 1
         if not any(
-            is_str_dict(block) and block['type'] == 'text'
-            for entry in anthropic_messages[index:section_end]
-            for block in cast(list[Any], entry['content'])
+            has_text_block(cast(list[Any], entry['content'])) for entry in anthropic_messages[index:section_end]
         ):
             continue
         content = anthropic_messages[index - 1]['content']
@@ -75,9 +75,10 @@ def drop_unpaired_native_tool_calls(anthropic_messages: list[BetaMessageParam]) 
     """Drop native tool calls that Anthropic will reject without a rendered result.
 
     A result can arrive in a later response, or exist as a `NativeToolReturnPart` but fail to render.
-    Anthropic accepts an unpaired native call only while every later message is a user turn containing
-    only concurrent client-tool results. That shape is `is_tool_result_only`, shared with the
-    `container_upload` injection so the two cannot drift.
+    Anthropic accepts an unpaired native call only while every later user turn contains only concurrent
+    client-tool results, with at most text-less `system` entries (such as a `tool_addition`) behind them.
+    The user-turn shape is `is_tool_result_only`, shared with the `container_upload` injection, which
+    touches only user turns and so cannot invalidate a call kept behind a text-less entry.
     """
     returned_native_tool_call_ids = returned_tool_call_ids(anthropic_messages)
     leave_out_thinking_joined_by_drops(anthropic_messages, returned_native_tool_call_ids)
@@ -151,18 +152,41 @@ def leave_out_thinking_joined_by_drops(
         del anthropic_messages[index]
 
 
+def has_text_block(content: Sequence[BetaContentBlockParam]) -> bool:
+    """Whether any block in `content` is a `text` block."""
+    return any(is_str_dict(block) and block['type'] == 'text' for block in content)
+
+
 def last_index_before_tool_results(anthropic_messages: list[BetaMessageParam]) -> int:
-    """The index of the last message that isn't a user turn of only tool results, or 0 if there's none.
+    """The index of the last message before the trailing tool-result run, or 0 if there's none.
+
+    The run is the tool-result-only user turns at the end, plus any text-less `system` entries among
+    or behind them: Anthropic still delivers the waiting native result behind an entry such as a
+    `tool_addition`, so those entries don't end the run. Verified live for `tool_addition` with the
+    `mid-conversation-tool-changes-2026-07-01` beta on `claude-fable-5-2`, `claude-opus-4-8`,
+    `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5`, and for effort-only
+    entries on `claude-sonnet-5-5`, `claude-haiku-5-5` and `claude-opus-5-5` — see
+    https://github.com/pydantic/pydantic-ai/issues/18815. Other text-less entries are kept by the same
+    no-text rule. A `system` entry with text does end it:
+    the API rejects a waiting call when the user turn after it holds a text block
+    (`user[tool_result, text]`), which is the shape `end_tool_results_before_system_messages`
+    creates ahead of such an entry on the models that need one. When the run holds no tool-result
+    turn at all, this is the last index, so nothing is kept by skipping entries alone.
 
     `drop_unpaired_native_tool_calls` drops no call from that message or from any after it.
     """
+    has_tool_results = False
     for index in range(len(anthropic_messages) - 1, -1, -1):
         message = anthropic_messages[index]
         content = message['content']
         assert isinstance(content, list)
-        if message['role'] != 'user' or not is_tool_result_only(content):
-            return index
-    return 0
+        if message['role'] == 'user' and is_tool_result_only(content):
+            has_tool_results = True
+        elif message['role'] != 'system' or has_text_block(content):
+            break
+    else:
+        index = 0
+    return index if has_tool_results else max(len(anthropic_messages) - 1, 0)
 
 
 def is_unpaired_native_call(block: dict[str, Any], returned_native_tool_call_ids: set[str]) -> bool:

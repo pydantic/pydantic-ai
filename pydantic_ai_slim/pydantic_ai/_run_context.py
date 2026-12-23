@@ -1241,8 +1241,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
         Application code emits an instance of an application-defined
         [`CustomEvent` subclass](../agent.md#custom-events) with typed payload fields.
-        Capability hooks and capability-contributed tools instead emit a typed
-        [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent].
+        Capability hooks, capability-contributed tools and the toolset a capability's
+        [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] returns instead emit
+        a typed [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent].
 
         This method must be awaited, so it's available from async tools, capability hooks, history
         processors, and async output validators. Sync tools cannot emit events; write async tools instead.
@@ -1300,9 +1301,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if isinstance(event, _messages.CapabilityEvent):
             if capability_id is None:
                 raise UserError(
-                    'Capability events belong to capabilities and can only be emitted from a capability hook or '
-                    'capability-contributed tool. Application code should emit a `CustomEvent`; it can re-emit a '
-                    'received capability event as one.'
+                    'Capability events belong to capabilities and can only be emitted from a capability hook, '
+                    "capability-contributed tool or capability's wrapper toolset. Application code should emit a "
+                    '`CustomEvent`; it can re-emit a received capability event as one.'
                 )
             if event.capability_id is None:
                 event.capability_id = capability_id
@@ -1428,11 +1429,14 @@ class RunContext(Generic[RunContextAgentDepsT]):
             )
         return self._attributed_to(capability)
 
-    def _attributed_to(self, capability: AbstractCapability[RunContextAgentDepsT]) -> RunContext[RunContextAgentDepsT]:
+    def _attributed_to(
+        self, capability: AbstractCapability[RunContextAgentDepsT] | None
+    ) -> RunContext[RunContextAgentDepsT]:
         """This context as `capability`'s own, so what it enqueues is held to the capability's authority.
 
         For code a capability runs outside its hooks, such as its `for_run` or a `DynamicCapability` factory. The
         framework attributes top-down, so unlike `attributed_to` it may re-attribute a context a capability owns.
+        `None` takes the attribution off again, for code beneath a capability's that isn't the capability's own.
         """
         if type(self) is RunContext:
             ctx = copy(self)
@@ -1443,12 +1447,18 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     @property
     def attributed_capability_id(self) -> str | None:
-        """The run id of the capability this context is attributed to: the one whose hook or tool is using it.
+        """The run id of the capability this context is attributed to: the one whose hook, tool or toolset is using it.
 
         During a run, that's the id the capability is registered under in
         [`capabilities`][pydantic_ai.tools.RunContext.capabilities]: its own `id`, or the one the run gave it. A
         capability that runs code it doesn't register, like a strategy it delegates to, can use it to attribute what
         that code records to the capability whose hook is running.
+
+        A capability's toolsets include the one its
+        [`get_wrapper_toolset`][pydantic_ai.capabilities.AbstractCapability.get_wrapper_toolset] returns, but not the
+        toolset that one wraps. A capability the run registers only as the
+        [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] around it, such as the one in
+        [`PrefixTools`][pydantic_ai.capabilities.PrefixTools], is attributed to the wrapper.
 
         If the run hasn't registered the capability, this property returns the capability's own `id`, which may be
         `None`. For example, you might call [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] in a unit
@@ -1640,7 +1650,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
         """The capability id what this context enqueues is stamped with, and the authority it's held to.
 
-        The id is `None` for the application's own content, which is held to `'operator'`. A capability that decides
+        The id is `None` for the application's own content, which is held to `'operator'`. A tool stamped with a
+        capability the run can't find is held to `'none'` under that capability's id. A capability that decides
         what to say by the authority it will be heard with reads it here, so it agrees with what `enqueue` applies:
         a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
         """
@@ -1654,7 +1665,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
             return None, 'operator'
         if owner is None:
-            return capability_id, 'operator'
+            # A tool stamped with a capability the run can't find is still that capability's, not the application's.
+            capability_id = self._dispatched_tool_capability_id()
+            # Without its capability there's no ceiling to read, so it fails closed at the lowest.
+            return capability_id, 'operator' if capability_id is None else 'none'
         # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still held
         # to its authority, and named by its class.
         return capability_id or type(owner).__name__, owner._effective_authority  # pyright: ignore[reportPrivateUsage]

@@ -405,6 +405,16 @@ def test_agent_from_spec_direct_image_generation():
     assert cap.get_toolset() is not None
 
 
+def test_image_generation_from_spec_takes_dimensions_as_a_list():
+    """Called directly rather than through a spec, which validates `dimensions` into a tuple, it takes a list too."""
+    cap = ImageGeneration[None].from_spec(
+        native=False,
+        fallback_image_model='openai:gpt-image-1.5',
+        dimensions=[1280, 720],  # pyright: ignore[reportArgumentType]
+    )
+    assert cap.dimensions == (1280, 720)
+
+
 def test_agent_from_spec_rejects_invalid_image_dimensions_length():
     with pytest.raises(ValueError, match='`dimensions` must contain exactly two integers'):
         Agent.from_spec(
@@ -1262,7 +1272,7 @@ def test_spec_provider_names() -> None:
     all_classes: set[type[Provider[Any]]] = set()
     # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
     # aren't imported, as their SDKs take seconds to import.
-    non_chat_modules = {'deepgram', 'elevenlabs', 'sentence_transformers', 'voyageai'}
+    non_chat_modules = {'deepgram', 'elevenlabs', 'fishaudio', 'sentence_transformers', 'voyageai'}
     for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
         if module_info.name.startswith('_') or module_info.name in non_chat_modules:
             continue
@@ -1524,8 +1534,8 @@ def test_model_json_schema_with_capabilities():
                                 {
                                     'enum': [
                                         'claude-fable-5-2',
-                                        'claude-opus-5-5',
-                                        'claude-sonnet-5-5',
+                                        'claude-opus-5-6',
+                                        'claude-sonnet-5-6',
                                         'claude-haiku-5-5',
                                         'claude-opus-4-8',
                                         'claude-sonnet-4-6',
@@ -1803,8 +1813,10 @@ def test_model_json_schema_with_capabilities():
                         'anthropic:claude-haiku-5-5',
                         'anthropic:claude-opus-4-8',
                         'anthropic:claude-opus-5-5',
+                        'anthropic:claude-opus-5-6',
                         'anthropic:claude-sonnet-4-6',
                         'anthropic:claude-sonnet-5-5',
+                        'anthropic:claude-sonnet-5-6',
                         'bedrock-mantle:openai.gpt-5.6-luna',
                         'bedrock-mantle:openai.gpt-5.6-sol',
                         'bedrock-mantle:openai.gpt-5.6-terra',
@@ -1822,8 +1834,10 @@ def test_model_json_schema_with_capabilities():
                         'bedrock:global.anthropic.claude-haiku-5-5',
                         'bedrock:global.anthropic.claude-opus-4-8',
                         'bedrock:global.anthropic.claude-opus-5-5',
+                        'bedrock:global.anthropic.claude-opus-5-6',
                         'bedrock:global.anthropic.claude-sonnet-4-6',
                         'bedrock:global.anthropic.claude-sonnet-5-5',
+                        'bedrock:global.anthropic.claude-sonnet-5-6',
                         'bedrock:global.moonshotai.kimi-k3',
                         'bedrock:global.moonshotai.kimi-k3.1',
                         'bedrock:global.openai.gpt-5.6-luna',
@@ -1891,8 +1905,10 @@ def test_model_json_schema_with_capabilities():
                         'gateway/anthropic:claude-haiku-5-5',
                         'gateway/anthropic:claude-opus-4-8',
                         'gateway/anthropic:claude-opus-5-5',
+                        'gateway/anthropic:claude-opus-5-6',
                         'gateway/anthropic:claude-sonnet-4-6',
                         'gateway/anthropic:claude-sonnet-5-5',
+                        'gateway/anthropic:claude-sonnet-5-6',
                         'gateway/bedrock:deepseek.v3.2',
                         'gateway/bedrock:global.amazon.ergo-1.0',
                         'gateway/bedrock:global.amazon.nova-2-lite-v1:0',
@@ -1901,8 +1917,10 @@ def test_model_json_schema_with_capabilities():
                         'gateway/bedrock:global.anthropic.claude-haiku-5-5',
                         'gateway/bedrock:global.anthropic.claude-opus-4-8',
                         'gateway/bedrock:global.anthropic.claude-opus-5-5',
+                        'gateway/bedrock:global.anthropic.claude-opus-5-6',
                         'gateway/bedrock:global.anthropic.claude-sonnet-4-6',
                         'gateway/bedrock:global.anthropic.claude-sonnet-5-5',
+                        'gateway/bedrock:global.anthropic.claude-sonnet-5-6',
                         'gateway/bedrock:global.moonshotai.kimi-k3',
                         'gateway/bedrock:global.moonshotai.kimi-k3.1',
                         'gateway/bedrock:global.openai.gpt-5.6-luna',

@@ -7,7 +7,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import anyio.to_thread
 from opentelemetry.util.types import AttributeValue
@@ -21,7 +21,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelect
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._tool_names import SelectorCoverage
-from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -103,8 +102,22 @@ def _trace(ctx: RunContext[Any], call: ToolCallPart, verdict: DefenseResult) -> 
 
 
 def _payload(value: object) -> object:
-    """Put a bare string under Defender's standard `content` field."""
-    return {'content': value} if isinstance(value, str) else to_jsonable_python(value, fallback=str)
+    """Put each string outside a mapping under Defender's standard `content` field."""
+    return _label_strings(to_jsonable_python(value, fallback=str))
+
+
+def _label_strings(value: object) -> object:
+    """Label a bare string, and the strings in a list, as `content`; leave mappings as they are.
+
+    Tier 1 only checks a string that is the direct value of a risky field, so a string list
+    under `content` would still go unchecked: each string is labelled on its own.
+    """
+    if isinstance(value, str):
+        return {'content': value}
+    if isinstance(value, list):
+        # `isinstance` narrows to `list[Unknown]`; the items are JSON values from `to_jsonable_python`.
+        return [_label_strings(item) for item in cast(list[object], value)]
+    return value
 
 
 def _model_visible_values(result: object) -> list[object]:
@@ -143,8 +156,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Pass `semantic_detection=True` to add the local ML classifier, which is what catches
     injection in text under unrecognized fields (pattern detection inspects known risky
-    fields, bare string results, and `ToolReturn` content). Pass a fully configured
-    `defense` for anything beyond the defaults.
+    fields, bare string results, the strings in a list result, and `ToolReturn` content).
+    Pass a fully configured `defense` for anything beyond the defaults.
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
@@ -208,9 +221,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     _defense: PromptDefense = field(init=False, repr=False)
     _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
     _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
@@ -230,7 +240,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
-        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -243,7 +252,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             tools=tools,
             on_detection=on_detection,
             blocked_message=blocked_message,
-            tool_filter=tool_filter,
         )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -251,10 +259,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:

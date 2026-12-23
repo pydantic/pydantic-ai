@@ -19,16 +19,18 @@ from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    DurableTraits,
     DynamicCapability,
     Hooks,
     WrapperCapability,
 )
 from pydantic_ai.capabilities.abstract import AgentNode, WrapRunHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunDurability, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 
 from ._inline_snapshot import snapshot
@@ -695,6 +697,34 @@ async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_
     assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit', 'model request'])
 
 
+@pytest.mark.parametrize(
+    'error',
+    [UserError('billing is misconfigured'), UsageLimitExceeded('billing is over its limit')],
+    ids=['user_error', 'usage_limit'],
+)
+async def test_our_own_error_from_on_activate_for_a_load_by_the_model_fails_the_run(
+    error: UserError | AgentRunError,
+) -> None:
+    """Our own errors, which the model can't fix, are raised as they are, as for an always-on capability (#19385)."""
+    log: list[str] = []
+
+    @dataclass
+    class _Failing(_Recorder):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            raise error
+
+    capability = _Failing(log=log, id='billing', description='The billing.', defer_loading=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(type(error)) as raised:
+        await agent.run('hi')
+
+    assert raised.value is error
+
+    # Its toolset is exited again, and it was never active to deactivate.
+    assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit'])
+
+
 async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
     log: list[str] = []
     group = CombinedCapability[None](
@@ -1319,3 +1349,51 @@ async def test_the_children_of_a_combined_capability_activate_in_order_and_deact
             'one: deactivate',
         ]
     )
+
+
+@dataclass
+class _DeclaresDeferredPatch(AbstractCapability[None]):
+    """Declares a patch it first asks when it's loaded mid-run, as a port of `before_run` to `on_activate` does."""
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=('tests:always',), deferred_replay_patches=('tests:when_deferred',))
+
+
+@pytest.mark.parametrize('shape', ['always-on', 'deferred', 'wrapped', 'in-a-group', 'in-a-wrapped-group'])
+async def test_deferred_replay_patches_are_asked_as_the_run_starts_only_for_a_deferred_capability(
+    monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """A member of a deferred group isn't deferred itself, but the run still asks its patches up front (#19515)."""
+    asked: list[str] = []
+
+    async def _patched(self: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return True
+
+    monkeypatch.setattr(RunDurability, '_patched', _patched)
+    asked_before_the_first_request: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        asked_before_the_first_request.extend(asked)
+        return ModelResponse(parts=[TextPart('done')])
+
+    capabilities: dict[str, AbstractCapability[None]] = {
+        'always-on': _DeclaresDeferredPatch(),
+        'deferred': _DeclaresDeferredPatch(id='patched', description='Patched.', defer_loading=True),
+        'wrapped': WrapperCapability[None](
+            wrapped=_DeclaresDeferredPatch(), id='patched', description='Patched.', defer_loading=True
+        ),
+        'in-a-group': CombinedCapability[None](
+            [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
+        ),
+        'in-a-wrapped-group': WrapperCapability[None](
+            wrapped=CombinedCapability[None](
+                [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
+            )
+        ),
+    }
+    agent = Agent(FunctionModel(respond), capabilities=[capabilities[shape]], deps_type=type(None))
+    await agent.run('hi')
+
+    expected = ['tests:always'] if shape == 'always-on' else ['tests:always', 'tests:when_deferred']
+    assert asked == asked_before_the_first_request == expected

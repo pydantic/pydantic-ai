@@ -249,6 +249,23 @@ async def test_a_broken_cell_must_still_show_its_symptom(tmp_path: Path) -> None
     await _judge(suite, _Engine([run, EngineRun('', ANSWER)]), {}, {}, {}, directory=tmp_path)
     with pytest.raises(AssertionError, match='it now passes'):
         await _judge(suite, _Engine([run, run]), {}, {}, {}, directory=tmp_path)
+    other = EngineRun('', 'other')
+    with pytest.raises(AssertionError, match=r"no longer shows 'lost': update its cell \(the run returned 'other'"):
+        await _judge(suite, _Engine([other, other]), {}, {}, {}, directory=tmp_path)
+
+
+async def test_a_broken_cell_fails_on_a_break_its_symptom_does_not_explain(tmp_path: Path) -> None:
+    """A `broken` cell's other checks still apply: a break its `match` doesn't explain fails it, naming that break.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    suite = _suite({'case': Support('broken', 'loses an event', match='lost', issue=1)}, cases={'case': _script()})
+    run = EngineRun('', 'other', observed=['event:a'])
+    with pytest.raises(AssertionError) as error:
+        await _judge(suite, _Engine([run, EngineRun('', 'other')]), {}, {}, {}, directory=tmp_path)
+    assert str(error.value).partition('\nassert')[0] == (
+        f"case under stand-in breaks beyond 'lost': the run returned 'other', not {ANSWER!r}"
+    )
 
 
 async def test_an_untested_cell_fails(tmp_path: Path) -> None:

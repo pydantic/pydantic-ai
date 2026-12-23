@@ -18,6 +18,11 @@ from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.anthropic import (
     _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     _INLINE_SYSTEM_PROMPT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _RAISED_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
     AnthropicComputerToolVersion,
     AnthropicModelProfile,
     anthropic_model_profile,
@@ -59,6 +64,7 @@ _TOOL_AVAILABILITY_DELTA_MODEL_PREFIXES = (
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that accept `tool_addition` / `tool_removal` blocks on a `{'role': 'system'}` entry.
@@ -80,6 +86,7 @@ _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES = (
     'claude-opus-4-8',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that take a request-scoped `{'role': 'system'}` entry with `clear_at`.
@@ -100,12 +107,14 @@ _MID_CONVERSATION_EFFORT_MODEL_PREFIXES = (
     'claude-mythos-5-2',
     'claude-opus-5',
     'claude-sonnet-5-5',
+    'claude-sonnet-5-6',
     'claude-haiku-5-5',
 )
 """Models that accept an effort-only `{'role': 'system'}` entry with a per-message `output_config`.
 
 The list Anthropic publishes for the `mid-conversation-output-config-2026-07-01` beta on the Claude API and
-Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5. `claude-fable-5`
+Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5, and
+Claude Sonnet 5.6, verified live alongside Opus 5.6, which matches `claude-opus-5`. `claude-fable-5`
 (5.0) rejects it with `requires a model that supports per-turn effort`. Amazon Bedrock serves fewer, which
 `AnthropicModel.profile` narrows per client. https://platform.claude.com/docs/en/build-with-claude/effort
 """
@@ -214,6 +223,7 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
         if bedrock_provider == 'anthropic':
             model_name = base_model_name
         profile = anthropic_model_profile(model_name)
+        raised_strict_schema_limits = model_name.startswith(_RAISED_STRICT_SCHEMA_LIMIT_MODEL_PREFIXES)
         return merge_profile(
             AnthropicModelProfile(json_schema_transformer=AnthropicJsonSchemaTransformer),
             profile,
@@ -223,7 +233,22 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # same models. Only the transport verified to serve the role opts in; everywhere else the
             # flag stays `False` and `Model.prepare_messages` keeps applying the `<system>`-tagged
             # rendering, as it did before this was supported anywhere.
+            # Claude 5.6's raised strict-schema limits are a fact about Anthropic's hosted Messages API
+            # (https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits),
+            # so they are set here rather than in the shared profile. `AnthropicModel` resets the limits to
+            # the standard values per client, keeping the raised ones only on the plain `AsyncAnthropic`
+            # client the recording verified; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform
+            # on AWS clients keep the standard limits, as does Bedrock Converse.
             AnthropicModelProfile(
+                anthropic_max_strict_tools=_RAISED_MAX_STRICT_TOOLS
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_TOOLS,
+                anthropic_max_strict_optional_parameters=None
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+                anthropic_max_strict_union_parameters=None
+                if raised_strict_schema_limits
+                else _STANDARD_MAX_STRICT_UNION_PARAMETERS,
                 supports_inline_system_prompts=model_name.startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES),
                 supports_request_scoped_system_prompts=model_name.startswith(
                     _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES
@@ -361,7 +386,9 @@ def _is_unconstraining_keyword(key: str, before: dict[str, JsonValue], after: di
         # The SDK replaces the `additionalProperties` of an object, and `AnthropicJsonSchemaTransformer` warns
         # about a `dict` field's own.
         or (key == 'additionalProperties' and before.get('type') == 'object')
-        # From SDK 2.x, `type` beside a primitive `enum` or `const` is dropped: the literals already restrict it.
+        # A `type` dropped beside a primitive `enum` or `const`: 1.x drops it beside an `anyOf` or `allOf`, and 2.x
+        # everywhere. `AnthropicJsonSchemaTransformer` puts the second back, and a warning about either would leave the
+        # user nothing to change.
         or (key == 'type' and ('enum' in after or 'const' in after))
     )
 
@@ -395,6 +422,59 @@ def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyw
     for before_item, after_item in zip(before, after):
         removed |= _removed_keywords(before_item, after_item, keyword)
     return removed
+
+
+_PRIMITIVE_SCHEMA_TYPES = frozenset({'string', 'integer', 'number', 'boolean', 'null'})
+
+
+def _restore_literal_types(before: JsonValue, after: JsonValue, *, name_map: bool = False) -> None:
+    """Put back in `after`, in place, the `type` the SDK's `transform_schema()` dropped beside an `enum` or `const`.
+
+    From 2.x, `transform_schema()` drops the `type` of a schema with a primitive `enum` or `const` (`has_literals` in
+    `anthropic/lib/_parse/_transform.py`). The literals don't keep the value's JSON type: given
+    `{'enum': ['1', '2', '3']}`, `claude-haiku-5-5` answers `2`, not `'2'`, which fails validation and costs a retry.
+    With the `type` beside the `enum`, it answers `'2'`. https://github.com/pydantic/pydantic-ai/issues/18884
+    `AnthropicJsonSchemaTransformer` runs this for all Anthropic clients so 2.x matches locked 1.x behavior.
+
+    The `type` goes back only where 1.x keeps it: 1.x drops it from a schema with an `anyOf`, `oneOf` or `allOf`, which
+    `transform_schema()` writes as an `anyOf` or `allOf`. Only single primitive string types (`_PRIMITIVE_SCHEMA_TYPES`)
+    are restored: Anthropic's strict schema API accepts `{'const': None, 'type': 'null'}` (both strict tools and
+    `output_config.format`, HTTP 200 on `claude-haiku-5-5`), and rejects `type: None`, `type: 'object'`, and list
+    `type` values (including `['string', 'null']`, `['string', 'integer']`, and `['string']`) beside `enum` with HTTP
+    400. SDK 2.x also skips adding `additionalProperties: false` / `items` for `'object'` / `'array'` when
+    `has_literals` clears `type_`. `after` mirrors `before` as `_removed_keywords` describes, so each schema is
+    compared with its counterpart, and `name_map` marks a map of names to schemas.
+    """
+    if (
+        not name_map
+        and isinstance(before, dict)
+        and isinstance(after, dict)
+        and ('enum' in after or 'const' in after)
+        and isinstance(type_ := before.get('type'), str)
+        and type_ in _PRIMITIVE_SCHEMA_TYPES
+        and not any(key in after for key in ('type', 'anyOf', 'allOf'))
+    ):
+        after['type'] = type_
+    for before_child, after_child, child_name_map in _counterparts(before, after, name_map):
+        _restore_literal_types(before_child, after_child, name_map=child_name_map)
+
+
+def _counterparts(before: JsonValue, after: JsonValue, name_map: bool) -> Iterator[tuple[JsonValue, JsonValue, bool]]:
+    """Each value inside `before`, the one `transform_schema()` made of it in `after`, and whether it maps names.
+
+    A map of names to schemas, like `properties`, has names for keys, so a key there is never a keyword.
+    """
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key, value in before.items():
+            # The SDK rewrites `oneOf` as `anyOf` with the same members, unless `anyOf` is a list already. In a map of
+            # names to schemas, `oneOf` is a name.
+            remapped = key == 'oneOf' and not isinstance(before.get('anyOf'), list) and not name_map
+            after_key = 'anyOf' if remapped else key
+            if after_key in after:
+                yield value, after[after_key], not name_map and SUBSCHEMA_KEYWORDS.get(key) == 'schema_map'
+    elif isinstance(before, list) and isinstance(after, list):
+        for before_item, after_item in zip(before, after):
+            yield before_item, after_item, False
 
 
 @dataclass(init=False)
@@ -443,6 +523,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
+            _restore_literal_types(schema, transformed_schema)
             self._lost_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
             return transformed_schema
         else:
