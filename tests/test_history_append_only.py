@@ -70,6 +70,7 @@ from .append_only import (
     Turn,
     build_capabilities,
     check_conversation,
+    collect_provider_xfails,
     discover_capabilities,
     inject_clock,
     provider_imports_successful,
@@ -572,32 +573,34 @@ async def test_conversation_only_appends(
         and name not in VARIANTS
     ):
         skip_unless_installed(name, CASES[name].requires)
-    for provider in PROVIDERS:
-        if UNSUPPORTED.get((name, provider)):
-            continue
-        provider_dir = tmp_path / provider
-        provider_dir.mkdir()
-        if name in AGENT_FEATURES:
-            capabilities, scenario = [], AGENT_FEATURES[name]
-        elif name in LOADED_CAPABILITY_CASES:
-            build, scenario = LOADED_CAPABILITY_CASES[name]
-            capabilities = build()
-        elif name in RETRY_CASES:
-            scenario, nudged = RETRY_CASES[name]
-            capabilities = [_RequestScopedNudge()] if nudged else []
-        elif name in VARIANTS:
-            fixture, scenario = VARIANTS[name]
-            capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
-        else:
-            case = CASES[name]
-            capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, provider_dir)
-            scenario = Scenario()
-        with monkeypatch.context() as mp:
-            clock = inject_clock(mp)
-            result = await run_conversation(provider, capabilities, scenario, clock)
-        check_conversation(
-            name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids
-        )
+    with collect_provider_xfails() as check_provider:
+        for provider in PROVIDERS:
+            if UNSUPPORTED.get((name, provider)):
+                continue
+            provider_dir = tmp_path / provider
+            provider_dir.mkdir()
+            if name in AGENT_FEATURES:
+                capabilities, scenario = [], AGENT_FEATURES[name]
+            elif name in LOADED_CAPABILITY_CASES:
+                build, scenario = LOADED_CAPABILITY_CASES[name]
+                capabilities = build()
+            elif name in RETRY_CASES:
+                scenario, nudged = RETRY_CASES[name]
+                capabilities = [_RequestScopedNudge()] if nudged else []
+            elif name in VARIANTS:
+                fixture, scenario = VARIANTS[name]
+                capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
+            else:
+                case = CASES[name]
+                capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, provider_dir)
+                scenario = Scenario()
+            with monkeypatch.context() as mp:
+                clock = inject_clock(mp)
+                result = await run_conversation(provider, capabilities, scenario, clock)
+            with check_provider(provider):
+                check_conversation(
+                    name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids
+                )
 
 
 def _chat_tool(name: str) -> dict[str, Any]:
@@ -1100,6 +1103,43 @@ def test_a_request_scoped_prompt_left_visible_fails():
     result = ConversationResult('anthropic', bodies, (b'', b''), [])
     with pytest.raises(pytest.fail.Exception, match=re.escape('request 1 still shows')):
         check_conversation('example', result)
+
+
+def test_collect_provider_xfails_runs_all_providers():
+    """An xfail on one provider does not skip later providers or hide a later failure.
+
+    A unit test of `collect_provider_xfails` because `KNOWN` is currently empty in both append-only suites.
+    """
+    seen: list[Provider] = []
+    with collect_provider_xfails() as check_provider:
+        for provider in PROVIDERS:
+            with check_provider(provider):
+                seen.append(provider)
+    assert seen == list(PROVIDERS)
+
+    seen.clear()
+    with pytest.raises(pytest.xfail.Exception, match='anthropic: known-a; openai-chat: known-c'):
+        with collect_provider_xfails() as check_provider:
+            with check_provider('anthropic'):
+                seen.append('anthropic')
+                pytest.xfail('known-a')
+            with check_provider('openai-responses'):
+                seen.append('openai-responses')
+            with check_provider('openai-chat'):
+                seen.append('openai-chat')
+                pytest.xfail('known-c')
+    assert seen == list(PROVIDERS)
+
+    seen.clear()
+    with pytest.raises(pytest.fail.Exception, match='unexpected-regression'):
+        with collect_provider_xfails() as check_provider:
+            with check_provider('anthropic'):
+                seen.append('anthropic')
+                pytest.xfail('known-a')
+            with check_provider('openai-responses'):
+                seen.append('openai-responses')
+                pytest.fail('unexpected-regression')
+    assert seen == ['anthropic', 'openai-responses']
 
 
 @pytest.mark.parametrize('protocol', ['vercel', 'agui'])
