@@ -210,11 +210,17 @@ class LookupWorkflow:
         return (await _lookup_agent.run(prompt)).output
 
 
-async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(client: Client):
+@pytest.mark.parametrize(
+    'max_cached_workflows',
+    [pytest.param(1000, id='cached'), pytest.param(0, id='restarted')],
+)
+async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(client: Client, max_cached_workflows: int):
     """A tool the capability contributes runs as the capability's code, in its activity as in-process.
 
     So a `SystemPromptPart` it builds carries the capability's source, and a request it makes is the capability's own
-    conversation. Not a VCR test: it reads the voice the tool runs with; the model is a `FunctionModel`.
+    conversation. With no workflow cache, the worker rebuilds the workflow from its history for every task, as a
+    restarted worker does, so the tool is dispatched from a replayed workflow, which has to read the same voice.
+    Not a VCR test: it reads the voice the tool runs with; the model is a `FunctionModel`.
     """
     _tool_voice.clear()
     result = await _lookup_agent.run('Weather in Paris?')
@@ -228,6 +234,7 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
         workflows=[LookupWorkflow],
         plugins=[AgentPlugin(_lookup_agent)],
         workflow_runner=UnsandboxedWorkflowRunner(),
+        max_cached_workflows=max_cached_workflows,
     ):
         handle = await client.start_workflow(
             LookupWorkflow.run,
@@ -313,6 +320,12 @@ class StatusWorkflow:
         return (await _status_agent.run(prompt)).all_messages_json().decode()
 
 
+def _request_contents(messages: list[ModelMessage]) -> list[str]:
+    return [
+        str(part.content) for message in messages if isinstance(message, ModelRequest) for part in message.parts
+    ]
+
+
 def _statements(messages: list[ModelMessage]) -> list[tuple[str, object, str | None, object]]:
     return [
         (part.key, part.content, part.capability_id, part.source)
@@ -357,9 +370,7 @@ async def test_a_statement_a_lowered_durable_operation_enqueues_is_the_capabilit
         history = await handle.fetch_history()
     assert _statements(messages) == expected
     # The model was sent the statements the same way.
-    assert [str(part.content) for message in _status_seen[-1] if isinstance(message, ModelRequest) for part in message.parts] == [
-        str(part.content) for message in in_process_seen if isinstance(message, ModelRequest) for part in message.parts
-    ]
+    assert _request_contents(_status_seen[-1]) == _request_contents(in_process_seen)
 
     replay = await Replayer(
         workflows=[StatusWorkflow],
