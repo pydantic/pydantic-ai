@@ -268,8 +268,9 @@ Gotchas:
   delegating agent's message, its own framed history part: `<pyai:data kind="subagents.parent_message">` data on the user channel with a note that the delegating agent wrote it.
   Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
   `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
-  unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
-  it has the requested instructions as its own, and a custom factory can give it any.
+  unchanged. A created agent has none of its own under the default `instructions_authority='none'`, so the part holding
+  the requested instructions carries a `CompactionSurvival` that keeps it across a compaction of its conversation; under
+  `'operator'` it has the requested instructions as its own, and a custom factory can give it any.
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
