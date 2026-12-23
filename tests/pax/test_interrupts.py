@@ -11,6 +11,7 @@ import threading
 from collections.abc import AsyncIterator
 from io import StringIO
 from pathlib import Path
+from typing import Literal
 
 import anyio
 import pytest
@@ -34,9 +35,10 @@ from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, TurnEnd
+from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import (
+    CancelStage,
     Interrupts,
     InterruptStage,
     _drain,  # pyright: ignore[reportPrivateUsage]
@@ -59,6 +61,15 @@ class _SlowTurnEndPlugin(Plugin):
         await release.wait()
 
 
+_TURN_START_SENDS: list[tuple[SessionRuntime[None, str], list[str]]] = []
+
+
+class _SendOnTurnStartPlugin(Plugin):
+    async def on_turn_start(self, event: TurnStart) -> None:
+        shell, deliveries = _TURN_START_SENDS[0]
+        deliveries.append(shell.send_message('peer hello', sender='bob'))
+
+
 def wakeup_fd() -> int:
     """The process's signal wakeup fd, which only setting it reads."""
     fd = signal.set_wakeup_fd(-1)
@@ -79,6 +90,43 @@ async def test_worker_thread_does_not_install_signals() -> None:
     assert await asyncio.to_thread(worker)
     assert completed == [True]
     assert signal.getsignal(signal.SIGINT) == original
+
+
+async def test_interruption_is_about_its_owner_s_operation_not_the_newest() -> None:
+    """`interruption` reports the cancel of the operation run for its owner, even while a newer one runs."""
+    interrupts = Interrupts(signals=False)
+    owner = object()
+    turn_started, command_started, finish_turn = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def turn() -> None:
+        turn_started.set()
+        try:
+            await finish_turn.wait()
+        finally:
+            # A cancel of its own may come after one that doesn't hold, as when the user presses Esc.
+            assert interrupts.interruption(owner) is False
+            interrupts.cancel(exit_on_repeat=False, hold=True)
+            assert interrupts.interruption(owner) is True
+
+    async def command() -> None:
+        command_started.set()
+        await anyio.sleep_forever()
+
+    turn_run = asyncio.create_task(interrupts.run(turn(), owner=owner))
+    await turn_started.wait()
+    assert interrupts.interruption(owner) is None
+    command_run = asyncio.create_task(interrupts.run(command()))
+    await command_started.wait()
+    # Cancelling the newer operation, even to hold, is not a cancel of the owner's.
+    interrupts.cancel(exit_on_repeat=False)
+    assert interrupts.interrupting
+    assert interrupts.interruption(owner) is None
+    assert interrupts.interruption(object()) is None, 'none runs for another owner'
+    assert not await command_run
+    interrupts.cancel(exit_on_repeat=False, hold=False)
+    assert not await turn_run
+    assert interrupts.last_hold
+    assert interrupts.interruption(owner) is None, 'no operation runs for it any more'
 
 
 async def test_overlapping_runs_give_ctrl_c_back_whichever_ends_first() -> None:
@@ -892,6 +940,164 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
         if isinstance(part, PeerMessagePart)
     ]
     assert peers == [('bob', 'peer hello')]
+
+
+@pytest.mark.parametrize('hold', [False, True])
+@pytest.mark.parametrize('stage', ['cleanup', 'saving turn', 'closing model'])
+async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_turn(
+    tmp_path: Path, stage: CancelStage | Literal['cleanup'], hold: bool
+) -> None:
+    """A peer message that arrives once a turn is being cancelled starts the next turn, as when idle.
+
+    It used to wait for a prompt as the cancelled turn's unread input, its sender told it was queued (#19610,
+    #19861). It arrives while the run unwinds its cancellation, its steering still open, while the session saves the
+    turn, its steering closed, or after the session's prompt returned, before the turn marks its run ended. A cancel
+    that holds the session's wake-ups, as Esc does, holds it too, and its sender is told it is queued.
+    """
+    streaming = anyio.Event()
+    handled = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'working '
+            streaming.set()
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                if stage == 'cleanup':
+                    assert not shell.session.steering_closed
+                    deliveries.append(shell.send_message('peer hello', sender='bob'))
+                raise
+        yield 'handled peer'
+        handled.set()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+    deliveries: list[str] = []
+    set_stage = shell.session.on_cancel_stage
+    assert set_stage is not None
+
+    def report_stage(name: CancelStage) -> None:
+        set_stage(name)
+        if name == stage:
+            deliveries.append(shell.send_message('peer hello', sender='bob'))
+
+    shell.session.on_cancel_stage = report_stage
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                shell.interrupts.cancel(exit_on_repeat=False, hold=hold)
+                if hold:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        while 'peer message' not in live.notice:
+                            await anyio.lowlevel.checkpoint()
+                    assert calls == 1, 'held until the user continues'
+                    live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await handled.wait()
+                    await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+    assert deliveries == ['queued' if hold else 'started']
+    assert calls == 2
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert peers == [('bob', 'peer hello')]
+
+
+async def test_a_peer_message_sent_as_a_turn_starts_is_its_run_s_to_read(tmp_path: Path) -> None:
+    """A peer message that arrives as a turn starts, before its run does, is queued for that run and starts no turn.
+
+    The run reads it in its first request (#19610 treats only a run that began and is over as reading no more).
+    """
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'done'
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(
+            PluginSettings(id='send-on-turn-start', factory=f'{__name__}:{_SendOnTurnStartPlugin.__name__}'),
+        ),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    deliveries: list[str] = []
+    _TURN_START_SENDS[:] = [(shell, deliveries)]
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while not calls:
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+    assert deliveries == ['queued']
+    # The model sees a rendered peer frame; the history keeps the typed part, which only a delivered message leaves.
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert (calls, peers) == (1, [('bob', 'peer hello')]), 'read by the starting run, with no turn of its own'
 
 
 async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -> None:

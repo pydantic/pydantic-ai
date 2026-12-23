@@ -187,6 +187,9 @@ mcp = ["fastmcp-slim[client]>=3.3.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5"]
 # `fastmcp-tasks` only requires `fastmcp-slim[server]`, so the client half is required here. The
 # floors are stable releases because a pre-release floor opts resolvers into FastMCP pre-releases.
 mcp-tasks = ["fastmcp-tasks>=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5", "fastmcp-slim[client]>=4.0.0,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5"]
+# `MCP(include_skills=True)`: the client side of the MCP Skills extension arrived in FastMCP
+# 4.1.2, and PyYAML reads a skill's frontmatter. The exclusion matches the `[mcp]` one.
+mcp-skills = ["fastmcp-slim[client]>=4.1.2,!=4.2.6,!=4.2.7,!=4.2.8,!=4.2.9,<5", "pyyaml>=6.0.2"]
 # Evals
 evals = ["pydantic-evals=={{ version }}"]
 # UI

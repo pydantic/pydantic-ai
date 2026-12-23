@@ -1511,7 +1511,12 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             init_timeout=options['init_timeout'],
             timeout=options['read_timeout'],
             roots=options['roots'],
+            **({'extensions': extensions} if (extensions := self._client_extensions()) else {}),
         )
+
+    def _client_extensions(self) -> list[Any]:
+        """The FastMCP client extensions the client built here declares when it connects; a subclass adds its own."""
+        return []
 
     @property
     def _resolves_per_run(self) -> bool:

@@ -403,6 +403,7 @@ jobs:
           .github/scripts/test_release_path_caches.py
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
+          .github/scripts/test_ci_duration.py
           .github/scripts/test_pyright_trend.py
           .github/scripts/test_ci_matrix.py
           .github/scripts/test_harness_integration_paths.py
@@ -1130,9 +1131,10 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            # 3.11 runs four shards. `fetch` skips a run that has not uploaded all of them, such as
-            # one whose fourth shard is still going.
+            # 3.11 runs four shards and 3.14 three. `fetch` skips a run that has not uploaded all of
+            # them, such as one whose last shard is still going.
             if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
+            if [[ "$python" == 3.14 ]]; then all_extras_shards=3; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1169,7 +1171,8 @@ jobs:
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
-  # the last jobs to finish, so it gets four shards to the other versions' two.
+  # the last jobs to finish, so it gets four shards. 3.14 gets three, because with two its 16 GB
+  # runner ran out of memory late in a shard (#19821). The other versions get two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
@@ -1179,7 +1182,8 @@ jobs:
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4)
+        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 3 || 2
       }})
     needs: [classify, test-durations-baseline]
     if: >-
@@ -1202,7 +1206,7 @@ jobs:
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 3}]' || '[{"python-version": "3.11", "shard": 3}, {"python-version": "3.11", "shard": 4}, {"python-version": "3.14", "shard": 3}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
@@ -1212,11 +1216,14 @@ jobs:
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
+      # The 3.11 legacy tracer needs more shards than the other versions, and 3.14 needs a third for memory; see the
+      # comment above the job.
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4) || 2 }}
+      SPLITS: >-
+        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 3 || 4)
+        || matrix.python-version == '3.14' && needs.classify.outputs.harness_only != 'true' && 3 || 2 }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax
         tests/test_role_sites.py tests/test_no_direct_model_calls.py tests/test_capability_decides_from_the_record.py
@@ -1229,6 +1236,9 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       # `tests/test_examples.py` type-checks the docs examples with pyright; once per run is enough.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
+      # Every leg except 3.11 enforces the `FunctionModel` prefix check; skip its per-test
+      # overhead on 3.11's legacy coverage tracer.
+      FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
       # Per-test time budget enforced by `tests/cost_guards.py` (see "Test cost" in `tests/AGENTS.md`). The 3.13
       # cells run nearly every test without coverage or blocking-call detection, so their timings carry the least
       # instrumentation noise. 8s sits above the fresh-interpreter tests (4-6s on these runners) with headroom for runner
@@ -1370,8 +1380,10 @@ jobs:
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
       # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
       # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
-      # shards (three on a harness-only change); every test module runs in exactly one shard per
-      # version.
+      # shards (three on a harness-only change), and the 3.14 cells three (two on a harness-only
+      # change): each worker holds every module of its shard, and with two shards the 16 GB 3.14
+      # runner ran out of memory late in shard 2 (https://github.com/pydantic/pydantic-ai/issues/19821).
+      # Every test module runs in exactly one shard per version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
@@ -1385,17 +1397,20 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          # On 3.14, `tests/test_examples.py` runs in the `run the docs examples` step below instead.
+          # On 3.12 and 3.15 (non-coverage, non-budget legs), 3.11/3.13/3.14 already cover doc examples.
+          examples_args=()
+          shard_exclude_args=(--exclude tests/durable_exec)
+          if [[ "$PYTHON_VERSION" == "3.14" || "$PYTHON_VERSION" == "3.12" || "$PYTHON_VERSION" == "3.15" ]]; then
+            examples_args=(--ignore=tests/test_examples.py)
+            shard_exclude_args+=(--exclude tests/test_examples.py)
+          fi
           # `--all-packages` so the extras of every workspace member are installed, not just the
           # root package's: that is where `pydantic-ai-harness`'s optional integrations get tested.
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
-          # On 3.14, `tests/test_examples.py` runs in the `run the docs examples` step below instead.
-          examples_args=()
-          if [[ "$PYTHON_VERSION" == "3.14" ]]; then
-            examples_args=(--ignore=tests/test_examples.py)
-          fi
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
             --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
@@ -1848,6 +1863,8 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       # The docs examples are type-checked in the Python 3.14 all-extras jobs.
       TYPECHECK_EXAMPLES: false
+      # The `FunctionModel` prefix check is enforced on the locked all-extras and standard legs.
+      FUNCTION_MODEL_PREFIX_CHECK: false
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-lowest-versions-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
@@ -1931,18 +1948,27 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          # Keep `tests/test_examples.py` on 3.14 (which runs on PRs and collects coverage) so docs examples
+          # still run against the declared dependency floors; skip repeating it on the other lowest-versions legs.
+          examples_args=()
+          shard_exclude_args=(--exclude tests/durable_exec)
+          if [[ "$PYTHON_VERSION" != "3.14" ]]; then
+            examples_args=(--ignore=tests/test_examples.py)
+            shard_exclude_args+=(--exclude tests/test_examples.py)
+          fi
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
           logger=$!
           trap 'kill "$logger" 2>/dev/null || true' EXIT
           uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
 
       # Only `main` push runs are ever read back as the baseline (`shard_durations.py fetch`).
       - name: store test durations
