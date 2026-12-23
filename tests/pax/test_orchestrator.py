@@ -813,6 +813,7 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         channel = service.channel(session)
@@ -1392,6 +1393,7 @@ async def test_the_workspace_session_is_the_users_too(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         path = (await tools.workspaces().get(workspace)).path
         [session] = made.sessions_in(path)
@@ -1400,7 +1402,7 @@ async def test_the_workspace_session_is_the_users_too(
 
         refused = applied(view, lambda message: isinstance(message, Notice), monkeypatch)
         await channel.send(f'/worktrees destroy {workspace}')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await refused.wait()
         assert 'Run this from a session outside it.' in view.notices[-1].text
         assert path.exists(), 'nothing was destroyed'
@@ -1409,7 +1411,7 @@ async def test_the_workspace_session_is_the_users_too(
             view, lambda message: isinstance(message, Snapshot) and message.session.id != before, monkeypatch
         )
         await channel.send('/new')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await switched.wait()
         assert view.session is not None and view.session.id != before
         renewed = view.session.id
@@ -1445,7 +1447,7 @@ async def test_the_workspace_session_is_the_users_too(
 
         monkeypatch.setattr(view, 'apply', unaware)
         await service.channel(session).send(f'/cd {elsewhere}')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await moved.wait()
         assert view.session is not None and view.session.workspace == str(path)
         assert (await tools.workspaces().get(workspace)).conversation == renewed, "not the workspace's any more"
@@ -1464,6 +1466,6 @@ async def test_the_workspace_session_is_the_users_too(
         )
         [session] = made.sessions_in(path)
         await service.channel(session).send('/new')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await switched.wait()
         assert (await tools.workspaces().get(workspace)).conversation == current

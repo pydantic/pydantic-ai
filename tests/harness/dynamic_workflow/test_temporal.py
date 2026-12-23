@@ -35,12 +35,12 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow, WorkflowAgent
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
+from tests.harness.sub_agents._sent import sent_texts
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
@@ -78,7 +78,7 @@ async def client(temporal_env: WorkflowEnvironment) -> Client:
 
 
 def _summarize_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    (task,) = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
+    (task,) = sent_texts(messages[:1])
     return ModelResponse(parts=[TextPart(f'summary of {task}')])
 
 

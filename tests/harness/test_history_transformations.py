@@ -703,6 +703,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.agent.abstract.AgentRunEvents.all_messages',
             'pydantic_ai.agent.abstract.AgentRunEvents.new_messages',
             'pydantic_ai.agent.abstract._recorded_at_pause',
+            'pydantic_ai.agent._RealtimeRunEdge.kept_history',
             'pydantic_ai.exceptions.RunCancelled.all_messages',
             'pydantic_ai.exceptions.RunCancelled.new_messages',
             'pydantic_ai.realtime._core.SessionCore.all_messages',
@@ -857,6 +858,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
             'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
+            'pydantic_ai_harness.conversation_search._fts._without_replaced',
             'pydantic_ai_harness.conversation_search._toolset._ConversationStatements.history',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',

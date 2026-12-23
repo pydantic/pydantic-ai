@@ -1167,6 +1167,74 @@ async def test_batched_prompt_over_pending_deferred_requests_delivers_and_persis
     ]
 
 
+async def test_held_steering_waits_out_the_turns_that_resume_a_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held steering is sent ahead of the first typed prompt that starts a turn of its own (#19689).
+
+    A turn without a typed prompt leaves it held, and so does a prompt that resumes a pause for deferred tool calls,
+    whose first request carries the calls' results.
+    """
+    seen_requests: list[ModelRequest] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        last = messages[-1]
+        assert isinstance(last, ModelRequest)
+        seen_requests.append(last)
+        yield 'answered'
+
+    agent = Agent(FunctionModel(stream_function=stream), deps_type=type(None))
+
+    @agent.tool_plain
+    def danger(cmd: str) -> str:
+        return cmd  # pragma: no cover
+
+    session = await _session_with_pending_deferred(tmp_path, agent)
+    store = session.pending_deferred_store
+    assert store is not None
+    real_delete = store.delete
+    held_during: list[list[str]] = []
+    steered: list[bool] = []
+
+    async def locked_delete(conversation_id: str) -> None:
+        # The turn without a typed prompt stops at the pause's pre-run delete, keeping the pause.
+        if not steered:
+            steered.append(session.steer('unread'))
+            raise sqlite3.OperationalError('database is locked')
+        if not held_during:
+            held_during.append(list(session.unread_steering))
+            raise sqlite3.OperationalError('database is locked')
+        await real_delete(conversation_id)
+
+    monkeypatch.setattr(store, 'delete', locked_delete)
+    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+        await session.prompt(None)
+    assert steered == [True]
+    assert session.unread_steering == ['unread'], 'the run never read it, so it is held'
+    assert session.pending_deferred is not None
+
+    # Another turn without a typed prompt doesn't take it.
+    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+        await session.prompt(None)
+    assert held_during == [['unread']]
+    assert session.unread_steering == ['unread']
+
+    # The prompt resuming the pause sends the calls' results with it, but not the steering.
+    await session.prompt('decline it')
+    assert session.pending_deferred is None
+    assert await store.get(session.summary.id) is None
+    assert any(
+        isinstance(part, ToolReturnPart) and part.tool_call_id == 'call-deferred-1' for part in seen_requests[0].parts
+    )
+    assert [part.content for part in seen_requests[0].parts if _typed(part)] == ['decline it']
+    assert session.unread_steering == ['unread']
+
+    # The next typed prompt sends it first.
+    await session.prompt('next')
+    assert [part.content for part in seen_requests[-1].parts if _typed(part)] == ['unread', 'next']
+    assert session.unread_steering == []
+
+
 @pytest.mark.parametrize('parallel', [False, True])
 async def test_batched_prompt_over_pending_deferred_requests_screened_by_input_guardrail(
     tmp_path: Path, parallel: bool
