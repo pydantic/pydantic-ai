@@ -56,6 +56,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceReadOnlyError,
+    WorkspaceRef,
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import DenyUnanswered
@@ -542,6 +543,21 @@ class TestDelegation:
         result = await parent.run('go')
         assert 'refused' in _delegate_returns(result)[0]
         assert not (tmp_path / 'note.txt').exists()
+
+    async def test_read_only_delegate_whose_workspace_capability_declines_is_refused(self) -> None:
+        # With nothing selected, the read-only wrapper has no workspace to wrap, so the run is refused rather than left
+        # with a writable one.
+        @dataclass
+        class Declining(AbstractCapability[Any]):
+            def get_workspace(self, ctx: RunContext[Any], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+                return None
+
+        worker: Agent[object, str] = Agent(TestModel(), name='worker', capabilities=[Declining()])
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with pytest.raises(UserError, match='its workspace capability supplied none for this run'):
+            await parent.run('go')
 
     async def test_read_only_delegate_without_any_workspace_stays_unattached(self) -> None:
         worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_attached']), name='worker')

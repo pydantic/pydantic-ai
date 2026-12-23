@@ -301,6 +301,9 @@ class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
     which don't include this one, so the wrapper wouldn't reach a tool running in one. Ordered inside the durability
     capability, it wraps the workspace before the durability checks it against those capabilities, which refuses the
     run unless the delegate's own workspace capability is read-only already.
+
+    A workspace capability can decline to supply one, and then no workspace is selected for this to wrap: the run is
+    refused rather than left with a writable one.
     """
 
     _telemetry_internal = True
@@ -309,7 +312,15 @@ class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
         return CapabilityOrdering(position='innermost', wrapped_by=(BaseDurabilityCapability,))
 
     def _prepare_workspace(self, ctx: RunContext[Any], workspace: Workspace, *, explicit: bool) -> Workspace:
-        return ReadOnlyWorkspace(workspace) if workspace.attached and not workspace.read_only else workspace
+        return workspace if workspace.read_only else ReadOnlyWorkspace(workspace)
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        if not ctx.workspace.read_only:
+            raise UserError(
+                'A `SubAgent(read_only=True)` delegate whose parent has no workspace runs in its own, read-only, but '
+                'its workspace capability supplied none for this run. Give the delegate a workspace it always supplies, '
+                'or run the parent with one.'
+            )
 
 
 def _read_only(
