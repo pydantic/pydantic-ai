@@ -13,26 +13,45 @@ from anthropic.types.beta import (
     BetaRawMessageDeltaEvent,
     BetaRawMessageStartEvent,
     BetaRefusalStopDetails,
-    BetaStopReason,
     BetaUsage,
 )
 
 from ... import usage
 from ..._context_size import mark_context_input_tokens, marked_context_input_tokens
 from ..._instrumentation import add_input_transformations_event
-from ...messages import FinishReason, ModelMessage, ModelResponse
+from ...messages import FinishReason, ModelMessage, ModelResponse, ModelResponsePart
 from .. import StreamedResponse
 
-FINISH_REASON_MAP: dict[BetaStopReason, FinishReason | None] = {
+# Keyed by string, not `BetaStopReason`: Claude Opus 5.6 and Sonnet 5.6 can end a structured-output response
+# with `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet. The SDK parses
+# responses without validating that literal, so the value arrives here as a plain string. It maps to `'error'`
+# like Bedrock's `malformed_model_output`: the output didn't match the schema, so the finish is not a normal stop.
+FINISH_REASON_MAP: dict[str, FinishReason | None] = {
     'compaction': 'stop',
     'end_turn': 'stop',
     'max_tokens': 'length',
     'model_context_window_exceeded': 'length',
+    'schema_enforcement_failed': 'error',
     'stop_sequence': 'stop',
     'tool_use': 'tool_call',
     'pause_turn': None,
     'refusal': 'content_filter',
 }
+
+
+def is_schema_enforcement_failed(stop_reason: str | None) -> bool:
+    """Whether a stop reason is `schema_enforcement_failed`, which the SDK's stop-reason literal doesn't list yet."""
+    return stop_reason == 'schema_enforcement_failed'
+
+
+def discard_schema_enforcement_failed_parts(
+    parts: Sequence[ModelResponsePart], stop_reason: str | None
+) -> Sequence[ModelResponsePart]:
+    """Discard every part of a `schema_enforcement_failed` response, per Anthropic's recovery guidance.
+
+    The `ModelResponse` stays in history (finish, usage, provider details); only its parts go.
+    """
+    return [] if is_schema_enforcement_failed(stop_reason) else parts
 
 
 def report_input_transformations(

@@ -385,6 +385,9 @@ string.
 
 ## Lifecycle
 
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
+[session scopes](browser-use.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
+
 Each run gets a
 [`PlaywrightBrowserSession`][pydantic_ai_harness.playwright.PlaywrightBrowserSession]
 that starts or connects to Chromium on the first browser-tool call. A run with no browser use starts neither a

@@ -168,10 +168,12 @@ from ._genai_prices import best_effort_price, fill_response_cost
 from ._history_mirroring import HistoryMirroringMessages, MirroredHistory
 from ._instructions import (
     LoadedInstructionValues,
+    LoweredCapabilities,
     instruction_window,
     loaded_instruction_withdrawal,
     loaded_part_capability_id,
     lowered_block_id,
+    lowered_capability_ids,
     recorded_prefix,
     restate_loaded_instructions,
     update_instruction_history,
@@ -257,6 +259,7 @@ from .toolsets._capability_owned import stored_tool_members
 from .toolsets._deferred_capability_loader import (
     capability_load_window,
     capability_tool_names,
+    owned_instruction_sources,
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
@@ -424,14 +427,16 @@ async def buffered_events(
 
 def leftover_event_stream(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    events: list[_messages.AgentStreamEvent] | None = None,
 ) -> AsyncIterator[_messages.AgentStreamEvent]:
     """The events buffered after the run's last node stream closed, wrapped in the capability chain as a node's are.
 
     Hooks that run once a node has finished, and the pending-message drain at the end of a run, can emit events no
-    node stream remains to deliver.
+    node stream remains to deliver. `events` streams those events, taken out of the buffer, instead of all of it.
     """
     run_context = build_run_context(ctx)
-    inner = dispatch_event_stream(run_context, buffered_events(ctx.state.event_stream_buffer))
+    source = ctx.state.event_stream_buffer if events is None else events
+    inner = dispatch_event_stream(run_context, buffered_events(source))
     return aiter(ctx.deps.root_capability.wrap_run_event_stream(run_context, stream=inner))
 
 
@@ -817,6 +822,7 @@ class _AttemptBaseline:
         # definitions, the native tools and the output object, unless a `prepare_model_request` hook could edit them
         # in place.
         request_context.messages = list(self.messages)
+        request_context._attempt_messages = self.messages  # pyright: ignore[reportPrivateUsage]
         request_context.model_settings = _copy_settings(self.settings_for(request_context.model))
         parameters = self.model_request_parameters
         copy_tools = _copy_tool_definition if self.copy_tool_definitions else _same_tool_definition
@@ -886,6 +892,8 @@ class _StepRecording:
     """The thinking effort currently recorded, as `_record_model_settings_changes` resolves it."""
     rewrites_outside_prefix: bool
     """Whether the instructions were recorded for a model that reads dynamic rewrite-mode blocks outside the prefix."""
+    lowered: LoweredCapabilities
+    """The capabilities below operator authority, by id, with their toolsets (see `update_instruction_history`)."""
     compacted: list[_messages.ModelMessage] | None = None
     """The compacted messages the current attempt sends, which the instruction window is found in instead of `messages`.
 
@@ -1002,6 +1010,7 @@ class _StepRecording:
             self.targets,
             removed=self.removed,
             rewrites_outside_prefix=self.rewrites_outside_prefix,
+            lowered=self.lowered,
         )
         for target in self.instruction_targets:
             if sent is None:
@@ -1365,10 +1374,13 @@ def _same_message(a: _messages.ModelMessage, b: _messages.ModelMessage) -> bool:
     return a is b or a == b
 
 
-def _check_compaction_result(result: CompactionResult, given: Sequence[_messages.ModelMessage]) -> int:
+def _check_compaction_result(
+    result: CompactionResult, given: Sequence[_messages.ModelMessage], given_standing: int
+) -> int:
     """Check that a compacted history keeps what core and the providers rely on, whichever capability compacted.
 
-    Returns where the messages kept as they were start: `result.kept_from`, or the default for it.
+    `given_standing` is how many parts the standing system prompt of `given` had before the hooks ran. Returns where
+    the messages kept as they were start: `result.kept_from`, or the default for it.
     """
     messages = result.messages
     handler = result.handler
@@ -1399,9 +1411,7 @@ def _check_compaction_result(result: CompactionResult, given: Sequence[_messages
             f'The compaction by {handler!r} produced an empty summary, which would replace the history with nothing.'
         )
     holder = latest[0]
-    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(
-        messages
-    ) < _standing_prompt_count(given):
+    if isinstance(messages[holder], _messages.ModelRequest) and _standing_prompt_count(messages) < given_standing:
         raise exceptions.UserError(
             f'The history compacted by {handler!r} must open with the standing system prompt of the history it was '
             'given, ahead of its `CompactionPart`: put the summary after the opening `SystemPromptPart`s, or the '
@@ -1567,7 +1577,7 @@ def _keep_capability_loads(
         original, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(run_context)
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
-    messages = keep_surviving_parts(original, messages, kept_from=kept_from)
+    messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
     if messages is not compacted:
         inserted = len(messages) - len(compacted)
         index = next(
@@ -6192,6 +6202,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         rewrites_outside_prefix = (
             hook_kept_parts and request_context.model._rewrite_instructions_outside_prefix  # pyright: ignore[reportPrivateUsage]
         )
+        block_authorities = self._loaded_block_authorities(ctx)
+        # A lowered capability whose text the prefix carries in the operator's voice opens a new window without it.
+        lowered = owned_instruction_sources(
+            ctx.deps.tool_manager.toolset,
+            lowered_capability_ids(
+                block_id for block_id, authority in block_authorities.items() if authority != 'operator'
+            ),
+        )
         request_context.model_request_parameters = withhold_unowned_toolset_ids(
             replace(
                 hook_parameters,
@@ -6201,6 +6219,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     recording_targets,
                     removed=self._step_removed_instruction_ids,
                     rewrites_outside_prefix=rewrites_outside_prefix,
+                    lowered=lowered,
                 ),
                 instruction_visibility=None,
             ),
@@ -6217,7 +6236,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 for capability_id, capability in ctx.deps.capabilities.items()
                 if capability.defer_loading is not True
             },
-            authorities=self._loaded_block_authorities(ctx),
+            authorities=block_authorities,
         )
         update_lowered_instruction_history(
             messages, loaded_parts, self._lowered_authorities, recording_targets, loaded=loaded
@@ -6255,6 +6274,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             sent=request_context.model_request_parameters.instruction_parts,
             effort=effort,
             rewrites_outside_prefix=rewrites_outside_prefix,
+            lowered=lowered,
         )
 
     async def _prepare_for_attempt_model(
@@ -6602,6 +6622,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 model=model, settings=prepared.model_settings, parameters=prepared.model_request_parameters
             ),
         )
+        # Counted before the hooks run: holding a hook's in-place edit to the standing system prompt changes the history
+        # it was given too, which would then no longer open with that prompt either.
+        standing = _standing_prompt_count(view.messages)
         try:
             result = await root._compact_history_for(run_context, request)  # pyright: ignore[reportPrivateUsage]
         except exceptions.ModelAPIError as error:
@@ -6610,7 +6633,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             return
         if result is None:
             return
-        kept_from = _check_compaction_result(result, view.messages)
+        kept_from = _check_compaction_result(result, view.messages, standing)
         committed, committed_kept_from = _keep_capability_loads(
             run_context, history, view.committed(result.messages, kept_from), kept_from
         )
@@ -7621,6 +7644,12 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             message = _content_filter.content_filter_message(self.model_response.provider_details)
             raise exceptions.ContentFilterError(message, body=body)
 
+        # Anthropic ends a response this way when the output never matched the schema, and `AnthropicModel`
+        # discards its parts: the model tried to answer, so the empty response is retried, not a `None` result.
+        # Keyed on the raw reason because other providers' empty `error` finishes do end such a run with `None`.
+        if (self.model_response.provider_details or {}).get('finish_reason') == 'schema_enforcement_failed':
+            return None
+
         # If the output type allows `None`, a response with no text output is a valid result:
         # it signals that the model has nothing to say. Some models emit only thinking after
         # completing the task via a tool call, and forcing a retry just makes them produce
@@ -8290,6 +8319,7 @@ def _keep_loaded_state_across_response_compaction(
             history[:index],
             history,
             kept_from=len(history),
+            run_id=ctx.state.run_id,
             upcoming=[
                 message
                 for pending in list(ctx.state.pending_messages)
@@ -8406,7 +8436,11 @@ def _tool_change_of_load(
         return None
     if record.unloaded:
         return _messages.ToolAvailabilityDeltaPart(tools_removed=names)
-    return _messages.ToolAvailabilityDeltaPart(tools_added=names, tool_call_id=record.tool_call_id)
+    return _messages.ToolAvailabilityDeltaPart(
+        tools_added=names,
+        _private_tools=[name for name in names if tool_defs[name].ui_visibility == 'private'],
+        tool_call_id=record.tool_call_id,
+    )
 
 
 _PartT = TypeVar('_PartT', bound=_messages.ModelRequestPart)

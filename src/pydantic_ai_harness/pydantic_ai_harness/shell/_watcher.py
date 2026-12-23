@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -24,8 +24,6 @@ from pydantic_ai.messages import (
     EnqueuedMessagesEvent,
     InstructionCapabilityPart,
     InstructionPart,
-    ModelMessage,
-    ModelRequest,
     OperatorSource,
     OperatorText,
 )
@@ -295,16 +293,8 @@ class ShellJobWatcher:
         conversation_id: str,
         deliver: _DeliverCompletion,
         dequeue: Callable[[str], bool],
-        held: Collection[str] = (),
     ) -> Generator[None]:
-        """Attach an active run to drain pending job notices as `'asap'` at start and `'when_idle'` at run end.
-
-        `held` is the job ID of each notice the run's history already holds. Such a notice is settled, not queued
-        again: an earlier run took it into a request and failed before acknowledging it, and its history carries it on.
-        """
-        for job_id in held:
-            self._settled_jobs.setdefault(conversation_id, set()).add(job_id)
-            self._drop_pending(job_id=job_id, conversation_id=conversation_id)
+        """Attach an active run to drain pending job notices as `'asap'` at start and `'when_idle'` at run end."""
         receiver = _RunReceiver(deliver=deliver, dequeue=dequeue)
         self._receivers.setdefault(conversation_id, []).append(receiver)
         failed = False
@@ -552,21 +542,5 @@ class ShellJobReports(AbstractCapability[object]):
             conversation_id=ctx.conversation_id or self.link.conversation_id(),
             deliver=deliver,
             dequeue=ctx.dequeue,
-            held=_held_notices(ctx.messages),
         ):
             return await handler()
-
-
-def _held_notices(messages: Sequence[ModelMessage]) -> set[str]:
-    """The job ID of each finished-job notice `messages` already hold.
-
-    A run that fails before its queued notice is acknowledged leaves it in the request it saved; queuing it again on
-    the next run would add a second copy to that request.
-    """
-    return {
-        part.job_id
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, ShellJobFinishedPart)
-    }

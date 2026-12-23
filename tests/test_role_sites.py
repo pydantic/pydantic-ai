@@ -367,6 +367,10 @@ ROLE_SITES: dict[Site, str] = {
         "builds a fixed `'probe'` message only to fingerprint how the search index derives its keys; it is never sent"
     ),
     (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#2', SYSTEM_PART): (
+        'builds a fixed request-scoped probe only to fingerprint how the search index renders its words; it is never '
+        'sent'
+    ),
+    (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#3', SYSTEM_PART): (
         'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
         'is never sent'
     ),

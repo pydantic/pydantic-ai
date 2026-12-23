@@ -16,15 +16,8 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-boxd = "2026-11-23T10:00:00Z"
 cassetter = false
-fastmcp = "2026-12-16T00:00:00Z"
-fastmcp-slim = "2026-12-16T00:00:00Z"
-fastmcp-tasks = "2026-12-16T00:00:00Z"
 genai-prices = false
-google-genai = "2026-12-03T00:00:00Z"
-hatchet-sdk = "2026-12-02T00:00:00Z"
-k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 listentome = false
 logfire = false
 logfire-api = false
@@ -39,8 +32,6 @@ pydantic-monty = false
 pydantic-monty-client = false
 pydantic-monty-runtime = false
 pydantic-settings = false
-pytest-xdist = "2026-12-12T00:00:00Z"
-semver = "2026-11-26T10:00:00Z"
 termflow-md = "2026-12-16T00:00:00Z"
 
 [manifest]
@@ -1240,7 +1231,7 @@ requires-dist = [
     { name = "json-repair", marker = "extra == 'repair-tool-arguments'", specifier = ">=0.58.0" },
     { name = "jupyter-client", marker = "extra == 'ipython'", specifier = ">=8.6.3" },
     { name = "k8s-agent-sandbox", extras = ["async", "grpc"], marker = "extra == 'kubernetes'", specifier = ">=1.0.11,<2" },
-    { name = "logfire", marker = "extra == 'logfire'", specifier = ">=4.31.0" },
+    { name = "logfire", marker = "extra == 'logfire'", specifier = ">=4.34.0" },
     { name = "modal", marker = "extra == 'modal'", specifier = ">=1.5.2" },
     { name = "opensandbox", marker = "extra == 'opensandbox'", specifier = ">=1.1.1,<2" },
     { name = "pgtask", marker = "extra == 'pgtask'", specifier = ">=0.2.0,<1" },

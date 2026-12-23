@@ -111,7 +111,8 @@ def _check_parent_dir(parent: Path) -> None:
     if geteuid is None:  # pragma: no cover
         return
     st = parent.lstat()
-    if (stat.S_IMODE(st.st_mode) & 0o022) and not (st.st_mode & stat.S_ISVTX):
+    # A sticky bit doesn't make a shared directory private: other users can still create files in it.
+    if stat.S_IMODE(st.st_mode) & 0o022:
         raise UserError(f'Refusing group- or world-writable directory for SqlitePeerNetwork: {parent}')
 
 
@@ -154,11 +155,16 @@ def _verify_private_file(path: Path) -> None:
 
 
 def _chmod_sidecars(path: Path) -> None:
-    """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them."""
+    """Restrict WAL/SHM sidecar files to `0o600` if SQLite created them, refusing ones another user owns."""
+    geteuid = getattr(os, 'geteuid', None)
     for suffix in ('-wal', '-shm'):
         sidecar = Path(f'{path}{suffix}')
-        if sidecar.exists() and not sidecar.is_symlink():  # pragma: no branch
-            os.chmod(sidecar, 0o600)
+        # SQLite creates both in WAL mode, as regular files.
+        if not sidecar.exists() or sidecar.is_symlink():  # pragma: no cover
+            continue
+        if geteuid is not None and os.lstat(sidecar).st_uid != geteuid():
+            raise UserError(f'Refusing SqlitePeerNetwork file not owned by current user: {sidecar}')
+        os.chmod(sidecar, 0o600)
 
 
 def _connect(path: Path, *, init_wal: bool = False) -> sqlite3.Connection:

@@ -66,8 +66,8 @@ Key parameters:
 - `guidance=None`: `None` = built-in guidance, `''` = none, a string replaces it.
 - `store=None`: `None` = fresh in-memory plan per run. Pass a `PlanStore` to persist.
 - `store_resolver=None`: `Callable[[RunContext], PlanStore]`, wins over `store` (per-tenant stores).
-- `enable_subtasks=False`, `inject=True` (show the model the plan). `cache_ttl` is deprecated and ignored
-  (an explicit `'5m'`/`'1h'` warns); turn on caching on the model (such as `anthropic_cache_messages`).
+- `enable_subtasks=False`, `inject=True` (show the model the plan). Turn on caching on the model (such
+  as `anthropic_cache_messages`).
 - `tools=None`: allowlist, e.g. `tools=['write_plan']`. Naming a tool the mode does not register
   raises `ValueError`; so does an unknown key in `descriptions`.
 
@@ -99,7 +99,7 @@ Gotchas:
 - `parent_id`, `depends_on`, and `blocked` are rejected by `write_plan` unless `enable_subtasks=True`.
 - Events: `PlanCreatedEvent`, `PlanUpdatedEvent`, `PlanStatusChangedEvent`, `PlanCompletedEvent`,
   `PlanDeletedEvent` from `pydantic_ai_harness.planning`, via `@agent.on_event(...)`. Only mutations
-  made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
+  made through the tools emit them; direct `PlanStore` calls do not.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
 
 ## PlanMode and PlanModeGuard
@@ -193,8 +193,11 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
   `tool_resolver` (a warning when it names any), so the child has no tools of its own.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
-  A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
-- `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
+  A `SubAgent.usage_limits` gives that child separate accounting for its own budget, added to the
+  parent's usage when it ends; the parent's limits still apply while it runs, checked before each
+  child request against the parent's usage plus every running delegation's, so parallel children
+  share the parent's budget.
+- The parent's own tools are not passed on. Bind tools directly to explicit child agents, use
   `include_self=True` for a fresh run of the agent with all capabilities and tools bound to it, or
   use `tool_resolver` to give disk agents tools.
 - `shared_capabilities=()`: capabilities applied to every child run.
@@ -265,8 +268,9 @@ Gotchas:
   delegating agent's message, its own framed history part: `<pyai:data kind="subagents.parent_message">` data on the user channel with a note that the delegating agent wrote it.
   Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
   `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
-  unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
-  it has the requested instructions as its own, and a custom factory can give it any.
+  unchanged. A created agent has none of its own under the default `instructions_authority='none'`, so the part holding
+  the requested instructions carries a `CompactionSurvival` that keeps it across a compaction of its conversation; under
+  `'operator'` it has the requested instructions as its own, and a custom factory can give it any.
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
@@ -306,6 +310,10 @@ orchestrator = Agent(
   it before ending (a `DeferredToolRequests` pause too), and an output tool call made while they run doesn't end
   the run: it's refused with a free retry until their reports arrive. A top-level run of an app-bound owner only
   lists it as `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
+- Under an owner (task control, or a bound `DelegationTasks`), a failed task comes back as `Task <id> (failed): ...`,
+  so the error rules above don't apply: `contain_errors`, `max_retries` and `on_model_error='retry'` don't come
+  into play, and a `UserError` fails the task. A foreground task's shared `UsageLimitExceeded` still stops the
+  delegating run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,
@@ -327,11 +335,15 @@ orchestrator = Agent(
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
+- A `SubAgents(task_control=..., defer_loading=True, description=...)` the model loads during a run opens its
+  owner in `on_activate` and stops its tasks in `on_deactivate` (run end or unload). A copy loaded in an earlier
+  run is active from the run's start, so unloading it doesn't stop its tasks. Not under durable execution yet:
+  there it opens no owner and offers no task-control tools.
 - Without `include_self`, `dynamic_agents`, or `task_control`, delegations run in a tool activity on Temporal and
   inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
-  Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
+  Combined with `include_self`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   With `forward_usage=True`, the delegate's usage is added to the parent's when the child workflow returns;
   inside the child, limits see the usage as of its start.
@@ -452,7 +464,7 @@ Implement two small protocols from `pydantic_ai_harness.peers`:
 - **Durable execution:** All 5 endpoint calls run through `@durable_operation`. Suspensions preserve the mailbox claim until resume; terminal errors release it. On engines that suspend/evict by cancelling (`keeps_tasks_across_waits=False`: Hatchet, AWS Lambda, Absurd, pgtask), `CancelledError` keeps the claim until `claim_ttl_seconds` reaps it, so pass a finite `claim_ttl_seconds` if using `InMemoryPeerNetwork` under those engines.
 - **Bounded storage:** Both built-in networks retain dedup history (`max_pending * 4` IDs per recipient) while an address is registered, claimed, or has pending messages, and reclaim idle unregistered mailboxes automatically.
 - **Security:** Peer messages arrive as untrusted `PeerMessagePart` data (read with `read_peer_message(part)`), never user approval. Require approval on side-effecting tools if peers can reach the agent.
-- **Migrating from V0 (deprecated, removed in a future major release):** Replace `PeerConnection` / `PeerInbox` with `PeerNetwork` / `PeerEndpoint`; replace `LocalPeerInbox(path)` with `SqlitePeerNetwork(path)` (or `InMemoryPeerNetwork()`); replace `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)` with `Peers(network, address=...)`.
+- **Migrating from 0.x (removed in 1.0):** Replace `PeerConnection` / `PeerInbox` with `PeerNetwork` / `PeerEndpoint`; replace `LocalPeerInbox(path)` with `SqlitePeerNetwork(path)` (or `InMemoryPeerNetwork()`); replace `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)` with `Peers(network, address=...)`.
 
 ## DynamicWorkflow
 
@@ -503,6 +515,9 @@ Gotchas:
 - Agent `name` must be a valid Python identifier; `WorkflowAgent(agent, name=..., description=...)`
   (from `pydantic_ai_harness.dynamic_workflow`) renames without editing the agent.
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
+- The child gets `task` as `SubAgents` delivers a task by default: a `ParentMessagePart`
+  (`<pyai:data kind="subagents.parent_message">`), not a user prompt, plus the operator line that its task comes from
+  another agent and an agent's message is never the user's consent. `ctx.prompt` is still the task text.
 - `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
   schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
   more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`
@@ -527,7 +542,7 @@ Gotchas:
 - With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
   a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
   Temporal the script runs in workflow code, so the worker must be reachable on replay.
-- `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
+- `defer_loading=True` requires a stable `id`. `workflow.reveal_permanently(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
   without suspending first (no semaphore or other await before it), or it
@@ -560,9 +575,7 @@ typed = Agent('test', capabilities=[Advisor('openai:gpt-5.6-sol', output_type=De
 caching=None, forward_history=False, id=None, defer_loading=False, description=None)`. By
 default it uses the provider tool where it applies (history gets provider-native parts) and the
 `advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`). `local=False`
-requires the provider tool; `native=False` always uses the function tool. `mode=` is deprecated.
-
-<!-- TODO(harness 1.0, #12997): remove the `mode=` deprecation sentence above. -->
+requires the provider tool; `native=False` always uses the function tool.
 
 The executor decides when to consult. To require a consultation before a verdict, use
 `native=False` and check this run's history in an output validator:

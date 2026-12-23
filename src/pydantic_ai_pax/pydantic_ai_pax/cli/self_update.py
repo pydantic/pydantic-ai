@@ -50,6 +50,7 @@ from pydantic_ai_pax.cli.install import (
 )
 from pydantic_ai_pax.config import UpdateChannel
 from pydantic_ai_pax.plugins import InstallProgress, UpdateStage
+from pydantic_ai_pax.runtime.processes import absolute_program
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
 if TYPE_CHECKING:
@@ -340,15 +341,7 @@ def find_uv(*, environ: Mapping[str, str] = os.environ, windows: bool = os.name 
     Not `shutil.which`: on Windows before Python 3.12 it searches the working directory first, even with
     `path=`, so a repository could supply its own `uv.exe`.
     """
-    extensions = environ.get('PATHEXT', '.EXE').split(os.pathsep) if windows else ['']
-    for directory in environ.get('PATH', '').split(os.pathsep):
-        if not os.path.isabs(directory):
-            continue
-        for extension in extensions:
-            candidate = os.path.join(directory, f'uv{extension}')
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-    return None
+    return absolute_program('uv', environ=environ, windows=windows)
 
 
 def _powershell_quote(text: str) -> str:
