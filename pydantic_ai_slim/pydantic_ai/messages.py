@@ -52,7 +52,7 @@ from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
 from . import _otel_messages, _state, _utils
-from ._capability_code import mark_capability_content, running_capability
+from ._capability_code import running_capability
 from ._event_registry import (
     RESERVED_EVENT_TAGS as _RESERVED_EVENT_TAGS,
     EventRegistry as _EventRegistry,
@@ -1859,9 +1859,6 @@ class UserPromptPart:
         return UserSource()
 
     def __post_init__(self) -> None:
-        # Built by a capability at `'none'`, or for the conversation one holds: what it passes into that conversation
-        # goes out as its data there (see `conversation_owner`).
-        mark_capability_content(self)
         # Every model's message mapper walks this content and hands each item to an exhaustive match. What
         # is not `UserContent` gets there as a bare `AssertionError: Expected code to be unreachable`, and
         # what is iterable but not a sequence -- a `dict`, most of all -- is walked as its keys, silently

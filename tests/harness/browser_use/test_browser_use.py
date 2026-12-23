@@ -44,13 +44,10 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    OperatorSource,
     SystemPromptPart,
-    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -746,8 +743,7 @@ class TestBrowserUseToolset:
 
     async def test_a_lowered_browser_agent_keeps_its_own_system_prompt(self, kill_calls: list[BrowserSession]) -> None:
         """`BrowserUse` builds its browser agent's system prompt in its tool, below `'operator'` once lowered: in that
-        agent's own conversation it's the system prompt, while the page content it passes in is framed data at its
-        authority, as a sub-agent's task is, and the host run gets only the tool's result."""
+        agent's own conversation it's the system prompt, while the host run gets only the tool's result."""
         browser_requests: list[ModelRequest] = []
         host_requests: list[ModelRequest] = []
 
@@ -775,18 +771,8 @@ class TestBrowserUseToolset:
 
         [browser_request] = browser_requests
         browser_system_prompts = [part for part in browser_request.parts if isinstance(part, SystemPromptPart)]
-        # Its own system prompt, and the application's note on the page content it passed in.
-        assert [(part.content, part.source) for part in browser_system_prompts][0] == (
-            'You drive a browser.',
-            CapabilitySource('browser_use', authority='none'),
-        )
-        assert [part.source for part in browser_system_prompts[1:]] == [OperatorSource()]
-        assert [part.content for part in browser_request.parts if isinstance(part, UserPromptPart)] == [
-            [
-                TextContent(content='<pyai:data capability="browser_use">'),
-                TextContent(content='The pricing page.'),
-                TextContent(content='</pyai:data>'),
-            ]
+        assert [(part.content, part.source) for part in browser_system_prompts] == [
+            ('You drive a browser.', CapabilitySource('browser_use', authority='none'))
         ]
         host_system_prompts = [
             part.content for request in host_requests for part in request.parts if isinstance(part, SystemPromptPart)

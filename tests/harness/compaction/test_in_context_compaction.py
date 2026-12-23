@@ -245,7 +245,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         The history it sends is the one `prepare_messages` rendered for the conversation, so the parts that rendering
         built, such as the `<system>` text a mid-conversation system prompt becomes on a model without inline system
-        prompts, are the framework's, not content the capability passed in: they aren't framed as its data.
+        prompts, are sent as they are, not framed as its data.
         """
         # In the conversation's prefix, which the record request sends, ahead of the turn being answered.
         messages = [
