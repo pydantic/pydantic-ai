@@ -21,7 +21,7 @@ from ._appended_messages import append_to_history
 from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
 from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
-from ._utils import fill_run_metadata, is_str_dict
+from ._utils import fill_run_metadata, is_str_dict, stable_capability_id
 from ._uuid import uuid7
 from .exceptions import ModelRetry, UserError
 from .messages import (
@@ -42,6 +42,7 @@ from .messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     OperatorSource,
     OperatorText,
@@ -478,7 +479,10 @@ class PendingMessageQueue(list[PendingMessage]):
     """A run's pending messages with thread-safe append and drain operations."""
 
     def __init__(
-        self, messages: Iterable[PendingMessage] = (), capability_loads: Iterable[CapabilityLoadRecord] = ()
+        self,
+        messages: Iterable[PendingMessage] = (),
+        capability_loads: Iterable[CapabilityLoadRecord] = (),
+        held_at_start: Iterable[ModelRequestPart] | None = None,
     ) -> None:
         super().__init__(messages)
         # Kept apart from the list items: a capability load rides along with the next model request
@@ -501,11 +505,18 @@ class PendingMessageQueue(list[PendingMessage]):
         # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
         self._call_order: dict[str, tuple[int, int]] = {}
         self._delivered_requests: list[ModelRequest] = []
+        # The parts of the unanswered requests the run's history ended in when it started, which no copy of an
+        # enqueued message has matched yet (`skip_already_held`). `None` until the first drain reads them. Pickled with
+        # the queue, so a run resumed at a step boundary doesn't match a copy again that one matched before it.
+        self._held_at_start: list[ModelRequestPart] | None = None if held_at_start is None else list(held_at_start)
 
     def __reduce_ex__(
         self, protocol: SupportsIndex
-    ) -> tuple[type[PendingMessageQueue], tuple[list[PendingMessage], list[CapabilityLoadRecord]]]:
-        return PendingMessageQueue, (list(self), list(self._capability_loads))
+    ) -> tuple[
+        type[PendingMessageQueue],
+        tuple[list[PendingMessage], list[CapabilityLoadRecord], list[ModelRequestPart] | None],
+    ]:
+        return PendingMessageQueue, (list(self), list(self._capability_loads), self._held_at_start)
 
     def append(self, pending: PendingMessage) -> None:
         with self._lock:
@@ -610,12 +621,17 @@ class PendingMessageQueue(list[PendingMessage]):
         `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
-        queued, or its unload is already queued.
+        queued, or its unload is already queued. An unload already queued is made non-reloadable by one with
+        `reloadable=False`, so the stricter policy holds whichever call came first.
         """
         with self._lock:
             if self._closed:
                 raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
-            if self._queued_record(capability_id, unload=True) is not None:
+            if (index := self._queued_record(capability_id, unload=True)) is not None:
+                queued = self._capability_loads[index]
+                assert isinstance(queued, CapabilityLoadDeltaPart)
+                if not reloadable:
+                    queued.reloadable = False
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
                 # The load's reveal follows it, if it has one.
@@ -1109,7 +1125,7 @@ def deliver_asap_messages(
     back in that order, so the client's history renders like the server's.
     """
     queue = run_queue(ctx)
-    drained = queue.pop_priority('asap', enqueue_ids)
+    drained = skip_already_held(ctx, queue.pop_priority('asap', enqueue_ids))
     if not drained:
         return request_context
 
@@ -1135,6 +1151,130 @@ def deliver_asap_messages(
     for event in events:
         ctx._emit_event(event)  # pyright: ignore[reportPrivateUsage]
     return request_context
+
+
+_VOLATILE_PART_FIELDS = frozenset({'timestamp', 'record_id'})
+"""Fields a part gets afresh each time it's built, which an owner enqueueing an item again doesn't reproduce."""
+
+
+def skip_already_held(ctx: RunContext[Any], drained: list[PendingMessage]) -> list[PendingMessage]:
+    """The drained messages to deliver: those the history the run started from doesn't already hold.
+
+    A run that fails after taking queued content into its request, but before its
+    [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] reached listeners, leaves the content in
+    the request a host may save, while the content's owner still holds it undelivered and enqueues it again for the
+    next run. That run starts from history ending in the failed request, which no model response follows. So a
+    message of capability parts that all match parts of the requests after the last response in that history is
+    already delivered: it isn't delivered again, and its event is emitted with `already_in_history=True`, so its
+    owner settles it like a delivered one. Parts match when everything but their `timestamp` and `record_id` is equal.
+
+    Only [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s, the typed items a capability settles on that
+    event: other content, such as a prompt, is delivered as before, as a resumed request's own prompt can be repeated
+    on purpose. Only the history the run started from counts, and each held part matches one message only, so the
+    same content enqueued twice in one run is delivered twice. A host that retries from history without the failed
+    request has no copy, so the content is delivered then.
+    """
+    if not drained:
+        return drained
+    held = _held_at_start(ctx)
+    if not held:
+        return drained
+    kept: list[PendingMessage] = []
+    for pending in drained:
+        if _take_held(pending, held):
+            ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
+                EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(), already_in_history=True)
+            )
+        else:
+            kept.append(pending)
+    return kept
+
+
+def all_already_held(ctx: RunContext[Any], drained: Sequence[PendingMessage]) -> bool:
+    """Whether `skip_already_held` would skip every one of `drained`, without skipping any or telling their owners."""
+    held = list(_held_at_start(ctx))
+    return bool(drained) and all(_take_held(pending, held) for pending in drained)
+
+
+def _held_at_start(ctx: RunContext[Any]) -> list[ModelRequestPart]:
+    """The held capability parts no enqueued copy has matched yet, read from the run's starting history once."""
+    queue = run_queue(ctx)
+    if queue._held_at_start is None:  # pyright: ignore[reportPrivateUsage]
+        queue._held_at_start = _unanswered_capability_parts(ctx)  # pyright: ignore[reportPrivateUsage]
+    return queue._held_at_start  # pyright: ignore[reportPrivateUsage]
+
+
+def _unanswered_capability_parts(ctx: RunContext[Any]) -> list[ModelRequestPart]:
+    """The capability parts of the requests after the last model response in the history the run was given.
+
+    That history includes a request the run resumes by sending it again.
+    """
+    appended = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+    given = ctx.messages if appended.messages is None else appended.messages[: appended.new_message_index]
+    parts: list[ModelRequestPart] = []
+    for message in reversed(given):
+        if isinstance(message, ModelResponse):
+            break
+        parts[:0] = [part for part in message.parts if isinstance(part, CapabilityPart)]
+    return parts
+
+
+def _take_held(pending: PendingMessage, held: list[ModelRequestPart]) -> bool:
+    """Whether every part of `pending` matches a distinct part in `held`, removing the matched ones from it if so."""
+    # A model response's parts are never capability parts, so content holding one never matches.
+    parts = [part for message in pending.messages for part in message.parts]
+    matched = _held_matches(parts, held)
+    if not matched:
+        return False
+    for index in sorted(matched, reverse=True):
+        del held[index]
+    return True
+
+
+def _held_matches(
+    parts: Sequence[ModelRequestPart | ModelResponsePart], held: Sequence[ModelRequestPart]
+) -> list[int] | None:
+    """The index in `held` of a distinct match for each of `parts`, or `None` unless each is a matched capability part."""
+    available = list(range(len(held)))
+    matched: list[int] = []
+    for part in parts:
+        index = (
+            next((i for i in available if _same_part(part, held[i])), None)
+            if isinstance(part, CapabilityPart)
+            else None
+        )
+        if index is None:
+            return None
+        available.remove(index)
+        matched.append(index)
+    return matched
+
+
+def _same_part(part: ModelRequestPart, held: ModelRequestPart) -> bool:
+    """Whether `part` is `held` built again: of the same type, and equal in every field but the volatile ones.
+
+    A capability without an `id` of its own is told apart per instance, by an id with a random suffix, so the same
+    capability enqueueing again from a new agent has another one: it counts as the same capability.
+    """
+    if type(part) is not type(held):
+        return False
+    return all(
+        _stable_value(f.name, getattr(part, f.name)) == _stable_value(f.name, getattr(held, f.name))
+        for f in fields(part)
+        if f.name not in _VOLATILE_PART_FIELDS
+    )
+
+
+def _stable_value(name: str, value: Any) -> Any:
+    """The value of a part's field `name`, with the per-instance suffix of the capability id it names left off.
+
+    Only the part's `capability_id` and a `CapabilitySource`'s: other text, such as a prompt's, is compared as is.
+    """
+    if isinstance(value, CapabilitySource):
+        return replace(value, capability_id=stable_capability_id(value.capability_id))
+    if name == 'capability_id' and isinstance(value, str):
+        return stable_capability_id(value)
+    return value
 
 
 def _split_drained(
@@ -1444,7 +1584,12 @@ def _fingerprint_scalar(item: object) -> object:
 
 
 def hold_added_messages(
-    messages: Sequence[ModelMessage], snapshot: MessagesSnapshot, capability_id: str, ceiling: Authority
+    messages: Sequence[ModelMessage],
+    snapshot: MessagesSnapshot,
+    capability_id: str,
+    ceiling: Authority,
+    *,
+    allowed: Sequence[ModelRequestPart] = (),
 ) -> None:
     """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
 
@@ -1453,7 +1598,8 @@ def hold_added_messages(
     is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
     received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
     declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
-    place, so the history the deprecated mirroring already appended them to is held too.
+    place, so the history the deprecated mirroring already appended them to is held too. `allowed` are parts the
+    hook may add whatever their kind, by identity, such as a compaction's own `CompactionPart`.
     """
     added = _Added(snapshot)
     for message in messages:
@@ -1465,7 +1611,43 @@ def hold_added_messages(
             elif message.instructions not in snapshot.instructions:
                 _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
         if isinstance(message, ModelRequest):
-            _hold_added_parts(message, added, capability_id, ceiling)
+            _hold_added_parts(message, added, capability_id, ceiling, allowed)
+
+
+def emptied_standing_statements(
+    standing: Sequence[SystemPromptPart], snapshot: MessagesSnapshot
+) -> list[SystemPromptPart]:
+    """The new statements in `standing`, a compacted history's standing system prompt, that empty one the hook received.
+
+    `standing` is the standing system prompt as core counts it, from `models._leading_standing_system_prompt`, so the
+    copies this lets through are exactly the parts core's compaction check counts as standing.
+
+    A compaction keeps every part of the standing system prompt, and a dynamic prompt appended to as it changes (one
+    with a `context_id`) can have a later statement the compaction keeps or another opening statement: Pydantic AI
+    Harness's strategies then put back a copy of the latest statement with no text, which sends nothing but keeps the
+    prompt's function running. That copy is new, so it would be held as the capability's own instruction and leave
+    the standing prompt short. It says nothing, and it only carries over what a statement the hook received said, its
+    `context_id` and the function that refills it among them, so a capability at any authority may put it back.
+
+    Only such a copy counts: one with empty `content`, in `standing`, that says the same as a received
+    appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
+    a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
+    """
+    received = [
+        said
+        for item in snapshot.received
+        if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
+    ]
+    return [part for part in standing if _empties_one_of(part, received, snapshot)]
+
+
+def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
+    """Whether `part` is a new copy of one of the `received` statements, as the hook received it, with no text."""
+    return (
+        part.content == ''
+        and id(part) not in snapshot.said
+        and any(says_the_same(part, replace(said, content='')) for said in received)
+    )
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
@@ -1568,14 +1750,21 @@ def _is_request_scoped(part: object) -> bool:
     return isinstance(part, SystemPromptPart) and part.scope == 'request'
 
 
-def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
-    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+def _hold_added_parts(
+    request: ModelRequest,
+    added: _Added,
+    capability_id: str,
+    ceiling: Authority,
+    allowed: Sequence[ModelRequestPart],
+) -> None:
+    """Hold the parts a hook added to `request`, except `allowed`, giving it new `parts` only when one was held.
 
     The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
     """
+    allowed_ids = {id(part) for part in allowed}
     parts = [
         held_part(part, capability_id, ceiling)
-        if added(part, request) and not added.only_changed_plain_fields(part)
+        if id(part) not in allowed_ids and added(part, request) and not added.only_changed_plain_fields(part)
         else part
         for part in request.parts
     ]
