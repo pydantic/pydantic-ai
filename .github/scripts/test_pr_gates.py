@@ -4359,6 +4359,9 @@ def test_many_changed_workflow_files_need_the_approval_instead_of_failing_the_ga
         pytest.param('added', '@@ -0,0 +1 @@\n+{"against": "v2.83.0"}', False, id='added'),
         pytest.param('removed', '@@ -1 +0,0 @@\n-{"against": "v2.83.0"}', False, id='removed'),
         pytest.param('added', '@@ -0,0 +1 @@\n+exclude-newer = false', True, id='added-mentioning'),
+        # Git ends a line only at LF, so a setting after a CR or a Unicode line separator is still on the added line.
+        pytest.param('added', '@@ -0,0 +1 @@\n+  true "\u2028"; uv sync --no-config', True, id='after-line-separator'),
+        pytest.param('added', '@@ -0,0 +1 @@\n+  true "\r"; uv sync --no-config', True, id='after-carriage-return'),
         pytest.param('added', None, True, id='added-without-patch'),
     ],
 )

@@ -1037,8 +1037,10 @@ def _mentioning_paths(
         old_path = file.previous_filename or file.filename
         if not (_text_judged(file.filename) or _text_judged(old_path)):
             continue
+        # Git ends a line only at LF. `splitlines` would also split at CR and Unicode separators inside a line, leaving
+        # the text after one without its `+` or `-`.
         hit = file.patch is not None and any(
-            line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.splitlines()
+            line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.split('\n')
         )
         if not hit and file.patch is not None and file.status in {'added', 'removed'}:
             # The patch of an added or removed file holds every line of it, none as context, so a patch without a
