@@ -815,6 +815,14 @@ async def test_project_instructions_are_decided_from_the_history_by_each_new_age
     assert changed.change is not None and '-Keep commits small.\n+Keep commits under 200 lines.' in changed.change
     assert ProjectInstructionsState.current(history, project_instructions_key(str(path))) == changed
 
+    # Another folder's project file: the old file's key is withdrawn and the new one's stated.
+    other = write(tmp_path / 'other', {})
+    switched = await run(ProjectInstructions[None](text=edited, source=str(other)))
+    assert sorted((part.key, part.withdrawn) for part in switched) == sorted(
+        [(project_instructions_key(str(path)), True), (project_instructions_key(str(other)), False)]
+    )
+    path = other
+
     [withdrawn] = await run()
     assert (withdrawn.key, withdrawn.withdrawn) == (project_instructions_key(str(path)), True)
     assert ProjectInstructionsState.current(history, project_instructions_key(str(path))) is None
