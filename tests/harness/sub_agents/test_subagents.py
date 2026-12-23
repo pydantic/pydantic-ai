@@ -24,6 +24,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     on_event,
 )
+from pydantic_ai.durable_exec import durable_unit_scope
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -538,6 +539,30 @@ class TestDelegation:
             _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
         )
         result = await parent.run('go')
+        assert 'refused' in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_durable_read_only_delegate_in_a_durable_unit_stays_read_only(self, tmp_path: Path) -> None:
+        # Delegating from inside a durable unit, such as the parent's tool unit, skips the check against the
+        # delegate's own capabilities, but its calls then run inline in that unit with the read-only workspace.
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_write']),
+            name='worker',
+            capabilities=[LocalWorkspace(tmp_path), RecordingDurability()],
+        )
+
+        @worker.tool
+        async def workspace_write(ctx: RunContext[object]) -> str:
+            assert ctx.workspace.read_only
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return 'refused'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with durable_unit_scope():
+            result = await parent.run('go')
         assert 'refused' in _delegate_returns(result)[0]
         assert not (tmp_path / 'note.txt').exists()
 
