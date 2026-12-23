@@ -592,6 +592,23 @@ class TestLogfireHistorySource:
         assert (default + timedelta(days=30), default_end) == (IsNow(tz=UTC), None)
         assert [(start + timedelta(days=1), end) for start, end in one_day] == [(IsNow(tz=UTC), None)] * 3
 
+    async def test_a_run_with_several_spans_is_listed_and_read_once_as_its_latest(self) -> None:
+        """#19918: a retried or resumed run can record its run id on more than one span."""
+        newest_first: list[dict[str, object]] = [
+            {'run_id': RUN, 'conversation_id': 'c1', 'start_timestamp': '2026-12-11T12:00:00Z'},
+            {'run_id': OTHER_RUN, 'conversation_id': 'c2', 'start_timestamp': '2026-12-11T11:00:00Z'},
+            {'run_id': RUN, 'conversation_id': 'c1', 'start_timestamp': '2026-12-11T10:00:00Z'},
+        ]
+        client = FakeClient(newest_first)
+        source = LogfireHistorySource(client, service_name='svc')
+        runs = await source.list_runs()
+        assert [(r.run_id, r.started_at.hour) for r in runs] == [(OTHER_RUN, 11), (RUN, 12)]
+        await source.run_history(run_id=RUN)
+        history_sql, limit = client.calls[-1]
+        # The query API returns rows in the order asked for, so the one row read is the run's latest span.
+        assert history_sql.endswith('ORDER BY start_timestamp DESC')
+        assert limit == 1
+
     async def test_list_runs(self) -> None:
         client = FakeClient(
             [{'run_id': 's1', 'conversation_id': 'c1', 'agent_name': 'a', 'start_timestamp': '2026-12-11T10:00:00Z'}]
