@@ -438,7 +438,7 @@ def _may_replace(
     return capability_id == earlier_capability_id or _lower_authority(authority, earlier) == earlier
 
 
-def statement_supersedes(statement: StateStatement, earlier: StateStatement | None) -> bool:
+def _statement_supersedes(statement: StateStatement, earlier: StateStatement | None) -> bool:
     """Whether `statement` may take the place of `earlier`, another capability's statement of its key this request."""
     return earlier is None or _may_replace(
         statement.capability_id, statement.authority, earlier.capability_id, earlier.authority
@@ -487,10 +487,9 @@ def record_state(
 
     Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
-    wanted = _wanted(statements, _take_enqueued(targets), stored=_statements_by_record(persisted))
-    visible = StateFold.of(messages, window=True)
     history = StateFold.of(persisted, window=False)
-    wanted = {key: part for key, part in wanted.items() if _supersedes(part, history.parts.get(key))}
+    wanted = _wanted(statements, _take_enqueued(targets), history, stored=_statements_by_record(persisted))
+    visible = StateFold.of(messages, window=True)
     live = history.values.live()
     for key, last in history.parts.items():
         if key in wanted:
@@ -784,15 +783,29 @@ def record_state_after_compaction(
 
 
 def _wanted(
-    statements: Sequence[StateStatement], enqueued: Sequence[StatePart], *, stored: Collection[str] = ()
+    statements: Sequence[StateStatement],
+    enqueued: Sequence[StatePart],
+    history: StateFold,
+    *,
+    stored: Collection[str] = (),
 ) -> dict[StateKey, StatePart]:
     """What each key is to say this request: its capability's statement, or the part enqueued for it otherwise.
 
-    `stored` are the `record_id`s of the statements in history: see `_statement_part`.
+    Of two capabilities stating a key, the later one's statement is taken, unless it has less authority. One that can't
+    replace the key's latest statement in `history` (`_supersedes`) is left out first, so an earlier capability's is
+    taken in its place: that capability's own update isn't lost to one that would be dropped. `stored` are the
+    `record_id`s of the statements in history: see `_statement_part`.
     """
-    wanted = {statement.state_key: _statement_part(statement, stored=stored) for statement in statements}
+    chosen: dict[StateKey, StateStatement] = {}
+    wanted: dict[StateKey, StatePart] = {}
+    for statement in statements:
+        key = statement.state_key
+        part = _statement_part(statement, stored=stored)
+        if _statement_supersedes(statement, chosen.get(key)) and _supersedes(part, history.parts.get(key)):
+            chosen[key], wanted[key] = statement, part
     for part in enqueued:
-        wanted.setdefault(state_key(part), part)
+        if _supersedes(part, history.parts.get(state_key(part))):
+            wanted.setdefault(state_key(part), part)
     return wanted
 
 

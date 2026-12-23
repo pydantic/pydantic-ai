@@ -4644,3 +4644,16 @@ async def test_a_capability_supersedes_its_own_statement_at_less_authority():
         ('v1', 'operator'),
         ('v2', 'user'),
     ]
+
+
+
+async def test_a_capabilitys_own_update_isnt_lost_to_another_capabilitys_statement_that_is_dropped():
+    """A later capability at the update's authority would win the request, but can't replace the stored statement.
+
+    Its statement is dropped, and the earlier capability's update to its own statement is recorded in its place.
+    """
+    stored = await _stored_operator_statement()
+    own_update = _StatesShared(StatePart(key='shared', content='user value', source=UserSource()), id='app')
+    other = _StatesShared('other value', id='other').with_authority('user')
+    result = await _shared_agent(own_update, other).run('Two', message_history=stored)
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False), ('app', 'user value', False)]

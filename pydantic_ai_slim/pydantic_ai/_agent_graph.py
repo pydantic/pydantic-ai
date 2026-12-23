@@ -202,7 +202,6 @@ from ._state_parts import (
     record_state,
     record_state_after_compaction,
     restate_state_hooks_dropped,
-    statement_supersedes,
     withdraw_state_of,
 )
 from ._telemetry import current_run_span
@@ -2819,24 +2818,24 @@ async def _get_state(
     `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
     run knows whose a key was. The ids are those of the capabilities asked, and of every capability in a deferred tree
     that isn't loaded, which states nothing: `record_state` withdraws a key of theirs this request doesn't state.
+    The statements are in composition order, two capabilities' of one key included: `record_state` picks one per key.
     """
-    statements: dict[StateKey, StateStatement] = {}
+    statements: list[StateStatement] = []
     producers = _unloaded_capability_ids(ctx.deps.root_capability, run_context)
     for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
         # Stable across runs, unlike the key a run registers a capability with: the records name their producer.
         capability_id = lowered_block_id(capability)
         producers.add(capability_id)
-        for statement in capability_statements(
-            source.state,
-            authority=source.authority,
-            capability_id=capability_id,
-            on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
-        ):
-            # A later capability's statement of a key takes the earlier one's place, unless it has less authority.
-            if statement_supersedes(statement, statements.get(statement.state_key)):
-                statements[statement.state_key] = statement
-    return list(statements.values()), producers
+        statements.extend(
+            capability_statements(
+                source.state,
+                authority=source.authority,
+                capability_id=capability_id,
+                on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
+            )
+        )
+    return statements, producers
 
 
 def _unloaded_capability_ids(root: AbstractCapability[Any], run_context: RunContext[DepsT]) -> set[str]:
