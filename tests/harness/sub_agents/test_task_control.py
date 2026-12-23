@@ -15,6 +15,7 @@ import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -2176,6 +2177,35 @@ class TestSubAgentWorker:
         assert '(failed):\nThe next request would exceed the request_limit of 2.' in limited_out
         assert 'needs tool approval or deferred tool results' in approving_out
         assert '(failed):\n`model` must either be set on the agent or included when calling it.' in modelless_out
+
+    async def test_a_remote_task_gets_what_is_left_of_the_limits_and_the_deadline(self) -> None:
+        # The worker's usage starts from zero and is added to the delegating run's only when the task settles, so it's
+        # sent what's left of the limits: three requests after the delegating run's own, not all four again.
+        sent: list[str] = []
+        deadlines: list[datetime | None] = []
+
+        def endless(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('request')
+            return ModelResponse(parts=[ToolCallPart('noop', {})])
+
+        remote = Agent(FunctionModel(endless))
+
+        @remote.tool
+        def noop(ctx: RunContext[None]) -> str:
+            deadlines.append(ctx.deadline)
+            return 'ok'
+
+        transport = InMemoryTransport()
+        worker = SubAgentWorker(agents={'remote': remote}, transport=transport, deps=None)
+        parent, _ = remote_parent(transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return)
+        with anyio.fail_after(WAIT):
+            async with serving(worker):
+                # The worker's three requests use the rest, so the delegating run can't make its next one.
+                with pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
+                    await parent.run('Go.', usage_limits=UsageLimits(request_limit=4), timeout=600)
+        assert len(sent) == 3
+        # The delegating run's deadline reaches the worker's run, which a local task would inherit.
+        assert deadlines and all(deadline is not None for deadline in deadlines)
 
     async def test_a_task_left_waiting_on_its_provider_fails_and_cancels_the_request(self) -> None:
         # The delegating run can't check on the request later, so the worker cancels it.

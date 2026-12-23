@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Generic
 
 import anyio
@@ -150,6 +151,10 @@ class _ForwardingWorkerLink(_WorkerLink):
         )
 
 
+def _seconds_until(deadline: datetime | None) -> float | None:
+    """The seconds left until the delegating run's `deadline`, as the sub-agent run's `timeout`, or `None` without one."""
+    return None if deadline is None else (deadline - datetime.now(UTC)).total_seconds()
+
 @dataclass(kw_only=True)
 class SubAgentWorker(Generic[AgentDepsT]):
     """Serves sub-agents to delegating agents in other processes, over a transport.
@@ -164,8 +169,9 @@ class SubAgentWorker(Generic[AgentDepsT]):
     agents: Mapping[str, AbstractAgent[AgentDepsT, object]]
     """The agents this worker serves, by the name delegating agents reach them by.
 
-    Run controls such as usage limits or timeouts belong to the agent, or to the delegating run's
-    `SubAgents`, which applies its own to the task.
+    The delegating run sends its usage limits, what's left of them when its usage is forwarded, and its
+    deadline with each task, and the worker applies them to the task's run. `RemoteSubAgent` has no run
+    controls of its own: other limits, such as a timeout of the task's own, belong to the agent here.
     """
 
     transport: SubAgentTransport
@@ -311,6 +317,7 @@ class SubAgentWorker(Generic[AgentDepsT]):
                     deps=self.deps,
                     usage=usage,
                     usage_limits=start.usage_limits,
+                    timeout=_seconds_until(start.deadline),
                     capabilities=[delegated, link, serving_model],
                     cancellation_token=link.token,
                 )

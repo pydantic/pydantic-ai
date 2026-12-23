@@ -11,6 +11,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Container, Corou
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
+from decimal import Decimal
 from functools import partial
 from itertools import pairwise
 from typing import Any, Generic, Literal, Protocol, TypeVar
@@ -1510,7 +1511,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task_authority=task_authority,
                     steering_authority=task_authority,
                     forward_events=self._forward_events,
-                    usage_limits=ctx.usage_limits,
+                    # A worker counts from zero, so it's sent what's left of the limits its usage is added to.
+                    usage_limits=_remaining_limits(ctx.usage, ctx.usage_limits)
+                    if self._forward_usage and ctx.usage_limits is not None
+                    else ctx.usage_limits,
+                    deadline=ctx.deadline,
                 ),
             )
         if start.vetoed:
@@ -2566,6 +2571,27 @@ def _unsettled_output_call(response: ModelResponse, request: ModelMessage, outpu
     """Whether `response` called an output tool that `request` holds no return for."""
     answered = {part.tool_call_id for part in request.parts if isinstance(part, BaseToolReturnPart)}
     return any(call.tool_name in output_tools and call.tool_call_id not in answered for call in response.tool_calls)
+
+
+def _remaining_limits(usage: RunUsage, limits: UsageLimits) -> UsageLimits:
+    """What's left of `limits` after `usage`, counting what's in flight, for a run whose own usage starts from zero.
+
+    `per_request_input_tokens_limit` caps each request on its own, so it carries over as is.
+    """
+
+    def left(limit: int | None, used: int) -> int | None:
+        return None if limit is None else max(limit - used, 0)
+
+    cost = limits.cost_limit
+    return replace(
+        limits,
+        cost_limit=None if cost is None else max(cost - (usage.cost or 0), Decimal(0)),
+        request_limit=left(limits.request_limit, usage.requests + reserved_requests(usage)),
+        tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)),
+        input_tokens_limit=left(limits.input_tokens_limit, usage.input_tokens),
+        output_tokens_limit=left(limits.output_tokens_limit, usage.output_tokens),
+        total_tokens_limit=left(limits.total_tokens_limit, usage.total_tokens),
+    )
 
 
 def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: UsageLimits) -> UsageLimits:
