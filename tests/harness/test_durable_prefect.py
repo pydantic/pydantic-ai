@@ -14,7 +14,6 @@ import asyncio
 import itertools
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
 from uuid import UUID
 
 import pytest
@@ -110,19 +109,16 @@ class PrefectEngine:
         first: asyncio.Future[tuple[UUID, str | BaseException]] = asyncio.Future()
         attempts = 0
         started: _Flow | None = None
-        # The clock this run stamps with, fixed on the first attempt: a retry in a later hour would otherwise
+        # The clock this run stamps with, fixed when the run starts: a retry in a later hour would otherwise
         # stamp `LogfireMCP`'s current-hour instruction differently, miss the model-request cache key, and
-        # re-run every unit from the first model request on (#18364). The product fix is tracked separately.
-        pinned_now: datetime | None = None
+        # re-run every unit from the first model request on (#18364). #19884 tracks the product fix.
+        fixed_now = now_utc()
 
         # The flow returns nothing to persist: its output, which may be an error, goes to the suite directly.
         @flow(name=f'{agent.name}_suite', retries=1, retry_delay_seconds=0)
         async def run_agent() -> None:
-            nonlocal attempts, pinned_now
+            nonlocal attempts
             attempts += 1
-            if pinned_now is None:
-                pinned_now = now_utc()
-            fixed_now = pinned_now
             try:
                 with override_now_utc(lambda: fixed_now):
                     output: str | BaseException = (await agent.run(prompt)).output
