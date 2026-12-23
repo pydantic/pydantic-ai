@@ -361,10 +361,25 @@ class _ScopedTo:
 
 
 @dataclass
+class _CannedRuns:
+    """A plain `HistorySource` holding one run per conversation, each a single user message."""
+
+    texts: dict[str, str]
+    read: list[str] = field(default_factory=list[str])
+
+    async def list_runs(self) -> list[RunRecord]:
+        return [RunRecord(run_id=f'run-{conversation}', conversation_id=conversation) for conversation in self.texts]
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        self.read.append(run_id)
+        return [ModelRequest(parts=[UserPromptPart(self.texts[run_id.removeprefix('run-')])])]
+
+
+@dataclass
 class _PlainScopedTo:
     """A plain, run-scoped `HistorySource` that scopes every run to `inner`."""
 
-    inner: _IndexedSource
+    inner: _IndexedSource | _CannedRuns
 
     async def for_run(self, ctx: RunContext[None]) -> RunScope:
         return RunScope(self.inner)
@@ -411,6 +426,18 @@ class TestRunScopedHistorySource:
             '_ScopedTo.for_run returned a `RunScope` whose source, a _PlainSource, must support `SearchableHistorySource` like _ScopedTo.'
         )
         assert not inner.listed
+
+    async def test_a_plain_source_is_searched_through_its_scope(self) -> None:
+        """A plain source's `for_run` scope is the one scanned, as a tenant-scoped `SnapshotHistorySource` would be.
+
+        The outer source's `list_runs` and `run_history` raise if called, so a search of the unscoped corpus fails.
+        """
+        inner = _CannedRuns({'tenant-a': 'the courier weight is 31 kg'})
+        rendered = await ConversationSearchToolset[None](
+            _PlainScopedTo(inner), tool_id='conversation-search', max_matches=5, context_lines=1, scope='all'
+        ).search_conversation_history(_ctx(), 'courier')
+        assert 'the courier weight is 31 kg' in rendered
+        assert inner.read == ['run-tenant-a']
 
     async def test_a_plain_source_scoping_to_a_searchable_source_is_refused(self) -> None:
         inner = _IndexedSource()
