@@ -39,6 +39,7 @@ class SpeechFinishEvent:
     """Final usage event yielded when a speech stream completes."""
 
     usage: RequestUsage
+    _: KW_ONLY
     model_name: str | None = None
     provider_response_id: str | None = None
 
