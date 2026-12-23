@@ -75,6 +75,7 @@ PROVIDER_NAMES = (
     'ovhcloud',
     'alibaba',
     'sambanova',
+    'sarvam',
     'snowflake',
     'stav',
     'typesafe',

@@ -1,0 +1,69 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/embeddings
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "125"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: embeddinggemma-2
+        input:
+        - "task: search result | query: when do I get my money back?"
+        encoding_format: base64
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "4432"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        data:
+        - embedding: >-
+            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
+          index: 0
+          object: embedding
+        model: embeddinggemma-2
+        object: list
+        usage:
+          prompt_tokens: 17
+          total_tokens: 17
+          completion_tokens: 0
+          prompt_tokens_details: null
+          completion_tokens_details: null
+        id: embd-20261223_7b90863e-6e91-4c77-b358-279b1be94745
+        created: 1798049681
+  recorded_at: 2026-12-23T18:14:41.515032+00:00

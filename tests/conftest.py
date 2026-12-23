@@ -2074,6 +2074,11 @@ def meta_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def sarvam_api_key() -> str:
+    return os.getenv('SARVAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def github_copilot_api_key() -> str:
     return os.getenv('GITHUB_COPILOT_API_KEY', 'mock-api-key')
 

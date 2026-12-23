@@ -483,6 +483,10 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .sambanova import SambaNovaProvider
 
             return SambaNovaProvider
+        case 'sarvam':
+            from .sarvam import SarvamProvider
+
+            return SarvamProvider
         case 'stav':
             from .stav import StavProvider
 

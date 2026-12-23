@@ -1,0 +1,103 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "400"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: qwen38-27b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        response_format:
+          type: json_schema
+          json_schema:
+            name: Order
+            schema:
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+              required:
+              - item
+              title: Order
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "515"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_4f67418a-bcfe-4730-baf9-2b4bd51bf46a
+        choices:
+        - index: 0
+          message:
+            content: |-
+              {
+                "item": {
+                  "name": "Mango",
+                  "quantity": 3
+                }
+              }
+            refusal: null
+            role: assistant
+          finish_reason: stop
+          logprobs: null
+        created: 1798045832
+        model: qwen38-27b
+        object: chat.completion
+        usage:
+          prompt_tokens: 18
+          completion_tokens: 29
+          total_tokens: 47
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 0
+  recorded_at: 2026-12-23T17:10:33.352447+00:00

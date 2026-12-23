@@ -52,6 +52,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.deepseek import DeepSeekModelName
     from pydantic_ai.providers.meta import MetaModelName
     from pydantic_ai.providers.moonshotai import MoonshotAIModelName
+    from pydantic_ai.providers.sarvam import SarvamModelName
     from pydantic_ai.transcription.openai import LatestOpenAITranscriptionModelNames
 
 if not imports_successful():  # pragma: lax no cover
@@ -68,6 +69,7 @@ if not imports_successful():  # pragma: lax no cover
     CrusoeModelName = None
     DeepSeekModelName = XaiModelName = MoonshotAIModelName = ZaiModelName = SnowflakeModelName = None
     MetaModelName = None
+    SarvamModelName = None
     TypeSafeModelName = None
 
 pytestmark = [
@@ -107,6 +109,7 @@ _PROVIDER_TO_MODEL_NAMES = {
     'openai': OpenAIModelName,
     'openai-chat': OpenAIModelName,
     'openai-decisions': OpenAIDecisionsModelName,
+    'sarvam': SarvamModelName,
     'snowflake': SnowflakeModelName,
     'typesafe': TypeSafeModelName,
     'zai': ZaiModelName,

@@ -141,6 +141,7 @@ with try_import() as openai_imports:
     from pydantic_ai.providers.otari import OtariProvider
     from pydantic_ai.providers.ovhcloud import OVHcloudProvider
     from pydantic_ai.providers.sambanova import SambaNovaProvider
+    from pydantic_ai.providers.sarvam import SarvamProvider
     from pydantic_ai.providers.snowflake import SnowflakeProvider
     from pydantic_ai.providers.stav import StavProvider
     from pydantic_ai.providers.together import TogetherProvider
@@ -5421,6 +5422,189 @@ def test_otari_open_weight_model():
             'may_tokenize_special_tokens_in_content': True,
         }
     )
+
+
+# =============================================================================
+# Sarvam — its own models and open weights, under its own IDs
+# =============================================================================
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('model_name', 'expected'),
+    [
+        pytest.param(
+            'new-model',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                }
+            ),
+            id='unknown',
+        ),
+        pytest.param(
+            'sarvam-105b',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'medium', 'none'}),
+                    'supports_image_input': False,
+                    'ignore_streamed_leading_whitespace': True,
+                    'context_window': 128000,
+                    'forced_tool_choice_disables_thinking': True,
+                    'default_structured_output_mode': 'prompted',
+                }
+            ),
+            id='sarvam-105b',
+        ),
+        pytest.param(
+            'sarvam-105b-conversations',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_image_input': False,
+                    'supports_json_object_output': True,
+                    'context_window': 32000,
+                    'supports_forced_tool_choice': False,
+                }
+            ),
+            id='sarvam-105b-conversations',
+        ),
+        pytest.param(
+            'qwen38-27b',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'ignore_streamed_leading_whitespace': True,
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'medium', 'none'}),
+                    'context_window': 262144,
+                    'forced_tool_choice_disables_thinking': True,
+                    'default_structured_output_mode': 'prompted',
+                }
+            ),
+            id='qwen',
+        ),
+        pytest.param(
+            'glm5.3',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_always_enabled': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'supports_image_input': False,
+                    'context_window': 1048576,
+                }
+            ),
+            id='glm',
+        ),
+        pytest.param(
+            'glm5.3-flash',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_always_enabled': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'supports_image_input': True,
+                    'context_window': 1048576,
+                }
+            ),
+            id='glm-flash',
+        ),
+        pytest.param(
+            'gemma4',
+            snapshot(
+                {
+                    'json_schema_transformer': InlineDefsJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'none'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'context_window': 262144,
+                    'supports_forced_tool_choice': False,
+                }
+            ),
+            id='gemma',
+        ),
+        pytest.param(
+            'deepseekv4.1-flash-1214',
+            snapshot(
+                {
+                    'json_schema_transformer': OpenAIJsonSchemaTransformer,
+                    'supports_json_schema_output': True,
+                    'openai_chat_supports_document_input': False,
+                    'supports_document_input': False,
+                    'supports_audio_file_input': False,
+                    'supports_video_input': False,
+                    'openai_unsupported_model_settings': ('logit_bias',),
+                    'supports_thinking': True,
+                    'thinking_enabled_by_default': True,
+                    'openai_reasoning_efforts': frozenset({'high', 'low', 'max', 'none'}),
+                    'openai_chat_supports_max_reasoning_effort': True,
+                    'supports_json_object_output': True,
+                    'context_window': 1048576,
+                }
+            ),
+            id='deepseek',
+        ),
+    ],
+)
+def test_sarvam(model_name: str, expected: dict[str, object]):
+    assert _normalize(SarvamProvider.model_profile(model_name)) == expected
+    assert SarvamProvider.model_profile(model_name.upper()) == SarvamProvider.model_profile(model_name)
 
 
 # =============================================================================

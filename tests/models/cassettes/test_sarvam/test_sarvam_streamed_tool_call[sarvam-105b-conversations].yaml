@@ -1,0 +1,209 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "660"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b-conversations
+        stream: true
+        messages:
+        - role: user
+          content: Save an order of 3 mangoes for Asha, then tell me the order number.
+        stream_options:
+          include_usage: true
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: save_order
+            description: Save an order.
+            parameters:
+              additionalProperties: false
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+                customer:
+                  type: string
+              required:
+              - item
+              - customer
+              type: object
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261223_a8300c40-de2e-4c94-b313-7cef87b40ab6","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_a8300c40-de2e-4c94-b313-7cef87b40ab6","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-a2bc11a1-1bd2-4547-98d5-bd23e24644db","type":"function","function":{"name":"save_order","arguments":""}}]},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_a8300c40-de2e-4c94-b313-7cef87b40ab6","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"customer\":\"Asha"}}]},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_a8300c40-de2e-4c94-b313-7cef87b40ab6","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\""}}]},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_a8300c40-de2e-4c94-b313-7cef87b40ab6","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"item\":{\"name\":\"mango\",\"quantity\":3}}"}}]},"finish_reason":"tool_calls","logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_a8300c40-de2e-4c94-b313-7cef87b40ab6","choices":[],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk","usage":{"prompt_tokens":170,"completion_tokens":35,"total_tokens":205,"prompt_tokens_details":{"cached_tokens":32},"completion_tokens_details":{"reasoning_tokens":0}}}
+        
+        data: [DONE]
+        
+  recorded_at: 2026-12-23T17:10:06.299144+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1002"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b-conversations
+        stream: true
+        messages:
+        - role: user
+          content: Save an order of 3 mangoes for Asha, then tell me the order number.
+        - role: assistant
+          content: null
+          tool_calls:
+          - id: call-a2bc11a1-1bd2-4547-98d5-bd23e24644db
+            type: function
+            function:
+              name: save_order
+              arguments: "{\"customer\":\"Asha\",\"item\":{\"name\":\"mango\",\"quantity\":3}}"
+        - role: tool
+          tool_call_id: call-a2bc11a1-1bd2-4547-98d5-bd23e24644db
+          content: Saved as order 81.
+        stream_options:
+          include_usage: true
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: save_order
+            description: Save an order.
+            parameters:
+              additionalProperties: false
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+                customer:
+                  type: string
+              required:
+              - item
+              - customer
+              type: object
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261223_1d071fba-957f-46fb-a240-44dfeefd1aa8","choices":[{"index":0,"delta":{"content":"The","role":"assistant"},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_1d071fba-957f-46fb-a240-44dfeefd1aa8","choices":[{"index":0,"delta":{"content":" order has"},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_1d071fba-957f-46fb-a240-44dfeefd1aa8","choices":[{"index":0,"delta":{"content":" been saved as **order "},"finish_reason":null,"logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_1d071fba-957f-46fb-a240-44dfeefd1aa8","choices":[{"index":0,"delta":{"content":"81**."},"finish_reason":"stop","logprobs":null}],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_1d071fba-957f-46fb-a240-44dfeefd1aa8","choices":[],"created":1798045806,"model":"sarvam-105b-conversations","object":"chat.completion.chunk","usage":{"prompt_tokens":224,"completion_tokens":13,"total_tokens":237,"prompt_tokens_details":{"cached_tokens":192},"completion_tokens_details":{"reasoning_tokens":0}}}
+        
+        data: [DONE]
+        
+  recorded_at: 2026-12-23T17:10:06.440488+00:00

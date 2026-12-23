@@ -709,6 +709,7 @@ def test_docs_examples(
     env.set('OVHCLOUD_API_KEY', 'testing')
     env.set('ALIBABA_API_KEY', 'testing')
     env.set('SAMBANOVA_API_KEY', 'testing')
+    env.set('SARVAM_API_KEY', 'testing')
     env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'testing')
     # Doc examples use placeholder Gateway API keys (`pylf_v...`) that don't encode a region;
     # set an explicit base URL so they don't hit region inference.
@@ -1371,6 +1372,10 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
     'What is on https://ai.pydantic.dev?': 'Pydantic AI is a Python agent framework for building AI applications.',
     'Tell me the top news in the GenAI world, give me links.': "Here are some of the top recent news articles related to GenAI:\n\n1. How CLEAR users can improve risk analysis with GenAI – Thomson Reuters\n   Read more: https://legal.thomsonreuters.com/blog/how-clear-users-can-improve-risk-analysis-with-genai/\n   (This article discusses how CLEAR's new GenAI-powered tool streamlines risk analysis by quickly summarizing key information from various public data sources.)\n\n2. TELUS Digital Survey Reveals Enterprise Employees Are Entering Sensitive Data Into AI Assistants More Than You Think – FT.com\n   Read more: https://markets.ft.com/data/announce/detail?dockey=600-202502260645BIZWIRE_USPRX____20250226_BW490609-1\n   (This news piece highlights findings from a TELUS Digital survey showing that many enterprise employees use public GenAI tools and sometimes even enter sensitive data.)\n\n3. The Essential Guide to Generative AI – Virtualization Review\n   Read more: https://virtualizationreview.com/Whitepapers/2025/02/SNOWFLAKE-The-Essential-Guide-to-Generative-AI.aspx\n   (This guide provides insights into how GenAI is revolutionizing enterprise strategies and productivity, with input from industry leaders.)\n\nFeel free to click on the links to dive deeper into each story!",
     'What are the latest developments in quantum computing?': 'Recent work focuses on error-corrected logical qubits.',
+    # docs/models/sarvam.md
+    'मेरा ऑर्डर A-1042 टूटा हुआ आया है, कृपया मदद करें।': '{"order_id": "A-1042", "issue": "damaged"}',
+    'Plan a day in Jaipur.': 'Start at Amber Fort, then visit the City Palace.',
+    'Now add a stop for lunch.': 'Stop for lunch near the City Palace.',
     # docs/input.md
     'What company is this logo from?': (
         'This is the logo for Pydantic, a data validation and settings management library in Python.'
@@ -2394,6 +2399,7 @@ def mock_infer_embedding_model(model: EmbeddingModel | str) -> EmbeddingModel:
         'gemini-embedding-001': 3072,
         'gemini-embedding-2-preview': 3072,
         'gemini-embedding-2': 3072,
+        'embeddinggemma-2': 768,
     }
     dimensions = dimensions_map.get(model_name, 8)
     return TestEmbeddingModel(model_name, provider_name=provider_name, dimensions=dimensions)

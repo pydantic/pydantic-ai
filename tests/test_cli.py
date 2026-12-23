@@ -480,6 +480,7 @@ def test_list_models(capfd: CaptureFixture[str]):
         'xai',
         'huggingface',
         'zai',
+        'sarvam',
         'snowflake',
         'typesafe',
     )
