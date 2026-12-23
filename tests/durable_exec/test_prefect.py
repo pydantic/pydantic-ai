@@ -8648,6 +8648,8 @@ def test_cache_policy_hashes_roundtripped_message_values_equally():
 
     An integral float field such as `audio_seconds=0` reloads as `0.0`, and loading a media item fills private
     fields from its public `media_type` and `identifier`. Neither may fork the key and re-run a task.
+
+    A unit test, not a VCR one: a cache key never appears in a recorded exchange, so only the projection can pin it.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
