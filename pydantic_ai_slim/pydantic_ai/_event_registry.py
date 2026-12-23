@@ -137,17 +137,17 @@ def keeps_canonical_registration() -> bool:
     return _replay_isolation_guard is not None and _replay_isolation_guard()
 
 
-def _redefined_with_other_fields(event_cls: type, value: object) -> bool:
-    """Whether `value` is an instance of an earlier definition of `event_cls` that declared other fields.
+def _earlier_definition_with_other_fields(event_cls: type, value: object) -> type[object] | None:
+    """`value`'s class, when it's an earlier definition of `event_cls` that declared other fields, else `None`.
 
     Such as one made before an edited class was defined again by `importlib.reload`. Compares the field names, which
     is what `_canonicalize` reads off the instance.
     """
     value_type: type = type(value)
     if value_type is event_cls or not is_redefinition(event_cls, value_type):
-        return False
+        return None
     names = {f.name for f in dataclasses.fields(event_cls)}
-    return names != {f.name for f in dataclasses.fields(value_type)}
+    return value_type if names != {f.name for f in dataclasses.fields(value_type)} else None
 
 
 def _canonicalize(value: object, event_cls: type) -> Any:
@@ -155,7 +155,7 @@ def _canonicalize(value: object, event_cls: type) -> Any:
 
     Only a class the registry considers the same one (see `is_redefinition`) is converted. Such a copy usually comes
     from re-executing the same module source, and reading its fields off it by name is exact. A copy whose fields
-    differ (see `_redefined_with_other_fields`), from an edited class defined again, is never passed here: it's
+    differ (see `_earlier_definition_with_other_fields`), from an edited class defined again, is never passed here: it's
     serialized with its own class's schema instead.
 
     This is the exception to the "no `fields()` + `getattr` copying" rule in `agent_docs/index.md`:
@@ -402,8 +402,7 @@ def _with_late_registration(
         if isinstance(value, unknown_type) or (cls := late_class(value)) is None:
             # The wrapped schema's own serializer flattens the unknown envelope.
             return serialize_unknown(value)
-        if _redefined_with_other_fields(cls, value):
-            own_cls: type[Any] = type(value)
+        if (own_cls := _earlier_definition_with_other_fields(cls, value)) is not None:
             return _dump_as(own_cls, frozen, value, info)
         return _dump_as(cls, frozen, _canonicalize(value, cls), info)
 
@@ -507,8 +506,7 @@ def _canonicalizing_schema(
         serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler,
         info: pydantic_core.core_schema.SerializationInfo,
     ) -> Any:
-        if _redefined_with_other_fields(event_cls, value):
-            own_cls: type[Any] = type(value)
+        if (own_cls := _earlier_definition_with_other_fields(event_cls, value)) is not None:
             return _dump_as(own_cls, frozen, value, info)
         return serializer(_canonicalize(value, event_cls))
 

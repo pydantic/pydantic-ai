@@ -389,7 +389,7 @@ def test_a_redefinition_during_replay_keeps_the_registered_kind() -> None:
         CAPABILITY_PART_TYPES.pop('test_replay.replayed', None)
 
 
-def _define_report_part(fields: dict[str, type], namespace: dict[str, object]) -> type[DataCapabilityPart]:
+def _define_report_part(fields: dict[str, type], namespace: dict[str, object]) -> type[DataCapabilityPart[Any]]:
     """Define `ReportPart` in this module with `fields`, as an edited class defined again would be.
 
     `namespace` holds the rest of the class body: field defaults and serializers.
@@ -398,12 +398,13 @@ def _define_report_part(fields: dict[str, type], namespace: dict[str, object]) -
     def body(class_namespace: dict[str, Any]) -> None:
         class_namespace.update({'__module__': __name__, '__annotations__': dict(fields), **namespace})
 
-    cls = new_class('ReportPart', (DataCapabilityPart,), {'namespace': 'test_redefined', 'tag': 'report'}, body)
-    assert issubclass(cls, DataCapabilityPart)
+    cls: type[DataCapabilityPart[Any]] = new_class(
+        'ReportPart', (DataCapabilityPart,), {'namespace': 'test_redefined', 'tag': 'report'}, body
+    )
     return dataclass(kw_only=True)(cls)
 
 
-def _report_part(cls: type[DataCapabilityPart], **fields: Any) -> DataCapabilityPart:
+def _report_part(cls: type[DataCapabilityPart[Any]], **fields: Any) -> DataCapabilityPart[Any]:
     """An instance of a `ReportPart` defined by `_define_report_part`, whose fields no type checker can see."""
     arguments: dict[str, Any] = {'content': 'x', 'source': OperatorSource(), **fields}
     return cls(**arguments)
