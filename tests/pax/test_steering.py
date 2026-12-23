@@ -7,6 +7,7 @@ and `ProcessHistory` gates. They make no provider request, so there is nothing f
 
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from io import StringIO
 from itertools import takewhile
 from pathlib import Path
@@ -16,8 +17,17 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, FinalResultEvent, ModelRetry, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai import (
+    Agent,
+    AgentRunResult,
+    AgentStreamEvent,
+    FinalResultEvent,
+    ModelRequestNode,
+    ModelRetry,
+    PartStartEvent,
+    RunContext,
+)
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, ProcessHistory
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -466,7 +476,7 @@ async def test_steering_before_model_resolution_and_cancellation(cancel: bool) -
             release.set()
     assert not session.steer('finished')
     if cancel:
-        assert 'Not delivered: 2' in session.steering_status()
+        assert session.steering_status() == 'Steering held for your next prompt: 2'
     session.model = None
     await session.prompt('next turn')
     assert session.steering_status() == ''
@@ -477,7 +487,7 @@ async def test_steering_before_model_resolution_and_cancellation(cancel: bool) -
         for part in message.parts
         if isinstance(part, UserPromptPart)
     ]
-    assert ('early direction' in prompts) is not cancel
+    assert 'early direction' in prompts, 'a cancelled turn holds it for the next prompt'
 
 
 async def test_shell_routes_steering_and_reports_expired_images(tmp_path: Path) -> None:
@@ -1237,9 +1247,9 @@ async def test_a_cleared_edit_left_once_idle_brings_back_a_command_draft() -> No
         assert live.buffer.text == '!ls'
 
 
-async def test_unread_steering_is_reported_once_and_closing_names_the_queued_input(tmp_path: Path) -> None:
-    """Steering the model never read is reported when its turn ends, so closing doesn't list it again; input still
-    queued is listed when the session closes, not lost silently."""
+async def test_closing_names_the_held_steering_and_the_queued_input(tmp_path: Path) -> None:
+    """Steering the model never read is held for the next prompt, not reported when its turn ends; closing first lists
+    it once with the input still queued, so neither is lost silently."""
     agent = Agent(TestModel())
     started = anyio.Event()
 
@@ -1259,8 +1269,8 @@ async def test_unread_steering_is_reported_once_and_closing_names_the_queued_inp
         tasks.cancel_scope.cancel()
     await shell.close('exit')
     dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
-    assert transcript.getvalue().count('Steering not delivered: also the parser') == 1
-    assert 'also the parser' not in dropped and 'then the\\x1bc lexer and tests' in dropped
+    assert 'Steering not delivered' not in transcript.getvalue()
+    assert dropped.count('also the parser (steering)') == 1 and 'then the\\x1bc lexer and tests' in dropped
     assert '\x1b' not in dropped, 'queued text is made inert'
 
 
@@ -1294,10 +1304,10 @@ async def test_failed_steering_echo_keeps_acceptance_and_close_warning(tmp_path:
     assert transcript.getvalue().count('early (steering)') == 1
 
 
-async def test_steering_held_before_the_first_request_is_reported_once_at_turn_end(tmp_path: Path) -> None:
-    """Steering Pax holds until the turn's first request is reported when the turn ends before it, not again at close.
+async def test_steering_held_before_the_first_request_waits_for_the_next_prompt(tmp_path: Path) -> None:
+    """Steering Pax holds until the turn's first request waits for the next prompt when the turn ends before it.
 
-    Images show as `[image]`.
+    Closing first lists it once, with `[image]` for each image.
     """
     reached = anyio.Event()
 
@@ -1314,22 +1324,30 @@ async def test_steering_held_before_the_first_request_is_reported_once_at_turn_e
         assert shell.steer('early')
         assert shell.session.steer('', images=[BinaryContent(b'png', media_type='image/png')])
         tasks.cancel_scope.cancel()
-    assert 'Steering not delivered: early, [image]' in transcript.getvalue()
-    assert 'Not delivered: 2' in shell.session.steering_status()
+    assert 'Steering not delivered' not in transcript.getvalue()
+    assert shell.session.steering_status() == 'Steering held for your next prompt: 2'
     await shell.close('exit')
-    assert transcript.getvalue().count('[image]') == 1
+    assert transcript.getvalue().count('early (steering)') == 1
+    assert transcript.getvalue().count('[image] (steering)') == 1
 
 
-async def test_unread_steering_is_reported_before_the_next_turn_replaces_it(tmp_path: Path) -> None:
-    """A prompt that starts the next turn at once resets the unread list, so the turn end reports it first (#16824)."""
+async def test_the_next_prompt_sends_the_steering_an_interrupted_turn_never_read_first(tmp_path: Path) -> None:
+    """Steering shown as sent is never dropped: the next prompt's request has it first, in order, with its image,
+    as new input that leaves the saved history as it was, and nothing reports it as not delivered (#19673). The
+    approval reviewer's `typed_prompt` holds it too."""
     reached = anyio.Event()
+    requests: list[list[ModelMessage]] = []
+    typed: list[object] = []
 
     async def hold_first(messages: list[ModelMessage]) -> list[ModelMessage]:
         if not reached.is_set():
             reached.set()
             await anyio.sleep_forever()
+        requests.append(list(messages))
+        typed.append(shell.session.typed_prompt)
         return messages
 
+    image = BinaryContent(b'png', media_type='image/png')
     transcript = StringIO()
     shell = _headless_shell(
         Agent(TestModel(), capabilities=[ProcessHistory(hold_first)]), tmp_path, transcript, width=200
@@ -1338,16 +1356,163 @@ async def test_unread_steering_is_reported_before_the_next_turn_replaces_it(tmp_
         tasks.start_soon(shell.session.prompt, 'start')
         await reached.wait()
         assert shell.steer('unread')
+        assert shell.session.steer('see this', images=[image])
         tasks.cancel_scope.cancel()
+    assert shell.session.unread_steering == ['unread', 'see this [image]']
+    assert shell.session.steering_status() == 'Steering held for your next prompt: 2'
+    saved = list(shell.session.messages)
     await shell.session.prompt('next')
-    assert shell.session.unread_steering == []
+    # New input: the saved history is unchanged, and the next prompt's request holds the steering first.
+    assert shell.session.messages[: len(saved)] == saved
+    opening = shell.session.messages[len(saved)]
+    assert isinstance(opening, ModelRequest)
+    assert [part.content for part in opening.parts if isinstance(part, UserPromptPart)] == [
+        'unread',
+        ['see this', image],
+        'next',
+    ]
+    prompts = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert prompts[-3:] == ['unread', ['see this', image], 'next']
+    assert typed == [['unread', 'see this', image, 'next']]
+    assert shell.session.unread_steering == [] and shell.session.steering_status() == ''
     await shell.close('exit')
-    assert transcript.getvalue().count('Steering not delivered: unread') == 1
+    assert 'Steering not delivered' not in transcript.getvalue()
     assert 'unread (steering)' not in transcript.getvalue()
 
 
+@pytest.mark.parametrize('gate', ['before_node_run', 'history_processor'])
+async def test_steering_a_cancelled_run_took_off_its_queue_reaches_the_next_prompt_once(gate: str) -> None:
+    """Steering sent during the final response is taken off the queue as the run ends, for the request that answers
+    it. A cancel before that request is saved holds it, whether or not its delivery was seen, so the next prompt
+    sends it exactly once, before the prompt."""
+    requests: list[list[ModelMessage]] = []
+    gated = anyio.Event()
+    model_requests = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(list(messages))
+        yield 'answer'
+
+    async def block_second(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal model_requests
+        model_requests += 1
+        if model_requests == 2:
+            gated.set()
+            await anyio.sleep_forever()
+        return messages
+
+    class GateRedirect(AbstractCapability[None]):
+        nodes = 0
+
+        async def before_node_run(self, ctx: RunContext[None], *, node: 'AgentNode[None]') -> 'AgentNode[None]':
+            if isinstance(node, ModelRequestNode):
+                self.nodes += 1
+                if self.nodes == 2:
+                    gated.set()
+                    await anyio.sleep_forever()
+            return node
+
+    capability: AbstractCapability[None] = GateRedirect() if gate == 'before_node_run' else ProcessHistory(block_second)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None), capabilities=[capability])
+    steered: list[bool] = []
+
+    async def observe(event: AgentStreamEvent) -> None:
+        if not steered and isinstance(event, PartStartEvent):
+            steered.append(session.steer('late'))
+
+    session = Session(agent, deps=None, on_stream_event=observe)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'start')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await gated.wait()
+        tasks.cancel_scope.cancel()
+    assert steered == [True]
+    await session.prompt('next')
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent.count('late') == 1 and sent.index('late') < sent.index('next')
+    assert session.unread_steering == []
+
+
+async def test_a_completed_turn_never_sends_its_delivered_steering_again() -> None:
+    """A completed turn saved everything its run delivered, even when a capability rebuilt the parts after delivery,
+    as compaction does: its steering is not held, so the next prompt doesn't send it again."""
+    started, release = anyio.Event(), anyio.Event()
+    requests: list[list[ModelMessage]] = []
+
+    class RecordingModel(TestModel):
+        def _request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            requests.append(list(messages))
+            return super()._request(messages, model_settings, model_request_parameters)
+
+    async def copy_prompts(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            replace(message, parts=[replace(p) if isinstance(p, UserPromptPart) else p for p in message.parts])
+            if isinstance(message, ModelRequest)
+            else message
+            for message in messages
+        ]
+
+    agent = Agent(RecordingModel(), capabilities=[ProcessHistory(copy_prompts)])
+
+    @agent.tool_plain
+    async def work() -> str:
+        started.set()
+        await release.wait()
+        return 'done'
+
+    session = Session(agent, deps=None)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'start')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await started.wait()
+        assert session.steer('mid')
+        release.set()
+    assert session.unread_steering == [] and session.steering_status() == ''
+    await session.prompt('next')
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent.count('mid') == 1
+
+
+async def test_a_prompt_that_fails_outright_keeps_the_steering_it_carried() -> None:
+    """Without a conversation store a prompt that fails before any response keeps nothing of its turn, so the
+    steering it carried stays held for the prompt after."""
+    reached = anyio.Event()
+    calls = 0
+    requests: list[list[ModelMessage]] = []
+
+    async def hold_then_fail(messages: list[ModelMessage]) -> list[ModelMessage]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            reached.set()
+            await anyio.sleep_forever()
+        if calls == 2:
+            raise RuntimeError('provider down')
+        requests.append(list(messages))
+        return messages
+
+    session = Session(Agent(TestModel(), capabilities=[ProcessHistory(hold_then_fail)]), deps=None)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(session.prompt, 'start')
+        await reached.wait()
+        assert session.steer('keep this')
+        tasks.cancel_scope.cancel()
+    with pytest.raises(RuntimeError, match='provider down'):
+        await session.prompt('next')
+    assert session.unread_steering == ['keep this']
+    await session.prompt('again')
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert sent[-2:] == ['keep this', 'again']
+    assert session.unread_steering == []
+
+
 async def test_a_long_unread_steering_report_names_the_first_ones_and_counts_the_rest(tmp_path: Path) -> None:
-    """The turn-end report lists at most `_DROPPED_SHOWN` messages, so it stays one readable line."""
+    """Dropping held steering names at most `_DROPPED_SHOWN` messages, so the report stays one readable line."""
     reached = anyio.Event()
 
     async def hold(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1363,20 +1528,39 @@ async def test_a_long_unread_steering_report_names_the_first_ones_and_counts_the
         for number in range(22):
             assert shell.steer(f'note {number}')
         tasks.cancel_scope.cancel()
+    await shell.session.clear()
     await shell.close('exit')
     assert 'note 19 (+2 more)' in transcript.getvalue()
     assert 'note 20,' not in transcript.getvalue()
 
 
 @pytest.mark.parametrize('switch', ['clear', 'fork', 'resume', 'turn'])
-async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_path: Path, switch: str) -> None:
+async def test_a_new_conversation_drops_the_steering_held_for_the_last(tmp_path: Path, switch: str) -> None:
+    """Clearing, forking or resuming drops the held steering with a notice, so it never reaches the model and nothing
+    lists it again at close; the next turn in the same conversation sends it instead."""
+    hold, reached = False, anyio.Event()
+    requests: list[list[ModelMessage]] = []
+
+    async def hold_once(messages: list[ModelMessage]) -> list[ModelMessage]:
+        if hold and not reached.is_set():
+            reached.set()
+            await anyio.sleep_forever()
+        requests.append(list(messages))
+        return messages
+
     transcript = StringIO()
-    shell = _headless_shell(Agent(TestModel()), tmp_path, transcript)
+    shell = _headless_shell(Agent(TestModel(), capabilities=[ProcessHistory(hold_once)]), tmp_path, transcript)
     await shell.session.prompt('hi')
     saved = shell.session.conversation_id
     if switch == 'resume':
         await shell.session.clear()
-    shell.session.unread_steering = ['stale']
+    hold = True
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(shell.session.prompt, 'start')
+        await reached.wait()
+        assert shell.steer('stale')
+        tasks.cancel_scope.cancel()
+    assert shell.session.unread_steering == ['stale']
     shell.session.peer_input.put(peer_message('stale peer', sender='bob', recipient='x'), steer=False)
     if switch == 'clear':
         await shell.session.clear()
@@ -1386,12 +1570,20 @@ async def test_a_new_conversation_forgets_steering_dropped_from_the_last(tmp_pat
         await shell.session.prompt('again')
     else:
         await shell.session.resume(saved)
-    assert shell.session.unread_steering == []
+    if switch != 'turn':
+        await shell.session.prompt('again')
+    assert shell.session.unread_steering == [] and shell.session.steering_status() == ''
     assert not shell.session.peer_input.pending
+    sent = [part.content for message in requests[-1] for part in message.parts if isinstance(part, UserPromptPart)]
+    assert ('stale' in sent) is (switch == 'turn')
     if switch == 'turn':
         assert any(isinstance(part, PeerMessagePart) for message in shell.session.messages for part in message.parts)
     await shell.close('exit')
-    assert 'stale' not in transcript.getvalue()
+    if switch == 'turn':
+        assert 'Steering not delivered' not in transcript.getvalue()
+    else:
+        assert transcript.getvalue().count('Steering not delivered: stale') == 1
+        assert 'stale (steering)' not in transcript.getvalue() and 'stale peer' not in transcript.getvalue()
 
 
 async def test_closing_names_unread_peer_messages(tmp_path: Path) -> None:
@@ -1549,7 +1741,7 @@ async def test_steering_accepted_at_the_end_of_a_run_is_delivered_in_that_run(wh
 
 
 async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Path) -> None:
-    """An interrupt names accepted steering the model never read and keeps it to recall; it never runs on its own."""
+    """An interrupt holds accepted steering the model never read for the next prompt; it never runs on its own."""
     started = anyio.Event()
     agent = Agent(TestModel())
 
@@ -1580,12 +1772,10 @@ async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Pat
                 assert shell.session.steering_status() == 'Steering at next checkpoint: 1'
                 assert live.interrupts.cancel(exit_on_repeat=False)
             assert live.queued_messages == ()
-            assert 'Steering not delivered: change direction' in transcript.getvalue()
-            assert shell.session.steering_status() == 'Not delivered: 1. Recall and retry.'
+            assert 'Steering not delivered' not in transcript.getvalue()
+            assert shell.session.steering_status() == 'Steering held for your next prompt: 1'
             rows = [Text.from_ansi(row).plain for row in live.frame()]
             assert rows[-1].startswith('ready')
-            live.feed('up')
-            assert live.buffer.text == 'change direction'
 
 
 async def test_steering_delivered_clears_after_a_few_seconds_and_when_the_turn_ends(

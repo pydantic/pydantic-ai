@@ -78,7 +78,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import ArtifactScanner, HarnessDeprecationWarning
+from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.memory import (
@@ -2940,6 +2940,17 @@ class TestInjection:
         assert '- likes tea' in _memory_contexts(sent[2])[0]
         assert _memory_request_indexes(second.all_messages()) == [len(second.all_messages()) - 2]
 
+    async def test_memory_loaded_mid_run_refuses_a_file_store_without_a_workspace(self) -> None:
+        # It misses `before_run`, so the check runs when it's loaded, before its tools are offered.
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'memory'}, tool_call_id='load')])
+
+        memory = Memory(store=FileMemoryStore('.memory'), description='Long-term memory.', defer_loading=True)
+        agent = Agent(FunctionModel(model), capabilities=[memory])
+
+        with pytest.raises(UserError, match="keeps memory files in the run's workspace, but none is attached"):
+            await agent.run('remember this')
+
     async def test_snapshot_without_user_prompt_goes_to_last_request(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- likes tea')
@@ -3188,14 +3199,8 @@ class TestConfigurationAndSpecs:
     def test_only_the_store_is_positional(self) -> None:
         """Every field but `store` is keyword-only, so adding one can't rebind a caller's positional argument."""
         assert [f.name for f in fields(Memory) if f.init and not f.kw_only] == ['store']
-        store = InMemoryMemoryStore()
-        with pytest.warns(
-            HarnessDeprecationWarning,
-            match='Passing `store_resolver`, `agent_name`, `namespace` positionally to `Memory` is deprecated',
-        ):
-            capability = Memory[None](store, None, 'main', 'tenant')  # pyright: ignore[reportCallIssue]
-        assert capability.store is store
-        assert (capability.store_resolver, capability.agent_name, capability.namespace) == (None, 'main', 'tenant')
+        with pytest.raises(TypeError, match='positional argument'):
+            Memory[None](InMemoryMemoryStore(), None)  # pyright: ignore[reportCallIssue]
 
     async def test_spec_schema_and_custom_capability_loading(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([Memory])

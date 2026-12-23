@@ -256,6 +256,13 @@ requires approval or is external to a capability that resolves deferred tool cal
 on the call before, so tasks already in flight that call `run_stream()` with such a capability resume
 with a different step sequence: let them finish on the previous version before upgrading.
 
+`run_stream()` doesn't commit a streamed text output while content is
+[enqueued](../message-history.md#injecting-messages-mid-run)
+for the model, and sends the content in another model request instead. It asks pgtask whether the
+task takes that change mid-run, once such an output streams in, and pgtask takes a patch only when
+the task's first attempt asks. So a task that suspended or was retried before then, including one
+already in flight when you upgrade, keeps committing the text and ending the run there.
+
 ## Running tools at the same time
 
 By default the agent runs tool calls one at a time, inside a task or not. To run the tool calls from
