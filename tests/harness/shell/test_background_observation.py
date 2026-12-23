@@ -1547,6 +1547,30 @@ class TestShellJobWatcherAndReports:
             assert wakes == wakes_before_switch + 1
             watcher.clear()
 
+    async def test_a_notice_the_model_answered_is_delivered_even_if_a_later_step_fails(self) -> None:
+        """Not a VCR test: once the model answered the request carrying a notice, a failing tool doesn't re-pend it."""
+
+        async def status_done() -> tuple[bool, int | None]:
+            return False, 0
+
+        def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('fail', {})])
+
+        watcher = ShellJobWatcher(conversation_id=lambda: 'conv-a', can_wake=lambda: True, wake=lambda: None)
+        answered_agent = Agent(streamed(call_failing_tool), capabilities=[watcher.reports()])
+
+        @answered_agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('tool failed')
+
+        async with watcher.opened():
+            watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
+            while not watcher.waiting('conv-a'):
+                await anyio.lowlevel.checkpoint()
+            with pytest.raises(RuntimeError, match='tool failed'):
+                await answered_agent.run('hi', conversation_id='conv-a')
+            assert not watcher.waiting('conv-a')
+
     async def test_in_flight_edge_cases_and_structured_settlement(self) -> None:
         """Not a VCR test: pins in-flight drop/re-pend, `opened()` unwrapping, and collection via `on_job_collected`."""
         wakes = 0
@@ -1589,24 +1613,6 @@ class TestShellJobWatcherAndReports:
             ok_agent = Agent(streamed(respond_ok), capabilities=[watcher.reports()])
             result = await ok_agent.run('hi', conversation_id='conv-a')
             assert [part.job_id for part in _job_notices(result.all_messages())] == ['f' * 32]
-            assert not watcher.waiting('conv-a')
-
-            # Once the model answered the request carrying it, the notice is delivered, even if a later step fails.
-            watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
-            while not watcher.waiting('conv-a'):
-                await anyio.lowlevel.checkpoint()
-
-            def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                return ModelResponse(parts=[ToolCallPart('fail', {})])
-
-            answered_agent = Agent(streamed(call_failing_tool), capabilities=[watcher.reports()])
-
-            @answered_agent.tool_plain
-            def fail() -> str:
-                raise RuntimeError('tool failed')
-
-            with pytest.raises(RuntimeError, match='tool failed'):
-                await answered_agent.run('hi', conversation_id='conv-a')
             assert not watcher.waiting('conv-a')
 
             # A notice for a job collected while the run that would deliver it is active never appears.
