@@ -283,7 +283,12 @@ class PendingCheckpoint:
                 await self.delete_strict()
         elif isinstance(event, DeferredToolRequestsEvent) and run_id is not None:
             await self._save(run_id, messages, event.requests)
-        elif isinstance(event, EnqueuedMessagesEvent) and self._run == run_id and self._requests is not None:
+        elif (
+            isinstance(event, EnqueuedMessagesEvent)
+            and run_id is not None
+            and self._run == run_id
+            and self._requests is not None
+        ):
             await self._save(run_id, messages, self._requests)
 
     async def _save(self, run_id: str, messages: Sequence[ModelMessage], requests: DeferredToolRequests) -> None:
