@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ntpath
 import os
 import shutil
 import socket
@@ -21,6 +22,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -2267,6 +2269,60 @@ async def test_uploads_outside(tmp_path: Path):
         await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)
     with pytest.raises(ModelRetry, match='NUL'):
         await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root=root)
+
+
+async def test_uploads_outside_does_not_follow_a_windows_link_to_a_network_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Following a link to a share connects to it, which can send the user's credentials to its host.
+
+    A file behind one counts as outside, even when the root is behind a link to the same share. Runs on a fake Windows
+    `os`, as CI cannot link to a network share.
+    """
+    root, mounted = tmp_path / 'root', tmp_path / 'mounted'
+    links = {
+        ntpath.normpath(str(root / 'vendor')): r'\\attacker\share',
+        ntpath.normpath(str(mounted)): r'\\fileserver\share',
+    }
+
+    def readlink(path: str) -> str:
+        if path not in links:
+            raise OSError(path)
+        return links[path]
+
+    looked_up: list[str] = []
+
+    def realpath(path: str) -> str:
+        looked_up.append(path)
+        return path
+
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        looked_up.append(str(self))
+        return real_resolve(self, strict)
+
+    fake_os = SimpleNamespace(
+        name='nt',
+        environ=os.environ,
+        readlink=readlink,
+        path=SimpleNamespace(realpath=realpath, normpath=os.path.normpath, abspath=ntpath.normpath),
+    )
+    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
+    monkeypatch.setattr(Path, 'resolve', resolve)
+
+    cover, linked = str(root / 'cover.png'), str(root / 'vendor' / 'key.pem')
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [cover, linked]}, root=root) == [
+        OutsideUpload(linked, Path(r'\\attacker\share\key.pem'))
+    ]
+    assert looked_up == [str(root), cover]
+
+    looked_up.clear()
+    on_share = str(mounted / 'notes.txt')
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [on_share]}, root=mounted) == [
+        OutsideUpload(on_share, Path(r'\\fileserver\share\notes.txt'))
+    ]
+    assert looked_up == []
 
 
 def test_default_allowed_methods_are_pinned():
