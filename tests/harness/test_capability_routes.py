@@ -78,8 +78,9 @@ def _freeze_request_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin request stamps (`pydantic_ai._utils.now_utc` reads this `datetime`).
 
     `LogfireMCP._current_utc` states the hour of the last request's stamp, appended when it changes. The native and
-    routed runs execute one after the other, so an hour boundary inside one run but not the other appended an extra
-    `InstructionDeltaPart` to that run alone (#19568). Frozen, both runs state the same hour.
+    routed runs execute one after the other, so an hour boundary inside one run but not the other appends an extra
+    `InstructionDeltaPart` to that run alone (https://github.com/pydantic/pydantic-ai/issues/19568). Frozen, both
+    runs state the same hour.
     """
     monkeypatch.setattr('pydantic_ai._utils.datetime', _FrozenDatetime)
 
