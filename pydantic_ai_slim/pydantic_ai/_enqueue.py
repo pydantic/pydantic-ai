@@ -621,12 +621,17 @@ class PendingMessageQueue(list[PendingMessage]):
         `take_unload_tool_defs`). `loaded` is whether history already loads it. A capability it doesn't load can only
         have a load queued, which the unload cancels: the queued records are dropped, so the load never reaches
         history. Returns `False`, queueing nothing, if there's nothing to unload: it isn't loaded and has no load
-        queued, or its unload is already queued.
+        queued, or its unload is already queued. An unload already queued is made non-reloadable by one with
+        `reloadable=False`, so the stricter policy holds whichever call came first.
         """
         with self._lock:
             if self._closed:
                 raise UserError('`ctx.unload_capability()` is not available because the agent run has ended.')
-            if self._queued_record(capability_id, unload=True) is not None:
+            if (index := self._queued_record(capability_id, unload=True)) is not None:
+                queued = self._capability_loads[index]
+                assert isinstance(queued, CapabilityLoadDeltaPart)
+                if not reloadable:
+                    queued.reloadable = False
                 return False
             if (index := self._queued_record(capability_id, unload=False)) is not None:
                 # The load's reveal follows it, if it has one.
@@ -1579,7 +1584,12 @@ def _fingerprint_scalar(item: object) -> object:
 
 
 def hold_added_messages(
-    messages: Sequence[ModelMessage], snapshot: MessagesSnapshot, capability_id: str, ceiling: Authority
+    messages: Sequence[ModelMessage],
+    snapshot: MessagesSnapshot,
+    capability_id: str,
+    ceiling: Authority,
+    *,
+    allowed: Sequence[ModelRequestPart] = (),
 ) -> None:
     """Hold what a capability below operator authority added to `messages` in a hook to its ceiling, in place.
 
@@ -1588,7 +1598,8 @@ def hold_added_messages(
     is held as `ctx.enqueue` holds it, and an added or changed `ModelResponse`, or `instructions` no request it
     received had, raises `UserError`. A typed tool return it received that only has new `content` or `metadata` its kind
     declares no shape for isn't held: that's tool output whoever writes it, as a plain `ToolReturnPart`'s is. Held in
-    place, so the history the deprecated mirroring already appended them to is held too.
+    place, so the history the deprecated mirroring already appended them to is held too. `allowed` are parts the
+    hook may add whatever their kind, by identity, such as a compaction's own `CompactionPart`.
     """
     added = _Added(snapshot)
     for message in messages:
@@ -1600,7 +1611,43 @@ def hold_added_messages(
             elif message.instructions not in snapshot.instructions:
                 _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
         if isinstance(message, ModelRequest):
-            _hold_added_parts(message, added, capability_id, ceiling)
+            _hold_added_parts(message, added, capability_id, ceiling, allowed)
+
+
+def emptied_standing_statements(
+    standing: Sequence[SystemPromptPart], snapshot: MessagesSnapshot
+) -> list[SystemPromptPart]:
+    """The new statements in `standing`, a compacted history's standing system prompt, that empty one the hook received.
+
+    `standing` is the standing system prompt as core counts it, from `models._leading_standing_system_prompt`, so the
+    copies this lets through are exactly the parts core's compaction check counts as standing.
+
+    A compaction keeps every part of the standing system prompt, and a dynamic prompt appended to as it changes (one
+    with a `context_id`) can have a later statement the compaction keeps or another opening statement: Pydantic AI
+    Harness's strategies then put back a copy of the latest statement with no text, which sends nothing but keeps the
+    prompt's function running. That copy is new, so it would be held as the capability's own instruction and leave
+    the standing prompt short. It says nothing, and it only carries over what a statement the hook received said, its
+    `context_id` and the function that refills it among them, so a capability at any authority may put it back.
+
+    Only such a copy counts: one with empty `content`, in `standing`, that says the same as a received
+    appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
+    a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
+    """
+    received = [
+        said
+        for item in snapshot.received
+        if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
+    ]
+    return [part for part in standing if _empties_one_of(part, received, snapshot)]
+
+
+def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
+    """Whether `part` is a new copy of one of the `received` statements, as the hook received it, with no text."""
+    return (
+        part.content == ''
+        and id(part) not in snapshot.said
+        and any(says_the_same(part, replace(said, content='')) for said in received)
+    )
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
@@ -1703,14 +1750,21 @@ def _is_request_scoped(part: object) -> bool:
     return isinstance(part, SystemPromptPart) and part.scope == 'request'
 
 
-def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, ceiling: Authority) -> None:
-    """Hold the parts a hook added to `request`, giving it new `parts` only when one was held.
+def _hold_added_parts(
+    request: ModelRequest,
+    added: _Added,
+    capability_id: str,
+    ceiling: Authority,
+    allowed: Sequence[ModelRequestPart],
+) -> None:
+    """Hold the parts a hook added to `request`, except `allowed`, giving it new `parts` only when one was held.
 
     The requests are usually the run's own history objects, so one the hook added nothing to keeps its list.
     """
+    allowed_ids = {id(part) for part in allowed}
     parts = [
         held_part(part, capability_id, ceiling)
-        if added(part, request) and not added.only_changed_plain_fields(part)
+        if id(part) not in allowed_ids and added(part, request) and not added.only_changed_plain_fields(part)
         else part
         for part in request.parts
     ]

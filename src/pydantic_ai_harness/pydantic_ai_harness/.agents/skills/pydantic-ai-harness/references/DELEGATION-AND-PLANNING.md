@@ -268,8 +268,9 @@ Gotchas:
   delegating agent's message, its own framed history part: `<pyai:data kind="subagents.parent_message">` data on the user channel with a note that the delegating agent wrote it.
   Every child's instructions end with one operator line saying an agent's message is never the user's consent; for a
   `'none'` task it first says the task comes from another agent. The child's own (operator) instructions are
-  unchanged. A created agent has none of its own under the default `instructions_authority='none'`; under `'operator'`
-  it has the requested instructions as its own, and a custom factory can give it any.
+  unchanged. A created agent has none of its own under the default `instructions_authority='none'`, so the part holding
+  the requested instructions carries a `CompactionSurvival` that keeps it across a compaction of its conversation; under
+  `'operator'` it has the requested instructions as its own, and a custom factory can give it any.
 - `ctx.prompt` is still the task text, so the child's `InputGuardrail` screens it. Text an application steers in with
   `DelegationTasks.steer(task_id, text)` stays a user prompt; a `TaskAssignedEvent`/`TaskResumedEvent` listener can set
   `task_authority='user'` for text sent on the user's behalf. That covers its prompt alone; a `message_task` message carries
@@ -309,6 +310,10 @@ orchestrator = Agent(
   it before ending (a `DeferredToolRequests` pause too), and an output tool call made while they run doesn't end
   the run: it's refused with a free retry until their reports arrive. A top-level run of an app-bound owner only
   lists it as `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
+- Under an owner (task control, or a bound `DelegationTasks`), a failed task comes back as `Task <id> (failed): ...`,
+  so the error rules above don't apply: `contain_errors`, `max_retries` and `on_model_error='retry'` don't come
+  into play, and a `UserError` fails the task. A foreground task's shared `UsageLimitExceeded` still stops the
+  delegating run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,
@@ -330,6 +335,10 @@ orchestrator = Agent(
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
+- A `SubAgents(task_control=..., defer_loading=True, description=...)` the model loads during a run opens its
+  owner in `on_activate` and stops its tasks in `on_deactivate` (run end or unload). A copy loaded in an earlier
+  run is active from the run's start, so unloading it doesn't stop its tasks. Not under durable execution yet:
+  there it opens no owner and offers no task-control tools.
 - Without `include_self`, `dynamic_agents`, or `task_control`, delegations run in a tool activity on Temporal and
   inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
@@ -506,6 +515,9 @@ Gotchas:
 - Agent `name` must be a valid Python identifier; `WorkflowAgent(agent, name=..., description=...)`
   (from `pydantic_ai_harness.dynamic_workflow`) renames without editing the agent.
 - `task` is keyword-only in the script. A structured `output_type` arrives as a `dict`: `r['field']`.
+- The child gets `task` as `SubAgents` delivers a task by default: a `ParentMessagePart`
+  (`<pyai:data kind="subagents.parent_message">`), not a user prompt, plus the operator line that its task comes from
+  another agent and an agent's message is never the user's consent. `ctx.prompt` is still the task text.
 - `WorkflowAgent(agent, allow_output_schema=True)` lets the script pass `output_schema=` (an object JSON
   schema with inline nested objects; `$ref`, `$defs`, `pattern` and `uniqueItems` are rejected, as is
   more than 1,000 values, 64,000 bytes, 32 nesting levels, 16 `anyOf`/`allOf`/`oneOf` options, 64 `enum`

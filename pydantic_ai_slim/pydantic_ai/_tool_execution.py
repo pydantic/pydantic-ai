@@ -46,7 +46,7 @@ from ._tool_status import (
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
     pending_output_refusal,
 )
-from ._usage_reservations import ToolCallReservation, reserved_tool_calls
+from ._usage_reservations import ToolCallReservation, reserved_tool_calls, reserves
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
@@ -202,6 +202,12 @@ class NestedCallSegment:
     content: str | Sequence[_messages.UserContent]
     """The called tool's `ToolReturn.content`."""
 
+    outer_capability_ids: tuple[str | None, ...] = ()
+    """The run ids of the capabilities the content passed through after `capability_id`'s, innermost first.
+
+    Such as the called tool's, when the content is what a deferred-call handler supplied for the tool's call.
+    """
+
 
 class NestedCallContent(list[_messages.UserContent]):
     """The `ToolReturn.content` of the tools a tool called, keeping the capability each of those tools came from.
@@ -235,12 +241,15 @@ class NestedCallContent(list[_messages.UserContent]):
         """
         if not self.matches_segments():
             contributors = dict.fromkeys(
-                segment.capability_id for segment in self.segments if segment.capability_id is not None
+                capability_id
+                for segment in self.segments
+                for capability_id in (segment.capability_id, *segment.outer_capability_ids)
+                if capability_id is not None
             )
             yield tuple(contributors), list(self)
             return
         for segment in self.segments:
-            yield (segment.capability_id,), segment.content
+            yield (segment.capability_id, *segment.outer_capability_ids), segment.content
 
 
 def tool_user_parts(
@@ -934,7 +943,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
         this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
         """
-        if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
+        if not calls or not reserves(self.ctx.deps.usage_limits.tool_calls_limit):
             return
         usage = self.ctx.state.usage
         if self.tool_call_reservation is None:

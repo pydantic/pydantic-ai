@@ -56,6 +56,9 @@ for name in ('pydantic', 'pydantic_ai_pax.config'):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.slow(
+    reason='fresh interpreter builds the Pax app to a ready prompt, then warming imports deferred SDKs and MCP stack'
+)
 def test_prompt_ready_without_provider_or_model_menu_imports(tmp_path: Path) -> None:
     script = """
 import gc
