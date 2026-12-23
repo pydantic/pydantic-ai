@@ -59,7 +59,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
-from pydantic_ai_pax.plugins.factories import forget_file, import_file
+from pydantic_ai_pax.plugins.factories import ChangedKindError, forget_file, import_file
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -1557,6 +1557,43 @@ def test_a_drop_in_stable_name_goes_to_the_newest_live_import(tmp_path: Path) ->
     finally:
         forget_file(held)
     assert held.__name__ not in sys.modules
+
+
+CHANGING_KIND = """
+from dataclasses import dataclass
+from typing import ClassVar
+
+from pydantic_ai.messages import DataCapabilityPart
+
+
+@dataclass(kw_only=True)
+class ChangingPart(DataCapabilityPart[str], namespace='dropin_fields', name='changing', tag='changing'):
+    label: str = ''
+"""
+
+
+def test_a_reload_that_changes_a_kind_s_fields_waits_for_a_restart(tmp_path: Path) -> None:
+    """Running a drop-in again with different fields on a part kind it registered is refused, with what to do.
+
+    Core would rebuild a part the earlier class made as the new class when a history holding it is saved, and an
+    added field fails there, far from the reload (#19736). A reload that leaves the fields alone still runs, and so
+    does one that only adds a `ClassVar`.
+
+    Not a VCR test: importing a drop-in file makes no model request.
+    """
+    path = tmp_path / 'changing.py'
+    first = import_file('changing', path, CHANGING_KIND.encode())
+    try:
+        with pytest.raises(ChangedKindError, match=r'^Restart Pax to load the changed fields of ChangingPart\.$'):
+            import_file('changing', path, (CHANGING_KIND + '    extra: int = 0\n').encode())
+        assert sys.modules[first.__name__] is first
+        assert CAPABILITY_PART_TYPES['dropin_fields.changing'] is first.ChangingPart
+        forget_file(import_file('changing', path, (CHANGING_KIND + '    note: ClassVar[str] = ""\n').encode()))
+        with pytest.raises(SyntaxError):
+            import_file('changing', path, b'class (')
+    finally:
+        forget_file(first)
+        CAPABILITY_PART_TYPES.pop('dropin_fields.changing', None)
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:

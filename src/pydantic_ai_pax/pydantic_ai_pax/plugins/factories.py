@@ -1,5 +1,6 @@
 """Turn a plugin declaration into a `Plugin`: import its module, then find and build what it names."""
 
+import ast
 import hashlib
 import importlib.util
 import inspect
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.messages import CAPABILITY_EVENT_TYPES, CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
 
@@ -24,6 +26,13 @@ _FOLDER_PACKAGE = 'pax_plugins'
 _imports = count()
 _holders: dict[str, list[ModuleType]] = {}
 """The live imports of each single-file drop-in by its stable name, oldest first; the newest holds the name."""
+_kind_fields: dict[str, dict[str, frozenset[str]]] = {}
+"""The field names of each part and event kind a single-file drop-in defined when first loaded, by stable name."""
+_KIND_REGISTRIES = (CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES, CAPABILITY_EVENT_TYPES)
+
+
+class ChangedKindError(ImportError):
+    """A reloaded drop-in changes the fields of a part or event kind this process already registered."""
 
 
 class CapabilitySettingsError(TypeError):
@@ -54,6 +63,9 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
     namespace = f'{_FOLDER_PACKAGE}_{folder}_{next(_imports)}'
     qualified = f'{namespace}.{name}'
     stable = qualified if is_package else f'{_FOLDER_PACKAGE}_{folder}.{name}'
+    code = path.read_bytes() if source is None else source
+    fields = _class_fields(code) if stable != qualified else {}
+    _refuse_changed_kinds(stable, fields)
     package = ModuleType(namespace)
     package.__path__ = [str(root)]
     sys.modules[namespace] = package
@@ -74,12 +86,65 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         _holders.setdefault(stable, []).append(module)
         sys.modules[stable] = module
     try:
-        code = path.read_bytes() if source is None else source
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
     except BaseException:
         forget_file(module)
         raise
+    _record_kinds(stable, fields)
     return module
+
+
+def _class_fields(code: bytes) -> dict[str, frozenset[str]]:
+    """Each class `code` defines, by qualified name, with the names it annotates itself, as a dataclass reads fields.
+
+    Read from the source, not the classes, so it is known before the file runs. A `ClassVar` isn't a field.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return {}  # Running the file reports it.
+    found: dict[str, frozenset[str]] = {}
+
+    def visit(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                found[prefix + node.name] = frozenset(
+                    stmt.target.id
+                    for stmt in node.body
+                    if isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                    and 'ClassVar' not in ast.unparse(stmt.annotation)
+                )
+                visit(node.body, f'{prefix}{node.name}.')
+
+    visit(tree.body, '')
+    return found
+
+
+def _refuse_changed_kinds(stable: str, fields: dict[str, frozenset[str]]) -> None:
+    """Refuse to run a drop-in again if it changes the fields of a part or event kind it registered before.
+
+    The stable name makes core take the new class as the same kind (`is_redefinition`), and serializing a history
+    that holds a part or event made by the earlier class rebuilds it as the new one, field by field: an added field
+    would raise there, at save time, and a removed one would be dropped (#19736). Refusing here keeps the failure at
+    the reload, where it says what to do. Relax this once #19736 makes core serialize such a value as itself.
+    """
+    known = _kind_fields.get(stable, {})
+    changed = sorted(name for name, names in fields.items() if name in known and known[name] != names)
+    if changed:
+        listed = ', '.join(changed)
+        raise ChangedKindError(f'Restart Pax to load the changed fields of {listed}.')
+
+
+def _record_kinds(stable: str, fields: dict[str, frozenset[str]]) -> None:
+    """Remember the fields of each part and event kind a drop-in registered the first time it did."""
+    if not fields:
+        return
+    known = _kind_fields.setdefault(stable, {})
+    for registry in _KIND_REGISTRIES:
+        for kind in registry.values():
+            if kind.__module__ == stable and kind.__qualname__ in fields:
+                known.setdefault(kind.__qualname__, fields[kind.__qualname__])
 
 
 def forget_file(module: ModuleType | None) -> None:
