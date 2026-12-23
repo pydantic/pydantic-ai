@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISREG
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeVar
 from uuid import uuid4
 
 import anyio
@@ -28,7 +28,7 @@ from pydantic import SerializerFunctionWrapHandler, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import AgentRunResult, AgentStreamEvent, CapabilityEvent, RunContext, capture_run_messages
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, CapabilityState, NodeResult, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UserError
 from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
@@ -46,7 +46,12 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness._report_delivery import enqueue_while_open, position_in_response, unregister_from_stack
+from pydantic_ai_harness._report_delivery import (
+    answers_request,
+    enqueue_while_open,
+    position_in_response,
+    unregister_from_stack,
+)
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
 from pydantic_ai_harness.step_persistence import StepPersistence, StepStore
 from pydantic_ai_harness.step_persistence.conversations import process_running
@@ -2065,6 +2070,12 @@ def tasks_of_run(
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports."""
 
+    _unconfirmed: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+    """Reports and questions delivered into a request the model hasn't answered yet, by enqueue ID.
+
+    See `answers_request`.
+    """
+
     def __init__(
         self,
         owner: DelegationTasks,
@@ -2087,8 +2098,31 @@ class DelegationReports(AbstractCapability[object]):
             # Like a report, steering a run that has read its last queued messages is dropped.
             steer=lambda part: enqueue_while_open(ctx, part, priority='asap'),
         ):
-            return await handler()
+            result = await handler()
+            # A run that didn't fail returns the history holding what it delivered, also into a request no model
+            # answered, such as one recorded at a pause.
+            await self._acknowledge(ctx)
+            return result
+
+    async def after_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+    ) -> NodeResult[object]:
+        """Acknowledge reports and questions once the model answers the request that carried them."""
+        if answers_request(node):
+            await self._acknowledge(ctx)
+        return result
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:
-        await self.owner.acknowledge(event.enqueue_id)
+        if event.already_in_history:
+            await self.owner.acknowledge(event.enqueue_id)
+        else:
+            self._unconfirmed(ctx).append(event.enqueue_id)
+
+    async def _acknowledge(self, ctx: RunContext[object]) -> None:
+        """Acknowledge the reports and questions delivered into a request the model hasn't answered yet."""
+        unconfirmed = self._unconfirmed(ctx)
+        confirmed = list(unconfirmed)
+        unconfirmed.clear()
+        for enqueue_id in confirmed:
+            await self.owner.acknowledge(enqueue_id)
