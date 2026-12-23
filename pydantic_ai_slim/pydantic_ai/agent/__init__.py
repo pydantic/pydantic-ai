@@ -6592,12 +6592,18 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
 
 
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
-    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run.
+
+    A capability's `deferred_replay_patches` are asked too when it's deferred: with its own `defer_loading`, through
+    a wrapper's, or as a member of a deferred group, whose own `defer_loading` is `False`.
+    """
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
+    # Everything under a deferred capability is: a group's members, also under a wrapper standing in for the group.
+    deferred = {id(cap) for leaf in leaves if leaf.defer_loading is True for cap in leaf_capabilities(leaf)}
     patch_ids = [
         patch_id
         for leaf in leaves
-        for patch_id in leaf.durable_traits().replay_patches
+        for patch_id in _declared_replay_patches(leaf, deferred=id(leaf) in deferred)
         if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
@@ -6607,6 +6613,12 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
 
     for patch_id in dict.fromkeys(patch_ids):
         await replay_patched(ctx, patch_id)
+
+
+def _declared_replay_patches(capability: AbstractCapability[Any], *, deferred: bool) -> tuple[str, ...]:
+    """The replay patches `capability` declares for the run's start, with its `deferred_replay_patches` if deferred."""
+    traits = capability.durable_traits()
+    return (*traits.replay_patches, *traits.deferred_replay_patches) if deferred else traits.replay_patches
 
 
 def _without_bundled_defaults(
@@ -7090,10 +7102,12 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """A key for a capability the user never named, shaped so nobody mistakes it for a name.
 
     Every capability in a run needs a key, including the ones with no `id`, or `ctx.capabilities`
-    could not list them. Nothing carries such a key out of the run: the paths that persist one --
+    could not list them. Nothing relies on such a key outside the run: the paths that persist one --
     the load records progressive disclosure reads back out of message history -- all require
-    `defer_loading=True`, which in turn requires an explicit `id`. A system prompt such a capability builds below
-    `'operator'` does store the key in its `source`, but nothing matches it back to the capability: one with no `id`
+    `defer_loading=True`, which in turn requires an explicit `id`. A capability part it enqueues does
+    carry the key in history, and the drain that recognizes such a part from an earlier run compares
+    it without the suffix (`_utils.stable_capability_id`). A system prompt such a capability builds below
+    `'operator'` stores the key in its `source` too, but nothing matches it back to the capability: one with no `id`
     owns no conversation (`conversation_owner`), so that part is framed data wherever it's sent. So this is a
     run-local handle, and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
     exactly like an `id` somebody chose.
@@ -7110,7 +7124,7 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """
     base_id = to_snake(cls.__name__)
     while True:
-        candidate = f'<{base_id}:{uuid4().hex[:6]}>'
+        candidate = _utils.synthetic_capability_id(base_id, uuid4().hex)
         if candidate not in taken:
             return candidate
 

@@ -48,7 +48,7 @@ then taken to be the application's conversation, and every system prompt below `
 
 
 _SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
-"""The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
+"""The key a run gives a capability with no `id`, which differs every run (`_utils.synthetic_capability_id`)."""
 
 _CAPABILITY_CONTENT: dict[int, str] = {}
 """The id of the capability that passed each live user prompt part into its own conversation, by the part's `id()`."""

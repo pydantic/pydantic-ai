@@ -10419,6 +10419,10 @@ class EnqueuedMessagesEvent:
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]. Its `messages` then holds a request of its own
     with the delivered parts, a view of what was delivered rather than a message in history, and `parts`
     holds those parts as they sit in history. Events are emitted in the order their content lands in history.
+
+    An event can also settle content without delivering it, when the history the run started from already holds
+    it: [`already_in_history`][pydantic_ai.messages.EnqueuedMessagesEvent.already_in_history] is then `True`, and
+    `messages` and `parts` are empty.
     """
 
     enqueue_id: str
@@ -10431,6 +10435,13 @@ class EnqueuedMessagesEvent:
     parts: tuple[ModelRequestPart, ...] = ()
     """The parts added to an existing request (the one carrying a tool call's return, or the one holding the
     user prompt), as they sit in history, or `()` when the content was added as its own `messages`."""
+
+    already_in_history: bool = False
+    """Whether the content wasn't delivered because the history the run started from already holds it.
+
+    That's content a run took into its request before failing, which the request a host saved holds, and which its
+    owner enqueued again for the next run, as it hadn't seen it delivered. `messages` and `parts` are then empty: the
+    copy in history is the delivered one. An owner that settles content on this event settles it the same way."""
 
     event_kind: Literal['enqueued_messages'] = 'enqueued_messages'
     """Event type identifier, used as a discriminator."""
