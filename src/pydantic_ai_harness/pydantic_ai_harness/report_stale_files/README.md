@@ -67,8 +67,8 @@ flowchart TB
   reads or writes it again, or it's back to the content the model saw, and the statement is withdrawn once no file is
   stale. A file that can't be read for another reason, such as a permission error or a workspace failure, keeps how it
   was last found and is checked again on the next request. A file whose size the workspace doesn't report is not read,
-  and one that grew past `max_checked_bytes` between its `stat` and its read is forgotten until the model reads it
-  again. A file replaced by a directory counts as deleted. After a
+  and one that grew past `max_checked_bytes` between its `stat` and its read is no longer checked until the model reads
+  it again, staying stated if it already was. A file replaced by a directory counts as deleted. After a
   [compaction](https://pydantic.dev/docs/ai/core-concepts/message-history/#compact-when-the-context-window-fills), the
   current set is stated again.
 - Paths are named the way the file tools take them: relative to the workspace's working directory, or absolute
@@ -112,8 +112,8 @@ agent's. To keep two apart, give one its own `id`.
   An instance keeps the 1,024 most recently used conversations.
 - Only files reported through the events are recorded. A file the model read with a shell command is not.
 - A check doesn't follow a path that now leads elsewhere. A recorded file whose real path changed since it was
-  read, such as one replaced by a symlink to a file the file tools would refuse, is forgotten rather than read,
-  until the model reads it again.
+  read, such as one replaced by a symlink to a file the file tools would refuse, is no longer checked rather than
+  read, until the model reads it again. If it was already stated as stale, it stays stated.
 - Durable execution is refused. Under a durability capability such as `TemporalDurability`, the run fails at its
   start: the records are process memory, which a replay or another worker does not have.
 
