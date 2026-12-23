@@ -23,6 +23,7 @@ from .native_or_local import NativeOrLocalTool
 if TYPE_CHECKING:
     # Imported lazily at runtime: `pydantic_ai.mcp` pulls in `fastmcp` and `mcp`, which would
     # otherwise dominate the time it takes to `import pydantic_ai`.
+    from pydantic_ai._mcp_skills import SkillsMCPToolset
     from pydantic_ai.agent import AbstractAgent
     from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.mcp import MCPHeadersFunc, MCPToolset, MCPToolsetClient
@@ -398,11 +399,11 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             return 'with `include_skills`, it lists and reads the MCP server skills in the run, outside a durable operation'
         return super().durable_unsupported_reason(spec)
 
-    def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
-        """Check, with `include_skills`, that the skills can be named and read."""
-        bound = super().for_agent(agent)
-        if self._skills_options is None:
-            return bound
+    def _skills_config(self) -> tuple[SkillsMCPToolset[Any], str, MCPSkillsOptions] | None:
+        """The validated skills toolset, server id and options, or `None` without skills."""
+        options = self._skills_options
+        if options is None:
+            return None
         from pydantic_ai._mcp_skills import is_skills_toolset
 
         # An `id` derived from the URL isn't listed to the model, and the skills' ids are.
@@ -418,25 +419,31 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 'MCP(include_skills=True) reads skills through the local toolset it builds, which declares the Skills '
                 'extension. Pass `url=`, or the client, transport or server as `local=`, not a toolset or native MCP alone.'
             )
+        return self.local, self.id, options
+
+    def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
+        """Check, with `include_skills`, that the skills can be named and read."""
+        bound = super().for_agent(agent)
+        self._skills_config()
         return bound
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Bring the server's skills along for the run, with `include_skills`."""
         run_capability = await super().for_run(ctx)
-        options = self._skills_options
-        if options is None:
+        skills_config = self._skills_config()
+        if skills_config is None:
             return run_capability
-        from pydantic_ai._mcp_skills import is_skills_toolset, skill_capabilities
+        local, server_id, options = skills_config
+        from pydantic_ai._mcp_skills import skill_capabilities
 
-        assert is_skills_toolset(self.local) and self.id is not None  # Checked in `for_agent`.
         # The copy the run connects with, so `headers` or `auth` given as a function of the run apply. The tools use
         # it too, so the run holds one session for both: the copy's own `for_run` returns it as it is.
-        toolset = await self.local.for_run(ctx)
+        toolset = await local.for_run(ctx)
         tools = _utils.replace_no_init(run_capability, local=toolset, include_skills=False)
-        prefix = self.id if self.tool_prefix is True else self.tool_prefix or None
+        prefix = server_id if self.tool_prefix is True else self.tool_prefix or None
         skills = await skill_capabilities(
             toolset,
-            server_id=self.id,
+            server_id=server_id,
             tool_prefix=prefix,
             authority=self._effective_authority,
             allow_dynamic=options.get('allow_dynamic', False),

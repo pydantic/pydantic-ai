@@ -151,7 +151,7 @@ class _Server:
                 error.
         """
         skill = self.skills[capability_id]
-        resource = None if skill.resources == 'dynamic' else _listed_file(skill, path)
+        resource = _listed_file(skill.uri, skill.resources, path) if isinstance(skill.resources, list) else None
         uri = resource.uri if resource else skill.uri.removesuffix('SKILL.md') + quote(path)
         try:
             # Joins the session the run holds for its tools, so a read doesn't connect again.
@@ -230,12 +230,11 @@ class _MCPSkill(AbstractCapability[Any]):
         return lambda: self.instructions
 
 
-def _listed_file(skill: MCPSkill, path: str) -> SkillResource:
+def _listed_file(skill_uri: str, resources: list[SkillResource], path: str) -> SkillResource:
     """The skill's listing of `path`, with the size and digest the file must have."""
-    assert isinstance(skill.resources, list)  # `_Server.read` asks only for a skill that lists its files.
-    root = skill.uri.removesuffix('SKILL.md')
+    root = skill_uri.removesuffix('SKILL.md')
     # Only files inside the skill's folder, so a listing can't point a read at another of the server's resources.
-    files = {unquote(r.uri.removeprefix(root)): r for r in skill.resources if r.uri.startswith(root)}
+    files = {unquote(r.uri.removeprefix(root)): r for r in resources if r.uri.startswith(root)}
     resource = files.get(path)
     if resource is None:
         raise _Unreadable(f'The skill has no file {path!r}. Its files are: {", ".join(files)}.')
