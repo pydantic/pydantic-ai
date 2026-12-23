@@ -40,6 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -825,6 +826,49 @@ class TestCancelledRunCwd:
         fresh = await toolset.for_run(ctx)
         assert isinstance(fresh, ShellToolset)
         assert str(shell_dir / 'subdir') in await fresh.run_command(ctx, 'pwd')
+
+
+class TestCompletedRunCwd:
+    @pytest.mark.parametrize(
+        ('deferred', 'recorded_before', 'left'),
+        [
+            pytest.param(True, False, 0, id='loaded-mid-run'),
+            pytest.param(False, False, 0, id='always-on'),
+            pytest.param(True, True, 1, id='loaded-mid-run-recorded-before-the-change'),
+        ],
+    )
+    async def test_a_completed_run_removes_its_saved_directory(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool, recorded_before: bool, left: int
+    ) -> None:
+        """A run that completes removes the directory it saved, also for a copy loaded mid-run (#18392).
+
+        Such a copy gets no `wrap_run`, which removes it for an always-on one, so before this its file was left behind.
+        A run a durable engine recorded before the change replays without the removal, as it ran then. Not a VCR test:
+        the model is scripted, and it's about the workspace state the run leaves.
+        """
+        if recorded_before:
+
+            async def _patched(self: RunDurability, patch_id: str) -> bool:
+                return patch_id != 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
+
+            monkeypatch.setattr(RunDurability, '_patched', _patched)
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        load: list[tuple[str, dict[str, object]]] = [('load_capability', {'id': 'shell'})] if deferred else []
+        agent = Agent(
+            scripted_model([*load, ('run_command', {'command': 'cd subdir'}), ('count_saved', {})]),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=deferred)],
+        )
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert len(list(state_dir.iterdir())) == left
 
 
 class TestSameRunConcurrentCwd:
