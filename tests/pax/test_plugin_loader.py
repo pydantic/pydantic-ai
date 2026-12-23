@@ -1471,8 +1471,11 @@ async def test_reloading_and_removing_a_drop_in_prunes_its_modules(tmp_path: Pat
     harness.write('alpha')
     await harness.loader.load_all()
     await harness.loader.reload('alpha')
-    # One private graph, the reload's; the file's stable name is shared by every import of it.
-    assert len({name.partition('.')[0] for name in drop_in_modules(before) if _PRIVATE_DROP_IN.match(name)}) == 1
+    # One private graph, the reload's, and one stable name, shared by every import of the file.
+    roots = {name.partition('.')[0] for name in drop_in_modules(before)}
+    private = {root for root in roots if _PRIVATE_DROP_IN.match(root)}
+    assert len(private) == 1
+    assert len(roots - private) == 1
     await harness.loader.remove('alpha')
     assert not drop_in_modules(before)
 
