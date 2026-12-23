@@ -1763,8 +1763,10 @@ these rules works the same in both.
    state is not shared at all. Either way, keep state on `self`, set up in `__init__`
    or `on_session_start`. When sessions
    should share one thing, make the plugin process-scoped (below). A part or event kind a single-file
-   drop-in defines is the same kind in every session and after `/plugins reload`; one a drop-in
-   package defines isn't yet. A reload that adds, removes or renames one of that kind's fields, inherited ones
+   drop-in defines is the same kind in every session and after `/plugins reload`. One defined in a drop-in
+   package, or in a module a single-file drop-in imports, can't be redefined in a running process: reloading the
+   drop-in, or loading it in another session, is refused until you restart Pax. A reload of a single-file
+   drop-in that adds, removes or renames one of its kind's fields, inherited ones
    included, is refused until you restart Pax, because a history may still hold parts made with the earlier
    fields. Only field names are compared: a reload that only changes a field's type goes through, so restart
    Pax yourself after one.

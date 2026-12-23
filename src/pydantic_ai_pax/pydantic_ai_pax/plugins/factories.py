@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CAPABILITY_EVENT_TYPES, CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost, PluginScope
@@ -28,10 +29,16 @@ _holders: dict[str, list[ModuleType]] = {}
 """The live imports of each single-file drop-in by its stable name, oldest first; the newest holds the name."""
 _KIND_REGISTRIES: tuple[dict[str, type[Any]], ...] = (CAPABILITY_PART_TYPES, CUSTOM_EVENT_TYPES, CAPABILITY_EVENT_TYPES)
 """Core's registries of part and event kinds, whose redefinitions core canonicalizes when it serializes them."""
+_DUPLICATE_KIND = ('Duplicate capability part kind ', 'Duplicate custom event name ', 'Duplicate capability event kind ')
+"""How core's `UserError` starts when a class claims a part or event kind another class registered."""
 
 
 class ChangedKindError(ImportError):
     """A reloaded drop-in changes the fields of a part or event kind this process already registered."""
+
+
+class RedefinedKindError(ImportError):
+    """A drop-in loaded again defines a part or event kind in a module that keeps its per-import name."""
 
 
 class CapabilitySettingsError(TypeError):
@@ -54,7 +61,8 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
 
     Known limitation: a drop-in *package* keeps the per-import name, for its `__init__.py` and its submodules alike.
     A package's `__name__` is how `from . import helper` finds a submodule (Python imports `<__name__>.helper`), so a
-    stable one would import submodules outside this import's private package.
+    stable one would import submodules outside this import's private package. Loading such a drop-in again, when it
+    defines a part or event kind there or in a module it imports, raises `RedefinedKindError`, saying to restart Pax.
     """
     is_package = path.name == '__init__.py'
     root = path.parent.parent if is_package else path.parent
@@ -85,15 +93,39 @@ def import_file(name: str, path: Path, source: bytes | None = None) -> ModuleTyp
         sys.modules[stable] = module
     try:
         exec(compile(code, str(path), 'exec'), module.__dict__)  # Explicitly trusted plugin source.
-    except BaseException:
+    except BaseException as exc:
         if stable != qualified:
             # A class the file defined before it raised took over its kind's registration: give it back.
             _restore_kinds(stable, before)
         forget_file(module)
+        if _kind_of_an_earlier_import(exc, folder, namespace):
+            raise RedefinedKindError(
+                f'Restart Pax to load {name} again: it defines part or event kinds in a package or a module it '
+                "imports, which can't be redefined in a running process."
+            ) from exc
         raise
     if stable != qualified:
         _refuse_changed_kinds(stable, before, module)
     return module
+
+
+def _kind_of_an_earlier_import(exc: BaseException, folder: str, namespace: str) -> bool:
+    """Whether `exc` is core refusing a kind because an earlier import of a drop-in in this folder registered it.
+
+    A package drop-in, and a module a single-file drop-in imports, keep their per-import names (see `import_file`),
+    so core takes the class an import defines again as a distinct class claiming the same kind, not a redefinition,
+    and says to pass another name, which would change the kind saved histories hold (#19737). Core raises a plain
+    `UserError`, so its message is matched. Until core matches a redefinition by its file (#19094), loading such a
+    drop-in again needs a restart.
+    """
+    if not (isinstance(exc, UserError) and str(exc).startswith(_DUPLICATE_KIND)):
+        return False
+    earlier = f'{_FOLDER_PACKAGE}_{folder}_'
+    return any(
+        kind.__module__.startswith(earlier) and kind.__module__.partition('.')[0] != namespace
+        for registry in _KIND_REGISTRIES
+        for kind in registry.values()
+    )
 
 
 def _registered_kinds(stable: str) -> dict[tuple[int, str], type[Any]]:
