@@ -327,19 +327,14 @@ class ProbePoint:
     driver: Driver = plain_run
     stores: bool = True
     """Whether the run stores what the hook writes there. After `wrap_run`'s handler, and in `after_run`, the hook's
-    `ctx.messages` is the history the run started from, which the run has replaced, so nothing is stored or held."""
+    `ctx.messages` is the history the run started from, which the run has replaced, so nothing is held, and below
+    `'operator'` nothing it appends or edits in place may be stored."""
     retries: bool = False
     """Whether the hook can ask for another model response with `ModelRetry`."""
 
     @property
     def actions(self) -> tuple[ProbeAction, ...]:
-        # A run that doesn't store the history the hook sees isn't shared with the stored one, so there's no system
-        # prompt there to edit that would be stored.
-        return tuple(
-            action
-            for action in get_args(ProbeAction)
-            if (action != 'edit_in_place' or self.stores) and (action != 'retry' or self.retries)
-        )
+        return tuple(action for action in get_args(ProbeAction) if action != 'retry' or self.retries)
 
 
 @dataclass(frozen=True)
@@ -638,7 +633,9 @@ async def test_what_a_hook_writes_is_held_to_its_capabilitys_authority(
     stored = _text(run.messages)
     if point.stores:
         assert [text for text in WRITES[action] if text not in stored] == []
-    else:
+    elif ceiling != 'operator' or action != 'edit_in_place':
+        # The history the hook sees holds the stored history's messages, so an edit made there in place at
+        # `'operator'` may be stored: only below it must the stored history be unchanged.
         assert _canaries_in(stored) == []
 
     received = await _sent_after(run.messages, point, action, ceiling)
