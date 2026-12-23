@@ -1215,9 +1215,7 @@ class _Loaded:
     stored: list[tuple[str, _Keys, _Words]]
 
 
-def _store_derived(
-    conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, _Words]], format_version: str
-) -> None:
+def _store_derived(conn: sqlite3.Connection, derived: Sequence[tuple[str, _Keys, _Words]], format_version: str) -> None:
     """Keep each stored message's derived keys, unless another process already did or the store released it.
 
     Nothing is kept once a process on a release that serializes messages differently took the index over, so the
