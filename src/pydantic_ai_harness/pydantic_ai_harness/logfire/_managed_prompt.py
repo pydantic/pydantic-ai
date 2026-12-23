@@ -10,17 +10,24 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import logfire
-from logfire.variables import Variable
+from logfire.variables import ResolutionReason, ResolvedVariable, Variable
 from pydantic_handlebars import HandlebarsError
 
 from pydantic_ai import TemplateStr
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    Instrumentation,
+    durable_operation,
+)
+from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 if TYPE_CHECKING:
     from logfire import Logfire
-    from logfire.variables import ResolvedVariable
 
     from pydantic_ai.capabilities.abstract import WrapRunHandler
     from pydantic_ai.run import AgentRunResult
@@ -44,6 +51,26 @@ class _ActivePrompt:
     resolved: ResolvedVariable[str]
     template: TemplateStr[object] | None
     """The compiled template when `render_template=True`, compiled once per run."""
+
+
+@dataclass
+class _Resolution:
+    """A prompt resolution as a durable engine records it: what rebuilds its `ResolvedVariable` on replay."""
+
+    value: str
+    label: str | None
+    version: int | None
+    reason: ResolutionReason
+
+
+_RESOLVE_OPERATION = 'resolve'
+
+_DURABLE_RESOLVE_PATCH = 'pydantic_ai_harness.managed_prompt.durable_resolve'
+"""Marks durable runs that record the prompt resolution as the `resolve` operation.
+
+A run recorded before it resolved the variable inline, so its replay resolves inline too and schedules no operation
+its history doesn't have.
+"""
 
 
 def _is_template_variable(variable: Variable[str]) -> bool:
@@ -243,6 +270,10 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         active = self._active.get()
         return active.resolved if active is not None else None
 
+    def durable_traits(self) -> DurableTraits:
+        """The resolution's replay patch, so a durable run recorded before it was an operation replays inline."""
+        return DurableTraits(replay_patches=(_DURABLE_RESOLVE_PATCH,))
+
     def get_ordering(self) -> CapabilityOrdering:
         """Run outermost so the prompt's baggage envelops the whole run, including the run span."""
         return CapabilityOrdering(position='outermost', wraps=[Instrumentation])
@@ -278,7 +309,7 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         else:
             attributes = self.attributes
 
-        resolved = self._variable.get(targeting_key=targeting_key, attributes=attributes, label=self.label)
+        resolved = await self._resolve(ctx, targeting_key, attributes)
         template = None
         if self.render_template:
             resolved, template = self._compile_template(resolved, targeting_key, attributes)
@@ -288,6 +319,35 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
                 return await handler()
             finally:
                 self._active.reset(token)
+
+    async def _resolve(
+        self, ctx: RunContext[AgentDepsT], targeting_key: str | None, attributes: Mapping[str, Any] | None
+    ) -> ResolvedVariable[str]:
+        """Resolve the prompt, through a durable operation when the run has a durable engine.
+
+        Under a durable engine, the resolution is recorded once, so a replay or a resume on another worker reuses it
+        rather than resolving again and perhaps picking another version partway through the run. The rebuilt
+        resolution then has no `exception` or `composed_from`. Without one, or replaying a run recorded before the
+        resolution was recorded, it's Logfire's own resolution.
+        """
+        dispatched = durable_operation_dispatch(ctx, self, _RESOLVE_OPERATION) is not None
+        if not dispatched or not await replay_patched(ctx, _DURABLE_RESOLVE_PATCH):
+            return self._variable.get(targeting_key=targeting_key, attributes=attributes, label=self.label)
+        recorded = await self._resolve_recorded(ctx, targeting_key, None if attributes is None else dict(attributes))
+        return ResolvedVariable(
+            name=self._variable.name,
+            value=recorded.value,
+            label=recorded.label,
+            version=recorded.version,
+            reason=recorded.reason,
+        )
+
+    @durable_operation(_RESOLVE_OPERATION)
+    async def _resolve_recorded(
+        self, ctx: RunContext[AgentDepsT], targeting_key: str | None, attributes: dict[str, Any] | None
+    ) -> _Resolution:
+        resolved = self._variable.get(targeting_key=targeting_key, attributes=attributes, label=self.label)
+        return _Resolution(value=resolved.value, label=resolved.label, version=resolved.version, reason=resolved.reason)
 
     def _compile_template(
         self, resolved: ResolvedVariable[str], targeting_key: str | None, attributes: Mapping[str, Any] | None

@@ -51,6 +51,7 @@ from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Wo
 from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
@@ -998,6 +999,27 @@ class TestUserLevelSkills:
         listings = _parts_of(second.all_messages(), 'skills.listing')
         assert [part.content for part in listings] == ['alpha: Alpha help.', 'alpha: Alpha help.']
         assert _parts_of(post_compaction_window(second.all_messages()), 'skills.listing') == listings[1:]
+
+    async def test_a_loaded_user_skill_survives_a_compaction_that_drops_its_load(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'skills', 'alpha', description='Alpha help.', body='Alpha directions.')
+        model, _, _ = _calling(ToolCallPart('load_skill', {'name': 'alpha'}))
+        agent = Agent(model, capabilities=[Skills('skills'), LocalWorkspace(tmp_path, authority='user')])
+        first = await agent.run('go')
+        [loaded] = _parts_of(first.all_messages(), 'skills.skill')
+        history = [*first.all_messages(), ModelRequest(parts=[UserPromptPart('more')])]
+
+        sliding = SlidingWindowCompaction(keep_messages=1, preserve_first_user_message=False)
+        result = await Agent(TestModel(), capabilities=[sliding]).compact_history(history)
+
+        # The `load_skill` call and its result are dropped, but the skill's instructions are kept after the compaction.
+        assert result.compactions
+        compacted = result.all_messages()
+        assert not any(
+            isinstance(part, ToolCallPart | ToolReturnPart) and part.tool_name == 'load_skill'
+            for message in compacted
+            for part in message.parts
+        )
+        assert _parts_of(post_compaction_window(compacted), 'skills.skill') == [loaded]
 
     async def test_each_skill_takes_its_own_tier(self, tmp_path: Path) -> None:
         _write_skill(tmp_path / 'skills', 'own', description='Own help.', body='Own directions.')

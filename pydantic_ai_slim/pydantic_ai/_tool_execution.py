@@ -46,7 +46,7 @@ from ._tool_status import (
     TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
     pending_output_refusal,
 )
-from ._usage_reservations import ToolCallReservation, reserved_tool_calls
+from ._usage_reservations import ToolCallReservation, reserved_tool_calls, reserves
 from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
@@ -943,7 +943,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         The check also counts the calls other runs sharing this usage (delegates, or the run that delegated to
         this one) have reserved but not finished. A gate call counts as two, as it does once it has run.
         """
-        if self.ctx.deps.usage_limits.tool_calls_limit is None or not calls:
+        if not calls or not reserves(self.ctx.deps.usage_limits.tool_calls_limit):
             return
         usage = self.ctx.state.usage
         if self.tool_call_reservation is None:

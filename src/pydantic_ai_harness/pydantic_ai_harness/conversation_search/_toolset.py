@@ -215,11 +215,7 @@ def _format_request_part(part: ModelRequestPart) -> str | None:
         case UserPromptPart():
             return f'User: {" ".join(user_prompt_texts(part))}'
         case SystemPromptPart():
-            # Defensive for sources that do not filter compaction artifacts;
-            # `SnapshotHistorySource` already excludes them from the corpus.
-            if part.content.startswith(SUMMARY_PREFIX):
-                return '[Compaction summary]'
-            return f'System: {part.content}'
+            return _format_system_prompt(part)
         case InstructionDeltaPart():
             return f'System: {part.render()}'
         case ToolReturnPart():
@@ -269,6 +265,21 @@ def _format_request_part(part: ModelRequestPart) -> str | None:
             if TYPE_CHECKING:
                 assert_never(part)
             return None
+
+
+def _format_system_prompt(part: SystemPromptPart) -> str | None:
+    """A system prompt's line of index text, or `None` for a request-scoped one.
+
+    A request-scoped prompt applied to its own request only, so it isn't conversation, and the excerpt leaves it out:
+    indexing it would rank a message on text its excerpt never shows.
+    """
+    # Defensive for sources that do not filter compaction artifacts;
+    # `SnapshotHistorySource` already excludes them from the corpus.
+    if part.content.startswith(SUMMARY_PREFIX):
+        return '[Compaction summary]'
+    if part.scope == 'request':
+        return None
+    return f'System: {part.content}'
 
 
 def _format_capability_part(part: CapabilityPart) -> str | None:
