@@ -14,9 +14,16 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    on_event,
+)
 from pydantic_ai.exceptions import SkipModelRequest, UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -58,6 +65,7 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_harness.system_reminders import GoalReanchor, LLMReminder, SystemReminders
 from pydantic_ai_harness.tool_call_judge import ToolCallJudge
 from pydantic_ai_harness.trajectory_judge import TrajectoryJudge
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.sub_agents._sent import AGENT_CONSENT_INSTRUCTION, AGENT_MESSAGE_NOTE, AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import (
@@ -1439,3 +1447,72 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
         parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
         assert len(parts) == 1 and isinstance(parts[0], ParentMessagePart)
         assert parts[0].content == snapshot('An earlier task I sent you was blocked by a guardrail, so it is left out.')
+
+class _KeepLastExchange(AbstractCapability[object]):
+    """Summarizes everything but the latest exchange, as a summarizing compaction would."""
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summary')
+        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep')
+
+
+class TestCreatedAgentInstructionsAcrossCompaction:
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    @pytest.mark.parametrize('task_authority', ['none', 'user'])
+    async def test_a_created_agents_instructions_survive_a_compaction(self, task_authority: TaskAuthority) -> None:
+        """The instructions reach the model on every request, as they would in the agent's own instructions."""
+        calls = iter(['compact_now', 'noop', None])
+        seen: list[bool] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(CREATED_INSTRUCTIONS in str(messages))
+            if (name := next(calls)) is not None:
+                return ModelResponse(parts=[ToolCallPart(tool_name=name, args={})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                _KeepLastExchange(),
+                DelegatedTask(TASK, task_authority=task_authority, instructions=CREATED_INSTRUCTIONS),
+            ],
+        )
+
+        @agent.tool
+        def compact_now(ctx: RunContext[object]) -> str:
+            ctx.request_compaction()
+            return 'compacting'
+
+        @agent.tool_plain
+        def noop() -> str:
+            return 'ok'
+
+        result = await agent.run(TASK)
+
+        assert seen == [True, True, True]
+        assert any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_a_task_without_instructions_is_compacted_like_a_prompt(self) -> None:
+        """Only a created agent's instructions are kept: a task on its own is summarized, as a user's prompt is."""
+        calls = iter(['compact_now', None])
+        seen: list[bool] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append('4411' in str(messages))
+            if (name := next(calls)) is not None:
+                return ModelResponse(parts=[ToolCallPart(tool_name=name, args={})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn), capabilities=[_KeepLastExchange(), DelegatedTask(TASK, task_authority='none')]
+        )
+
+        @agent.tool
+        def compact_now(ctx: RunContext[object]) -> str:
+            ctx.request_compaction()
+            return 'compacting'
+
+        await agent.run(TASK)
+
+        assert seen == [True, False]
