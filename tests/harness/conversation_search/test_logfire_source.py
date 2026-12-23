@@ -43,6 +43,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search import (
     ConversationSearchToolset,
     LogfireHistorySource,
@@ -193,7 +194,8 @@ class TestTraceMessages:
         ]
         messages = await _history(raw)
         assert messages == [
-            ModelRequest(parts=[SystemPromptPart(content='be brief', timestamp=IsDatetime())]),
+            # A system prompt is left out: see `test_leaves_out_system_prompts_but_compaction_summaries`.
+            ModelRequest(parts=[]),
             ModelRequest(
                 parts=[
                     UserPromptPart(content='ship it', timestamp=IsDatetime()),
@@ -281,7 +283,7 @@ class TestTraceMessages:
         ]
         not_recorded = '[content not recorded]'
         assert await _history(raw) == [
-            ModelRequest(parts=[SystemPromptPart(content=not_recorded, timestamp=IsDatetime())]),
+            ModelRequest(parts=[]),
             ModelRequest(parts=[UserPromptPart(content=not_recorded, timestamp=IsDatetime())]),
             ModelResponse(
                 parts=[
@@ -363,6 +365,35 @@ class TestTraceMessages:
         ]
         source = LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc')
         for word in ('oldsecret', 'newsecret', 'teapref'):
+            assert await source.search(word, conversation_id=None, run_id=None, limit=3, context_lines=1) == []
+
+    async def test_leaves_out_system_prompts_but_compaction_summaries(self) -> None:
+        """The trace doesn't record a system prompt's scope, so none is recalled, but a compaction summary saved as one.
+
+        A request-scoped prompt (`scope='request'`) applied to its own request only, and the other sources leave it
+        out (#19789). It's recorded exactly like the conversation's own, so both are left out.
+        """
+        summary = f'{SUMMARY_PREFIX}we agreed on freight'
+        recorded = InstrumentationSettings().messages_to_otel_messages(
+            [
+                ModelRequest(
+                    parts=[
+                        SystemPromptPart('ALWAYSON rules'),
+                        SystemPromptPart('ONCEONLY rules', scope='request'),
+                        UserPromptPart('start'),
+                    ]
+                ),
+                ModelRequest(parts=[SystemPromptPart(summary)]),
+            ]
+        )
+        # The trace records a request's system prompts as a message of their own, which stays, empty.
+        assert await _history(recorded) == [
+            ModelRequest(parts=[]),
+            ModelRequest(parts=[UserPromptPart(content='start', timestamp=IsDatetime())]),
+            ModelRequest(parts=[SystemPromptPart(content=summary, timestamp=IsDatetime())]),
+        ]
+        source = LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc')
+        for word in ('alwayson', 'onceonly'):
             assert await source.search(word, conversation_id=None, run_id=None, limit=3, context_lines=1) == []
 
     async def test_ignores_what_is_not_a_message_list(self) -> None:

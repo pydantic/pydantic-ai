@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_scores, tokenize
+from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import HistoryMatch, RunScope
 from pydantic_ai_harness.conversation_search._toolset import DEFAULT_BM25_B, DEFAULT_BM25_K1, format_message
 from pydantic_ai_harness.step_persistence import RunRecord
@@ -261,7 +262,11 @@ def _request_part(part: dict[str, object], role: object, left_out: bool) -> Mode
             tool_call_id=str(part.get('id', '')),
         )
     if kind == 'text' and role == 'system':
-        return SystemPromptPart(content=_content(part))
+        content = _content(part)
+        # The trace doesn't record a system prompt's scope, so one that applied to a single request (`scope='request'`)
+        # can't be told from the conversation's own, and the other sources leave those out. Only a compaction summary
+        # saved as a system prompt, which is the conversation's, is kept.
+        return SystemPromptPart(content=content) if content.startswith(SUMMARY_PREFIX) else None
     if kind == 'text':
         return UserPromptPart(content=_content(part))
     return UserPromptPart(content=f'[{kind}]')
@@ -274,8 +279,10 @@ def otel_to_messages(otel_messages: object, *, start: int = 0) -> list[ModelMess
     parts, so the result is for reading and searching, not for continuing a run. Parts the format holds by reference
     (images, files) become a short text placeholder, as does content a run recorded with `include_content=False` left
     out. Records of state changes between requests are left out, and so are statements of keyed state (`StatePart`),
-    since the trace doesn't record which ones a later statement replaced. Every stored entry from `start` on yields one
-    message, an empty one if it holds no parts, so a message's position matches its position in the stored history.
+    since the trace doesn't record which ones a later statement replaced. System prompts are left out too, but for a
+    compaction summary saved as one, since the trace doesn't record which applied to a single request only. Every
+    stored entry from `start` on yields one message, an empty one if it holds no parts, so a message's position matches
+    its position in the stored history.
     Whether the run left content out is judged from all of its entries, not only those from `start`.
     """
     entries = _list(otel_messages)
@@ -336,6 +343,11 @@ class LogfireHistorySource:
     Logfire stores each run's history as it stood when the run ended, so messages a compaction dropped during that run
     are not searchable, and `run_history` returns the summary that replaced them. When an agent compacts within a run,
     use `StepPersistence` with `SqliteIndexedHistorySource` instead.
+
+    The trace records less about each part than the history does, so this source searches less, or labels it less
+    precisely, than the others: `StatePart` statements and system prompts are left out (see `otel_to_messages`), and
+    what a capability added on the user channel, such as a sub-agent's report or a compaction's note, is recorded as
+    plain user text, so it comes back, and is shown, as the user's words.
     """
 
     def __init__(
