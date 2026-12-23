@@ -1363,6 +1363,24 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         ]
         assert listed.content == {'researcher': 'Researches topics.'}
 
+    async def test_opting_in_without_a_way_to_surface_approvals_fails_the_delegation(self, tmp_path: Path) -> None:
+        # The documented cost of `'ask'`: a run whose output can't carry `DeferredToolRequests` and that has no
+        # deferred-call handler ends at the first delegation, before the sub-agent runs.
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen = _Seen()
+        agent: Agent[object, str] = Agent(
+            _untrusted_model(seen),
+            capabilities=[
+                SubAgents(agent_folders='agents', untrusted_agents='ask'),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
+        )
+
+        with pytest.raises(UserError, match='`DeferredToolRequests` is not among output types'):
+            await agent.run('go')
+
+        assert seen.child == []
+
     async def test_each_delegation_waits_for_a_person(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         seen = _Seen()
