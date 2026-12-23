@@ -819,8 +819,9 @@ for resolution, labels, and backend requirements.
 Below `'operator'` workspace authority, each walk-up or extra-source file is read at `authority_of(path)` (an
 ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
-file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
-(again when it changes; a compaction during the run keeps it, with `CompactionSurvival(lifetime='run')`).
+file tools, and an ancestor's or extra source's lowered file is stated as a workspace-sourced `ContextFileState`
+(a `StatePart` keyed `repo_context:file:<label>`, or by a digest for a label no key can hold: stated again as a diff
+when it changes and in full after a compaction, withdrawn when gone).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
 (from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
 `position='before'`, framed so repository files below override them when trusted) or sub-repository directories after

@@ -26,12 +26,12 @@ _PATHS = TypeAdapter(list[str])
 
 
 def _file_key(part: ContextFilePart | ContextFileState) -> tuple[str, ...]:
-    """What identifies the file `part` sends: an ancestor's by directory and path, a nested file's by key."""
+    """What identifies the file `part` sends: one an earlier version sent as data by directory and path, else by key."""
     return (part.key,) if isinstance(part, ContextFileState) else (part.directory, part.path)
 
 
 def _file_text(part: ContextFilePart | ContextFileState) -> str | None:
-    """The text of the file `part` sends, or `None` for a nested file it withdraws."""
+    """The text of the file `part` sends, or `None` for a file it withdraws."""
     return part.text if isinstance(part, ContextFileState) else part.content
 
 
@@ -134,10 +134,10 @@ class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     async def on_turn_end(self, event: TurnEnd) -> None:
         """Note whether the turn sent the model an instruction file whose text differs from what it had sent.
 
-        A walk-up change is appended to the `RepoContext` block. A file sent as a `ContextFilePart`, as an ancestor's
-        below `'operator'` authority is, or stated as a `ContextFileState`, as a nested file is, counts when its text
-        differs from the file's earlier one; a file's first statement, one stated again unchanged, as after a
-        compaction or when its authority changed its voice, and a withdrawal change nothing.
+        A walk-up change is appended to the `RepoContext` block. A file stated as a `ContextFileState`, as a nested
+        file is and an ancestor's below `'operator'` authority, or sent as a `ContextFilePart`, as an earlier version
+        sent them, counts when its text differs from the file's earlier one; a file's first statement, one stated again
+        unchanged, as after a compaction or when its authority changed its voice, and a withdrawal change nothing.
         """
         if event.result is None:
             return
