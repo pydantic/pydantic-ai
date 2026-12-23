@@ -307,6 +307,8 @@ async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_leaves_the
     assert await _restored([standing, legacy]) == [standing]
     dynamic = SystemPromptPart('Summary of previous conversation:\n\nKept up to date.', dynamic_ref='summary')
     assert await _restored([standing, dynamic]) == [standing, dynamic]
+    appended = SystemPromptPart('Summary of previous conversation:\n\nAppended to.', context_id='system_prompt:summary')
+    assert await _restored([standing, appended]) == [standing, appended]
 
 
 @pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])
