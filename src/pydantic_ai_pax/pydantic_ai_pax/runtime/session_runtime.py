@@ -180,7 +180,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_scope,
 )
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.copy_response import copy_command
+from pydantic_ai_pax.ui.copy_response import run_copy_command
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -962,7 +962,7 @@ def _register_builtin_commands(
         Command(
             name='copy',
             description="Copy the last response's Markdown to the clipboard; /copy N copies the Nth-latest",
-            handler=lambda args: copy_command(args, messages=shell().session.messages, copy=shell().copy),
+            handler=lambda args: run_copy_command(args, messages=shell().session.messages, copy=shell().copy),
             during_turn=True,
             args_during_turn=True,
         )

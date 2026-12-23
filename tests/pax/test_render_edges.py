@@ -30,6 +30,7 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.rendering import render_markdown
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from tests.conftest import no_leaked_tasks
 
 
@@ -365,7 +366,12 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
 # override and isolate that could reorder a span, and a real control, stay escaped.
 _JOINED = '👨\u200d👩\u200d👧 می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا'
 _HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07'
-_HOSTILE_ESCAPED = '\\x202eevil\\x202c \\x2066x\\x2069 \\x07'
+_HOSTILE_ESCAPED = '\\u202eevil\\u202c \\u2066x\\u2069 \\x07'
+
+
+def test_an_escape_reads_the_same_at_any_width() -> None:
+    r"""A code point above U+00FF is escaped at its full width, so U+202E can't read as `\x20` and the text `2e`."""
+    assert terminal_text('\x07\u202e\U000e0001') == '\\x07\\u202e\\U000e0001'
 
 
 @pytest.mark.parametrize('path', ['streamed answer', 'replayed answer'])
@@ -387,9 +393,9 @@ async def test_code_in_an_answer_still_escapes_joiners_and_direction_marks(path:
     else:
         raw = render_markdown(source=text, width=200, thinking=False, colors=None)
     shown = Text.from_ansi(raw).plain
-    assert 'rm\\x200f -r' in shown
-    assert './build\\x200f/cache' in shown
-    assert 'https://example.com/a\\x200f/b' in shown
+    assert 'rm\\u200f -r' in shown
+    assert './build\\u200f/cache' in shown
+    assert 'https://example.com/a\\u200f/b' in shown
     assert '\u200eשלום' in shown
     assert '👨\u200d👩\u200d👧 docs' in shown, 'a link label is prose'
     assert '\u200f' not in raw, 'no mark reaches the screen or a link target'
@@ -425,5 +431,5 @@ async def test_tool_arguments_still_escape_joiners_and_direction_marks() -> None
     await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'a\u200cb\u200fc'})))
     await renderer.finish()
     shown = output.getvalue()
-    assert 'a\\x200cb\\x200fc' in shown
+    assert 'a\\u200cb\\u200fc' in shown
     assert '\u200c' not in shown and '\u200f' not in shown
