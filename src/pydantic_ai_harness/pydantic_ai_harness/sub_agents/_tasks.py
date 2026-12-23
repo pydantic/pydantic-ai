@@ -17,7 +17,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from functools import partial
-from glob import escape as glob_escape
 from pathlib import Path
 from stat import S_IMODE, S_ISLNK, S_ISREG
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
@@ -490,7 +489,7 @@ def _unlink_saved(directory: Path, task_ids: Collection[str], entries: dict[str,
     """Delete the saved files of `task_ids`, and the temporary files a killed save of one left, then save `entries`."""
     for task_id in task_ids:
         (directory / f'{task_id}.json').unlink(missing_ok=True)
-        _remove_stale_temporaries(directory, f'{glob_escape(task_id)}.*.tmp')
+        _remove_stale_temporaries(directory, prefix=f'{task_id}.')
     _write_index(directory, entries)
 
 
@@ -498,14 +497,21 @@ _STALE_TEMPORARY_SECONDS = 60 * 60
 """How old a temporary file must be before it is taken for one a killed save left, rather than one a save is writing."""
 
 
-def _remove_stale_temporaries(directory: Path, pattern: str = '*.tmp') -> None:
-    """Remove the temporary files matching `pattern` that a save killed mid-write left in `directory`.
+_SAVE_TEMPORARY = re.compile(rf'(?:[0-9a-f]{{32}}\.[a-z0-9_]+|{re.escape(_INDEX)}\.[0-9a-f]{{32}})\.tmp')
+"""The names saves give their temporary files: `<id>.<random>.tmp` from `mkstemp`, and `.index.<hex>.tmp`."""
 
-    A save writes its temporary file and renames it into place within moments, so one older than
-    `_STALE_TEMPORARY_SECONDS` belongs to no live writer, in this process or another sharing the directory.
+
+def _remove_stale_temporaries(directory: Path, *, prefix: str = '') -> None:
+    """Remove the temporary files starting with `prefix` that a save killed mid-write left in `directory`.
+
+    Only names a save gives its temporary file count, so a file of the user's own in the same directory stays. A save
+    writes its temporary file and renames it into place within moments, so one older than `_STALE_TEMPORARY_SECONDS`
+    belongs to no live writer, in this process or another sharing the directory.
     """
     cutoff = time.time() - _STALE_TEMPORARY_SECONDS
-    for path in directory.glob(pattern):
+    for path in directory.glob(f'{prefix}*.tmp'):
+        if not _SAVE_TEMPORARY.fullmatch(path.name):
+            continue
         with suppress(OSError):
             status = path.lstat()
             if S_ISREG(status.st_mode) and status.st_mtime < cutoff:

@@ -1443,18 +1443,19 @@ async def test_temporary_files_a_killed_save_left_are_removed_once_stale(tmp_pat
     Not a VCR test: this is files on disk, which no provider exchange involves.
     """
     record = settled_task('a' * 32)
-    stale = [tmp_path / f'{record.id}.x1.tmp', tmp_path / '.index.ff.tmp']
+    stale = [tmp_path / f'{record.id}.x1.tmp', tmp_path / f'.index.{"c" * 32}.tmp']
     fresh = tmp_path / f'{record.id}.x2.tmp'
-    directory_named_tmp = tmp_path / 'old.tmp'
-    for path in [*stale, fresh]:
+    directory_named_tmp = tmp_path / f'{record.id}.dir.tmp'
+    users_own = tmp_path / 'notes.tmp'
+    for path in [*stale, fresh, users_own]:
         path.write_bytes(b'{')
     directory_named_tmp.mkdir()
-    for path in [*stale, directory_named_tmp]:
+    for path in [*stale, directory_named_tmp, users_own]:
         age(path, 2 * 60 * 60)
     async with DelegationTasks(directory=tmp_path).opened() as owner:
         assert await owner.restore(record)
     assert sorted(path.name for path in tmp_path.iterdir() if path.suffix == '.tmp') == sorted(
-        [fresh.name, directory_named_tmp.name]
+        [fresh.name, directory_named_tmp.name, users_own.name]
     )
 
     age(fresh, 2 * 60 * 60)
