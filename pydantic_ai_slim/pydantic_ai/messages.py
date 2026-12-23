@@ -4870,7 +4870,8 @@ class CompactionPart:
 
     Never sent to the model, and left out of the serialized part when `None`. Equality leaves it out too: it says
     where the replaced history came from rather than what the part is, so a compacted history compares as it did
-    before the field existed.
+    before the field existed. A capability below `'operator'` still can't change it on a part it received: its hooks
+    are checked for that edit as for any other.
     """
 
     part_kind: Literal['compaction'] = 'compaction'
