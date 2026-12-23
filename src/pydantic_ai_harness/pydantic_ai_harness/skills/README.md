@@ -11,8 +11,6 @@ the `load_capability` tool to receive that skill's instructions.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/skills/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Skills: load SKILL.md instructions on demand
@@ -213,7 +211,9 @@ out of the catalog, the instructions and every tool definition, but:
   user's `SKILL.md`. A conversation lists a skill once, again when its listing
   changes, and again after a compaction drops it.
 - `load_skill` adds the skill's instructions to the conversation right after its
-  result, framed the same way, rather than returning them as tool output.
+  result, framed the same way, rather than returning them as tool output. A
+  compaction keeps the latest copy of each loaded skill's instructions, as it
+  keeps a skill loaded with `load_capability`.
 
 Realtime sessions don't call `before_model_request`, so they warn instead of
 adding these listings to the conversation. The model can still call `list_skills`.

@@ -73,10 +73,12 @@ from pydantic_ai_harness.compaction._fallback_window import (
 )
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotStore
 from pydantic_ai_harness.work_log import FileWorkLogStore, InMemoryWorkLogStore, WorkLog
-from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source, search_index
+from pydantic_ai_pax.builtin_plugins.coder_recall import conversation_source
 from pydantic_ai_pax.builtin_plugins.work_logs import WORK_LOGS, SessionWorkLogStore, tasks_folder
 from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.models.claude_code import ACCOUNT as CLAUDE_AGENT_ACCOUNT
 from pydantic_ai_pax.models.decision_model import decision_model
+from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import (
     Conversation,
     ConversationChanged,
@@ -388,6 +390,8 @@ def build_chain(
     work_log: WorkLog[None] | None = None,
     judge: Model | None = None,
     explicit: bool = False,
+    summarization_model: Model | str | None = None,
+    drop_summarizer: bool = False,
     summarization_capabilities: Sequence[AbstractCapability[None]] = (),
     judge_capabilities: Sequence[AbstractCapability[None]] = (),
 ) -> FallbackCompaction[None]:
@@ -402,7 +406,8 @@ def build_chain(
     fits its target, which would leave `/compact` nothing to do below the threshold.
 
     With `native` on and `summarization`, `NativeCompaction` leads, except for
-    `/compact`, which asks the conversation for it first.
+    `/compact`, which asks the conversation for it first. A `summarization_model` the caller resolved
+    replaces the configured string; `drop_summarizer` leaves the sliding window alone.
 
     The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
     the agent: it calls no model, so no `judge` leads it and no failure of its own falls back to truncation.
@@ -419,9 +424,9 @@ def build_chain(
             raise ValueError('The `reset` strategy needs the `WorkLog` registered on the agent.')
         chain = [ResetCompaction(work_log)]
     else:
-        if config.strategy == 'summarization':
+        if config.strategy == 'summarization' and not drop_summarizer:
             summarizer = SummarizingCompaction(
-                model=config.summarization_model,
+                model=config.summarization_model if summarization_model is None else summarization_model,
                 keep_tokens=config.protected_tokens,
                 summarization_capabilities=summarization_capabilities,
             )
@@ -609,22 +614,53 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         """
         self.chain = build_chain(settings, work_log=self.work_log, summarization_capabilities=self._recorder)
         self._models = AsyncExitStack()
+        self._summarization_model: Model | str | None = None
+        """The summarization model `prepare` resolved for a plain `claude-agent:` name, else unset to use the setting."""
+        self._summarization_off = False
+        """Whether resolving that name failed, leaving the sliding window alone."""
 
     async def prepare(self) -> None:
         if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
             return
+        judge: Model | None = None
         try:
             judge = await decision_model(self.host, self._models)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
             self.host.warn(f'Relevance compaction is off: {exc}')
-            return
-        if judge is not None:
+        await self._resolve_summarizer()
+        if judge is not None or self._summarization_model is not None or self._summarization_off:
             self.chain = build_chain(
                 self.settings,
                 judge=judge,
+                summarization_model=self._summarization_model,
+                drop_summarizer=self._summarization_off,
                 summarization_capabilities=self._recorder,
                 judge_capabilities=self._recorder,
             )
+
+    async def _resolve_summarizer(self) -> None:
+        """Resolve a plain `claude-agent:NAME` summarization model through the host's resolver.
+
+        Profile (`provider@profile:model`), pool (`provider@*:model`) and `chain:` names stay raw
+        strings: core's `infer_model` rejects them with `Unknown model`.
+        """
+        if self.settings.strategy != 'summarization' or (name := self.settings.summarization_model) is None:
+            return
+        try:
+            ref = parse_model(name)
+        except ValueError:
+            return
+        if ref.provider != CLAUDE_AGENT_ACCOUNT or ref.profile is not None:
+            return
+        try:
+            resolved = await self.host.resolve_model(name)
+        except UserError as exc:  # Compaction keeps working without a summary.
+            self.host.warn(f'Summarization is off: {exc}')
+            self._summarization_off = True
+            return
+        self._summarization_model = (
+            await self._models.enter_async_context(resolved) if isinstance(resolved, Model) else resolved
+        )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         reset = self.settings.strategy == 'reset'
@@ -726,10 +762,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             # Owner-only before a task's folder is made inside it, as `mkdir` leaves the parents it makes open.
             await anyio.to_thread.run_sync(partial(folder.mkdir, mode=0o700, parents=True, exist_ok=True))
         await self._inherit_work_log()
-        if self.settings.search_history and (index := search_index(self.host.conversation.step_store)) is not None:
-            # `search_history` scans the conversation's steps until the index is built, which `coder` builds only
-            # with its own `conversation_search` on; the session's plugins share one build, stopped by the last.
-            index.start(self)
 
     def _tasks_folder(self, conversation_id: str) -> Path | None:
         """The folder of the work logs of the tasks a conversation started, beside its own log."""
@@ -759,8 +791,6 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self.host.status.context_window = None
         self.host.status.context_alert = False
         await self._models.aclose()
-        if (index := search_index(self.host.conversation.step_store)) is not None:
-            await index.stop(self)
 
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.
@@ -803,6 +833,8 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 self.settings.model_copy(update={'protected_tokens': tail}),
                 work_log=self.work_log,
                 explicit=True,
+                summarization_model=self._summarization_model,
+                drop_summarizer=self._summarization_off,
                 summarization_capabilities=self._recorder,
             )
             after = await compact_now(

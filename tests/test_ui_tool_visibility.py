@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, CancellationToken, ToolKind, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ToolSearch, WrapModelRequestHandler
 from pydantic_ai.conversation import ConversationTypeAdapter
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, SkipModelRequest, ToolFailed
 from pydantic_ai.messages import (
@@ -2006,7 +2006,11 @@ async def test_private_tool_availability_round_trips_through_a_client_held_histo
 @pytest.mark.moves_cache_prefix(reason='the run reveals tools mid-run and then withdraws them')
 @pytest.mark.parametrize('protocol', PROTOCOLS)
 async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: ProtocolName):
-    """The stream knows a `'private'` tool by its definition, so its reveal is left out before any call to it."""
+    """A `'private'` tool's reveal is left out before any call to it, from the stream and from a dump of the history.
+
+    The stream knows the tool by its definition. The dump has only the history, whose reveal records the tool as
+    `'private'`, including after the history is stored and loaded.
+    """
     if protocol == 'ag_ui' and parse_ag_ui_version(DEFAULT_AG_UI_VERSION) < ACTIVITY_EVENTS_VERSION:
         pytest.skip('this ag-ui-protocol has no activity events to carry a tool reveal')  # pragma: lax no cover
     run = await run_adapter(protocol, revealing_agent([], call_secret=False))
@@ -2014,6 +2018,291 @@ async def test_stream_leaves_out_a_private_tool_no_call_has_stamped(protocol: Pr
     assert availability_records(run.messages) == [(['secret', 'gadget'], []), ([], ['gadget', 'secret'])]
     assert 'secret' not in run.wire
     assert len([event for event in run.tool_events() if 'gadget' in json.dumps(event)]) == 1
+    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(run.messages))
+    for messages in (run.messages, stored):
+        dumped = dump(protocol, messages)
+        assert 'secret' not in dumped
+        assert dumped.count('gadget') == 1
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_private_tool_revealed_by_a_tool_return_stays_out_of_a_dump(protocol: ProtocolName):
+    """A `'private'` tool a tool return reveals is stamped on the reveal, so a dump leaves its name out.
+
+    The model never calls it, so no call stamps it: only the reveal's own record can keep its name out.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('finder', {}, tool_call_id='call_0')])
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def finder() -> ToolReturn[str]:
+        return ToolReturn(return_value='found', tools=['secret_lookup', 'gadget', 'no_such_tool'])
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    def secret_lookup() -> str:
+        return SECRET  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    result = await agent.run('Find tools.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget', 'no_such_tool'],
+            _private_tools=['secret_lookup'],
+            tool_call_id='call_0',
+        )
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'secret_lookup' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_private_tool_of_a_capability_loaded_from_code_stays_out_of_a_dump(protocol: ProtocolName):
+    """A capability loaded from code stamps its `'private'` tool on the reveal, so a dump leaves its name out."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('open_case', {}, tool_call_id='call_0')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def vault_status() -> str:
+        return SECRET  # pragma: no cover
+
+    @toolset.tool_plain
+    def vault_gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    vaults = Capability[None](id='vaults', description='Vault tools.', toolsets=[toolset], defer_loading=True)
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[vaults])
+
+    @agent.tool
+    def open_case(ctx: RunContext[None]) -> str:
+        return f'loaded: {ctx.load_capability("vaults")}'
+
+    result = await agent.run('Check the vault.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['vault_gadget', 'vault_status'], _private_tools=['vault_status'], tool_call_id='call_0'
+        )
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'vault_status' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('vault_gadget') == 1
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+async def test_a_repeated_private_reveal_is_pruned_to_the_new_tools(protocol: ProtocolName):
+    """A step's second reveal of a `'private'` tool is pruned to the tools it newly reveals, keeping the name out."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('finder', {}, tool_call_id='call_0'),
+                ToolCallPart('finder', {}, tool_call_id='call_1'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None))
+
+    @agent.tool
+    def finder(ctx: RunContext[None]) -> ToolReturn[str]:
+        tools = ['secret_lookup'] if ctx.tool_call_id == 'call_0' else ['secret_lookup', 'gadget', 'secret_other']
+        return ToolReturn(return_value='found', tools=tools)
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    def secret_lookup() -> str:
+        return SECRET  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    def secret_other() -> str:
+        return SECRET  # pragma: no cover
+
+    @agent.tool_plain(defer_loading=True)
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    result = await agent.run('Find tools.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup'], _private_tools=['secret_lookup'], tool_call_id='call_0'
+        ),
+        ToolAvailabilityDeltaPart(
+            tools_added=['gadget', 'secret_other'], _private_tools=['secret_other'], tool_call_id='call_1'
+        ),
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'secret_lookup' not in dumped
+    assert 'secret_other' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+@pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`')
+async def test_a_private_tool_revealed_by_load_capability_stays_out_of_a_dump(protocol: ProtocolName):
+    """A capability the model loads stamps its `'private'` tool on the reveal.
+
+    Its definition isn't prepared yet when the reveal is built, so the loader's own naming carries the stamp.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not any(part.tool_name == 'load_capability' for part in returns):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'example'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def secret_tool() -> str:
+        return SECRET  # pragma: no cover
+
+    @toolset.tool_plain
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    example = Capability[None](id='example', description='Example capability.', defer_loading=True, toolsets=[toolset])
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[example, ToolSearch()])
+
+    result = await agent.run('Use the example tools.')
+
+    reveals = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['gadget', 'secret_tool'], _private_tools=['secret_tool'], tool_call_id='load-1'
+        )
+    ]
+    dumped = dump(protocol, result.all_messages())
+    assert 'secret_tool' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+@pytest.mark.filterwarnings('ignore:ag-ui-protocol .* predates the `encrypted_value`')
+async def test_a_private_tool_reconstructed_from_a_load_without_its_reveal_stays_stamped(protocol: ProtocolName):
+    """A history whose load return has no reveal delta gets one stamped when the tools are reconstructed.
+
+    Pre-definition histories carry the load's return but no `ToolAvailabilityDeltaPart`, so `ToolSearch`
+    rebuilds the reveal on the next run; the rebuild must name the `'private'` tool as private.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not any(part.tool_name == 'load_capability' for part in returns):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'example'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def secret_tool() -> str:
+        return SECRET  # pragma: no cover
+
+    @toolset.tool_plain
+    def gadget() -> str:
+        return 'gadget'  # pragma: no cover
+
+    example = Capability[None](id='example', description='Example capability.', defer_loading=True, toolsets=[toolset])
+
+    def make_agent() -> Agent[None, str]:
+        return Agent(FunctionModel(respond), deps_type=type(None), capabilities=[example, ToolSearch()])
+
+    first = await make_agent().run('Use the example tools.')
+    seeded = [
+        replace(message, parts=[part for part in message.parts if not isinstance(part, ToolAvailabilityDeltaPart)])
+        for message in first.all_messages()
+    ]
+    second = await make_agent().run('Again.', message_history=seeded)
+
+    assert ToolAvailabilityDeltaPart(tools_added=['gadget', 'secret_tool'], _private_tools=['secret_tool']) in [
+        part for message in second.all_messages() for part in message.parts
+    ]
+    dumped = dump(protocol, second.all_messages())
+    assert 'secret_tool' not in dumped
+    assert SECRET not in dumped
+    assert dumped.count('gadget') == 1
+
+
+@pytest.mark.moves_cache_prefix(reason='the run reveals deferred tools mid-run')
+async def test_a_load_capability_runs_prepare_tools_no_more_times_than_before():
+    """A load runs `prepare_tools` for the loader's listing and the next request, with no extra pass to stamp its reveal.
+
+    Three passes in all: the first request's, the loader's listing of the loaded capability, and the next
+    request's. Stamping the reveal from the loader's own listing adds none.
+    """
+    calls: list[int] = []
+
+    async def counting(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        calls.append(len(tool_defs))
+        return tool_defs
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if not any(part.tool_name == 'load_capability' for part in returns):
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'example'}, tool_call_id='load-1')])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain(ui_visibility='private')
+    def secret_tool() -> str:
+        return SECRET  # pragma: no cover
+
+    example = Capability[None](id='example', description='Example capability.', defer_loading=True, toolsets=[toolset])
+    agent = Agent(
+        FunctionModel(respond), deps_type=type(None), capabilities=[example, ToolSearch(), PrepareTools(counting)]
+    )
+
+    await agent.run('Use the example tools.')
+
+    assert len(calls) == 3
 
 
 @pytest.mark.moves_cache_prefix(reason='the run loads a capability and then unloads it')

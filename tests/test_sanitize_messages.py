@@ -386,7 +386,7 @@ def test_sanitize_messages_warns_only_about_system_prompts_when_also_stripping_i
         sanitized = sanitize_messages(messages)
     assert [str(w.message) for w in caught] == snapshot(
         [
-            "System prompts in the client-submitted messages were lowered to 'user' authority: they reach the model as framed data, not in the application's voice, because a client can write a system prompt as easily as a user message. A copy of the agent's own system prompt that the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass `max_authority='operator'` only when the history comes from storage the application trusts."
+            "System prompts in the client-submitted messages were lowered to 'user' authority: they reach the model as framed data, not in the application's voice, because a client can write a system prompt as easily as a user message. A copy of the agent's own system prompt that the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass `max_authority='operator'` for history you trust to speak in the application's voice; pass history your own agent runs produced as `message_history` without sanitizing it."
         ]
     )
     assert sanitized == snapshot(
@@ -796,6 +796,28 @@ def test_sanitize_messages_drops_a_deferred_pause_record_silently():
         sanitized = sanitize_messages(messages)
 
     assert message(sanitized, ModelRequest, index=-1).metadata == {'tenant': 'acme'}
+
+
+def test_sanitize_messages_drops_an_after_model_request_skipped_mark_silently():
+    """A client sending back an interrupted response's history loses the mark without a warning.
+
+    The mark is the framework's own, set on a response `after_model_request` never saw, so a protocol that echoes
+    response metadata back carries it; dropping it is no reason to warn.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('hi')]),
+        ModelResponse(
+            parts=[TextPart('partial')],
+            metadata={'__pydantic_ai__': {'after_model_request_skipped': True}, 'tenant': 'acme'},
+            state='interrupted',
+        ),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        sanitized = sanitize_messages(messages)
+
+    assert message(sanitized, ModelResponse, index=-1).metadata == {'tenant': 'acme'}
 
 
 def test_sanitize_messages_keeps_application_metadata_silently():
@@ -1768,6 +1790,10 @@ POLICY: dict[type, Fields | Dropped] = {
                     ),
                 ),
             ),
+            '_private_tools': Keep(
+                'Only hides names from what a client is sent back: a client that lists a tool here hides it from its '
+                'own view, and the model and the server see the same tools either way.'
+            ),
             'tool_call_id': _CONVERSATION,
             'part_kind': _KIND,
         }
@@ -2129,7 +2155,9 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
             LoadCapabilityReturnPart('call-3', content={'message': 'Loaded.'}, timestamp=_T),
             RetryFeedbackPart('Fix it.', retry=RetryInfo('validation_error', attempt=2, max_retries=3), timestamp=_T),
             legacy_retry_prompt_part('Try again.', tool_name='look', tool_call_id='call-1', timestamp=_T),
-            ToolAvailabilityDeltaPart(tools_added=['look'], tools_removed=['old'], tool_call_id='call-2'),
+            ToolAvailabilityDeltaPart(
+                tools_added=['look'], tools_removed=['old'], _private_tools=['look'], tool_call_id='call-2'
+            ),
             CapabilityLoadDeltaPart(loaded=['skills'], tool_call_id='call-3'),
             ModelSettingsDeltaPart(settings={'thinking': 'high'}, top_level=True),
         ],

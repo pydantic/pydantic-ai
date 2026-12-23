@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
@@ -31,7 +32,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -96,7 +97,7 @@ class Recorder:
                 raise self.record
             if isinstance(self.record, ModelResponse):
                 return self.record
-            return ModelResponse(parts=[TextPart(self.record)], usage=RECORD_USAGE)
+            return ModelResponse(parts=[TextPart(self.record)], usage=copy(RECORD_USAGE))
         self.requests.append(messages)
         return ModelResponse(parts=[TextPart('done')])
 
@@ -152,6 +153,21 @@ class _RecordCountedPriced(_RecordCounted):
 
 COUNTED_COST_LIMITS = UsageLimits(cost_limit=Decimal('0.001'), count_tokens_before_request=True)
 """A cost limit the record request's priced input tokens alone are over, and the run's own requests are under."""
+
+
+@dataclass
+class _GatewayCredential(AbstractCapability[None]):
+    """Adds a credential to each model request where it's sent, as a gateway's tenant token would be."""
+
+    async def resolve_model_settings(self, ctx: ModelResolutionContext[None], *, model: Model) -> ModelSettings | None:
+        return {'extra_headers': {'Authorization': 'Bearer tenant-token'}}
+
+
+class _DurableUnitModel(FunctionModel):
+    """A function model standing in for a durable engine's model, which hands its requests to a durable unit."""
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return True
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -328,7 +344,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
     async def test_automatic_leaves_an_unparseable_record_to_the_next_handler(self, reason: str):
-        recorder = Recorder(record=ModelResponse(parts=[ToolCallPart('search', {'query': 'x'})], usage=RECORD_USAGE))
+        recorder = Recorder(
+            record=ModelResponse(parts=[ToolCallPart('search', {'query': 'x'})], usage=copy(RECORD_USAGE))
+        )
         summarize = Summarize()
         agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction(), summarize])
 
@@ -653,7 +671,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_a_skipped_record_is_priced(self):
         unpriced = ModelResponse(
-            parts=[TextPart('no record')], usage=RECORD_USAGE, model_name='gpt-4o', provider_name='openai'
+            parts=[TextPart('no record')], usage=copy(RECORD_USAGE), model_name='gpt-4o', provider_name='openai'
         )
         model = FunctionModel(Recorder(record=unpriced), model_name='gpt-4o')
         agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
@@ -661,6 +679,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
 
         assert result.usage.cost
+
+    async def test_a_skipped_record_with_a_cost_is_not_repriced(self):
+        priced = ModelResponse(
+            parts=[TextPart('no record')],
+            usage=RequestUsage(input_tokens=900, cache_read_tokens=850, output_tokens=60, cost=Decimal('0.01')),
+            model_name='gpt-4o',
+            provider_name='openai',
+        )
+        model = FunctionModel(Recorder(record=priced), model_name='gpt-4o')
+        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert priced.usage.cost == Decimal('0.01')
+        assert result.usage.cost is not None and result.usage.cost >= Decimal('0.01')
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_compaction_on_a_span(self, capfire: CaptureLogfire):
@@ -798,6 +831,31 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         with pytest.raises(UsageLimitExceeded, match=r'Exceeded the `cost_limit` of 0\.001'):
             await agent.run('next', message_history=history(), compact=True, usage_limits=COUNTED_COST_LIMITS)
         assert recorder.compactions == []
+
+    @pytest.mark.parametrize('durable_unit', [False, True], ids=['sent-here', 'sent-by-a-durable-unit'])
+    async def test_the_record_request_gets_the_settings_capabilities_resolve(self, durable_unit: bool):
+        """The record request goes through `pydantic_ai.direct`, but gets the run's `resolve_model_settings` like its own.
+
+        A model that hands its requests to a durable unit is sent the request's settings alone: the unit adds the
+        resolved ones where it sends the request, so they're never recorded with its input.
+        """
+        recorder = Recorder()
+        model = _DurableUnitModel(recorder) if durable_unit else FunctionModel(recorder)
+        agent = Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[_GatewayCredential(), InContextCompaction()],
+            model_settings={'extra_headers': {'X-Route': 'eu'}},
+        )
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        headers = (info.model_settings or {}).get('extra_headers')
+        if durable_unit:
+            assert headers == {'X-Route': 'eu'}
+        else:
+            assert headers == {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
         recorder = Recorder()

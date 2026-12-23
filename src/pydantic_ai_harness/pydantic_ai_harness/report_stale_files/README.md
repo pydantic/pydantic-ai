@@ -10,8 +10,6 @@ build step changes or deletes the file. The model can't see that, so it keeps wo
 `FileSystem`'s `expected_hash` rejects a stale write, but only once the model writes, and only when it passes the
 hash. `ReportStaleFiles` tells the model before its next request instead.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ## Usage
 
 ```python
@@ -91,6 +89,10 @@ recorded file costs a `realpath`, a `stat` and a read, one file after another, e
 remote workspace each is a round trip, and on a backend without native `realpath` that one runs a shell command, so
 with the defaults a remote sandbox can pay up to 300 sequential round trips per request. `max_checked_bytes` bounds
 the bytes read; lower `max_tracked_files` if requests slow down.
+
+Two `ReportStaleFiles` on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is
+sent once; an option both set takes the later value. A `ReportStaleFiles` passed to a run replaces the agent's. To keep
+two apart, give one its own `id`.
 
 ## Scope
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -25,6 +26,7 @@ from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation,
 from typing_extensions import TypeVar
 
 from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
+from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
 
 if TYPE_CHECKING:
@@ -69,7 +71,10 @@ as a tool, gets:
   replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
   Code the call starts that outlives it, such as a task the tool doesn't await, raises a
   [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
-  The value must be serializable by Pydantic. Two calls running at the same time that change the same state raise:
+  The value must be serializable by Pydantic. Two capabilities of the same class that both hold such state need
+  distinct `id`s, with or without durable execution: instances without an `id` aren't combined, and a tool call
+  raises a [`UserError`][pydantic_ai.exceptions.UserError] if it can't tell their values apart. Two calls running at
+  the same time that change the same state raise:
   see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
   `sequential`, unless each parallel call writes its own state.
 """
@@ -100,6 +105,14 @@ class CapabilityState(Generic[StateT]):
             self.counts(ctx).calls += 1
             return result
     ```
+
+    `for_run` itself shouldn't read or change the state, which emits a `PydanticAIDeprecationWarning` and will raise a
+    [`UserError`][pydantic_ai.exceptions.UserError] in the next major version: the run holds a value for each
+    capability instance, and can copy the instance `for_run` returns, so a value set there wouldn't follow the copy
+    the hooks run on. Set it up in [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run],
+    [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] or another hook instead. A task
+    `for_run` starts, such as a background worker, counts as `for_run` for as long as it runs, because it copies the
+    context it was started in: start one that uses state from a hook instead.
 
     State that only capability hooks read and change works under every durable execution engine as it is, because
     the hooks run in the durable container, which the engine replays. For state a tool reads or changes, pass
@@ -196,6 +209,17 @@ class CapabilityState(Generic[StateT]):
             raise UserError(
                 f'`{self._label}` requires capability state. Use the context a hook or tool receives, or call '
                 '`with_capability_state()` on a hand-built `RunContext` for testing.'
+            )
+        if _FOR_RUN_STORE.get() is store:
+            # TODO(v3): raise a UserError instead of warning.
+            warnings.warn(
+                f"`{self._label}` shouldn't be used in `for_run`. Capability state lives on the run, held for each "
+                'capability instance, and the run can copy the instance `for_run` returns, such as when it merges '
+                "capabilities with the same `id`, so the copy the hooks run on wouldn't see it. Set up state in "
+                '`before_run`, `on_activate` or another hook, and keep values `for_run` computes as fields on the '
+                'instance it returns. This will raise a `UserError` in the next major version.',
+                PydanticAIDeprecationWarning,
+                stacklevel=2,
             )
         return store.get(capability, self)
 
@@ -418,6 +442,45 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
+_FOR_RUN_STORE: ContextVar[CapabilityStateValues | None] = ContextVar(
+    'pydantic_ai.capability_state_for_run', default=None
+)
+
+
+@contextmanager
+def refusing_state_in_for_run(store: CapabilityStateValues | None) -> Generator[None]:
+    """Warn when the `for_run` that runs inside this block uses `CapabilityState` of `store`, the run's values.
+
+    The run holds a value for each capability instance, and can copy the instance `for_run` returns: `combine` merging
+    capabilities with the same `id`, or `with_authority` lowering one. A value `for_run` set wouldn't follow the copy
+    the hooks run on, and one it read could be a value the hooks never see. Keyed by the store, so a run `for_run`
+    starts, with values of its own, reads them as usual.
+    """
+    # Restored with `set` rather than `reset`, as `tool_call_scope` does.
+    previous = _FOR_RUN_STORE.get()
+    _FOR_RUN_STORE.set(store)
+    try:
+        yield
+    finally:
+        _FOR_RUN_STORE.set(previous)
+
+
+@contextmanager
+def outside_for_run() -> Generator[None]:
+    """Let code a `for_run` calls that isn't the capability's own, such as a `DynamicCapability` factory, use state.
+
+    A factory runs from `for_run` on a per-step capability's first step, and from the graph on every later step, so
+    warning inside `for_run` only would warn on the first step alone. The capabilities it returns get their own
+    `for_run`, which warns as usual.
+    """
+    previous = _FOR_RUN_STORE.get()
+    _FOR_RUN_STORE.set(None)
+    try:
+        yield
+    finally:
+        _FOR_RUN_STORE.set(previous)
+
+
 @contextmanager
 def outside_tool_call_scope() -> Generator[None]:
     """Run capability hooks a tool call fires, such as the `on_activate` of a `load_capability` call, on the run's values.
@@ -448,6 +511,8 @@ class CapabilityStateValues:
         self._values: dict[int, tuple[AbstractCapability[Any], dict[CapabilityState[Any], Any]]] = {}
         # The distinct `for_run` copies each source instance resolved to that are still in the run's tree.
         self._live_copies: dict[int, dict[int, AbstractCapability[Any]]] = {}
+        # The (capability, state) pairs a durable unit's change replaces without a conflict check: see `last_writer_wins`.
+        self._last_writer_wins: set[tuple[int, int]] = set()
         # Each retired copy, with the copy that took over its `scope='run'` values.
         self._successors: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
         self._closed = False
@@ -476,6 +541,15 @@ class CapabilityStateValues:
         if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self and not scope.closed:
             return scope.copies.view()
         return self._snapshot()
+
+    def last_writer_wins(self, capability: AbstractCapability[Any], state: CapabilityState[Any]) -> None:
+        """Let the change a call makes to `state` for `capability` replace the value even if something else changed it.
+
+        For a capability that keeps scheduling its tool calls at the same time, as a run a durable engine recorded
+        before it made them sequential must, and that took the last write instead of a conflict before it kept its
+        state here. Private: it's no part of `CapabilityState`.
+        """
+        self._last_writer_wins.add((id(self._handle(capability)), id(state)))
 
     def apply_writes(
         self, root_capability: AbstractCapability[Any], writes: Mapping[str, CapabilityStateWrite]
@@ -523,7 +597,7 @@ class CapabilityStateValues:
             self._succeed(previous[1], handle)
         self._handles[id(source)] = (source, handle)
         live_copies[id(handle)] = handle
-        # State read in `for_run`, before the copy existed, moves to it.
+        # State read before the copy existed, such as by `get_workspace`, which runs before `for_run`, moves to it.
         if (moved := self._values.pop(id(source), None)) is not None:
             _, values = self._values.setdefault(id(handle), (handle, {}))
             values.update(moved[1])
@@ -618,7 +692,8 @@ class CapabilityStateValues:
     def _merge(
         self, capability: AbstractCapability[Any], state: CapabilityState[StateT], base: Any, value: StateT
     ) -> None:
-        if not state._same_value(state._dump(self.get(capability, state)), base):  # pyright: ignore[reportPrivateUsage]
+        replaces = (id(self._handle(capability)), id(state)) in self._last_writer_wins
+        if not replaces and not state._same_value(state._dump(self.get(capability, state)), base):  # pyright: ignore[reportPrivateUsage]
             raise _conflict_error(state)
         self.set(capability, state, value)
 

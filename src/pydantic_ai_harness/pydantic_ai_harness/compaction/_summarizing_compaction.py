@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import warnings
 from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -16,7 +15,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, cast
 from pydantic_ai import messages as _messages  # noqa: F401  # pyright: ignore[reportUnusedImport]
 from pydantic_ai._capability_loads import is_load_part
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._history_data import drop_replaced_context_prompts, render_relabeled_history_as_data
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
@@ -55,17 +55,14 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import with_text
-from pydantic_ai_harness._usage import request_step_usage_limits
-from pydantic_ai_harness._warn import (
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    stacklevel_past_positional_shim,
-)
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
+from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     context_for_compaction,
     count_failed_nested_usage,
+    current_standing,
     declines_for_request_limit,
     handler_result,
     is_manual,
@@ -74,6 +71,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_note,
     split_standing_prompt,
     traced_compaction,
     with_receipts,
@@ -382,14 +380,16 @@ def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
 
     A summary is a `CompactionPart` marked as this capability's own (see `is_summary_part`); the last
     one in the history is the newest. A `CompactionPart` an application wrote itself is not one.
-    Failing that, a history saved by an earlier release holds its summary as a `SystemPromptPart`
-    opening with `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
+    The notes a later handler put after it, such as cleared tool results, are left off: they aren't
+    part of the summary, and a summary updated with them would carry them on. Failing that, a history
+    saved by an earlier release holds its summary as a `SystemPromptPart` opening with
+    `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
     first one is the newest.
     """
     for message in reversed(messages):
         for part in reversed(message.parts):
-            if is_summary_part(part) and part.content:
-                return _without_bridge_prefix(part.content)
+            if is_summary_part(part) and (summary := split_note(part)[0]):
+                return _without_bridge_prefix(summary)
     for message in messages:
         for part in message.parts:
             # A request-scoped prompt (such as a `SystemReminders` reminder) is never a summary, whatever its text.
@@ -528,21 +528,6 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
             'constraints. Use `keep_user_messages=True` to also keep recent user messages verbatim after the summary.'
         )
     },
-)
-@positional_args_deprecated(
-    'model',
-    'max_messages',
-    'max_tokens',
-    'keep_messages',
-    'keep_tokens',
-    'summary_prompt',
-    'tokenizer',
-    'preserve_first_user_message',
-    'incremental',
-    'bridge_prefix',
-    'keep_user_messages',
-    'keep_user_messages_max_chars',
-    'receipts',
 )
 @dataclass
 class SummarizingCompaction(AbstractCapability[AgentDepsT]):
@@ -749,13 +734,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if self.tool_return_max_chars is not None and self.tool_return_max_chars < 1:
             raise ValueError('tool_return_max_chars must be positive.')
         if not _is_valid_summary_prompt(self.summary_prompt):
-            # Such a prompt used to be accepted here, and either fails at the first compaction or
-            # sends no transcript, so warn now rather than break code that constructs one.
-            warnings.warn(
+            raise ValueError(
                 '`summary_prompt` must contain a `{messages}` placeholder and no other replacement field; '
-                'write a literal brace as `{{` or `}}`. This will raise `ValueError` in a future release.',
-                HarnessDeprecationWarning,
-                stacklevel=stacklevel_past_positional_shim(3),
+                'write a literal brace as `{{` or `}}`.'
             )
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
@@ -810,7 +791,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if cutoff is None:
             return None
 
-        # The standing system prompt as core counts it, verbatim: a history from an earlier release can hold its
+        # The standing system prompt as core counts it: a history from an earlier release can hold its
         # summaries there as `SystemPromptPart`s, which stay (they are already sent on every request) until a reset.
         system_parts, after_standing = split_standing_prompt(messages)
         # Same length as `messages`: only parts inside a message are split.
@@ -832,7 +813,10 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         previous_summary = extract_previous_summary(after_standing) if self.incremental else None
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
         written = await self._summarize(
-            to_summarize,
+            # A replaced value of an `on_change='rewrite'` key was never sent to the model, and a dynamic system prompt
+            # that a later one replaced or withdrew no longer applies, even when what replaced them is in the messages
+            # kept after the summary, so the summarizer isn't shown either.
+            drop_replaced_context_prompts(drop_rewritten_state(to_summarize, history=messages), history=messages),
             ctx,
             previous_summary=previous_summary,
             inherited_settings=inherited_settings,
@@ -849,12 +833,14 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         # on. So only the standing system prompt goes ahead of it; the recent user turns `keep_user_messages` keeps
         # follow it.
         summary_message = summary_request(summary, created_at)
-        standing: list[ModelMessage] = [ModelRequest(parts=system_parts)] if system_parts else []
 
         if previous_summary is not None:
             # The new summary was written as an update of the newest earlier one, so it supersedes any
             # the cutoff kept. Without an anchor the new summary never saw them, so they stay.
             preserved = without_legacy_summaries(preserved)
+        # An appended prompt reads as its latest statement, so a superseded or withdrawn one isn't sent again.
+        current = current_standing(system_parts, messages, [*extra, *preserved])
+        standing: list[ModelMessage] = [ModelRequest(parts=current)] if current else []
         result: list[ModelMessage] = [*standing, summary_message, *extra, *preserved]
         result = reinject_pinned(messages, result, protected_tail=len(preserved))
         if self.receipts:
@@ -1126,7 +1112,8 @@ async def write_summary(
         output_type=TextOutput(_non_empty_summary),
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
-        capabilities=[*summarizer.summarization_capabilities, _CompleteSummary()],
+        # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.
+        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, _CompleteSummary()],
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(
@@ -1157,13 +1144,18 @@ async def write_summary(
             if calls:
                 usage = usage.following(ctx, uncounted=uncounted_usage)
             with second_model_prompt():
-                result = await agent.run(
-                    prompt,
-                    model_settings=run_settings,
-                    conversation_id=ctx.conversation_id,
-                    usage=usage.usage,
-                    usage_limits=request_step_usage_limits(ctx),
-                    event_stream_handler=summarizer.event_stream_handler,
+                # The summarizer's model can differ from the run's, and may not count tokens ahead of a request.
+                result = await run_with_count_tokens_fallback(
+                    lambda limits: agent.run(
+                        prompt,
+                        model_settings=run_settings,
+                        conversation_id=ctx.conversation_id,
+                        usage=usage.usage,
+                        usage_limits=limits,
+                        event_stream_handler=summarizer.event_stream_handler,
+                    ),
+                    request_step_usage_limits(ctx),
+                    usage.usage,
                 )
             summary = result.output
             calls += 1

@@ -19,16 +19,18 @@ from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CombinedCapability,
+    DurableTraits,
     DynamicCapability,
     Hooks,
     WrapperCapability,
 )
 from pydantic_ai.capabilities.abstract import AgentNode, WrapRunHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunDurability, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset, _deferred_capability_loader
 
 from ._inline_snapshot import snapshot
@@ -695,6 +697,34 @@ async def test_a_failing_on_activate_for_a_load_by_the_model_is_a_readable_load_
     assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit', 'model request'])
 
 
+@pytest.mark.parametrize(
+    'error',
+    [UserError('billing is misconfigured'), UsageLimitExceeded('billing is over its limit')],
+    ids=['user_error', 'usage_limit'],
+)
+async def test_our_own_error_from_on_activate_for_a_load_by_the_model_fails_the_run(
+    error: UserError | AgentRunError,
+) -> None:
+    """Our own errors, which the model can't fix, are raised as they are, as for an always-on capability (#19385)."""
+    log: list[str] = []
+
+    @dataclass
+    class _Failing(_Recorder):
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            raise error
+
+    capability = _Failing(log=log, id='billing', description='The billing.', defer_loading=True)
+    agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(type(error)) as raised:
+        await agent.run('hi')
+
+    assert raised.value is error
+
+    # Its toolset is exited again, and it was never active to deactivate.
+    assert log == snapshot(['model request', 'billing: toolset enter', 'billing: toolset exit'])
+
+
 async def test_a_failed_activation_of_a_group_deactivates_the_children_it_had_activated() -> None:
     log: list[str] = []
     group = CombinedCapability[None](
@@ -1319,3 +1349,205 @@ async def test_the_children_of_a_combined_capability_activate_in_order_and_deact
             'one: deactivate',
         ]
     )
+
+
+@dataclass
+class _SeesRunError(AbstractCapability[None]):
+    """Records the `run_error` each `on_deactivate` sees."""
+
+    seen: list[BaseException | None] = field(default_factory=list[BaseException | None])
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.seen.append(ctx.run_error)
+
+
+@pytest.mark.parametrize('fails', [False, True], ids=['succeeds', 'fails'])
+async def test_on_deactivate_sees_how_the_run_ended(fails: bool) -> None:
+    """`ctx.run_error` is the error the run failed with, or `None` when it succeeded (#19527)."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if fails:
+            return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    if fails:
+        with pytest.raises(LookupError, match='boom'):
+            await agent.run('hi')
+        [error] = capability.seen
+        assert isinstance(error, LookupError) and str(error) == 'boom'
+    else:
+        await agent.run('hi')
+        assert capability.seen == [None]
+
+
+async def test_on_deactivate_sees_the_node_error_not_what_the_caller_raised_instead() -> None:
+    """Iterating the run, `on_deactivate` sees the node's own error, as `on_run_error` does, not the exit error.
+
+    The run's exit re-raises the node's error over the one the caller raised in its place, and `on_deactivate` sees
+    that error too, rather than the caller's.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with pytest.raises(LookupError, match='boom'):
+        async with agent.iter('hi') as agent_run:
+            try:
+                async for _ in agent_run:
+                    pass
+            except LookupError:
+                raise RuntimeError('the caller gave up')
+    [error] = capability.seen
+    assert isinstance(error, LookupError) and str(error) == 'boom'
+
+
+async def test_on_deactivate_sees_an_error_the_caller_raises_when_no_node_failed() -> None:
+    """With no node error to prefer, `on_deactivate` sees the error the caller ends the run with."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    with pytest.raises(RuntimeError, match='the caller gave up'):
+        async with agent.iter('hi') as agent_run:
+            async for _ in agent_run:
+                pass
+            raise RuntimeError('the caller gave up')
+    [error] = capability.seen
+    assert isinstance(error, RuntimeError) and str(error) == 'the caller gave up'
+
+
+async def test_on_deactivate_for_an_unload_mid_run_sees_no_run_error() -> None:
+    """Unloaded mid-run, the capability is deactivated then, before the run fails, so it sees `None`."""
+    calls = [
+        ToolCallPart('load_capability', {'id': 'watcher'}, tool_call_id='load'),
+        ToolCallPart('unload', {}, tool_call_id='unload'),
+        ToolCallPart('boom', {}, tool_call_id='boom'),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[calls[sum(isinstance(message, ModelResponse) for message in messages)]])
+
+    capability = _SeesRunError(id='watcher', description='Watches.', defer_loading=True)
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool
+    def unload(ctx: RunContext[None]) -> str:
+        ctx.unload_capability('watcher')
+        return 'unloaded'
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with pytest.raises(LookupError, match='boom'):
+        await agent.run('hi')
+    assert capability.seen == [None]
+
+
+async def test_on_deactivate_sees_an_error_raised_while_the_run_ends() -> None:
+    """A `cancel` callback that fails while a successful run ends fails the run, and `on_deactivate` sees that error."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('start', {}, tool_call_id='start')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    capability = _SeesRunError()
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @agent.tool
+    async def start(ctx: RunContext[None]) -> str:
+        ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+        return 'started'
+
+    with pytest.raises(RuntimeError, match='process already gone'):
+        await agent.run('hi')
+    [error] = capability.seen
+    assert isinstance(error, RuntimeError) and str(error) == 'process already gone'
+
+
+async def test_on_deactivate_sees_the_cancellation_of_a_run() -> None:
+    """A cancelled run's `on_deactivate` sees the cancellation as `ctx.run_error`."""
+    scope = anyio.CancelScope()
+    capability = _SeesRunError()
+
+    async def cancels(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        scope.cancel()
+        await anyio.lowlevel.checkpoint()
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(cancels), capabilities=[capability], deps_type=type(None))
+    with scope:
+        await agent.run('hi')
+
+    assert scope.cancelled_caught
+    [error] = capability.seen
+    assert isinstance(error, anyio.get_cancelled_exc_class())
+
+
+@dataclass
+class _DeclaresDeferredPatch(AbstractCapability[None]):
+    """Declares a patch it first asks when it's loaded mid-run, as a port of `before_run` to `on_activate` does."""
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=('tests:always',), deferred_replay_patches=('tests:when_deferred',))
+
+
+@pytest.mark.parametrize('shape', ['always-on', 'deferred', 'wrapped', 'in-a-group', 'in-a-wrapped-group'])
+async def test_deferred_replay_patches_are_asked_as_the_run_starts_only_for_a_deferred_capability(
+    monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """A member of a deferred group isn't deferred itself, but the run still asks its patches up front (#19515)."""
+    asked: list[str] = []
+
+    async def _patched(self: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return True
+
+    monkeypatch.setattr(RunDurability, '_patched', _patched)
+    asked_before_the_first_request: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        asked_before_the_first_request.extend(asked)
+        return ModelResponse(parts=[TextPart('done')])
+
+    capabilities: dict[str, AbstractCapability[None]] = {
+        'always-on': _DeclaresDeferredPatch(),
+        'deferred': _DeclaresDeferredPatch(id='patched', description='Patched.', defer_loading=True),
+        'wrapped': WrapperCapability[None](
+            wrapped=_DeclaresDeferredPatch(), id='patched', description='Patched.', defer_loading=True
+        ),
+        'in-a-group': CombinedCapability[None](
+            [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
+        ),
+        'in-a-wrapped-group': WrapperCapability[None](
+            wrapped=CombinedCapability[None](
+                [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
+            )
+        ),
+    }
+    agent = Agent(FunctionModel(respond), capabilities=[capabilities[shape]], deps_type=type(None))
+    await agent.run('hi')
+
+    expected = ['tests:always'] if shape == 'always-on' else ['tests:always', 'tests:when_deferred']
+    assert asked == asked_before_the_first_request == expected

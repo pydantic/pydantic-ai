@@ -270,8 +270,7 @@ a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` w
 scanning, ranking and tokenizing apply to a `HistorySource`.
 
 Gotchas:
-- Always set `scope` explicitly. Unset resolves to `'conversation'` and emits a
-  `HarnessDeprecationWarning` once per instance. A step store has no per-run store resolver or
+- `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
   tenant filter: to search one tenant's earlier conversations, give each tenant its own step store and pass
   both capabilities per run with `scope='all'`:
   `agent.run(q, capabilities=[StepPersistence(store=s), ConversationSearch(SnapshotHistorySource(s), scope='all')])`.
@@ -434,7 +433,8 @@ Gotchas:
   without a `load_capability` first, also as tool output; an `'operator'` skill must still be loaded.
   A skill at `'user'` authority (e.g. `LocalWorkspace(..., authority='user')`) is additionally listed in the
   conversation, and `load_skill` adds its body after its result instead of returning it: framed data on the user
-  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions.
+  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions. Compaction keeps the
+  latest body of each loaded skill (`compaction_survival` keyed by skill name).
 - Instructions that are not `SKILL.md` packages in a directory go in a core deferred
   `Capability(id=..., description=..., instructions=..., defer_loading=True)` instead: ones defined
   in Python, files in a custom format
@@ -471,7 +471,7 @@ Gotchas: the local path is read through the run workspace only, with no `workspa
 a sandbox the checkout must be in the sandbox); with a local path set and no workspace, the run fails at start. With no
 local path, the first read of each topic in a run fetches it from GitHub (every read with
 `cache=False`). `~` is not expanded. It never runs git, so keep a local checkout current yourself. Use `pydantic_ai_harness.pydantic_ai_docs`; the old `docs`
-module and `PyaiDocs` names are deprecated (keep `PyaiDocs` only to load old specs).
+module and `PyaiDocs` names are removed (rename a `PyaiDocs` spec block to `PydanticAIDocs`).
 
 ## AnnounceCurrentTime
 

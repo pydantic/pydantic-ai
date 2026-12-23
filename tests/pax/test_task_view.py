@@ -279,6 +279,26 @@ async def test_a_settled_task_shows_the_history_and_usage_its_owner_saved(tmp_pa
         assert reads == [record.id], 'read once while it stays selected'
 
 
+def test_a_settled_task_s_history_is_read_again_once_it_settles_again() -> None:
+    """A task resumed and settled again has its new history read, not the one it saved before shown again."""
+    record = task(outcome='ok')
+    reads: list[int] = []
+
+    def history(task_id: str) -> list[ModelMessage]:
+        reads.append(record.generation)
+        return [ModelResponse(parts=[TextPart(f'answer {record.generation}')])]
+
+    driver = Driver(record, history=history)
+    assert 'answer 1' in driver.screen()
+    assert 'answer 1' in driver.screen(refresh=True)
+    assert reads == [1], 'read once while its generation stays'
+
+    record.generation += 1
+    screen = driver.screen(refresh=True)
+    assert 'answer 2' in screen and 'answer 1' not in screen
+    assert reads == [1, 2]
+
+
 def test_transcript_blocks_escape_terminal_control_and_show_the_directory() -> None:
     record = task()
     record.working_directory = '/policy'
@@ -868,6 +888,29 @@ async def test_tool_records_preserves_failed_and_error_outcomes_across_inspector
     assert all(outcome != 'ok' for snap in mid_refresh for _, _, outcome in snap)
     by_id = {r.id: (r.status, r.outcome) for r in shell.tasks.tool_records()}
     assert by_id == {'call_retry': ('finished', 'failed'), 'call_boom': ('finished', 'error')}
+
+
+async def test_failed_task_shows_error_summary_in_sidebar_and_details() -> None:
+    """A failed task shows its error summary in the `/tasks` sidebar and full details in the transcript pane."""
+    record = task('f', agent='researcher', outcome='failed')
+    record.output = (
+        'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).\n'
+        'Action: Delegate on another available model.\n'
+        'Details: ModelQuotaExceededError: 429'
+    )
+    record.error_summary = 'Usage limit reached on openai-codex:gpt-5.4 (resets in 3 days).'
+    screen = Driver(record).screen()
+    lines = screen.splitlines()
+    sidebar_state = lines[lines.index(marked(screen)) + 1].split('│')[1]
+    assert 'failed: Usage limit reached' in sidebar_state
+    assert 'Action: Delegate on another available model.' in screen
+    assert 'Details: ModelQuotaExceededError: 429' in screen
+
+    unclassified = task('u', agent='researcher', outcome='failed')
+    unclassified.output = 'RuntimeError: private child text'
+    screen = Driver(unclassified).screen()
+    lines = screen.splitlines()
+    assert 'private child text' not in lines[lines.index(marked(screen)) + 1]
 
 
 async def test_task_view_highlights_and_selects_undelivered_background_reports() -> None:

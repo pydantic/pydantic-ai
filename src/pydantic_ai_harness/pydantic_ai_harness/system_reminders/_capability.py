@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-import html
 import logging
-import re
-import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from itertools import takewhile
-from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeAlias, TypeGuard
 
 from pydantic_ai import Agent
 from pydantic_ai._capability_parts import check_operator_text, render_capability_part
 from pydantic_ai._history_data import render_relabeled_history_as_data
-from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai._utils import is_str_dict, replace_no_init
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, durable_operation
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
-from pydantic_ai.framing import neutralize_tags, register_tag, second_model_prompt, wrap
+from pydantic_ai.framing import register_tag, second_model_prompt, wrap
 from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
@@ -44,7 +41,6 @@ from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import is_parent_message, user_prompt_text
 from pydantic_ai_harness._usage import request_step_usage_limits
-from pydantic_ai_harness._warn import HarnessDeprecationWarning, warn_argument_ignored, warn_default_changed
 from pydantic_ai_harness.compaction._shared import DELEGATING_AGENT_ORIGIN, HARNESS_HISTORY_NOTE, describe_harness_data
 from pydantic_ai_harness.system_reminders._events import ReminderFiredEvent
 
@@ -54,28 +50,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class _Unset:
-    """The default of an option whose default changed, so leaving it unset can warn."""
-
-    def __init__(self, default: object) -> None:
-        self.default = default
-
-    def __repr__(self) -> str:
-        return repr(self.default)
-
-
 _LLM_REMINDER_INTERVAL = 10
 """How many model requests apart an `LLMReminder` generates by default, as often as `TrajectoryJudge` evaluates."""
-
-# Type checkers see the effective defaults; at runtime the sentinels tell an omitted `Reminder.tag` or
-# `LLMReminder.interval` from an explicit value, so the public field types stay what callers can pass.
-if TYPE_CHECKING:
-    _UNSET: None = None
-    _UNSET_INTERVAL: int = _LLM_REMINDER_INTERVAL
-else:
-    _UNSET = _Unset(None)
-    _UNSET_INTERVAL = _Unset(_LLM_REMINDER_INTERVAL)
-
 
 _REMINDER_ORIGIN = 'pydantic-ai-harness.system_reminders.reminder.v1'
 """The `origin` in the `metadata` of the parts an earlier version enqueued for some reminder firings.
@@ -150,51 +126,6 @@ class GeneratedReminder:
     model: str
     """The name of the model that generated it."""
 
-    @property
-    def note(self) -> str:
-        """A note, in the application's voice, saying what the accompanying `<generated_reminder>` is.
-
-        Deprecated: this isn't what the model is sent. Use `text` and `model`.
-        """
-        _warn_generated_reminder_rendering('`GeneratedReminder.note`')
-        return _LLM_REMINDER_NOTE
-
-    @property
-    def data(self) -> str:
-        """`text` quoted in a `<generated_reminder>` tag, with the framing tags in it escaped.
-
-        Deprecated: this isn't what the model is sent. Use `text` and `model`.
-        """
-        _warn_generated_reminder_rendering('`GeneratedReminder.data`')
-        return self._quoted()
-
-    def __str__(self) -> str:
-        _warn_generated_reminder_rendering('`str()` of a `GeneratedReminder`')
-        return self._on_fire_text()
-
-    def _on_fire_text(self) -> str:
-        """What the deprecated `on_fire` and `__str__` report: an earlier rendering, not what the model is sent."""
-        return f'{_LLM_REMINDER_NOTE}\n\n{self._quoted()}'
-
-    def _quoted(self) -> str:
-        # Preserve the deprecated string rendering, including its original set of escaped tags.
-        escaped = re.sub(
-            r'<(?=\s*(?:/\s*)?(?:goal|message|generated_reminder|summary)(?=[\s/>]|$))',
-            '&lt;',
-            neutralize_tags(self.text),
-            flags=re.IGNORECASE,
-        )
-        return f'<generated_reminder model="{html.escape(self.model)}">\n{escaped}\n</generated_reminder>'
-
-
-def _warn_generated_reminder_rendering(what: str) -> None:
-    warnings.warn(
-        f"{what} is deprecated, as it isn't what the model is sent; use `GeneratedReminder.text` and "
-        '`GeneratedReminder.model` instead.',
-        HarnessDeprecationWarning,
-        stacklevel=3,
-    )
-
 
 _WARNED_RUNS_KEPT = 256
 """How many recent run ids an `LLMReminder` remembers for its once-per-run failure warning."""
@@ -222,14 +153,12 @@ class Reminder(Generic[AgentDepsT]):
     max_fires: int | None = None
     """Maximum number of times this reminder may fire within a run. `None` means no limit."""
 
-    tag: str | None = _UNSET
+    tag: str | None = None
     r"""When set, wrap the content in an XML tag: `<tag>\ncontent\n</tag>`.
 
     The default is `None`, which sends the raw content. That's what a reminder needs: it's already a
     system prompt, which the model is shown as one, natively where the model supports it and in a
-    `<system>` tag otherwise. Leaving `tag` unset behaves exactly like `tag=None`, but warns that the
-    default used to be `'system-reminder'`; pass `tag=None` to silence it. (The unset default is a
-    private sentinel shown as `None`, so the field's type stays `str | None`.)
+    `<system>` tag otherwise.
     """
 
     scope: Literal['conversation', 'request'] = 'request'
@@ -264,18 +193,16 @@ class Reminder(Generic[AgentDepsT]):
             raise ValueError(f'max_fires must be >= 1, got {self.max_fires}')
         # Fixed text in the application's voice: checked now, rather than when the reminder first fires mid-run.
         check_operator_text(self.content, what="A `Reminder`'s content")
-        if self.tag is _UNSET:
-            warn_default_changed(
-                owner='Reminder',
-                option='tag',
-                old='system-reminder',
-                new=None,
-                impact=(
-                    'The reminder is sent as a system prompt, so the model already sees it as '
-                    'one, and its content is no longer wrapped in `<system-reminder>`.'
-                ),
-            )
-            self.tag = None
+
+
+@dataclass
+class _Fires:
+    """How many model requests a run has made, and how often each static reminder fired in it."""
+
+    requests: int = 0
+    counts: dict[int, int] = field(default_factory=dict[int, int])
+    """Fires so far, by `id(reminder)` rather than list index: a user callback that inserts or removes a reminder
+    mid-run must not shift another reminder onto a stale budget."""
 
 
 DynamicReminder = Callable[[RunContext[AgentDepsT]], 'str | GeneratedReminder | None']
@@ -317,7 +244,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         'anthropic:claude-sonnet-4-6',
         capabilities=[
             SystemReminders(
-                reminders=[Reminder('Stay focused on the original request.', interval=5, tag=None)],
+                reminders=[Reminder('Stay focused on the original request.', interval=5)],
             )
         ],
     )
@@ -330,25 +257,14 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
     dynamic_reminders: Sequence[DynamicReminder[AgentDepsT] | AsyncDynamicReminder[AgentDepsT]] = ()
     """Callables evaluated every model request; return text to inject or `None` to skip."""
 
-    cache_ttl: Literal['5m', '1h'] | None = None
-    """Deprecated, and has no effect; configure caching on the model instead.
-
-    Reminders used to bring a cache breakpoint of their own, with a `'5m'` TTL by default. They're
-    system prompts at the tail of the request now, and the breakpoints the model's caching settings place (such as
-    `anthropic_cache`) land before them. Set to `'5m'` or `'1h'`, it warns that it's ignored.
-    """
-
-    on_fire: Callable[[str], None] | None = None
-    """Deprecated callback invoked with each rendered reminder. Subscribe to `ReminderFiredEvent` instead."""
-
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
     _: KW_ONLY
     id: str | None = 'system_reminders'
 
-    _request_count: int = field(default=0, init=False, repr=False, compare=False)
-    # Keyed by `id(reminder)`, not list index: a user callback that inserts or removes a
-    # reminder mid-run must not shift another reminder onto a stale budget.
-    _fire_counts: dict[int, int] = field(default_factory=dict[int, int], init=False, repr=False, compare=False)
+    # Only `before_model_request` reads and changes it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _fires: ClassVar[CapabilityState[_Fires]] = CapabilityState(_Fires)
+
     _dynamic_snapshot: tuple[DynamicReminder[AgentDepsT] | AsyncDynamicReminder[AgentDepsT], ...] = field(
         default=(), init=False, repr=False, compare=False
     )
@@ -359,30 +275,14 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         # Dynamic configuration is a sequence, not a live queue. Freeze caller-owned lists so
         # callbacks cannot change the operation index used to recover an LLM reminder.
         self.dynamic_reminders = tuple(self.dynamic_reminders)
-        if self.cache_ttl is not None:
-            warn_argument_ignored(
-                'SystemReminders',
-                'cache_ttl',
-                'configure caching on the model instead (such as `anthropic_cache`); its breakpoint lands before '
-                'the reminder.',
-            )
-        if self.on_fire is not None:
-            warnings.warn(
-                '`SystemReminders.on_fire` is deprecated; subscribe to `ReminderFiredEvent` with `@agent.on_event` '
-                'instead, or with `@on_event` on a capability of your own.',
-                HarnessDeprecationWarning,
-                stacklevel=2,
-            )
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> SystemReminders[AgentDepsT]:
-        """Return a fresh per-run instance with reset counters (config preserved).
+        """Return a copy holding the run's snapshot of `dynamic_reminders`, which a durable worker's operation reads.
 
-        The clone resets `_request_count` and `_fire_counts`, so concurrent runs on the
-        same agent do not share fire state.
+        A copy for each registration also keeps an instance registered more than once counting each registration's
+        fires apart. The request count and fire counts themselves are per-run capability state.
         """
         clone = copy(self)
-        clone._request_count = 0
-        clone._fire_counts = {}
         clone._dynamic_snapshot = tuple(clone.dynamic_reminders)
         return clone
 
@@ -402,31 +302,28 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         # cadence slot (the counter advances after the guard, not before it).
         if not messages or not isinstance(messages[-1], ModelRequest):
             return request_context
-        self._request_count += 1
+        fires = self._fires(ctx)
+        fires.requests += 1
         # Select which reminders fire before mutating any state: `_eligible_static` is
         # pure, and `_collect_dynamic` can raise (a user callback, a model call). Fire
-        # state and `on_fire` are committed only once the reminder is actually added, so
-        # a raising dynamic reminder never leaves a static reminder's `max_fires` budget
-        # spent or reports a fire that never reached the model.
-        fired = self._eligible_static(ctx)
-        dynamic_texts = await self._collect_dynamic(ctx)
+        # state is committed only once the reminder is actually added, so a raising
+        # dynamic reminder never leaves a static reminder's `max_fires` budget spent.
+        fired = self._eligible_static(ctx, fires)
+        dynamic_texts = await self._collect_dynamic(ctx, fires.requests)
         reminders: list[str | _StaticText | GeneratedReminder] = [*(text for _, text in fired), *dynamic_texts]
         if not reminders:
             return request_context
         ctx.enqueue(*_reminder_parts(reminders))
         for key, _ in fired:
-            self._fire_counts[key] = self._fire_counts.get(key, 0) + 1
+            fires.counts[key] = fires.counts.get(key, 0) + 1
         for reminder in reminders:
             await ctx.emit(ReminderFiredEvent(text=_sent_text(reminder)))
-        if self.on_fire is not None:
-            for reminder in reminders:
-                self.on_fire(_on_fire_text(reminder))
         return request_context
 
-    def _eligible_static(self, ctx: RunContext[AgentDepsT]) -> list[tuple[int, _StaticText]]:
+    def _eligible_static(self, ctx: RunContext[AgentDepsT], fires: _Fires) -> list[tuple[int, _StaticText]]:
         """Static reminders whose cadence, trigger, and `max_fires` allow firing this request.
 
-        Returns `(id(reminder), rendered_text)` pairs. Pure: it reads `_fire_counts` but does
+        Returns `(id(reminder), rendered_text)` pairs. Pure: it reads `fires` but does
         not mutate it, so the caller commits fire state only after the reminders are injected.
         The `reminders` sequence is snapshotted so a `trigger` that mutates it mid-iteration
         cannot desync this pass.
@@ -436,7 +333,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         reminders = tuple(self.reminders)
         recorded = _lasting_reminder_texts(ctx.messages, reminders)
         for reminder in reminders:
-            if not _should_fire(reminder, self._request_count):
+            if not _should_fire(reminder, fires.requests):
                 continue
             if reminder.trigger is not None and not reminder.trigger(ctx):
                 continue
@@ -444,10 +341,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             # `pending` counts this reminder's fires already selected in this same pass, so the
             # same instance listed more than once still respects `max_fires` (its budget is not
             # committed until after injection).
-            if (
-                reminder.max_fires is not None
-                and self._fire_counts.get(key, 0) + pending.get(key, 0) >= reminder.max_fires
-            ):
+            if reminder.max_fires is not None and fires.counts.get(key, 0) + pending.get(key, 0) >= reminder.max_fires:
                 continue
             text = _render_content(reminder)
             if reminder.skip_unchanged:
@@ -458,7 +352,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
             eligible.append((key, _StaticText(text, reminder.scope, reminder.skip_unchanged)))
         return eligible
 
-    async def _collect_dynamic(self, ctx: RunContext[AgentDepsT]) -> list[str | GeneratedReminder]:
+    async def _collect_dynamic(self, ctx: RunContext[AgentDepsT], request_number: int) -> list[str | GeneratedReminder]:
         texts: list[str | GeneratedReminder] = []
         # Keep one stable snapshot for both iteration and durable index lookup. A callback may
         # mutate the public sequence while this request is in progress.
@@ -466,7 +360,7 @@ class SystemReminders(AbstractCapability[AgentDepsT]):
         for index, dynamic in enumerate(self._dynamic_snapshot):
             if not _is_builtin_llm_reminder(dynamic):
                 result = await _awaited(dynamic(ctx))
-            elif not dynamic._is_due(self._request_count):  # pyright: ignore[reportPrivateUsage]
+            elif not dynamic._is_due(request_number):  # pyright: ignore[reportPrivateUsage]
                 continue
             else:
                 try:
@@ -552,6 +446,27 @@ class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
 
     names: Sequence[str] | None = None
     """The names of the instructions to repeat (as in `@agent.instructions(name=...)`), or `None` for all."""
+
+    id: str | None = field(default='restate_changed_instructions', kw_only=True)
+    """Fixed, so two `RestateChangedInstructions` on one agent combine into one instead of each repeating the same text.
+
+    A run-level instance replaces the agent's. Pass a distinct `id` to keep them apart.
+    """
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Combine `RestateChangedInstructions` sharing an id: they repeat every name any of them repeats.
+
+        `names=None` repeats all instructions, so it wins over a list rather than being read as unset, which would
+        narrow the combined one to the other's names. The merge's other state, such as the lowest authority ceiling, is
+        kept.
+        """
+        merged = super().combine(capabilities)
+        assert isinstance(merged, RestateChangedInstructions)
+        names = [capability.names for capability in capabilities if isinstance(capability, RestateChangedInstructions)]
+        if any(entry is None for entry in names):
+            return replace_no_init(merged, names=None)
+        return merged
 
     def get_ordering(self) -> CapabilityOrdering:
         """Sit innermost so a capability that rewrites or redacts instructions runs before the copy is taken."""
@@ -664,13 +579,12 @@ class LLMReminder(Generic[AgentDepsT]):
     model: Model | KnownModelName | str
     max_context_messages: int = 10
     instructions: str = _LLM_INSTRUCTIONS
-    interval: int = _UNSET_INTERVAL
+    interval: int = _LLM_REMINDER_INTERVAL
     """Generate every N model requests within a run: the default `10` fires on the 10th, 20th, 30th, ... request.
 
     Each firing makes one extra model call and adds a framework note and the generated text to the message
     history for good, so a run of R requests gains `R // interval` parts. `interval=1` generates on every
-    request, the behavior before the default changed. Leaving it unset behaves exactly like `interval=10`, but
-    warns that the default used to be `1`; pass `interval=10` to silence it.
+    request.
     """
     _agent: Agent[None, str] | None = field(default=None, init=False, repr=False, compare=False)
     _warned_runs: dict[str, None] = field(default_factory=dict[str, None], init=False, repr=False, compare=False)
@@ -679,18 +593,6 @@ class LLMReminder(Generic[AgentDepsT]):
     def __post_init__(self) -> None:
         if self.max_context_messages < 1:
             raise ValueError(f'max_context_messages must be >= 1, got {self.max_context_messages}')
-        if self.interval is _UNSET_INTERVAL:
-            warn_default_changed(
-                owner='LLMReminder',
-                option='interval',
-                old=1,
-                new=_LLM_REMINDER_INTERVAL,
-                impact=(
-                    'Each generation adds a lasting record to the message history, so it now generates every '
-                    f'{_LLM_REMINDER_INTERVAL} model requests instead of on every one, and not at all in a run of fewer.'
-                ),
-            )
-            self.interval = _LLM_REMINDER_INTERVAL
         if self.interval < 1:
             raise ValueError(f'interval must be >= 1, got {self.interval}')
 
@@ -808,10 +710,6 @@ class _StaticText:
 
     def __str__(self) -> str:
         return self.text
-
-
-def _on_fire_text(reminder: str | _StaticText | GeneratedReminder) -> str:
-    return reminder._on_fire_text() if isinstance(reminder, GeneratedReminder) else str(reminder)  # pyright: ignore[reportPrivateUsage]
 
 
 def _generated_reminder_part(reminder: GeneratedReminder) -> GeneratedReminderPart:

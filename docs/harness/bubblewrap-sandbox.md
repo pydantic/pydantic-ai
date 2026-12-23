@@ -9,8 +9,6 @@ Run your agent's commands in a Linux [bubblewrap](https://github.com/containers/
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/bubblewrap_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! warning "Best effort, not a security boundary"
     `BubblewrappedWorkspace` keeps a trusted agent from accidentally changing files outside its working directory. It is **not a security boundary** and **not a sandbox for untrusted code or untrusted agents**: commands share the host kernel and run as the host user. For untrusted agents, use a VM or microVM-backed sandbox such as [E2B](e2b-sandbox.md), [Modal](modal-sandbox.md), [Daytona](daytona-sandbox.md), [BoxLite](boxlite-sandbox.md), or [Smol](smol-sandbox.md).
 
@@ -99,8 +97,6 @@ Stream socket pairs still work, which language runtimes use between their own pr
 Python's `multiprocessing` listens on a socket with its `forkserver` start method, the default on Linux since Python 3.14. Use `multiprocessing.get_context('spawn')` or `'fork'`, or pass `allow_internet_access=True`.
 
 `allow_internet_access=True` shares the host's network: commands can reach anything the host can, including services on its loopback, and listen on its ports. There is no seccomp filter then.
-
-`network` is the deprecated name of `allow_internet_access` and still works, with a warning.
 
 ### What it doesn't stop
 
