@@ -715,9 +715,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         self._list_lowered(definitions, delegates)
         self._run_toolset = self._make_toolset()
 
-    def _list_lowered(
-        self, definitions: Sequence[DiskDefinition], delegates: Sequence[SubAgent[AgentDepsT]]
-    ) -> None:
+    def _list_lowered(self, definitions: Sequence[DiskDefinition], delegates: Sequence[SubAgent[AgentDepsT]]) -> None:
         """Keep the listings of the definitions below `'operator'` authority that made it into this run's roster.
 
         One at `'user'` is listed in the conversation, and one at `'none'` by the `list_repository_agents` tool.
