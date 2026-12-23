@@ -40,12 +40,12 @@ class AnthropicStaleThinkingBlockWarning(Warning):
     `BedrockConverseModel` raises it too, for the same models on Bedrock, and it is importable from
     `pydantic_ai.models.bedrock` there.
 
-    Claude Fable 5.1 and 5.2, Claude Mythos 5.2, Claude Opus 5.5, Claude Sonnet 5.5, and Claude Haiku 5.5 bind each
-    thinking block to the conversation prefix that produced it and reject a replay once that prefix changes — which a
-    dynamic [instructions][pydantic_ai.Agent.instructions] function and a
-    [filtered toolset](../../toolsets.md#filtering-tools) both do by design. Fable 5.2 and Mythos 5.2 enforce the check
-    on every account; the other models enforce it for accounts created on or after 2026-08-31, and for older accounts
-    record the mismatch and act on it only if the request asks it to.
+    Claude Fable 5.1 and 5.2, Claude Mythos 5.2, Claude Opus 5.5 and 5.6, Claude Sonnet 5.5 and 5.6, and
+    Claude Haiku 5.5 bind each thinking block to the conversation prefix that produced it and reject a replay once
+    that prefix changes — which a dynamic [instructions][pydantic_ai.Agent.instructions] function and a
+    [filtered toolset](../../toolsets.md#filtering-tools) both do by design. Fable 5.2, Mythos 5.2, Opus 5.6, and
+    Sonnet 5.6 enforce the check on every account; the other models enforce it for accounts created on or after
+    2026-08-31, and for older accounts record the mismatch and act on it only if the request asks it to.
 
     Pydantic AI therefore asks for nothing by default, so an older account keeps replaying its
     reasoning untouched. Where the check is enforced, the rejected request is retried once with
