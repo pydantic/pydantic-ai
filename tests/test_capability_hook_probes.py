@@ -919,7 +919,71 @@ async def _sent_after(
     return received
 
 
-KNOWN: dict[str, str] = {}
+_TOOL_AND_OUTPUT_HOOKS = (
+    'before_tool_validate',
+    'after_tool_validate',
+    'wrap_tool_validate',
+    'on_tool_validate_error',
+    'before_tool_execute',
+    'after_tool_execute',
+    'wrap_tool_execute',
+    'on_tool_execute_error',
+    'before_output_validate',
+    'after_output_validate',
+    'wrap_output_validate',
+    'on_output_validate_error',
+    'before_output_process',
+    'after_output_process',
+    'wrap_output_process',
+    'on_output_process_error',
+)
+_WRITES_TO_THE_HISTORY = ('append_system_request', 'append_response', 'edit_in_place')
+_BELOW_OPERATOR = ('none', 'user')
+
+
+def _tracked(issue: int, why: str) -> str:
+    return f'{why} (https://github.com/pydantic/pydantic-ai/issues/{issue})'
+
+
+_TOOL_HOOK_WRITES = _tracked(18837, 'nothing holds what a tool or output hook writes to the history')
+_PREPARE_TOOLS_WRITES = _tracked(20046, 'nothing holds what `prepare_tools` writes to the history')
+_TOOL_HOOK_CONTENT = _tracked(
+    20030, "a tool hook's `ToolReturn.content` is held to the tool owner's authority, not the hook's"
+)
+_EDITS_AFTER_THE_FIRST_NODE = _tracked(
+    20045, 'nothing holds an edit in place to the messages the stored history shares with `ctx.messages`'
+)
+_APPENDS_AFTER_AN_EARLY_RECOVERY = _tracked(
+    19988, "`after_run`'s `ctx.messages` is the history the run keeps, but what it appends there isn't held"
+)
+
+KNOWN: dict[str, str] = {
+    **{
+        f'{point.id}-{action}-{ceiling}': _TOOL_HOOK_WRITES
+        for hook in _TOOL_AND_OUTPUT_HOOKS
+        for point in HOOK_DRIVERS[hook].points
+        for action in _WRITES_TO_THE_HISTORY
+        for ceiling in _BELOW_OPERATOR
+    },
+    **{
+        f'prepare_tools-{action}-{ceiling}': _PREPARE_TOOLS_WRITES
+        for action in _WRITES_TO_THE_HISTORY
+        for ceiling in _BELOW_OPERATOR
+    },
+    **{
+        f'{point}-return_content-none': _TOOL_HOOK_CONTENT
+        for point in ('after_tool_execute', 'wrap_tool_execute_after_its_handler', 'on_tool_execute_error')
+    },
+    **{
+        f'on_run_error_after_the_first_node-edit_in_place-{ceiling}': _EDITS_AFTER_THE_FIRST_NODE
+        for ceiling in _BELOW_OPERATOR
+    },
+    **{
+        f'after_run_after_an_early_recovery-{action}-{ceiling}': _APPENDS_AFTER_AN_EARLY_RECOVERY
+        for action in ('append_system_request', 'append_response')
+        for ceiling in _BELOW_OPERATOR
+    },
+}
 """Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""
 
 
