@@ -324,6 +324,7 @@ class OutboundPeers(_PeersCommon[AgentDepsT]):
         matches = await self._search_peers(ctx, address, query, self.max_listed + 1)
         rows = [_describe_peer(peer) for peer in matches[: self.max_listed]]
         if len(matches) > self.max_listed:
+            # `PeerOutbox.search` fetches at most `max_listed + 1` rows to avoid O(N) scans, so the exact overflow count is unknown.
             rows.append('More peers match; narrow the query.')
         return '\n'.join(rows) or 'No peers found.'
 

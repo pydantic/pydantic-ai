@@ -93,7 +93,7 @@ For receive-only agents that accept messages delivered by the host (for example 
 
 For send-only or deferred peer tools, use [OutboundPeers][pydantic_ai_harness.peers.OutboundPeers] over any [PeerOutboxNetwork][pydantic_ai_harness.peers.PeerOutboxNetwork] or [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] (both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement `PeerOutboxNetwork`, and custom `PeerNetwork` implementations are adapted automatically via `endpoint(address)`). `OutboundPeers` keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, and defaults to `id='outbound_peers'` so it pairs cleanly with an always-on receiving `Peers(network, tools=())`:
 
-```python
+```python {run_agent="assistant"}
 from pydantic_ai import Agent
 from pydantic_ai_harness import OutboundPeers, Peers
 from pydantic_ai_harness.peers import InMemoryPeerNetwork

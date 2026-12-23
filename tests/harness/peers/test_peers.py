@@ -1658,7 +1658,7 @@ class TestOutboundPeers:
         agent = Agent(_script_model(calls), retries=5, capabilities=[cap])
         res = await agent.run('go')
         outputs = tool_results(res.all_messages())
-        # Opaque addresses with repeated spaces are preserved verbatim so sending routes to the exact peer.
+        # Verify bounded overflow text, opaque id preservation, and exact-id resolution winning over handle matches.
         assert outputs[0].splitlines() == [
             'ops [team  7] idle (0 pending; accepts messages) Two spaces',
             'ops [team 7] idle (0 pending; accepts messages) One space',
