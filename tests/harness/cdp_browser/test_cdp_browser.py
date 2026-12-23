@@ -2319,8 +2319,9 @@ async def test_uploads_outside_does_not_follow_a_windows_link_to_a_network_share
 
     looked_up.clear()
     on_share = str(mounted / 'notes.txt')
-    assert await uploads_outside('DOM.setFileInputFiles', {'files': [on_share]}, root=mounted) == [
-        OutsideUpload(on_share, Path(r'\\fileserver\share\notes.txt'))
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [on_share, str(mounted)]}, root=mounted) == [
+        OutsideUpload(on_share, Path(r'\\fileserver\share\notes.txt')),
+        OutsideUpload(str(mounted), Path(r'\\fileserver\share')),
     ]
     assert looked_up == []
 
