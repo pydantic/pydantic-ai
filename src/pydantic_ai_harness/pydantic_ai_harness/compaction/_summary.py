@@ -114,6 +114,7 @@ def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[S
         and harness_origin(part.metadata) is None
     )
 
+
 def migrate_legacy_summaries(messages: list[ModelMessage]) -> list[ModelMessage]:
     """*messages* with the summary an earlier release stored as a system prompt rewritten as today's summary.
 
