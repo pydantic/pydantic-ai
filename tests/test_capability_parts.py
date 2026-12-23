@@ -1790,6 +1790,8 @@ def test_a_registered_tag_spelled_with_look_alike_letters_gets_a_lookalike_note(
         ('\u03f3', 'j'),  # Greek letter j (U+03F3)
         ('\u0475', 'v'),  # Cyrillic small izhitsa
         ('\u0461', 'w'),  # Cyrillic small omega
+        ('\u0474', 'v'),  # Cyrillic capital izhitsa
+        ('\u0460', 'w'),  # Cyrillic capital omega
     ],
 )
 def test_each_look_alike_letter_folds_in_a_registered_tag(look_alike: str, letter: str) -> None:
