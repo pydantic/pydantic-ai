@@ -2569,9 +2569,9 @@ class TestInFlight:
             ('started', 'drain', 'running'),
         ]
 
-    async def test_a_misconfigured_foreground_task_stops_the_run(self) -> None:
-        # A `UserError` is a misconfiguration, not a task outcome the model can act on: under an owner as without, it
-        # stops the delegating run. The owner still settles the task as failed.
+    async def test_a_user_error_in_a_foreground_task_fails_the_task(self) -> None:
+        # Core raises `UserError` for conditions of the child's run too, like a tool call needing approval with nothing
+        # to handle it, so under an owner it's the task's failure, not the delegating run's.
         async def boom() -> str:
             """Fail."""
             raise UserError('misconfigured')
@@ -2581,8 +2581,9 @@ class TestInFlight:
             scripted(call('delegate_task', agent_name='researcher', task='Go.'), echo_last_return),
             capabilities=[controlled(researcher(Agent(scripted(call('boom')), tools=[boom]))), recorder],
         )
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UserError, match='misconfigured'):
-            await parent.run('Go.')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+        assert result.output.endswith('(failed):\nUserError: misconfigured')
         assert len(recorder.of(TaskFailedEvent)) == 1
 
     async def test_a_failing_task_cancels_its_own_background_task(self) -> None:

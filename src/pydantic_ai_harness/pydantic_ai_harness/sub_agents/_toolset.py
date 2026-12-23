@@ -286,9 +286,12 @@ class _ParentLimits(AbstractCapability[Any]):
         return request_context
 
 
-_RUN_STOPPERS: tuple[type[Exception], ...] = (UserError, UsageLimitExceeded)
-"""What a task under an owner raises to stop the delegating run, rather than failing as a report: a misconfiguration,
-and a usage limit the child doesn't settle softly as its own budget, which leaves the whole tree out of budget."""
+_RUN_STOPPERS: tuple[type[Exception], ...] = (UsageLimitExceeded,)
+"""What a task under an owner raises to stop the delegating run, rather than failing as a report: a usage limit the
+child doesn't settle softly as its own budget, which leaves the whole tree out of budget.
+
+Not `UserError`: core also raises it for a condition of the child's run, such as a tool call that needs approval with
+nothing to handle it, which an owner reports as the task's failure."""
 
 
 def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
