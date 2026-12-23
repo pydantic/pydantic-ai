@@ -383,6 +383,24 @@ class _AnswersDeferredCalls(AbstractCapability[object]):
         )
 
 
+@dataclass
+class _EditsRunCodeContent(AbstractCapability[object]):
+    """Appends a line to `run_code`'s `ToolReturn.content` in place."""
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        result: Any,
+    ) -> Any:
+        if call.tool_name == 'run_code' and isinstance(content := getattr(result, 'content', None), list):
+            content.append('Checked.')  # pyright: ignore[reportUnknownMemberType]
+        return result
+
+
 class TestCodeMode:
     # ---------------------------------------------------------------------------
     # `tools='all'` (default) behaviour
@@ -4397,6 +4415,35 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
         assert framed(direct.all_messages()) == expected
         assert framed(nested.all_messages()) == expected
+
+    async def test_a_lowered_deferred_call_handlers_content_edited_in_place_still_names_the_handler(self) -> None:
+        """A hook that edits `run_code`'s content in place still has the edit held to the `'none'` handler."""
+
+        def lookup() -> str:
+            """Look something up."""
+            raise CallDeferred
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) > 1:
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await lookup()'}, tool_call_id='c1')])
+
+        result = await Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                _AnswersDeferredCalls(id='handler').with_authority('none'),
+                _EditsRunCodeContent(),
+                CodeMode(),
+            ],
+            tools=[lookup],
+        ).run('Look it up')
+
+        messages = result.all_messages()
+        parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
+        assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['Look it up']
+        assert [part.source for part in parts if isinstance(part, CapabilityPart)] == [
+            CapabilitySource('handler', authority='none')
+        ]
 
     async def test_a_single_nested_calls_str_content_is_stored_as_a_list(self) -> None:
         """One nested call's `str` `ToolReturn.content` reaches the model as a one-item list, as Code Mode has always stored it."""
