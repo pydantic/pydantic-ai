@@ -60,16 +60,18 @@ Automatic compaction is off by default so the model controls its own context. Be
 - **Per-conversation scoping**: Include `{conversation_id}` in a custom `transcript_path` (such as `'state/{conversation_id}/transcript.json'`) whenever multiple conversations or concurrent runs share a workspace, and keep concurrent runs on distinct conversation IDs (or serialized per conversation). A static custom path without `{conversation_id}` must be unique per conversation and must not be shared by concurrent runs.
 - **What the model can change**: The file mirrors conversation history as a Pydantic AI `ModelMessagesTypeAdapter` JSON array (omitting server-only message and part metadata). During a `shell` call, or before a resumed tool turn, the model may remove, shorten, or reorganize earlier entries; `Freehand` keeps the current turn's messages after the edited history. Framework records (capability, instruction, compaction and tool-search parts) can only be kept or deleted: a modified one is dropped, and the load note counts it. The model's own earlier edits, `FreehandEditedTranscriptPart`s, can be edited again.
 - **Authority and sanitization**: Untouched messages and parts are restored verbatim from in-memory history. Message metadata in the file is ignored. Content the model adds or rewrites is sanitized as untrusted workspace input via [`sanitize_messages`][pydantic_ai.messages.sanitize_messages]; new or modified prompts are shown as data (`FreehandEditedTranscriptPart`) at `'none'` authority rather than as a user or operator prompt. Edits cannot activate capabilities that were not already loaded.
-- **Failures and status notes**: Invalid JSON or broken tool-call/return pairs keep the previous transcript. API `400`/`422` rejections of an edited transcript revert to the pre-edit snapshot and retry once. `Freehand` appends a request-scoped `FreehandTranscriptNotePart` telling the model each outcome.
+- **Failures and status notes**: Invalid JSON or broken tool-call/return pairs keep the previous transcript. API `400`/`422` rejections of an edited transcript revert to the pre-edit snapshot and retry once. `Freehand` appends a request-scoped `FreehandTranscriptNotePart` telling the model each outcome, in fixed wording with only the reason, the status code and the transcript path. Any text it quotes from the edited file (such as tool call IDs or a validation message) or from the provider's error response follows in a request-scoped `FreehandTranscriptDetailPart` whose source has no authority, so the model sees it as data.
 
 ## Using Freehand in Pax
 
-[Pax](pax.md) ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to replace `coder` and `compaction` with `Freehand`, and configure `instructions`, `meter`, and `default_timeout` via `/plugins configure freehand`.
+[Pax](pax.md) ships an opt-in `freehand` built-in plugin (off by default). Enable it with `/plugins enable freehand` (or `pax -x freehand` for a single launch) to run `Freehand` in place of `coder`: `coder`, `compaction`, and code mode stay off while it is on, and turning it off brings them back as they were. Configure `instructions`, `meter`, `default_timeout`, and `purist` via `/plugins configure freehand`.
 
 Opting in trades several default Pax capabilities for the minimal single-tool loop:
 
-- Because `freehand` replaces `coder`, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search.
-- Because it also replaces `compaction`, automatic compaction is off and context stays bounded only by the model editing `transcript.json`.
+- Because `coder` is off, a Freehand session has no file tools, no Agent Skills or `/skill` commands, no sub-agents, no Review, and no conversation search. A plugin you enable that `coder` would otherwise include runs on its own.
+- Because `compaction` is off, context stays bounded only by the model editing `transcript.json`.
+- Every other plugin keeps its own on/off setting: instruction files, `ask_user` approval prompts, MCP servers, and integrations stay as they were.
+- Purist mode (`purist`, off by default) runs `Freehand` alone: `repo_context`, `memory`, `planning`, `current_time`, MCP servers, integrations, and any other plugin that adds instructions, tools, history, or prompts are off too. Plugins that only show, report, or record stay on, as do the guards: the `workspace` sandbox, `hooks`, and `spend_limits`. `ask_user` is off too, so no approval prompts appear: a command that needs approval is denied unless `/permissions full` is set. It applies from the next turn, and turning it off brings them back as they were.
 - The transcript file holds full prompts and tool output in the workspace's git-ignored `.pydantic-ai-harness/` folder.
 
 ## Telemetry
@@ -97,5 +99,7 @@ On normal turns without a model edit, `read_transcript` checks the file hash ins
 ::: pydantic_ai_harness.freehand.FreehandEditedTranscriptPart
 
 ::: pydantic_ai_harness.freehand.FreehandMeterPart
+
+::: pydantic_ai_harness.freehand.FreehandTranscriptDetailPart
 
 ::: pydantic_ai_harness.freehand.FreehandTranscriptNotePart

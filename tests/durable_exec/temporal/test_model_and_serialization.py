@@ -1299,6 +1299,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_answered_by',  # read only by the workflow-side `Instrumentation` span, never inside an activity
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in an activity starts afresh
         '_tool_call',  # read only where the workflow dispatches the call, as `args_as_sent`
+        '_run_error',  # set only on the workflow-side context `on_deactivate` gets when the run ends
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise

@@ -5423,6 +5423,45 @@ async def test_append_voice_instructions_needs_a_voice_model_with_instructions_o
     assert supported.all_messages() == []
 
 
+async def test_send_context_input_requires_profile_support() -> None:
+    """`send(..., respond=False)` is gated on `supports_context_input` before calling the connection.
+
+    Unit test for the flag-off/flag-on session guard without relying on a provider-specific codec raise.
+    """
+    conn = FakeRealtimeConnection([])
+    unsupported = RealtimeSession(conn, _noop_runner, profile={**_profile(), 'supports_context_input': False})
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send('Background note.', respond=False)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(SystemPromptPart('Stay brief.'), respond=False)
+    with pytest.raises(UserError, match=r'does not support non-responding context.*`send\(\[\.\.\.\], respond=True\)`'):
+        await unsupported.send(['first', 'second'], respond=True)
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await unsupported.send(['first', 'second'], respond=False)
+    assert conn.sent == []
+    assert unsupported.all_messages() == []
+
+    # An audio-first sequence has no leading text context, so `respond=True` works even when `supports_context_input=False`.
+    audio = BinaryContent(data=b'\x00\x00', media_type='audio/pcm')
+    await unsupported.send([audio, 'second'], respond=True)
+    assert [type(item).__name__ for item in conn.sent] == ['BinaryAudio', 'str']
+
+    # With default `respond=None`, each sequence item keeps its normal turn-taking behavior (`respond=True`).
+    seq_conn = FakeRealtimeConnection([])
+    async with RealtimeSession(
+        seq_conn, _noop_runner, profile={**_profile(), 'supports_context_input': False}
+    ) as seq_session:
+        await seq_session.send(['first', 'second'])
+    assert seq_conn.sent == ['first', 'second']
+    assert len(seq_session.all_messages()) == 2
+
+    supported_conn = FakeRealtimeConnection([])
+    supported = RealtimeSession(supported_conn, _noop_runner, profile={**_profile(), 'supports_context_input': True})
+    await supported.send('Background note.', respond=False)
+    assert supported_conn.sent == [TextContext('Background note.')]
+    assert len(supported.all_messages()) == 1
+
+
 async def test_send_respond_sequence_can_lead_with_audio() -> None:
     """Non-last items are sent as context, so audio ahead of the text turn is fine with an explicit `respond`."""
     conn = FakeRealtimeConnection([])
@@ -9996,12 +10035,13 @@ async def test_tool_completion_drains_messages_deferred_until_usage_arrives(monk
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
             [],
         )
@@ -10059,12 +10099,13 @@ async def test_deferred_asap_drain_failure_after_tool_is_forwarded(
         response_continues: bool,
         run_step: int,
         reserved_budget: bool,
-    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str]]:
+    ) -> tuple[ToolReturnPart, None, list[ModelRequestPart], list[str], list[str]]:
         del validation_done, execution_prerequisites, response_usage_follows, response_continues
         del run_step, reserved_budget
         return (
             ToolReturnPart(tool_name=call_part.tool_name, content='done', tool_call_id=call_part.tool_call_id),
             None,
+            [],
             [],
             [],
         )
@@ -10707,6 +10748,181 @@ async def test_executed_call_still_consumes_the_tool_call_limit() -> None:
     # Refused before anything of it streams. (The response that made it ended in the same frame, so it is
     # recorded, and the call gets the interrupted return a call that never ran gets.)
     assert events == []
+
+
+async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None:
+    """Calls a handler approves inline count toward `tool_calls_limit`, as they do in a standard run.
+
+    The first approved call runs; the ones approved once it has settled never reach the tool body, get an interrupted
+    return, and the limit is raised once.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own, and the handler has to hold its approvals until the first call settled, which a recording can't arrange.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    async def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    first_settled = anyio.Event()
+
+    async def approve_after_the_first(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        if any(call.tool_call_id != 'tc1' for call in requests.approvals):
+            await first_settled.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc3', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # Exits cleanly: the limit is raised once, from iteration, not again as the session closes.
+        async with agent.realtime(
+            FakeRealtimeModel(conn),
+            usage_limits=UsageLimits(tool_calls_limit=1),
+            capabilities=[HandleDeferredToolCalls(handler=approve_after_the_first)],
+        ).session() as session:
+            with pytest.raises(UsageLimitExceeded, match='tool_calls_limit'):
+                async for event in session:
+                    if isinstance(event, FunctionToolResultEvent) and event.part.tool_call_id == 'tc1':
+                        # The first call ran and counts, so the calls approved from here are past the limit.
+                        first_settled.set()
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    returns = {
+        part.tool_call_id: part.outcome
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == {'tc1': 'success', 'tc2': 'interrupted', 'tc3': 'interrupted'}
+
+
+async def test_denied_calls_leave_the_tool_call_limit_to_approved_ones() -> None:
+    """Calls a handler denies don't count toward `tool_calls_limit`, so an approved call after them still fits under it.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own to record.
+    """
+    agent, executed = _approval_agent()
+
+    def approve_only_the_last(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(
+            approvals={call.tool_call_id: call.tool_call_id == 'tc3' for call in requests.approvals}
+        )
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc3', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    async with agent.realtime(
+        FakeRealtimeModel(conn),
+        usage_limits=UsageLimits(tool_calls_limit=1),
+        capabilities=[HandleDeferredToolCalls(handler=approve_only_the_last)],
+    ).session() as session:
+        _ = [e async for e in session]
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    returns = {
+        part.tool_call_id: part.outcome
+        for message in session.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == {'tc1': 'denied', 'tc2': 'denied', 'tc3': 'success'}
+
+
+async def test_an_approved_call_releases_its_budget_when_it_settles() -> None:
+    """The `tool_calls_limit` budget an inline-approved call reserves is released once it settles.
+
+    So a later approved call still fits under the limit, rather than being charged for one that already ran.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own, and the handler has to hold the second approval until the first call settled, which a recording can't arrange.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain(requires_approval=True)
+    async def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    first_settled = anyio.Event()
+
+    async def approve_after_the_first(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        if any(call.tool_call_id != 'tc1' for call in requests.approvals):
+            await first_settled.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(
+            FakeRealtimeModel(conn),
+            usage_limits=UsageLimits(tool_calls_limit=2),
+            capabilities=[HandleDeferredToolCalls(handler=approve_after_the_first)],
+        ).session() as session:
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent) and event.part.tool_call_id == 'tc1':
+                    first_settled.set()
+
+    assert executed == ['ran', 'ran']
+    assert session.usage.tool_calls == 2
+
+
+async def test_approved_call_that_raised_for_approval_is_counted_once() -> None:
+    """Approving a call that raised `ApprovalRequired` doesn't charge it against `tool_calls_limit` a second time.
+
+    Unlike a `requires_approval=True` call, it holds its budget from dispatch, as an ordinary call does.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own to record.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool
+    def transfer_funds(ctx: RunContext[None]) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+        executed.append('ran')
+        return 'transferred'
+
+    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='transfer_funds', args='{}'), ResponseDone()])
+    async with agent.realtime(
+        FakeRealtimeModel(conn),
+        usage_limits=UsageLimits(tool_calls_limit=1),
+        capabilities=[HandleDeferredToolCalls(handler=approve)],
+    ).session() as session:
+        events = [e async for e in session]
+
+    assert executed == ['ran']
+    assert session.usage.tool_calls == 1
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert isinstance(result.part, ToolReturnPart)
+    assert result.part.outcome == 'success'
 
 
 async def test_tools_from_one_response_share_a_run_step() -> None:

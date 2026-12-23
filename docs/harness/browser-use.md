@@ -311,7 +311,17 @@ domain, so add `allowed_domains` to bound where such a request can go.
 
 ## Session reuse
 
-`session_scope` controls how long a browser lives:
+`session_scope` controls how long a browser lives, in words the three browser capabilities share: `'call'` is
+one tool call, `'run'` is one agent run, and `'agent'` is across the agent's runs until `aclose()` is called or the
+`async with` block ends. Which values each supports:
+
+| Capability | `'call'` | `'run'` | `'agent'` |
+| --- | --- | --- | --- |
+| [`PlaywrightBrowser`](playwright.md) | not available | always (no `session_scope` parameter) | not available |
+| [`CDPBrowser`](cdp-browser.md) | not available | default | supported |
+| `BrowserUse` | default | not available | supported |
+
+For `BrowserUse`:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
   when the call ends when cleanup succeeds. No browser state carries over, and
@@ -355,6 +365,10 @@ keep its tasks read-only or idempotent.
 
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.
+
+## Two of them
+
+`BrowserUse` declares the default `id` `'browser_use'`. Two on one agent that share it are one browser stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them could widen the egress one of them was given. To keep two, give each its own `id` and wrap them in [PrefixTools](../capabilities/prefix-tools.md), since both register `browse_web`.
 
 ## Instructions
 

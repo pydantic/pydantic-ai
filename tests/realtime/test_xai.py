@@ -323,6 +323,7 @@ def test_profile() -> None:
         supports_text_output=False,  # Grok Voice always speaks
         supports_session_seeding=True,
         supports_system_messages=False,
+        supports_context_input=True,
         supports_webrtc=False,
         supports_seeding_images=False,
         supports_seeding_audio=False,

@@ -68,7 +68,6 @@ from pydantic_ai_harness.step_persistence._store import (
     _AutoMedia,  # pyright: ignore[reportPrivateUsage]
     _event_from_row,  # pyright: ignore[reportPrivateUsage]
     _opt_str,  # pyright: ignore[reportPrivateUsage]
-    _retained_seqs,  # pyright: ignore[reportPrivateUsage]
     _run_from_row,  # pyright: ignore[reportPrivateUsage]
     _snapshot_state,  # pyright: ignore[reportPrivateUsage]
     _tool_effect_from_row,  # pyright: ignore[reportPrivateUsage]
@@ -77,7 +76,6 @@ from pydantic_ai_harness.step_persistence._store import (
 from pydantic_ai_harness.step_persistence._types import (
     ContinuableSnapshot,
     RunRecord,
-    SnapshotState,
     StepEvent,
     ToolEffectRecord,
 )
@@ -322,12 +320,13 @@ class PostgresStepStore:
         sql = f'SELECT {_RUN_COLUMNS} FROM {self._runs_table}'
         if clauses:
             sql += ' WHERE ' + ' AND '.join(clauses)
+        # Ordered by the instant, not the stored ISO string: a lexicographic order would misorder mixed-offset
+        # timestamps, and the `StepStore` contract (matching the in-memory/sqlite/file stores) is instant order.
+        # The column stays `TEXT`, so databases created by earlier releases need no migration.
+        sql += ' ORDER BY started_at::timestamptz'
         async with self._pool.acquire() as connection:
             rows = await connection.fetch(sql, *params)
-        # Sort by the parsed instant, not the stored ISO string: a lexicographic
-        # sort would misorder mixed-offset timestamps, and the `StepStore`
-        # contract (matching the in-memory/sqlite/file stores) is instant order.
-        return sorted((_run_from_row(tuple(row)) for row in rows), key=lambda r: r.started_at)
+        return [_run_from_row(tuple(row)) for row in rows]
 
     async def append_event(self, event: StepEvent) -> None:
         await self._ensure_schema()
@@ -408,10 +407,18 @@ class PostgresStepStore:
     ) -> None:
         """Insert the rows `table` lacks, keyed by SHA-256.
 
-        In key order, so two saves sharing rows wait on each other's rows
-        in the same order instead of deadlocking.
+        Only rows the table doesn't hold yet are sent: a run's next snapshot repeats its whole history, so sending
+        every row again would resend the history on every save. A row another save inserts after the lookup is still
+        skipped by `ON CONFLICT`. In key order, so two saves sharing rows wait on each other's rows in the same order
+        instead of deadlocking.
         """
-        rows = sorted(values_by_key.items())
+        if not values_by_key:
+            return
+        stored = await connection.fetch(
+            f'SELECT sha256 FROM {table} WHERE sha256 = ANY($1::text[])', sorted(values_by_key)
+        )
+        held = {str(sha256) for (sha256,) in stored}
+        rows = sorted((key, value) for key, value in values_by_key.items() if key not in held)
         for start in range(0, len(rows), _MESSAGES_PER_INSERT):
             chunk = rows[start : start + _MESSAGES_PER_INSERT]
             values = ', '.join(f'(${2 * i + 1}, ${2 * i + 2})' for i in range(len(chunk)))
@@ -449,32 +456,24 @@ class PostgresStepStore:
         deleted snapshot row never removes a media row -- orphaned-blob GC is
         a separate concern (see the capability README non-goals).
 
-        The retain set comes from `_retained_seqs`, so the newest overall and
-        the newest `complete` survive even when the newest `keep` rows are
-        all `interrupted`. It is bound as one array parameter, so its size
-        does not grow the statement.
+        The retain set is `_retained_seqs`'s: the newest `max_snapshots_per_run` rows by `seq`, which include the newest
+        overall, plus the newest `complete` one, so both read modes stay served even when the newest rows are all
+        `interrupted`. A row stored without a state reads as `complete`, as `_snapshot_state` reads it.
 
-        The `DELETE` is also limited to the rows this prune enumerated. Under
-        `READ COMMITTED` each statement takes its own snapshot, so a save that
-        commits between the `SELECT` and the `DELETE` would otherwise have its
-        row deleted without the retain rule having seen it. Concurrent saves
-        can leave a run above the bound until the next save prunes it.
+        One statement, so it reads the run's rows from one snapshot: under `READ COMMITTED` a save that commits while
+        it runs is neither ranked nor deleted. Concurrent saves can leave a run above the bound until the next save
+        prunes it.
         """
         if self._max_snapshots_per_run is None:
             return
-        rows = await connection.fetch(f'SELECT seq, state FROM {self._snapshots_table} WHERE run_id = $1', run_id)
-        entries: list[tuple[int, SnapshotState]] = []
-        for row in rows:
-            seq = row[0]
-            assert isinstance(seq, int)
-            entries.append((seq, _snapshot_state(row[1])))
-        retained = _retained_seqs(entries, self._max_snapshots_per_run)
         await connection.execute(
-            f'DELETE FROM {self._snapshots_table} '
-            'WHERE run_id = $1 AND NOT (seq = ANY($2::bigint[])) AND seq = ANY($3::bigint[])',
+            f'DELETE FROM {self._snapshots_table} WHERE run_id = $1 AND seq IN ('
+            'SELECT seq FROM (SELECT seq, row_number() OVER (ORDER BY seq DESC) AS newest '
+            f'FROM {self._snapshots_table} WHERE run_id = $1) ranked WHERE newest > $2) '
+            f'AND seq IS DISTINCT FROM (SELECT MAX(seq) FROM {self._snapshots_table} '
+            "WHERE run_id = $1 AND (state IS NULL OR state = 'complete'))",
             run_id,
-            sorted(retained),
-            sorted(seq for seq, _ in entries),
+            self._max_snapshots_per_run,
         )
 
     async def _snapshot_from_row(

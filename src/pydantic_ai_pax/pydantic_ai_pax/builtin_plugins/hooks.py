@@ -213,6 +213,8 @@ def _approved(workspace: Path, settings: HooksSettings) -> bool:
 class HooksPlugin(Plugin[HooksSettings, DepsT]):
     """Run commands you configure, or a project's `hooks` table, before and after tools and turns."""
 
+    shapes_context = False
+
     def __init__(self, host: PluginHost[DepsT], settings: HooksSettings) -> None:
         super().__init__(host, settings)
         self.root = None if settings.project is None else Path(settings.project)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -32,6 +32,7 @@ from pydantic_ai.messages import (
     InstructionPart,
     ModelResponse,
     ToolReturn,
+    ToolsetInstructionSource,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
@@ -190,7 +191,15 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
         tools = revealed_tool_names(prepared, capability_id, ctx)
-        return ToolReturn(return_value=result, tools=tools or None)
+        return ToolReturn(
+            return_value=result,
+            tools=tools or None,
+            _private_tools=[
+                name
+                for name in tools
+                if (tool_def := prepared.get(name)) is not None and tool_def.ui_visibility == 'private'
+            ],
+        )
 
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
@@ -205,7 +214,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
         why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
         load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
-        retries. Where a replay of the durable container could set up the toolsets successfully after this failure, the
+        retries. A `UserError` or `AgentRunError` propagates instead, as it would from a capability that's always on.
+        Where a replay of the durable container could set up the toolsets successfully after this failure, the
         error propagates instead, so the invocation fails and retries. An error the durable engine raises to suspend the
         run or fail a diverged replay always propagates, unchanged.
         """
@@ -287,15 +297,16 @@ def _raise_load_failure(
     ctx: RunContext[Any], capability_id: str, error: Exception, spec: DurabilityEngineSpec | None
 ) -> NoReturn:
     """Raise what a failed load of `capability_id` becomes, once nothing of it is left entered or activated."""
+    if isinstance(error, UserError | AgentRunError):
+        # Our own errors (a misconfiguration, a limit, a model API error) are raised as they are, as they would be
+        # from a capability that's always on: the model can't fix them, and a failed load would hide them from the
+        # developer. A durable engine treats them as it does elsewhere instead of as a failure worth retrying.
+        raise error
     if _replay_may_not_fail_alike(spec):
         # Nothing records this failure, so on a replay the setup may succeed where this one failed, and the run
         # would take the success branch against the recorded failure's response. Failing the invocation retries
         # it, as a connect failure at run start does. What the engine records is the message, naming the error's
-        # type alone, as for the model: the error's own message can hold a URL with credentials in its query. Our
-        # own errors (a misconfiguration, a limit, a model API error) are raised as they are, so the engine treats
-        # them as it does elsewhere instead of as a failure worth retrying.
-        if isinstance(error, UserError | AgentRunError):
-            raise error
+        # type alone, as for the model: the error's own message can hold a URL with credentials in its query.
         raise RuntimeError(
             LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(capability_id=capability_id, error=_describe_error(error))
         ) from error
@@ -329,6 +340,33 @@ def owned_toolsets(
 
     toolset.apply(collect)
     return owned
+
+
+def owned_instruction_sources(
+    toolset: AbstractToolset[AgentDepsT], capability_ids: Collection[str]
+) -> dict[str, set[ToolsetInstructionSource]]:
+    """The sources that key the instructions of the toolsets each capability in `capability_ids` owns in `toolset`.
+
+    Every toolset with an `id` an owned toolset passes instructions along from, whatever that `id` is: an `MCPToolset`
+    keys its server's instructions `toolset:<id>` by an `id` it may derive from its server's URL.
+    """
+    sources: dict[str, set[ToolsetInstructionSource]] = {capability_id: set() for capability_id in capability_ids}
+    if not sources:
+        # Called for every request: with no lowered capability, there's no toolset tree to walk.
+        return sources
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if not isinstance(ts, CapabilityOwnedToolset) or (owner := sources.get(ts.capability.id or '')) is None:
+            return
+        pending: list[AbstractToolset[AgentDepsT]] = [ts.live]
+        while pending:
+            node = pending.pop()
+            if node.id is not None:
+                owner.add(ToolsetInstructionSource(node.id))
+            pending.extend(node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+
+    toolset.apply(collect)
+    return sources
 
 
 def _describe_error(error: BaseException) -> str:
