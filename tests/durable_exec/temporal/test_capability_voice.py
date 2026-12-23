@@ -329,6 +329,8 @@ async def test_a_statement_a_lowered_durable_operation_enqueues_is_the_capabilit
     _status_seen.clear()
     in_process = await _status_agent.run('Hi')
     expected = _statements(in_process.all_messages())
+    # TODO(#16641): once #19948 merges, also assert the operator capability's statement survives the lowered one for
+    # the same key; today the later statement in one step replaces the earlier one, in-process too.
     assert (
         'status',
         'Approved by the lowered capability.',
