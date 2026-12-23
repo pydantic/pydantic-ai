@@ -389,16 +389,11 @@ class PackageScan:
             for site in call_sites_in(relative, ast.parse(source), source, shared)
         ]
 
-    def checked_patterns(
-        self, tables: dict[str, dict[str, tuple[str, int]]], table_methods: dict[str, Method] | None = None
-    ) -> dict[str, tuple[str, int, Method]]:
+    def checked_patterns(self, tables: dict[str, dict[str, tuple[str, int]]]) -> dict[str, tuple[str, int, Method]]:
         """Each pattern the call sites and `tables` compile, with a method that runs it, labelled where it is first found.
 
-        A table's patterns are run with `scan`, or with `table_methods[table_name]` when given: the calls that
-        compile them are the ones the package can't resolve, so a table whose call is known to run one way only
-        says so there.
+        A table's patterns are run with `scan`: the calls that compile them are the ones the package can't resolve.
         """
-        methods = table_methods or {}
         checked: dict[str, tuple[str, int, Method]] = {}
         seen: Counter[str] = Counter()
         for site in self.call_sites:
@@ -408,10 +403,7 @@ class PackageScan:
                 checked[label] = (pattern, flags, method)
         for table_name, table in tables.items():
             checked.update(
-                {
-                    f'{table_name}[{name!r}]': (pattern, flags, methods.get(table_name, 'scan'))
-                    for name, (pattern, flags) in table.items()
-                }
+                {f'{table_name}[{name!r}]': (pattern, flags, 'scan') for name, (pattern, flags) in table.items()}
             )
         unique: dict[tuple[str, int, Method], str] = {}
         for label, pattern in checked.items():

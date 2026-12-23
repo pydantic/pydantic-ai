@@ -11,7 +11,8 @@ comes from in `RUNTIME_PATTERNS`, and the built-in tables those calls compile ar
 Each pattern is then run by `tests/_regex_steps.py`, which counts the steps `re`'s backtracking takes rather than
 timing it. `linearity_failure` says what it asserts, on inputs built from each pattern's own literals and repeats: a
 pass shows those inputs scan in linear time, not that every input does. A failure names the repeated unit and the
-step counts. The usual fix keeps a failed attempt from restarting inside the run it already read, with a lookbehind
+step counts, or the string a repeat's body matches two ways when the ambiguity refusal fires. The usual fix keeps a
+failed attempt from restarting inside the run it already read, with a lookbehind
 such as `(?<![\\w-])` before the repeat, or bounds what the repeat can cross. `tests/test_regex_linearity.py` checks
 `pydantic_ai` the same way, and tests the scan itself.
 """
@@ -43,14 +44,6 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 }
 """Every `DEFAULT_*_PATTERNS` table the package defines, and the default command patterns `RequireVerification`
 compiles, with the flags the package compiles them with."""
-
-TABLE_METHODS: dict[str, Method] = {'DEFAULT_VERIFICATION_COMMANDS': 'match'}
-"""The method each table's patterns run with, where the call that compiles them runs one way only.
-
-`RequireVerification._verifies` calls `pattern.match(step)` on each stripped `&&` step of the last statement, so
-`DEFAULT_VERIFICATION_COMMANDS` is checked with `match`, as the code calls it. Its edit commands are searched in
-`_is_edit_command`, so `DEFAULT_EDIT_COMMANDS` keeps the default `scan`.
-"""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
@@ -86,22 +79,10 @@ _SCAN = PackageScan(Path(pydantic_ai_harness.__file__).parent)
 
 @pytest.mark.parametrize(
     ('pattern', 'flags', 'method'),
-    [pytest.param(*p, id=label) for label, p in _SCAN.checked_patterns(PATTERN_TABLES, TABLE_METHODS).items()],
+    [pytest.param(*p, id=label) for label, p in _SCAN.checked_patterns(PATTERN_TABLES).items()],
 )
 def test_scanning_is_linear(pattern: str, flags: int, method: Method):
     assert linearity_failure(pattern, flags, method) is None
-
-
-def test_the_verification_commands_run_with_match():
-    """`_verifies` matches each stripped step, so the oracle checks those patterns with `match`, as the code calls
-    them; the edit commands it searches keep `scan`."""
-    checked = _SCAN.checked_patterns(PATTERN_TABLES, TABLE_METHODS)
-    assert {
-        method for label, (_, _, method) in checked.items() if label.startswith('DEFAULT_VERIFICATION_COMMANDS[')
-    } == {'match'}
-    assert {method for label, (_, _, method) in checked.items() if label.startswith('DEFAULT_EDIT_COMMANDS[')} == {
-        'scan'
-    }
 
 
 @pytest.mark.parametrize(

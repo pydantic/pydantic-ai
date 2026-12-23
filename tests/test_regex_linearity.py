@@ -273,12 +273,18 @@ def test_the_hidden_use_scan():
         # read as a quoted string or as an unquoted one, so the options repeat's body matches one text two ways.
         pytest.param(
             r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*\s+push\b""",
-            snapshot('repeat body matches \' -a ""\' in more than one way'),
+            snapshot(
+                'repeat body matches \' -a ""\' in more than one way; make the repeat possessive or its '
+                'alternatives disjoint'
+            ),
             id='an-ambiguous-arguments-repeat-push',
         ),
         pytest.param(
             r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*\s+(reset\s+--hard|clean)\b""",
-            snapshot('repeat body matches \' -a ""\' in more than one way'),
+            snapshot(
+                'repeat body matches \' -a ""\' in more than one way; make the repeat possessive or its '
+                'alternatives disjoint'
+            ),
             id='an-ambiguous-arguments-repeat-reset',
         ),
     ],
@@ -326,7 +332,10 @@ def test_a_too_branching_body_is_refused_at_the_step_cap(monkeypatch: pytest.Mon
     """Counting a sample's readings stops at `_AMBIGUOUS_STEPS` and refuses that sample, rather than counting on."""
     monkeypatch.setattr('tests._regex_steps._AMBIGUOUS_STEPS', 1)
 
-    assert linearity_failure(r'(a|aa)+b', 0) == "repeat body matches 'a' in more than one way"
+    assert (
+        linearity_failure(r'(a|aa)+b', 0)
+        == "repeat body matches 'a' in more than one way; make the repeat possessive or its alternatives disjoint"
+    )
 
 
 @pytest.mark.parametrize(

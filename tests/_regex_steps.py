@@ -669,7 +669,7 @@ def _repeat_bodies(nodes: list[Node], flags: int) -> list[tuple[list[Node], int]
 
 
 def linearity_failure(pattern: str, flags: int, method: Method = 'scan') -> str | None:
-    """How running `pattern` with `method` on repeated adversarial input fails to stay linear, or `None` if it stays linear.
+    """How running `pattern` with `method` on repeated adversarial input fails to stay linear, or is refused, or `None` if it stays linear.
 
     One refusal comes first: an unbounded repeat that is not possessive -- a possessive repeat commits to its first
     reading, so its body's other readings are never tried -- whose body matches one generated string in more than
@@ -690,7 +690,7 @@ def linearity_failure(pattern: str, flags: int, method: Method = 'scan') -> str 
     counter = StepCounter(pattern, flags)
     nodes, pattern_flags = parse(pattern, flags)
     if (ambiguous := counter.ambiguous_repeat(nodes, pattern_flags)) is not None:
-        return f'repeat body matches {ambiguous!r} in more than one way'
+        return f'repeat body matches {ambiguous!r} in more than one way; make the repeat possessive or its alternatives disjoint'
     compiled = re.compile(pattern, flags)
     calls: dict[Method, tuple[Callable[[str, int], Scan], Callable[[str], list[tuple[int, int]]]]] = {
         'scan': (counter.scan, lambda text: [m.span() for m in compiled.finditer(text)]),
