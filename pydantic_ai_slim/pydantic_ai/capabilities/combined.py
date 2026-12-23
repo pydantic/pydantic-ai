@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from pydantic_graph import End
 
 _OutputT = TypeVar('_OutputT')
+_HookResultT = TypeVar('_HookResultT')
 
 
 @dataclass
@@ -1005,15 +1006,13 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 # What it appends to the run's history stays there, whether it recovers or raises.
                 history = _RunHistory.held_by(cap_ctx, held)
                 try:
-                    recovered = await capability.on_node_run_error(cap_ctx, node=node, error=error)
+                    recovered = await _error_hook_held(
+                        capability.on_node_run_error(cap_ctx, node=node, error=error), history
+                    )
                 except Exception as new_error:
                     _hold_added_to(history)
                     error = new_error
                     continue
-                except BaseException as cancelled:
-                    # A cancellation that interrupted the hook isn't handed on: the run can't recover from it.
-                    _hold_unwinding(partial(_hold_added_to, history), cancelled)
-                    raise
                 _hold_added_to(history)
                 return recovered
             raise error
@@ -1140,8 +1139,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 # driven by `iter` keeps it. What it changes in the request's messages is sent again with a retry.
                 history = _AttemptEdits.held_by(cap_ctx, held, request_context)
                 try:
-                    recovered = await capability.on_model_request_error(
-                        cap_ctx, request_context=request_context, error=error
+                    recovered = await _error_hook_held(
+                        capability.on_model_request_error(cap_ctx, request_context=request_context, error=error),
+                        history,
                     )
                 except RetryModelRequest:
                     # Control flow, not a replacement error: a capability asking for another attempt has
@@ -1154,10 +1154,6 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     _hold_raised_from_error_hook(held, new_error, handed=error, said=said)
                     error = new_error
                     continue
-                except BaseException as cancelled:
-                    # A cancellation that interrupted the hook isn't handed on: the run can't recover from it.
-                    _hold_unwinding(partial(_hold_added_to, history), cancelled)
-                    raise
                 _hold_added_to(history)
                 if held is not None:
                     raise _writes_model_turn(held, 'return a response from `on_model_request_error`')
@@ -2411,6 +2407,20 @@ def _hold_unwinding(hold: Callable[[], None], error: BaseException) -> None:
         hold()
     except UserError as refused:
         error.add_note(f'Holding what a capability added to the history as the run ended was refused: {refused}')
+
+
+async def _error_hook_held(hook: Awaitable[_HookResultT], history: _RunHistory | _AttemptEdits | None) -> _HookResultT:
+    """Await a node or model request error `hook`, holding what it added to `history` if a cancellation interrupts it.
+
+    An `Exception` is left to the caller, which holds what the hook added and hands the error on to the next
+    capability. A cancellation isn't handed on, as the run can't recover from it, so it's held here.
+    """
+    try:
+        return await hook
+    except BaseException as error:
+        if not isinstance(error, Exception):
+            _hold_unwinding(partial(_hold_added_to, history), error)
+        raise
 
 
 def _hold_added_on_run_error(history: _RunHistory | None, error: BaseException) -> None:
