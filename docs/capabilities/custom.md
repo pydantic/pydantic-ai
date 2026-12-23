@@ -456,6 +456,8 @@ Every data kind shares the one `<pyai:data>` frame, the framework's own, and the
 
 The note is a mid-conversation system message, or a `<system>` block on a model without one. The content goes between the tags exactly as written: nothing is escaped, a file goes in as a file, and content of more than one line starts and ends on lines of its own. Text in it that looks like a framework frame, such as a `<pyai:data>` tag of its own, or that opens or closes a tag registered with [`register_tag`][pydantic_ai.framing.register_tag], such as another capability's frame, gets a [note](../message-history.md#framework-frames-and-content-fidelity) naming who wrote it, like such text from a user.
 
+A capability that sizes what it records to a budget can count the frame with [`frame_overhead()`][pydantic_ai.messages.DataCapabilityPart.frame_overhead]: the characters the tags and those line breaks add around the part's content. To measure it before the content is known, build the part with its attribute values and a placeholder body, with a line break in it for multi-line content.
+
 A data kind takes text, [structured content][pydantic_ai.messages.StructuredContent] or a sequence of user content such as files. Subclass `DataCapabilityPart[str]` to narrow it to text, so a type checker knows `content` is a `str` and loading history validates it.
 
 ### Where the content came from
