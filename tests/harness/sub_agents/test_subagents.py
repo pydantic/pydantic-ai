@@ -999,9 +999,11 @@ class TestRunControls:
         )
         usage = RunUsage()
         # Reaching the parent's limit stops the whole tree, unlike a child reaching its own budget.
-        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6') as exc_info:
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
         assert usage.requests == 6
+        error = exc_info.value
+        assert (error.limit, error.limit_value, error.observed) == ('request_limit', 6, 6)
 
     async def test_parallel_children_count_each_others_requests_in_flight(self) -> None:
         # With a model that awaits, both children have a request in flight when the other checks the parent's limit,

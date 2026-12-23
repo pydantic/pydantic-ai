@@ -84,6 +84,7 @@ from .exceptions import (
     UnsupportedSettingWarning,
     UsageExtractionFailedWarning,
     UsageLimitExceeded,
+    UsageLimitName,
     UsageLimitUnavailableWarning,
     UserError,
 )
@@ -396,6 +397,7 @@ __all__: tuple[str, ...] = (
     'UnexpectedModelBehavior',
     'UnsupportedSettingWarning',
     'UsageLimitExceeded',
+    'UsageLimitName',
     'UserError',
     # messages
     'AgentInstructionSource',

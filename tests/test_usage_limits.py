@@ -4,7 +4,7 @@ import json
 import operator
 import re
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -54,7 +54,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.durable_exec import replay_scope
 from pydantic_ai.durable_exec._run_context import DurableRunContext
-from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning
+from pydantic_ai.exceptions import ModelRetry, PydanticAIDeprecationWarning, UsageLimitName
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -79,6 +79,92 @@ def test_request_token_limit() -> None:
         test_agent.run_sync(
             'Hello, this prompt exceeds the request tokens limit.', usage_limits=UsageLimits(input_tokens_limit=5)
         )
+
+
+def test_usage_limit_exceeded_names_the_limit_of_a_run() -> None:
+    test_agent = Agent(TestModel())
+
+    with pytest.raises(UsageLimitExceeded) as exc_info:
+        test_agent.run_sync('Hello', usage_limits=UsageLimits(input_tokens_limit=5))
+
+    error = exc_info.value
+    assert (error.limit, error.limit_value, error.observed) == snapshot(('input_tokens_limit', 5, 51))
+
+
+@pytest.mark.parametrize(
+    ('check', 'expected'),
+    [
+        pytest.param(
+            lambda: UsageLimits(request_limit=1).check_before_request(RunUsage(requests=1)),
+            ('request_limit', 1, 1),
+            id='request_limit',
+        ),
+        pytest.param(
+            lambda: UsageLimits(input_tokens_limit=1).check_before_request(RunUsage(input_tokens=2)),
+            ('input_tokens_limit', 1, 2),
+            id='input_tokens_limit-before-request',
+        ),
+        pytest.param(
+            lambda: UsageLimits(total_tokens_limit=3).check_before_request(RunUsage(input_tokens=2, output_tokens=2)),
+            ('total_tokens_limit', 3, 4),
+            id='total_tokens_limit-before-request',
+        ),
+        pytest.param(
+            lambda: UsageLimits(cost_limit=Decimal('0.01')).check_before_request(RunUsage(cost=Decimal('0.02'))),
+            ('cost_limit', Decimal('0.01'), Decimal('0.02')),
+            id='cost_limit-before-request',
+        ),
+        pytest.param(
+            lambda: UsageLimits(output_tokens_limit=1).check_before_request(RunUsage(output_tokens=2)),
+            ('output_tokens_limit', 1, 2),
+            id='output_tokens_limit-before-request',
+        ),
+        pytest.param(
+            lambda: UsageLimits(cost_limit=Decimal('0.01')).check_cost(RunUsage(cost=Decimal('0.02'))),
+            ('cost_limit', Decimal('0.01'), Decimal('0.02')),
+            id='cost_limit',
+        ),
+        pytest.param(
+            lambda: UsageLimits(input_tokens_limit=1).check_tokens(RunUsage(input_tokens=2)),
+            ('input_tokens_limit', 1, 2),
+            id='input_tokens_limit',
+        ),
+        pytest.param(
+            lambda: UsageLimits(output_tokens_limit=1).check_tokens(RunUsage(output_tokens=2)),
+            ('output_tokens_limit', 1, 2),
+            id='output_tokens_limit',
+        ),
+        pytest.param(
+            lambda: UsageLimits(total_tokens_limit=3).check_tokens(RunUsage(input_tokens=2, output_tokens=2)),
+            ('total_tokens_limit', 3, 4),
+            id='total_tokens_limit',
+        ),
+        pytest.param(
+            lambda: UsageLimits(tool_calls_limit=1).check_before_tool_call(RunUsage(tool_calls=2)),
+            ('tool_calls_limit', 1, 2),
+            id='tool_calls_limit',
+        ),
+        pytest.param(
+            lambda: UsageLimits(per_request_input_tokens_limit=1).check_per_request_input_tokens(2),
+            ('per_request_input_tokens_limit', 1, 2),
+            id='per_request_input_tokens_limit',
+        ),
+    ],
+)
+def test_usage_limit_exceeded_names_the_limit_its_value_and_the_usage(
+    check: Callable[[], None], expected: tuple[UsageLimitName, int | Decimal, int | Decimal]
+) -> None:
+    with pytest.raises(UsageLimitExceeded) as exc_info:
+        check()
+
+    error = exc_info.value
+    assert (error.limit, error.limit_value, error.observed) == expected
+
+
+def test_usage_limit_exceeded_raised_with_a_message_alone_names_no_limit() -> None:
+    error = UsageLimitExceeded('Budget exhausted')
+
+    assert (error.limit, error.limit_value, error.observed) == (None, None, None)
 
 
 def test_response_token_limit() -> None:

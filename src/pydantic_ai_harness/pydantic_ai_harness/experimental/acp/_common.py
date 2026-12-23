@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import cast
 
@@ -14,7 +13,7 @@ from acp import schema
 from pydantic_ai import DeferredToolRequests, ToolDenied, UsageLimitExceeded
 from pydantic_ai._deferred import GATE_NAMESPACE_KEY, GATE_TOOL_KEY
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.exceptions import ContentFilterError
+from pydantic_ai.exceptions import ContentFilterError, UsageLimitName
 from pydantic_ai.messages import FinishReason, ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import AgentDepsT
@@ -106,7 +105,7 @@ def finish_reason_to_stop_reason(finish_reason: FinishReason | None) -> schema.S
     return 'end_turn'
 
 
-USAGE_LIMIT_STOP_REASONS: dict[str, schema.StopReason] = {
+USAGE_LIMIT_STOP_REASONS: dict[UsageLimitName, schema.StopReason] = {
     'request_limit': 'max_turn_requests',
     'tool_calls_limit': 'max_turn_requests',
     'input_tokens_limit': 'max_tokens',
@@ -118,20 +117,15 @@ USAGE_LIMIT_STOP_REASONS: dict[str, schema.StopReason] = {
 }
 """The ACP stop reason for each `UsageLimits` field, keyed by the field name its exception names."""
 
-_USAGE_LIMIT_NAME = re.compile(rf'\b({"|".join(USAGE_LIMIT_STOP_REASONS)})\b')
-
 
 def usage_limit_stop_reason(exc: UsageLimitExceeded) -> schema.StopReason:
     """Map a run's exceeded usage limit to the ACP stop reason ending the turn.
 
     Token limits report `max_tokens`; the request, tool-call, and cost limits report
-    `max_turn_requests`. The exception carries no structured detail, so this finds the exceeded
-    `UsageLimits` field named in its message, matched as a whole identifier so
-    `input_tokens_limit` is not confused with `per_request_input_tokens_limit`. A message naming no
-    known field (a custom subclass such as a spend budget) falls back to `max_turn_requests`.
+    `max_turn_requests`. An exception naming no `UsageLimits` field (a custom subclass such as a
+    spend budget) falls back to `max_turn_requests`.
     """
-    match = _USAGE_LIMIT_NAME.search(str(exc))
-    return USAGE_LIMIT_STOP_REASONS[match.group(1)] if match else 'max_turn_requests'
+    return USAGE_LIMIT_STOP_REASONS[exc.limit] if exc.limit is not None else 'max_turn_requests'
 
 
 def committable_history(messages: list[ModelMessage], ran_calls: set[str]) -> list[ModelMessage]:

@@ -3318,13 +3318,15 @@ async def test_request_limit_is_checked_as_backend_responses_arrive() -> None:
     )
     sessions: list[RealtimeSession] = []
     with _patched_connect(ws):
-        with pytest.raises(UsageLimitExceeded, match='request_limit of 1'):
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 1') as exc_info:
             async with realtime.session() as session:
                 sessions.append(session)
                 with anyio.fail_after(5):
                     async for _ in session:
                         pass
 
+    error = exc_info.value
+    assert (error.limit, error.limit_value, error.observed) == ('request_limit', 1, 2)
     # The request past the limit had already run: it is recorded before the session ends, tokens and all.
     assert sessions[0].usage.requests == 2
     assert sessions[0].usage.input_tokens == 20

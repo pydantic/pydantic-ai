@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeAlias, cast
 
@@ -49,6 +50,7 @@ __all__ = (
     'SuspendedResponseExpired',
     'UnexpectedModelBehavior',
     'UsageLimitExceeded',
+    'UsageLimitName',
     'ConcurrencyLimitExceeded',
     'ModelAPIError',
     'ModelHTTPError',
@@ -591,6 +593,18 @@ class SuspendedResponseExpired(AgentRunError):
     """
 
 
+UsageLimitName: TypeAlias = Literal[
+    'request_limit',
+    'tool_calls_limit',
+    'input_tokens_limit',
+    'output_tokens_limit',
+    'total_tokens_limit',
+    'per_request_input_tokens_limit',
+    'cost_limit',
+]
+"""The name of a [`UsageLimits`][pydantic_ai.usage.UsageLimits] field that sets a limit."""
+
+
 class UsageLimitExceeded(AgentRunError):
     """Error raised when a Model's usage exceeds the specified limits.
 
@@ -604,7 +618,33 @@ class UsageLimitExceeded(AgentRunError):
         'for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
     )
 
-    def __init__(self, message: str):
+    limit: UsageLimitName | None
+    """The [`UsageLimits`][pydantic_ai.usage.UsageLimits] field whose limit was exceeded.
+
+    `None` when the error doesn't come from one of those limits, such as a budget of your own that raises this error.
+    """
+    limit_value: int | Decimal | None
+    """The value [`limit`][pydantic_ai.exceptions.UsageLimitExceeded.limit] was set to: a `Decimal` for `cost_limit`,
+    an `int` for the others."""
+    observed: int | Decimal | None
+    """The usage that was checked against [`limit_value`][pydantic_ai.exceptions.UsageLimitExceeded.limit_value].
+
+    A limit checked before a request or a tool call sees the usage the run would go on from: for `request_limit`
+    that is the requests already made, which equal the limit once it's reached, and for `tool_calls_limit` the
+    tool calls counting the ones about to run.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        limit: UsageLimitName | None = None,
+        limit_value: int | Decimal | None = None,
+        observed: int | Decimal | None = None,
+    ):
+        self.limit = limit
+        self.limit_value = limit_value
+        self.observed = observed
         # Idempotent so reconstruction via `UsageLimitExceeded(*args)` (e.g. unpickling) doesn't re-append the hint.
         if self._HINT not in message:
             message = f'{message.removesuffix(".")}. {self._HINT}'

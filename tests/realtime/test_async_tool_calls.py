@@ -322,10 +322,12 @@ async def test_request_limit_at_the_result_still_records_a_return() -> None:
         conn.say(_call(), OutputTranscript(text='This might take a moment.', is_final=False))
         await _until(lambda: session._core.speaking_part() is not None)  # pyright: ignore[reportPrivateUsage]
         tools.finish('bg_1')
-        with pytest.raises(UsageLimitExceeded, match='request_limit'):
+        with pytest.raises(UsageLimitExceeded, match='request_limit') as exc_info:
             with anyio.fail_after(_LIVENESS_TIMEOUT):
                 await drain_events(session)
 
+    error = exc_info.value
+    assert (error.limit, error.limit_value, error.observed) == ('request_limit', 1, 1)
     assert conn.results() == []
     assert _shape(session.all_messages()) == snapshot(
         [

@@ -413,9 +413,11 @@ class TestHostUsage:
         sent: list[int] = []
         agent = Agent(self._counting_model(sent), capabilities=[BrowserUse()])
 
-        with pytest.raises(UsageLimitExceeded, match='request_limit of 2'):
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 2') as exc_info:
             await agent.run('Browse.', usage_limits=UsageLimits(request_limit=2))
 
+        error = exc_info.value
+        assert (error.limit, error.limit_value, error.observed) == ('request_limit', 2, 2)
         # The host turn and one browser step; browser-use's swallowed retries send nothing more.
         assert len(sent) == 2
         # browser-use is told to stop at its next step rather than count failures up to `max_failures`.

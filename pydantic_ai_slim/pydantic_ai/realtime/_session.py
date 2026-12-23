@@ -2828,7 +2828,10 @@ class RealtimeSession:
             and self.usage.requests > request_limit
         ):
             raise UsageLimitExceeded(
-                f'Exceeded the request_limit of {request_limit} (`usage.requests`={self.usage.requests})'
+                f'Exceeded the request_limit of {request_limit} (`usage.requests`={self.usage.requests})',
+                limit='request_limit',
+                limit_value=request_limit,
+                observed=self.usage.requests,
             )
 
     def _complete_tool_call(

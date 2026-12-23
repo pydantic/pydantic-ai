@@ -1166,6 +1166,8 @@ except UsageLimitExceeded as e:
     """
 ```
 
+The error names the limit that was exceeded, so you can tell a run that is out of budget from one that took too many steps without reading its message: [`limit`][pydantic_ai.exceptions.UsageLimitExceeded.limit] is the name of the [`UsageLimits`][pydantic_ai.usage.UsageLimits] field, here `'output_tokens_limit'`, [`limit_value`][pydantic_ai.exceptions.UsageLimitExceeded.limit_value] the value it was set to, here `10`, and [`observed`][pydantic_ai.exceptions.UsageLimitExceeded.observed] the usage checked against it, here `32`. All three are `None` on a `UsageLimitExceeded` that doesn't come from one of those limits, such as one you raise for a budget of your own.
+
 A response that goes over this limit is kept and the run interrupted once it arrives, since a response's output
 cost isn't known until then. Output usage carried into the next request — from earlier runs of the conversation,
 or from tools like agent delegation that share the run's usage — is refused up front instead.

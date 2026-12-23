@@ -653,30 +653,47 @@ class UsageLimits:
         """Raises a `UsageLimitExceeded` exception if the next request would exceed any of the limits."""
         request_limit = self.request_limit
         if request_limit is not None and usage.requests >= request_limit:
-            raise UsageLimitExceeded(f'The next request would exceed the request_limit of {request_limit}')
+            raise UsageLimitExceeded(
+                f'The next request would exceed the request_limit of {request_limit}',
+                limit='request_limit',
+                limit_value=request_limit,
+                observed=usage.requests,
+            )
 
         input_tokens = usage.input_tokens
         if self.input_tokens_limit is not None and input_tokens > self.input_tokens_limit:
             raise UsageLimitExceeded(
-                f'The next request would exceed the input_tokens_limit of {self.input_tokens_limit} ({input_tokens=})'
+                f'The next request would exceed the input_tokens_limit of {self.input_tokens_limit} ({input_tokens=})',
+                limit='input_tokens_limit',
+                limit_value=self.input_tokens_limit,
+                observed=input_tokens,
             )
 
         total_tokens = usage.total_tokens
         if self.total_tokens_limit is not None and total_tokens > self.total_tokens_limit:
             raise UsageLimitExceeded(  # pragma: lax no cover
-                f'The next request would exceed the total_tokens_limit of {self.total_tokens_limit} ({total_tokens=})'
+                f'The next request would exceed the total_tokens_limit of {self.total_tokens_limit} ({total_tokens=})',
+                limit='total_tokens_limit',
+                limit_value=self.total_tokens_limit,
+                observed=total_tokens,
             )
 
         cost = usage.cost
         if cost is not None and self.cost_limit is not None and cost > self.cost_limit:
             raise UsageLimitExceeded(
-                f'The next request would exceed the `cost_limit` of {self.cost_limit} (`cost`={cost!r})'
+                f'The next request would exceed the `cost_limit` of {self.cost_limit} (`cost`={cost!r})',
+                limit='cost_limit',
+                limit_value=self.cost_limit,
+                observed=cost,
             )
 
         output_tokens = usage.output_tokens
         if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
             raise UsageLimitExceeded(
-                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
+                f'The next request would exceed the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})',
+                limit='output_tokens_limit',
+                limit_value=self.output_tokens_limit,
+                observed=output_tokens,
             )
 
     def check_cost(self, usage: RunUsage, *, warn_if_cost_unavailable: bool = True) -> None:
@@ -690,7 +707,12 @@ class UsageLimits:
         if warn_if_cost_unavailable:
             self._warn_if_cost_unavailable(usage)
         if usage.cost is not None and self.cost_limit is not None and usage.cost > self.cost_limit:
-            raise UsageLimitExceeded(f'Exceeded the `cost_limit` of {self.cost_limit} (`usage.cost`={usage.cost!r})')
+            raise UsageLimitExceeded(
+                f'Exceeded the `cost_limit` of {self.cost_limit} (`usage.cost`={usage.cost!r})',
+                limit='cost_limit',
+                limit_value=self.cost_limit,
+                observed=usage.cost,
+            )
 
     def _warn_if_cost_unavailable(self, usage: RunUsage) -> None:
         # Omitted usage is reported once, by `check_tokens`, which covers a `cost_limit` too.
@@ -716,17 +738,30 @@ class UsageLimits:
         """Raise `UsageLimitExceeded` if the usage exceeds any of the token limits, without warning about omitted usage."""
         input_tokens = usage.input_tokens
         if self.input_tokens_limit is not None and input_tokens > self.input_tokens_limit:
-            raise UsageLimitExceeded(f'Exceeded the input_tokens_limit of {self.input_tokens_limit} ({input_tokens=})')
+            raise UsageLimitExceeded(
+                f'Exceeded the input_tokens_limit of {self.input_tokens_limit} ({input_tokens=})',
+                limit='input_tokens_limit',
+                limit_value=self.input_tokens_limit,
+                observed=input_tokens,
+            )
 
         output_tokens = usage.output_tokens
         if self.output_tokens_limit is not None and output_tokens > self.output_tokens_limit:
             raise UsageLimitExceeded(
-                f'Exceeded the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})'
+                f'Exceeded the output_tokens_limit of {self.output_tokens_limit} ({output_tokens=})',
+                limit='output_tokens_limit',
+                limit_value=self.output_tokens_limit,
+                observed=output_tokens,
             )
 
         total_tokens = usage.total_tokens
         if self.total_tokens_limit is not None and total_tokens > self.total_tokens_limit:
-            raise UsageLimitExceeded(f'Exceeded the total_tokens_limit of {self.total_tokens_limit} ({total_tokens=})')
+            raise UsageLimitExceeded(
+                f'Exceeded the total_tokens_limit of {self.total_tokens_limit} ({total_tokens=})',
+                limit='total_tokens_limit',
+                limit_value=self.total_tokens_limit,
+                observed=total_tokens,
+            )
 
     def _warn_if_usage_unavailable(self, usage: RunUsage) -> None:
         if usage.unmeasured_requests and (self.has_token_limits() or self.cost_limit is not None):
@@ -746,7 +781,10 @@ class UsageLimits:
         tool_calls = projected_usage.tool_calls
         if tool_calls_limit is not None and tool_calls > tool_calls_limit:
             raise UsageLimitExceeded(
-                f'The next tool call(s) would exceed the tool_calls_limit of {tool_calls_limit} ({tool_calls=}).'
+                f'The next tool call(s) would exceed the tool_calls_limit of {tool_calls_limit} ({tool_calls=}).',
+                limit='tool_calls_limit',
+                limit_value=tool_calls_limit,
+                observed=tool_calls,
             )
 
     def check_per_request_input_tokens(self, request_input_tokens: int) -> None:
@@ -758,7 +796,10 @@ class UsageLimits:
         limit = self.per_request_input_tokens_limit
         if limit is not None and request_input_tokens > limit:
             raise UsageLimitExceeded(
-                f'Exceeded the per_request_input_tokens_limit of {limit} ({request_input_tokens=})'
+                f'Exceeded the per_request_input_tokens_limit of {limit} ({request_input_tokens=})',
+                limit='per_request_input_tokens_limit',
+                limit_value=limit,
+                observed=request_input_tokens,
             )
 
     __repr__ = _utils.dataclasses_no_defaults_repr

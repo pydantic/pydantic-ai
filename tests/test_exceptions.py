@@ -153,6 +153,15 @@ def test_exceptions_hashable(exc_factory: Callable[[], Any]):
                 'for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits'
             },
         ),
+        (
+            lambda: UsageLimitExceeded(
+                'Exceeded the input_tokens_limit of 5 (input_tokens=59)',
+                limit='input_tokens_limit',
+                limit_value=5,
+                observed=59,
+            ),
+            {'limit': 'input_tokens_limit', 'limit_value': 5, 'observed': 59},
+        ),
         (lambda: ConcurrencyLimitExceeded('too many'), {'message': 'too many'}),
         (lambda: UnexpectedModelBehavior('unexpected'), {'message': 'unexpected', 'body': None}),
         (
@@ -311,6 +320,7 @@ def test_exceptions_hashable(exc_factory: Callable[[], Any]):
         'UserError',
         'AgentRunError',
         'UsageLimitExceeded',
+        'UsageLimitExceeded-with-limit',
         'ConcurrencyLimitExceeded',
         'UnexpectedModelBehavior-no-body',
         'UnexpectedModelBehavior-with-body',

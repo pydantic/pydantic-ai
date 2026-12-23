@@ -145,7 +145,12 @@ class _HostBudget:
         """Refuse a call once the budget is exhausted, and remember the error that exhausts it."""
         if self.exceeded is not None:
             # A fresh error each time, so repeated refusals do not pile frames onto one traceback.
-            raise UsageLimitExceeded(str(self.exceeded)) from self.exceeded
+            raise UsageLimitExceeded(
+                str(self.exceeded),
+                limit=self.exceeded.limit,
+                limit_value=self.exceeded.limit_value,
+                observed=self.exceeded.observed,
+            ) from self.exceeded
         try:
             yield
         except UsageLimitExceeded as error:

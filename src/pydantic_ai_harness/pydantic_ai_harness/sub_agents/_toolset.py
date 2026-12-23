@@ -264,8 +264,10 @@ def _apply_limits_above(
 class _ParentUsageLimitExceeded(UsageLimitExceeded):
     """A run above a delegation is out of budget, so everything below that run stops, not only the delegate."""
 
-    def __init__(self, message: str, *, usage: RunUsage) -> None:
-        super().__init__(message)
+    def __init__(self, exceeded: UsageLimitExceeded, *, usage: RunUsage) -> None:
+        super().__init__(
+            str(exceeded), limit=exceeded.limit, limit_value=exceeded.limit_value, observed=exceeded.observed
+        )
         self.usage = usage
         """The usage the exceeded limits belong to: where the delegation whose own budget they are settles softly."""
 
@@ -319,7 +321,7 @@ class _ParentLimits(AbstractCapability[Any]):
             try:
                 check(limits, _live_usage(usage))
             except UsageLimitExceeded as exc:
-                raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
+                raise _ParentUsageLimitExceeded(exc, usage=usage) from None
 
 
 def _check_spend(limits: UsageLimits, usage: RunUsage) -> None:
