@@ -2685,14 +2685,21 @@ The caller is on a key menu: stay quiet.\
 
 async def _enqueued_frames(content: str | SystemPromptPart) -> tuple[list[dict[str, Any]], list[ModelMessage]]:
     """The frames a Live session sends for `content` enqueued on its own, and the history it records."""
+    responded = anyio.Event()
+
+    class _Socket(_FakeWebSocket):
+        async def send(self, data: str) -> None:
+            await super().send(data)
+            if json.loads(data)['type'] == 'response.create':
+                responded.set()
+
     started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
-    ws = _FakeWebSocket([started])
+    ws = _Socket([started])
     with _patched_connect(ws):
         async with Agent().realtime(OpenAILiveModel('gpt-live-1', provider='openai')).session() as session:
             session.enqueue(content)
-            with anyio.fail_after(5):
-                while not any(json.loads(frame)['type'] == 'response.create' for frame in ws.sent):
-                    await anyio.sleep(0.01)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await responded.wait()
             messages = session.all_messages()
     return [json.loads(frame) for frame in ws.sent[1:-1]], messages
 
