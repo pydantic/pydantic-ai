@@ -22,6 +22,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.profiles import ModelProfile
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
@@ -65,6 +66,7 @@ async def test_openrouter_responses_claude_accepts_carried_thinking(
     model = OpenAIResponsesModel(
         'anthropic/claude-sonnet-4.5',
         provider=OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client),
+        profile=ModelProfile(drops_carried_thinking=False),
     )
     agent = Agent(model)
 

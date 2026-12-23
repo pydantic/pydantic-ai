@@ -46,7 +46,7 @@ except UserError as e:
   `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
   `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
 - Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
-  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
+  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` are removed.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
   `LocalWorkspace('.', env={'GH_TOKEN': ...})`. Never pass `os.environ` (leaks LLM API keys to the
@@ -204,9 +204,10 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
-  own threshold. Compaction handlers are asked in capability order and the first to compact wins, so
-  `Coder`'s `ClearToolResults` answers whenever it has old tool results to clear. List a `TieredCompaction` or
-  `SummarizingCompaction` of your own before `Coder`, or it runs only where `ClearToolResults` declines. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
+  frees at least a quarter of the history or the history passes 90% of the window. To give your
+  `TieredCompaction` or `SummarizingCompaction` the first turn at a threshold both can serve, list it
+  before `Coder`. `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
@@ -853,6 +854,8 @@ To pin files a user accepted (instruction files, `SKILL.md`, sub-agent definitio
 `await pin_accepted_files(workspace, accepted, changed='none')` (both from `pydantic_ai_harness.repo_context`)
 before each run: a changed file is capped at `changed` in `authority_of` until its new digest is recorded.
 
+Two on one agent, such as one of your own beside `Coder`'s, share the default `id` `'repo_context'` and combine into one: list options are unioned and any other option both set takes the later value; one passed to a run replaces the agent's.
+
 ## ReportStaleFiles
 
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
@@ -874,6 +877,8 @@ capabilities = [FileSystem(), ReportStaleFiles(max_tracked_files=100, max_report
 Before every request, each recorded file costs a sequential `realpath`, `stat` and read, most recent first, up to
 `max_checked_bytes`; lower `max_tracked_files` on a slow remote workspace. A file whose real path changed since it
 was read is skipped. Not supported under durable execution: the run fails at its start.
+
+Two on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is sent once; one passed to a run replaces the agent's.
 
 ## Macroscope
 
