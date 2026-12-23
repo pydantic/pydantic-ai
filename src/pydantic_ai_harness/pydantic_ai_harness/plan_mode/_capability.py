@@ -342,24 +342,26 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
         active = guard.active
         if callable(active):
             self._follow(ctx, guard, active(ctx), ctx.messages)
-        elif (
-            active
-            and not plan_mode_loaded(guard, ctx)
-            and (guard.id or '') not in ctx.unloaded_capability_ids
-            and not _approved_in(ctx.messages)
-        ):
+        elif not plan_mode_loaded(guard, ctx) and _stays_on(guard, ctx):
             ctx.load_capability(guard)
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        """Follow an `active` function before each model request."""
+        """Follow an `active` function before each model request, or load plan mode again if it's on but not loaded.
+
+        A history processor that drops the request holding the load leaves plan mode on but its guard unloaded, so
+        it's loaded again. The guard counts as loaded until the step that dropped its load ends, so this reloads it
+        on the next request, and `before_tool_execute` denies the calls in between.
+        """
         guard = _run_guard(self.guard, ctx)
         if guard is None:
             return request_context
         active = guard.active
         if callable(active):
             self._follow(ctx, guard, active(ctx), request_context.messages)
+        elif not plan_mode_loaded(guard, ctx) and _stays_on(guard, ctx):
+            ctx.load_capability(guard)
         return request_context
 
     async def before_tool_execute(
@@ -370,18 +372,18 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        """Deny what plan mode would for a call made while an `active` function wants it, before it loads.
+        """Deny what plan mode would for a call made while plan mode is on but `guard` isn't loaded yet.
 
-        `guard` loads before the next model request, so the calls of the response the function started returning
-        `True` during would otherwise run unguarded. `exit_plan_mode` is `guard`'s own tool, which can't be called
-        while it isn't loaded.
+        `guard` loads before the next model request, so the calls of the response an `active` function started
+        returning `True` during, or of one whose history a processor dropped the load from, would otherwise run
+        unguarded. `exit_plan_mode` is `guard`'s own tool, which can't be called while it isn't loaded.
         """
         del call
         guard = _run_guard(self.guard, ctx)
-        if guard is None:
+        if guard is None or plan_mode_loaded(guard, ctx):
             return args
         active = guard.active
-        if callable(active) and not plan_mode_loaded(guard, ctx) and active(ctx) and not _approval_latched(guard, ctx):
+        if (active(ctx) and not _approval_latched(guard, ctx)) if callable(active) else _stays_on(guard, ctx):
             _deny_as_plan_mode(ctx, tool_def, args)
         return args
 
@@ -654,6 +656,21 @@ def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) ->
     run_guard = found[0] if found else guard
     # This starter's own `guard` is started, and so is a copy of it, such as `with_authority` makes, which keeps it.
     return run_guard if plan_mode_started(run_guard) else None
+
+
+def _stays_on(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
+    """Whether plan mode is on for a `guard` whose `active` isn't a function: `True`, and not switched off since.
+
+    Neither the application unloaded it nor history holds an approval an earlier version recorded. An approval
+    unloads the guard without letting the model load it again, and such an unload is recorded again when compaction or
+    a history processor drops its record. An earlier version's marker isn't, so plan mode comes back on once a
+    processor drops it, which errs on the side of plan mode.
+    """
+    return (
+        bool(guard.active)
+        and (_registered_id(guard, ctx) or '') not in ctx.unloaded_capability_ids
+        and not _approved_in(ctx.messages)
+    )
 
 
 def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:

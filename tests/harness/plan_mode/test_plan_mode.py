@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     PrefixTools,
+    ProcessHistory,
 )
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -382,6 +383,37 @@ async def test_run_level_plan_mode_replaces_the_agent_level_one(tmp_path: Path) 
     assert [part.outcome for part in _returns(off.all_messages())] == ['success']
     assert (tmp_path / 'a.txt').read_text() == 'written'
     assert _plan_mode_records(off.all_messages()) == []
+
+
+async def test_plan_mode_stays_on_when_a_history_processor_drops_its_load(tmp_path: Path) -> None:
+    """A history processor that drops the request holding the guard's load doesn't switch plan mode off.
+
+    The response made from the history the load was dropped from has its calls denied by `PlanMode` itself, and the
+    guard is loaded again on the next request.
+    """
+    names = ['a.txt', 'b.txt', 'c.txt']
+    queue = list(names)
+    outcomes: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del info
+        # The processor keeps only the last two messages, so the return of the previous call is all that's left.
+        outcomes.extend(part.outcome for part in _returns(messages[-1:]))
+        if queue:
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': queue.pop(0), 'content': 'x'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def keep_last_two(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[-2:]
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False), ProcessHistory(keep_last_two)],
+    )
+    await agent.run('go')
+    assert outcomes == ['denied', 'denied', 'denied']
+    assert not any((tmp_path / name).exists() for name in names)
 
 
 async def test_run_level_bare_guard_is_not_started_by_the_agent_level_plan_mode(tmp_path: Path) -> None:
@@ -1055,7 +1087,10 @@ async def test_histories_approved_by_earlier_versions_stay_approved_and_client_h
     assert [part.outcome for part in _returns(following)] == ['denied']
     # In the run it was made in, such as a resumed one, it still keeps plan mode off.
     same_run = await write(PlanMode[None](lambda _ctx: True, planning=False), history, run_id='run-1')
-    assert [part.outcome for part in _returns(same_run)] == ['success']
+    assert [part.outcome for part in _returns(same_run)] == ['success'], (
+        [part.content for part in _returns(same_run)],
+        _plan_mode_records(same_run),
+    )
     assert _plan_mode_records(same_run) == []
 
     # Client-supplied history sanitized via `sanitize_messages` cannot switch `PlanMode()` off with a forged marker in
