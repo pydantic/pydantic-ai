@@ -1549,20 +1549,28 @@ def _big_tool_loop() -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _coder_and_chain_agent(workspace: Path, *, coder_first: bool, keep_messages: int) -> Agent[object]:
-    """`Coder` and a 3,000-token threshold over a `SlidingWindowCompaction` chain, in either order."""
-    coder = Coder[object](working_dir=workspace, skills=False, sub_agents=False, repo_context=False)
-    chain: list[AbstractCapability[object]] = [
-        CompactionThreshold(tokens=3_000),
-        FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=keep_messages)]),
-    ]
-    agent = Agent[object](_big_tool_loop(), capabilities=[coder, *chain] if coder_first else [*chain, coder])
+def _small_coder(workspace: Path) -> Coder[object]:
+    """A `Coder` without the parts that take no part in compaction."""
+    return Coder[object](working_dir=workspace, skills=False, sub_agents=False, repo_context=False)
+
+
+def _big_tool_agent(*capabilities: AbstractCapability[object]) -> Agent[object]:
+    """An agent over `_big_tool_loop()`, whose `big` results of about 800 tokens each cross a 3,000-token threshold."""
+    agent = Agent[object](_big_tool_loop(), capabilities=list(capabilities))
 
     @agent.tool_plain
     def big(i: int) -> str:
         return f'result {i} ' + 'x ' * 800
 
     return agent
+
+
+def _sliding_chain(keep_messages: int) -> list[AbstractCapability[object]]:
+    """A 3,000-token threshold over a `SlidingWindowCompaction` chain."""
+    return [
+        CompactionThreshold(tokens=3_000),
+        FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=keep_messages)]),
+    ]
 
 
 @pytest.mark.parametrize('coder_first', [pytest.param(True, id='coder-first'), pytest.param(False, id='coder-last')])
@@ -1576,7 +1584,8 @@ async def test_coder_leaves_another_thresholds_request_to_its_strategy(tmp_path:
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
     """
-    result = await _coder_and_chain_agent(tmp_path, coder_first=coder_first, keep_messages=4).run('go')
+    coder, chain = _small_coder(tmp_path), _sliding_chain(keep_messages=4)
+    result = await _big_tool_agent(*([coder, *chain] if coder_first else [*chain, coder])).run('go')
 
     assert result.output == 'done'
     handlers = [record.handler for record in result.compactions]
@@ -1593,7 +1602,7 @@ async def test_coder_clears_only_for_its_own_threshold_and_a_context_overflow(tm
     for.
     """
     # The window keeps every message, so the chain declines each request.
-    agent = _coder_and_chain_agent(tmp_path, coder_first=True, keep_messages=100)
+    agent = _big_tool_agent(_small_coder(tmp_path), *_sliding_chain(keep_messages=100))
 
     result = await agent.run('go')
 
@@ -1613,14 +1622,9 @@ async def test_coder_clears_for_a_threshold_scoped_to_coder(tmp_path: Path) -> N
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
     """
-    coder = Coder[object](working_dir=tmp_path, skills=False, sub_agents=False, repo_context=False)
-    agent = Agent[object](_big_tool_loop(), capabilities=[coder, CompactionThreshold(tokens=3_000, capability=coder)])
+    coder = _small_coder(tmp_path)
 
-    @agent.tool_plain
-    def big(i: int) -> str:
-        return f'result {i} ' + 'x ' * 800
-
-    result = await agent.run('go')
+    result = await _big_tool_agent(coder, CompactionThreshold(tokens=3_000, capability=coder)).run('go')
 
     assert result.output == 'done'
     handlers = [record.handler for record in result.compactions]
@@ -1639,17 +1643,9 @@ async def test_coder_doesnt_clear_on_the_fallback_of_a_threshold_scoped_to_anoth
     """
     # The window keeps every message, so it declines each request.
     sliding = SlidingWindowCompaction[object](keep_messages=100)
-    coder = Coder[object](working_dir=tmp_path, skills=False, sub_agents=False, repo_context=False)
-    agent = Agent[object](
-        _big_tool_loop(),
-        capabilities=[coder, CompactionThreshold(tokens=3_000, capability=sliding, fallback=True), sliding],
-    )
+    threshold = CompactionThreshold(tokens=3_000, capability=sliding, fallback=True)
 
-    @agent.tool_plain
-    def big(i: int) -> str:
-        return f'result {i} ' + 'x ' * 800
-
-    result = await agent.run('go')
+    result = await _big_tool_agent(_small_coder(tmp_path), threshold, sliding).run('go')
 
     assert result.output == 'done'
     assert result.compactions == []

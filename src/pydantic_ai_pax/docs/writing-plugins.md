@@ -1251,14 +1251,15 @@ unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` o
 modifying `messages`, `await commit_messages(...)` persists and swaps history between turns,
 `await compact_history(*, focus=None, reason='manual', capabilities=())` compacts retained
 history through the conversation's agent (`AbstractAgent.compact_history`) and commits only
-when a capability compacts (`result.compactions` is non-empty; `coder`'s tool-result clearing
-doesn't answer a manual request, so with the `compaction` plugin off, pass or bind a strategy) (`capabilities` is typed
+when a capability compacts (`result.compactions` is non-empty) (`capabilities` is typed
 `AgentCapability[object]` because deps are contravariant, so pass a capability that does not
 depend on deps, such as an inline `NativeCompaction()`, or construct a deps-typed one, such as
 one stored from `get_capabilities`, so it infers as `object` here),
 `model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
 recorded as `ConversationSummary.model`, for comparing against saved summaries), and `await resolved_model()`
-is what the next prompt actually runs on. A capability that selects a model, such as
+is what the next prompt actually runs on. `coder`'s tool-result clearing doesn't answer the manual
+request `compact_history` makes, so with the `compaction` plugin off, pass a strategy in `capabilities`
+or bind one. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
