@@ -41,6 +41,7 @@ from pydantic_ai import (
     InstructionId,
     InstructionPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     ModelResponseRejectedEvent,
@@ -2751,7 +2752,10 @@ async def test_a_retry_of_an_explicit_run_model_does_not_make_it_sticky():
     assert [(attempt.model_name, attempt.kind) for attempt in first.response.failed_attempts or []] == [
         ('backup', 'retry')
     ]
-    await agent.run('y', message_history=first.all_messages())
+    # The sticky rule reads `kind` off stored history too, so it must survive a round trip.
+    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+    assert history == first.all_messages()
+    await agent.run('y', message_history=history)
     assert calls == ['backup', 'backup', 'primary']
 
 
