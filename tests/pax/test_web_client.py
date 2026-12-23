@@ -11,14 +11,16 @@ import httpx
 import pytest
 from pydantic import TypeAdapter
 from rich.console import Console
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.protocol import State
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_pax.builtin_plugins.web import WebPlugin
-from pydantic_ai_pax.builtin_plugins.web.app import HEADER
-from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.web import WebPlugin, client as web_client
+from pydantic_ai_pax.builtin_plugins.web.app import FORMER_HEADER, HEADER
+from pydantic_ai_pax.builtin_plugins.web.client import NOTICES, SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.web.protocol import (
     ApprovalInfo,
     Dialog,
@@ -27,6 +29,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     Item,
     ItemAdded,
     MenuEdited,
+    Notice,
     Option,
     PluginsChanged,
     QuestionAsked,
@@ -123,6 +126,30 @@ async def test_a_prompt_and_its_turn(tmp_path: Path) -> None:
         assert (transcript.id, transcript.items[0].text) == (view.session.id, 'look it up')
 
 
+async def test_a_cancelled_stream_closes_its_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#18611: a caller cancelled while reading still closes the WebSocket before `messages` returns.
+
+    Otherwise the cancellation also cut `close` short, and the open socket was garbage-collected in a later test.
+    """
+    opened: list[ClientConnection] = []
+
+    class Recording(connect):
+        async def __aenter__(self) -> ClientConnection:
+            connection = await super().__aenter__()
+            opened.append(connection)
+            return connection
+
+    monkeypatch.setattr(web_client, 'connect', Recording)
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        with anyio.CancelScope() as scope:
+            async with served.client.messages() as stream:
+                assert isinstance(await anext(stream), Snapshot)
+                scope.cancel()
+                await anyio.sleep(0)
+        # Checked before anything else runs: the closing handshake finished despite the cancellation.
+        assert opened[-1].state is State.CLOSED
+
+
 async def test_commands_and_their_notices(tmp_path: Path) -> None:
     """A `/command` counts as queued until it ends, though it starts no turn; its result is a notice."""
     async with serving(Agent(TestModel()), tmp_path) as served:
@@ -197,7 +224,7 @@ async def test_interrupting_a_turn(tmp_path: Path) -> None:
 
 async def test_dialogs_are_answered(tmp_path: Path) -> None:
     """A settings menu's dialog makes `wait` stop; answering it lets the action finish."""
-    workspaces = PluginSettings(id='workspaces', factory='pydantic_ai_pax.builtin_plugins.workspaces')
+    workspaces = PluginSettings(id='worktrees', factory='pydantic_ai_pax.builtin_plugins.workspaces')
     async with serving(Agent(TestModel()), tmp_path, workspaces) as served:
         view, client = served.view, served.client
         headers = {HEADER: served.web.token}
@@ -246,6 +273,24 @@ async def test_refusals(tmp_path: Path) -> None:
         await stranger.__aexit__(None, None, None)
     with pytest.raises(ValueError, match='http://HOST:PORT/'):
         WebClient(url='ws://127.0.0.1:1/', token='x')
+
+
+async def test_requests_carry_the_token_under_both_header_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """So a Pax from before the `pax` name, which reads only the former header, still lets the client in.
+
+    Only the headers `WebClient` builds are checked: no model or provider request is involved.
+    """
+    sent: list[httpx.Request] = []
+
+    async def send(self: httpx.AsyncClient, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(409, json={'detail': 'Busy.'}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, 'send', send)
+    with pytest.raises(RuntimeError, match='Pax answered 409'):
+        await WebClient(url='http://127.0.0.1:1/', token='x').state()
+    [request] = sent
+    assert (request.headers[HEADER], request.headers[FORMER_HEADER]) == ('x', 'x')
 
 
 def test_errors_map_as_the_app_raised_them() -> None:
@@ -391,6 +436,44 @@ async def test_messages_without_a_snapshot_or_a_prompt() -> None:
     assert view.running and view.items == answered and view.turn_items == []
 
 
+async def test_a_snapshot_after_a_turn_keeps_that_turns_items(tmp_path: Path) -> None:
+    """A turn a peer message started has no prompt item: a snapshot after it ends keeps its items for `turn_items`.
+
+    The view's message-state handling alone, with no model or provider request, so no VCR test.
+    """
+    async with serving(Agent(TestModel()), tmp_path) as served:
+        snapshot = await served.client.state()
+    earlier = [Item(id='u', kind='user', text='Go'), Item(id='a', kind='assistant', text='Earlier answer')]
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.apply(replace(snapshot, items=earlier, running=False))
+    view.apply(TurnStarted(item=None))
+    view.apply(ItemAdded(item=Item(id='t', kind='tool', name='run')))
+    view.apply(TurnEnded(outcome='failed'))
+    ran = Item(id='h2', kind='tool', name='run')
+    view.apply(replace(snapshot, items=[*earlier, ran], running=False))
+    assert [item.name for item in view.turn_items] == ['run'], "not the earlier turn's answer"
+    view.apply(replace(snapshot, items=[*earlier, ran], running=False))
+    assert [item.name for item in view.turn_items] == ['run'], 'kept across another snapshot'
+    other = replace(snapshot.session, id='other')
+    view.apply(replace(snapshot, session=other, items=earlier, running=False))
+    assert view.ended_turn is None and view.turn_items == earlier, 'another conversation has its own turns'
+
+
+async def test_messages_that_wake_a_session_count_as_its_one_turn() -> None:
+    """Two messages delivered before the turn they woke starts are read by that turn, so it alone is waited for.
+
+    The view's message-state handling alone, with no model or provider request, so no VCR test.
+    """
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='x'))
+    view.sent_message('started')
+    view.sent_message('started')
+    view.sent_message('queued')
+    assert await view.wait(timeout=0) == 'timeout'
+    view.apply(TurnStarted(item=None))
+    view.apply(TurnEnded(outcome='completed'))
+    assert await view.wait(timeout=0) == 'idle'
+
+
 async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> None:
     """An approval with an unknown `action` degrades cleanly instead of ending `messages()` / `SessionView.follow`."""
     questions = Questions(
@@ -429,3 +512,11 @@ async def test_unknown_approval_action_does_not_crash_client(tmp_path: Path) -> 
         snapshot = replace(await served.client.state(), questions=[questions])
         decoded = TypeAdapter(Snapshot).validate_json(dump(snapshot))
         assert decoded.questions[0].approval == approval
+
+
+def test_a_view_keeps_its_latest_notices() -> None:
+    """Not a VCR test: the limit is local client bookkeeping, applied to messages with no provider request."""
+    view = SessionView(WebClient(url='http://127.0.0.1:1/', token='token'))
+    for number in range(NOTICES + 5):
+        view.apply(Notice(text=str(number)))
+    assert [notice.text for notice in view.notices] == [str(number) for number in range(5, NOTICES + 5)]

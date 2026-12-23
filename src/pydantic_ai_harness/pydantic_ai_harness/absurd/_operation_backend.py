@@ -15,6 +15,7 @@ from pydantic_ai.durable_exec import (
 )
 from pydantic_ai.messages import _FILE_DIGESTS_KEY  # pyright: ignore[reportPrivateUsage]
 
+from .._durable import scoped_step_name
 from .._non_retryable import (
     is_recorded_failure,
     journals_failure,
@@ -171,6 +172,7 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
         args_as_sent: Mapping[str, Any] | None = None,
     ) -> object:
         del cache_key, config
+        name = scoped_step_name(name)
         task_ctx = current_async_task_context()
         assert task_ctx is not None
         # Absurd retries a task, not a step, whatever the error, so a step that a retry can't fix records its failure.

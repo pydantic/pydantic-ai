@@ -9,6 +9,7 @@ from .._json_schema import (
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
+    definition_key as _definition_key,
     inline_objects,
     resolve_json_pointer,
     split_definitions,
@@ -136,6 +137,9 @@ _GPT_5_PRO_EFFORTS: frozenset[OpenAIReasoningEffort] = frozenset(('medium', 'hig
 _GPT_6_2_MODEL_PREFIXES = ('gpt-6.2-sol', 'gpt-6.2-astra')
 
 _GPT_6_3_MODEL_PREFIXES = ('gpt-6.3-astra',)
+
+_RESPONSES_AUDIO_INPUT_MODEL_PREFIXES = ('gpt-6.3-astra',)
+"""The models live-verified to take `input_audio` on Responses, kept apart from the family's other facts."""
 
 _INSTRUCTIONS_AFTER_INPUT_MODEL_PREFIXES = (*_GPT_6_2_MODEL_PREFIXES, *_GPT_6_3_MODEL_PREFIXES)
 """The models that put the top-level `instructions` after `input`, outside the cached prefix."""
@@ -651,8 +655,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     in the top-level `instructions` field, and with
     [`openai_cache_instructions`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_cache_instructions]
     too. All of them stay there on a request that sets a concrete `openai_previous_response_id` or
-    `openai_conversation_id`, continues a compacted history, has a dynamic system prompt, or uses the `'user'` system
-    prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
+    `openai_conversation_id`, continues a provider's compaction, has a dynamic system prompt, or uses the `'user'`
+    system prompt role. With `openai_previous_response_id='auto'` (which `openai_transport='websocket'` sets by default), they
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
@@ -748,6 +752,18 @@ class OpenAIModelProfile(ModelProfile, total=False):
     OpenAI should; for another server that accepts the item, pass
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
+    openai_responses_background_items_expire: bool
+    """Whether the API deletes a background response's stored items soon after it completes.
+    Default: `False`.
+
+    When enabled, `OpenAIResponsesModel` keeps a background response's empty reasoning item,
+    sends it back by its ID for 5 minutes after the response completed, and after that sends
+    the response without item IDs. `OpenAIProvider` enables it, and it is off for an Azure
+    client. Turning it off drops the empty reasoning item and always sends the response's
+    other items by their IDs, which OpenAI rejects, so only do that for another server that
+    accepts it: `profile=OpenAIModelProfile(openai_responses_background_items_expire=False)`.
+    """
+
     openai_supports_input_token_counting: bool
     """Whether the provider exposes server-side input-token counting (`responses/input_tokens`). Default: `True`.
 
@@ -828,7 +844,6 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         supports_json_schema_output=True,
         supports_json_object_output=True,
         supports_image_output=supports_image_output,
-        supports_inline_system_prompts=True,
         supports_thinking=reasoning.supported,
         thinking_always_enabled=reasoning.always_enabled,
         openai_system_prompt_role=openai_system_prompt_role,
@@ -854,14 +869,19 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
         # that pass one through as a native system turn, a user message written to look like an application frame
         # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
-        # That's a fact about the model, not OpenAI's API (which the `True` above describes), so gpt-oss gets the
-        # blocks whatever the host offers. A provider whose route measures otherwise sets the flag in its own
+        # That's a fact about the model, not the host, so gpt-oss gets the blocks even from a provider that turns the
+        # native role on for OpenAI's other models. A provider whose route measures otherwise sets the flag in its own
         # `model_profile`, which merges after this one.
         profile['supports_inline_system_prompts'] = False
         # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
         # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
+        # The announcement is a system message of its own ahead of the instructions, and OpenAI's reference gpt-oss
+        # chat template keeps only the first system message as the developer message and drops any other, so the
+        # instructions would be lost: merge the leading system messages into one, as `VLLMProvider` does.
+        # https://huggingface.co/openai/gpt-oss-120b/raw/main/chat_template.jinja
+        profile['openai_chat_supports_multiple_system_messages'] = False
     elif model_name.startswith('gpt-'):
         # OpenAI's own GPT models, not other models served through an OpenAI-compatible API (see the fields' docstrings).
         profile['delegates_unprompted'] = True
@@ -1082,7 +1102,7 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         super().__init__(schema, strict=strict)
         self.root_ref = schema.get('$ref')
         if self.root_ref is not None:
-            root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
+            root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
             if isinstance(root_schema, bool):
                 if not root_schema:
@@ -1106,7 +1126,7 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # Because the following should never change the semantics of the schema we apply it unconditionally.
         if self.root_ref is not None:
             result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = re.sub(r'^#/\$defs/', '', self.root_ref).replace('~1', '/').replace('~0', '~')
+            root_key = _definition_key(self.root_ref, self.defs)
             root_schema = self.defs.get(root_key)
             assert not isinstance(root_schema, bool)
             result.update(root_schema or {})
@@ -1247,7 +1267,7 @@ class _GptOssInlineDefsJsonSchemaTransformer(InlineDefsJsonSchemaTransformer):
 
     def walk(self) -> JsonSchema:
         inlined = super().walk()
-        if any(resolve_json_pointer(inlined, ref) is None for ref in _refs(inlined)):
+        if any(resolve_json_pointer(inlined, ref, as_written=True) is None for ref in _refs(inlined)):
             return self.schema
         return inlined
 

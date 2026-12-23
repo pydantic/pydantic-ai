@@ -71,7 +71,7 @@ class MemoryPlugin(Plugin[NoSettings, DepsT]):
         return (Command(name='memory', description="Show where this project's memory is kept", handler=self._show),)
 
     async def _for_run(self, _ctx: RunContext[DepsT]) -> Memory[DepsT] | None:
-        folder = await anyio.to_thread.run_sync(project_folder, self.host.workspace)
+        folder = await anyio.to_thread.run_sync(project_folder, self.host.directory)
         if folder is None:
             return None
         root = memory_root()
@@ -81,7 +81,7 @@ class MemoryPlugin(Plugin[NoSettings, DepsT]):
     async def _show(self, _args: list[str]) -> str:
         if not supports_local_workspace():
             return 'Memory is not available on Windows yet.'
-        folder = await anyio.to_thread.run_sync(project_folder, self.host.workspace)
+        folder = await anyio.to_thread.run_sync(project_folder, self.host.directory)
         if folder is None:
             return 'No memory here: your home folder and `/` are no project. Start Pax in a project folder.'
         return (

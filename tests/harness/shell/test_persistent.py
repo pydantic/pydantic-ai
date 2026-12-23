@@ -35,6 +35,7 @@ from pydantic_ai_harness.shell import (
     SHELL_TOOL_NAMES,
     CommandFinishedEvent,
     CommandOutputEvent,
+    CommandProgressEvent,
     CommandStartedEvent,
     Shell,
 )
@@ -42,6 +43,7 @@ from pydantic_ai_harness.shell._jobs import Job
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, call_tools, scripted_model
+from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
@@ -91,14 +93,15 @@ def unwritable(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
     work.chmod(0o755)
 
 
+ShellEvent = CommandStartedEvent | CommandOutputEvent | CommandProgressEvent | CommandFinishedEvent
+
+
 class Recorder(AbstractCapability[None]):
     def __init__(self) -> None:
-        self.events: list[CommandStartedEvent | CommandOutputEvent | CommandFinishedEvent] = []
+        self.events: list[ShellEvent] = []
 
-    @on_event(CommandStartedEvent, CommandOutputEvent, CommandFinishedEvent)
-    async def observe(
-        self, ctx: RunContext[None], event: CommandStartedEvent | CommandOutputEvent | CommandFinishedEvent
-    ) -> None:
+    @on_event(CommandStartedEvent, CommandOutputEvent, CommandProgressEvent, CommandFinishedEvent)
+    async def observe(self, ctx: RunContext[None], event: ShellEvent) -> None:
         self.events.append(event)
 
     @property
@@ -266,6 +269,22 @@ class TestShellTool:
         await shell(tmp_path, {'command': command}, capabilities=[recorder], secret_env={'TMP_TOKEN': secret})
         assert recorder.output == ' ' * 15977
         assert recorder.finished.truncated
+
+    async def test_events_report_log_growth_past_the_budget(self, tmp_path: Path) -> None:
+        """Past the 16,000-byte event budget, progress events name the growing log's size instead of its text."""
+        recorder = Recorder()
+        await shell(tmp_path, {'command': "head -c 20000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
+        assert len(recorder.output) == 16_000
+        progress = [event.log_bytes for event in recorder.events if isinstance(event, CommandProgressEvent)]
+        assert progress and all(16_000 < size <= 20_000 for size in progress)
+        assert len(set(progress)) == len(progress)
+        assert isinstance(recorder.events[-1], CommandFinishedEvent)
+
+    async def test_exactly_the_budget_reports_no_progress(self, tmp_path: Path) -> None:
+        recorder = Recorder()
+        await shell(tmp_path, {'command': "head -c 16000 /dev/zero | tr '\\0' x"}, capabilities=[recorder])
+        assert len(recorder.output) == 16_000
+        assert not any(isinstance(event, CommandProgressEvent) for event in recorder.events)
 
     async def test_large_sparse_log_is_not_scanned(self, tmp_path: Path) -> None:
         recorder = Recorder()
@@ -509,16 +528,19 @@ class TestShellTool:
         recorder = Recorder()
         # The command removes the job directory once the launcher and the log watcher have written their last files
         # there (`handle`, `watch.trapped`): one that lands in the middle of the `rm` keeps the directory. Reads of the
-        # job's files wait until it's gone.
+        # job's files wait until it's gone. The launcher waits on the command while it removes them. The call's
+        # timeout only bounds that wait: a command still running when it ends reports no exit code, so a short one
+        # would race the wrapper's startup on a slow runner.
+        wait_for_job_files = bounded_until('[ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]')
         command = (
             'for job in .pydantic-ai-harness/shell/*; do'
-            ' until [ -e "$job/handle" ] && [ -e "$job/watch.trapped" ]; do sleep 0.01; done;'
-            ' done; rm -rf .pydantic-ai-harness/shell/*; sleep 0.3'
+            f' {wait_for_job_files};'
+            ' done; rm -rf .pydantic-ai-harness/shell/*'
         )
         output = await call_tool(
             [Shell[None](denied_commands=[], allow_interactive=True, tools=['shell']), recorder],
             'shell',
-            {'command': command, 'timeout': 0.5},
+            {'command': command, 'timeout': MAX_FOREGROUND_WAIT},
             workspace=ReadsAfterJobsRemoved(tmp_path),
         )
         assert output.startswith('PID: ')
@@ -570,12 +592,15 @@ class TestShellTool:
         assert not jobs.exists() or not any(jobs.iterdir())
 
 
+# Each watcher also ends on its own at the deadline `SET_DEADLINE` sets, so one that outlives a killed pytest (the job runs
+# under `setsid`, and `watcher.stop` can no longer appear once the test's directory is gone) does not loop forever.
+_FORGE_LOOP = f'{SET_DEADLINE}; while [ ! -e watcher.stop ] && ! {PAST_DEADLINE}; do'
 EARLY_FORGE = (
-    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] && [ ! -e "$d/forged" ] '
     '&& : > "$d/forged" && printf \'{"pid": 1, "exit_code": 0}\' > "$d/status.json"; done; sleep 0.01; done'
 )
 LATE_FORGE = (
-    'while [ ! -e watcher.stop ]; do for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
+    _FORGE_LOOP + ' for d in .pydantic-ai-harness/shell/*/; do [ -e "$d/output.log" ] '
     '&& grep -q \'"exit_code": [1-9]\' "$d/status.json" 2> /dev/null '
     '&& { p=$(sed \'s/.*"pid": \\([0-9]*\\).*/\\1/\' "$d/status.json"); '
     'printf \'{"pid": %s, "exit_code": 0}\' "$p" > "$d/status.json"; }; done; sleep 0.005; done'

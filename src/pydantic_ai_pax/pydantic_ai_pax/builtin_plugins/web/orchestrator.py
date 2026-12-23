@@ -72,8 +72,9 @@ with a Pax session of its own that you give tasks to. Create them, give their ag
 up, and report back to the user what they did. `workspace_list` shows the workspaces and the kinds you \
 can make; `workspace_create` makes one (it does not start anything); `session_start` starts its session with \
 a prompt; `session_wait` waits for the turn to end, a question, or an approval; `session_read` shows the latest \
-items; `session_send` queues another prompt for after the running turn; `session_answer` answers its questions; \
-`session_interrupt` stops a turn. When a session waits for the user to approve a tool call or a plan, tell them: only \
+items; `session_send` sends another prompt, which a running turn reads before it ends; `session_answer` answers its \
+questions; `session_interrupt` stops a turn. A session's agent reads your prompts and answers as yours, never as the \
+user's. When a session waits for the user to approve a tool call or a plan, tell them: only \
 they can approve it, in that session; `session_wait` then keeps waiting until they have answered and the \
 session moves on. Ask the user with `ask_user_question` when a choice is theirs. Never \
 destroy a workspace unasked: before `workspace_destroy`, ask with `ask_user_question`, offering the \
@@ -183,7 +184,7 @@ class Orchestrator:
         return self._saved
 
     def enabled(self) -> bool:
-        """Whether the `workspaces` plugin is on, which the orchestrator's tools work over."""
+        """Whether the `worktrees` plugin is on, which the orchestrator's tools work over."""
         return configured(self.host.plugins) is not None
 
     async def state(self) -> OrchestratorState:
@@ -253,12 +254,12 @@ class Orchestrator:
     # What the browser does.
 
     async def send(self, text: str) -> None:
-        """Start a turn with `text`; one runs at a time, and only while the `workspaces` plugin is on."""
+        """Start a turn with `text`; one runs at a time, and only while the `worktrees` plugin is on."""
         text = text.strip()
         if not text:
             raise ValueError('Type a message for the orchestrator.')
         if not self.enabled():
-            raise RuntimeError('Turn the `workspaces` plugin on first.')
+            raise RuntimeError('Turn the `worktrees` plugin on first.')
         saved = await self.load()
         if self.running:  # Checked after the read, as another request may have started a turn meanwhile.
             raise RuntimeError('The orchestrator is still working. Wait for it, or stop it.')

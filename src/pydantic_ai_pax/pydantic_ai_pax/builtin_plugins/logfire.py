@@ -39,6 +39,7 @@ from pydantic_ai_pax.builtin_plugins.logfire_session import SessionTracing, git_
 from pydantic_ai_pax.builtin_plugins.logfire_setup import Setup, run_setup
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys
+from pydantic_ai_pax.config.managed import load_managed_settings
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     ConversationDeleted,
@@ -53,6 +54,7 @@ from pydantic_ai_pax.plugins import (
     SidePanel,
     TurnEnd,
 )
+from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
@@ -142,6 +144,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     at the same instance while it is loaded and restores when it unloads.
     """
 
+    shapes_context = False
+
     scope = 'process'
     """Global instrumentation, configured once for the process; `SessionTracing` keeps a root per session."""
     _active_httpx: ClassVar[list['LogfirePlugin']] = []
@@ -204,10 +208,12 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         except BaseException:
             _shutdown(self.instance)
             raise
+        managed = load_managed_settings()
         self._session_tracing = SessionTracing(
             instance=self.instance,
             session_id=lambda: self.host.session_id,
             email=self._email,
+            attributes={} if managed is None else managed.span_attributes(),
         )
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
@@ -244,13 +250,20 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         return PanelView(url=live_view_url(self._project, trace=trace, run=run))
 
     def settings_menu(self) -> SettingsMenu:
-        """The settings menu; its project row runs the setup that signs in and picks where traces go."""
-        return SettingsMenu(source=LogfireSource(self.host), actions={PROJECT: partial(_set_up, host=self.host)})
+        """The settings menu; its project row runs setup and its variables key row picks a `/keys` entry."""
+        source = LogfireSource(self.host)
+        return SettingsMenu(
+            source=source,
+            actions={
+                PROJECT: partial(_set_up, host=self.host),
+                VARIABLES_KEY: partial(_pick_variables_key, source=source),
+            },
+        )
 
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
         if self.settings.user_tag == 'git-email':
-            await self._identify(self.host.workspace)
+            await self._identify(self.host.directory)
         self._session_tracing.start()
         agent_instrumentation.claim(self.instrumentation.settings)
         if self.settings.httpx:
@@ -319,7 +332,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     def _email(self) -> str | None:
         """The email `user_tag` names for the current session: its workspace's Git email only with `git-email`."""
         if self.settings.user_tag == 'git-email':
-            return self._emails.get(self.host.workspace)
+            return self._emails.get(self.host.directory)
         account = self.settings.account
         if self.settings.user_tag == 'logfire-account' and account is not None and account.token == self.settings.token:
             return account.email
@@ -329,7 +342,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         email = await git_email(cwd=workspace)
         self._emails[workspace] = email
         if email and self.host.live is not None:
-            live = [session for session in self.host.live.listing() if session.workspace == workspace]
+            live = [session for session in self.host.live.listing() if session.directory == workspace]
             self._session_tracing.identify(_held(live), email)
 
     def _live_changed(self, sessions: LiveSessions) -> None:
@@ -341,7 +354,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         self._session_tracing.switch(_held(live))
         if self.settings.user_tag != 'git-email':
             return
-        for workspace in {session.workspace for session in live} - self._emails.keys():
+        for workspace in {session.directory for session in live} - self._emails.keys():
             self._emails[workspace] = None
             identifying = asyncio.get_running_loop().create_task(self._identify(workspace))
             self._identifying.add(identifying)
@@ -490,8 +503,16 @@ _ROWS = (
     FieldRow(
         key=VARIABLES_KEY,
         label='Variables API key',
-        description='The name of a /keys entry holding a Logfire API key with the project:read_variables scope, '
-        'for capabilities that read managed variables, such as Agent Control. Write tokens cannot read them.',
+        description='\n'.join(
+            [
+                'Logfire API key (project:read_variables scope) for',
+                '  capabilities that read managed variables, such as',
+                '  Agent Control. Write tokens cannot read them.',
+                'Enter: pick a saved key in /keys, or paste a new',
+                '  one to save as LOGFIRE_API_KEY.',
+                'R: forget it, and read LOGFIRE_API_KEY if set.',
+            ]
+        ),
         default='LOGFIRE_API_KEY, if set',
     ),
 )
@@ -576,6 +597,19 @@ async def _set_up(dialogs: Dialogs, /, *, host: PluginHost[None]) -> list[str]:
     ]
 
 
+async def _pick_variables_key(dialogs: Dialogs, /, *, source: LogfireSource) -> list[str]:
+    """The Variables API key row: a key saved in `/keys`, or a new one saved there as `LOGFIRE_API_KEY`."""
+    key = await choose_key(
+        name='LOGFIRE_API_KEY',
+        label='Logfire API key (saved in /keys as LOGFIRE_API_KEY)',
+        dialogs=dialogs,
+    )
+    if key is None:
+        return []
+    await to_thread.run_sync(source.save, source.settings.model_copy(update={VARIABLES_KEY: key}))
+    return [f'Observability reads managed variables with {key.name}. Manage it in /keys.']
+
+
 def _destination(
     config: LogfireSettings, host: PluginHost[None]
 ) -> tuple[str | None, Literal[False, 'if-token-present']]:
@@ -585,29 +619,28 @@ def _destination(
     """
     if config.token is None or config.send_to_logfire is False:
         return None, config.send_to_logfire
-    keys = load_keys()
-    if config.token.name not in keys:
-        host.warn(
-            f'Logfire is not sending telemetry: {config.token.name} is not in /keys. Save it there, then run '
-            '/plugins reload observability.'
-        )
+    problem = f'Logfire is not sending telemetry: {config.token.name} is not in /keys.'
+    if (token := _resolve_optional_key(config.token, host, problem)) is None:
         return None, False
-    return keys[config.token.name].get_secret_value(), config.send_to_logfire
+    return token, config.send_to_logfire
 
 
 def _variables_key(config: LogfireSettings, host: PluginHost[None]) -> str | None:
     """The API key to read managed variables with: the chosen `/keys` entry, else none, so the SDK reads `LOGFIRE_API_KEY`."""
     if config.variables_key is None:
         return None
-    keys = load_keys()
     name = config.variables_key.name
-    if name not in keys:
-        host.warn(
-            f'Logfire cannot read managed variables with {name}: it is not in /keys. Save it there, then run '
-            '/plugins reload observability.'
-        )
+    return _resolve_optional_key(
+        config.variables_key, host, f'Logfire cannot read managed variables with {name}: it is not in /keys.'
+    )
+
+
+def _resolve_optional_key(reference: KeyReference, host: PluginHost[None], problem: str) -> str | None:
+    """The `/keys` value `reference` names, or `None` after warning `problem` when it is not saved there."""
+    if (key := load_keys().get(reference.name)) is None:
+        host.warn(f'{problem} Save it there, then run /plugins reload observability.')
         return None
-    return keys[name].get_secret_value()
+    return key.get_secret_value()
 
 
 def _shutdown(instance: logfire.Logfire) -> bool:

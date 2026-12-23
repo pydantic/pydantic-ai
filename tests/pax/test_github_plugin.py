@@ -21,8 +21,8 @@ from pydantic_ai_pax.config import api_keys
 from pydantic_ai_pax.config.api_keys import SavedKey
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import GhToken
-from pydantic_ai_pax.plugins import PluginHost, SessionStart
-from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
+from pydantic_ai_pax.plugins import PluginError, PluginHost, SessionStart
+from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.plugins.menus import Option, SettingsMenu
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import CUSTOM, FieldRow
@@ -251,7 +251,7 @@ async def test_replacing_a_shared_key_needs_confirmation(tmp_path: Path) -> None
     kept = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=False)])
     assert await shell.act('login', kept) == []
     confirm = kept.asked[-1]
-    assert (confirm.title, confirm.no) == ('GITHUB_TOKEN is already in /keys', 'Keep the saved token')
+    assert (confirm.title, confirm.no) == ('GITHUB_TOKEN is already in /keys', 'Cancel, keeping the saved token')
     assert api_keys.load_keys()['GITHUB_TOKEN'].get_secret_value() == 'shared'
     replaced = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=True)])
     assert await shell.act('login', replaced) == ['GitHub uses the saved key GITHUB_TOKEN. Manage it in /keys.']

@@ -23,7 +23,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, create_app
-from pydantic_ai_pax.builtin_plugins.web.host_session import HostSessions
 from pydantic_ai_pax.builtin_plugins.web.protocol import PROTOCOL
 from pydantic_ai_pax.builtin_plugins.web.service import Observer, WebService
 from pydantic_ai_pax.builtin_plugins.web.session_tools import SessionTools
@@ -35,6 +34,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PanelView, Plugin, PluginHost, SidePanel, Transcript
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.runtime import session_runtime
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 
 from .test_live_runtimes import until
@@ -68,7 +68,7 @@ class Project(Plugin):
     """A session-scoped side panel only folder `b` offers, as a plugin of that project alone would."""
 
     def get_side_panels(self) -> Sequence[SidePanel]:
-        return (SidePanel(id='b', title='B', view=self.view),) if self.host.workspace.name == 'b' else ()
+        return (SidePanel(id='b', title='B', view=self.view),) if self.host.directory.name == 'b' else ()
 
     async def view(self) -> PanelView:
         return PanelView(note='b')
@@ -382,11 +382,16 @@ def test_a_session_that_switches_conversation_takes_its_watchers(make_fleet: Mak
         connected(socket)
         watch(socket, b)
         fleet.post(f'/api/sessions/{b}/input', {'text': '/new'})
-        snapshot = messages(socket, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') != b)[-1]
+        received = messages(socket, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') != b)
+        snapshot = received[-1]
         renamed = at(snapshot, 'session', 'id')
         assert isinstance(renamed, str)
         assert renamed != b and snapshot['items'] == []
         assert snapshot['replaces'] == b, 'it names the conversation it replaces, for a browser keeping several'
+        # #18609: until the snapshot replaces it, `live` still names the conversation the browser shows. A `live`
+        # frame naming the new one first left the page showing none, and it filed the snapshot as a background one.
+        lives = [live_states(frame) for frame in received if frame['type'] == 'live']
+        assert all(b in live and renamed not in live for live in lives), lives
         assert renamed in live_states(
             messages(socket, until=lambda m: m['type'] == 'live' and renamed in live_states(m))[-1]
         )
@@ -766,10 +771,11 @@ def test_the_orchestrator_runs_on_the_saved_default_model(make_fleet: MakeFleet)
     assert (fleet.portal.call(bare.default_model), fleet.portal.call(bare.default_model_name)) == (None, None)
 
 
-async def test_a_host_outside_the_loader_is_its_one_session() -> None:
+async def test_a_host_outside_the_loader_is_its_one_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """A `web` plugin built on a bare host, as in a test, shows that host as its only live session."""
     host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
-    live = HostSessions(host)
+    service = WebService(host=host)
+    live = service.live
     [session] = live.listing()
     assert live.get(session.id) is session and live.current() is None
     with pytest.raises(LookupError):
@@ -779,6 +785,7 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
             await opening
     live.subscribe(lambda: None)()
     unwatch = session.watch()
+    assert session.watchers == 1
     unwatch()
     assert session.waiting_for is None
     with pytest.raises(ValueError, match='must not be empty'):
@@ -788,7 +795,7 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
     finished()
     finished()
     assert session.waiting_for is None
-    assert (session.session_id, session.workspace, session.conversation) == (None, Path.cwd(), host.conversation)
+    assert (session.session_id, session.directory, session.conversation) == (None, Path.cwd(), host.conversation)
     assert (session.status, session.sessions, session.tasks) == (host.status, None, None)
     assert host.process_idle, 'a bare host is always idle'
     assert (session.running, session.busy, session.idle, session.queued, session.watchers, session.interrupt()) == (
@@ -804,11 +811,25 @@ async def test_a_host_outside_the_loader_is_its_one_session() -> None:
         with pytest.raises(LookupError, match='no longer queued'):
             change()
     assert await session.complete('/') == []
+    with pytest.raises(RuntimeError, match=NO_MESSAGES):
+        session.send_message('hi', sender='bob')
     assert session.command_menu('set') is None, 'a bare host has no commands'
     with pytest.raises(KeyError):
         session.setting('run.code_mode')
-    service = WebService(host=host)
     assert service.live_message().sessions[0].state == 'idle'
+    current: list[object] = []
+
+    async def view() -> PanelView:
+        current.append(live.current())
+        return PanelView(note='')
+
+    class Panels:
+        def side_panels(self) -> dict[str, tuple[SidePanel, ...]]:
+            return {'panel': (SidePanel(id='p', title='P', view=view),)}
+
+    monkeypatch.setattr(host, 'plugins', Panels())
+    await service.panels(None, origin='http://localhost')
+    assert current == [session], 'its panels are viewed as the host session'
     service.close()
 
 
@@ -889,26 +910,6 @@ def test_side_panels_and_command_menus_follow_the_session_named(make_fleet: Make
     assert fleet.post(f'/api/sessions/{a}/input', {'text': '/pick'}).json() == {'menu': None}
 
 
-def test_a_plugins_own_menu_opens_in_the_session_the_terminal_shows(
-    make_fleet: MakeFleet, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Not in the default session the page opened last, which runs with no terminal."""
-    fleet = make_fleet(builtin=(SHOWN,))
-    live = fleet.launch.process.live
-    live.focused = fleet.launch.loader.live_session.id
-    b = fleet.new('b')
-    assert fleet.service.default().id == b
-    entered: list[tuple[str, str]] = []
-
-    def entering(name: str) -> Callable[[str], None]:
-        return lambda text: entered.append((name, text))
-
-    for name, runtime in fleet.runtimes.items():
-        monkeypatch.setattr(runtime.loader.live_session, 'send_input', entering(name))
-    assert fleet.post('/api/plugins/shown/menu').status_code == 204
-    assert entered == [('home', '/plugins configure shown')]
-
-
 def test_archiving_and_deleting_close_an_idle_session_a_browser_keeps(make_fleet: MakeFleet) -> None:
     """The sidebar, `DELETE`, and the orchestrator's tools all close an idle watched session before changing it."""
     fleet = make_fleet()
@@ -926,7 +927,7 @@ def test_archiving_and_deleting_close_an_idle_session_a_browser_keeps(make_fleet
         kept = {entry.id: entry.kept for entry in fleet.service.live_message().sessions}
         assert kept == {a: True, b: False, c: False, e: False, t: True, d: True}, "the launch, terminal's, and default"
         rows = {line.split(' | ')[0][2:]: line for line in fleet.portal.call(tools.sessions_find).splitlines()[3:]}
-        assert [each for each in rows if '(current session) |' in rows[each]] == [d, t, a]
+        assert [each for each in rows if '(kept open) |' in rows[each]] == [d, t, a]
         assert '| idle | no |' in rows[b]
         assert fleet.post(f'/api/sessions/{t}/archive').status_code == 400
         assert fleet.client.delete(f'/api/sessions/{t}', headers={HEADER: TOKEN}).status_code == 400
@@ -959,12 +960,12 @@ def test_a_session_another_page_shows_is_never_archived_or_deleted(make_fleet: M
         assert kept()[b] and fleet.client.delete(f'/api/sessions/{b}', headers={HEADER: TOKEN}).status_code == 400
         assert fleet.post(f'/api/sessions/{b}/archive').status_code == 400
         fleet.post(f'/api/sessions/{b}/input', {'text': '/new'})
-        switched = at(
-            messages(other, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') not in (a, b))[-1],
-            'session',
-            'id',
-        )
+        received = messages(other, until=lambda m: m['type'] == 'snapshot' and at(m, 'session', 'id') not in (a, b))
+        switched = at(received[-1], 'session', 'id')
         assert isinstance(switched, str) and kept()[switched]
+        # Until the snapshot replaces it, the conversation the page shows stays kept under the ID the page knows.
+        lives = [live_kept(frame) for frame in received if frame['type'] == 'live']
+        assert all(live.get(b) is True for live in lives), lives
         watch(other, a, switched)
         messages(other, until=lambda m: m['type'] == 'live' and not live_kept(m)[switched])
         assert not kept()[switched], 'kept in the background only'

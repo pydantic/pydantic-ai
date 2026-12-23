@@ -466,6 +466,8 @@ class _Reporting(AbstractCapability[None]):
 class AoePlugin(Plugin[AoeSettings]):
     """Report to Agent of Empires only inside its tmux sessions. Nothing happens anywhere else."""
 
+    shapes_context = False
+
     requires = {'titles': [TITLES_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: AoeSettings) -> None:
@@ -518,7 +520,7 @@ class AoePlugin(Plugin[AoeSettings]):
         if conversation_id is None or conversation.messages or conversation.title is not None:
             return
         try:
-            notice = await conversation.resume(conversation_id, allow_other_workspace=True)
+            notice = await conversation.resume(conversation_id, allow_other_directory=True)
         except (LookupError, ValueError, RuntimeError) as exc:
             _LOGGER.debug('aoe: could not resume %s', conversation_id, exc_info=True)
             notice = f'Could not resume conversation {conversation_id} of this AoE session: {exc}'

@@ -49,6 +49,56 @@ class LiveEntry:
     status: LiveStatus
     waiting_for: str | None = None
     status_since: datetime | None = None
+    queued: int | None = None
+    """How many inputs wait for the running turn or command to end; `None` from a build that does not report it."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionStatusEntry:
+    """One session in `pax sessions --json`; kept apart from `LiveEntry` so the control frame can change freely."""
+
+    id: str
+    name: str
+    conversation_id: str
+    title: str
+    workspace: str
+    model: str
+    status: LiveStatus
+    waiting_for: str | None
+    status_since: datetime | None
+    queued: int | None
+
+    @classmethod
+    def from_live(cls, entry: LiveEntry) -> 'SessionStatusEntry':
+        """The public fields of one live entry."""
+        return cls(
+            id=entry.id,
+            name=entry.name,
+            conversation_id=entry.conversation_id,
+            title=entry.title,
+            workspace=entry.workspace,
+            model=entry.model,
+            status=entry.status,
+            waiting_for=entry.waiting_for,
+            status_since=entry.status_since,
+            queued=entry.queued,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionsStatus:
+    """What `pax sessions --json` prints: every live session this user can reach, read without a terminal."""
+
+    version: Literal[1] = 1
+    """Raised only when a field is removed or changes meaning; new fields keep it."""
+    sessions: list[SessionStatusEntry]
+
+    def dump_json(self) -> str:
+        """The record as one line of JSON."""
+        return _STATUS.dump_json(self).decode()
+
+
+_STATUS = TypeAdapter(SessionsStatus)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -336,6 +386,22 @@ def _socket_path(directory: Path, pid: int) -> tuple[Path, int | None]:
     return path, path.lstat().st_ino
 
 
+def _staged(path: Path) -> Path:
+    """A name beside `path`, no longer than it, that only this bind uses: a failure before it is in place removes only it."""
+    return path.with_name(f'{path.stem}.{secrets.token_hex(2)}')
+
+
+def _put_in_place(staged: Path, path: Path) -> int:
+    """Link the socket bound at `staged` to `path`, failing as binding there would if one is there; its inode."""
+    try:
+        inode = staged.lstat().st_ino
+        os.link(staged, path)
+    finally:
+        with suppress(OSError):  # Left over, it names no socket anyone looks for.
+            staged.unlink(missing_ok=True)
+    return inode
+
+
 def _unlink_abandoned(path: Path, inode: int) -> None:
     _unlink_if_unchanged(path, inode)
     if path.exists():
@@ -395,14 +461,15 @@ class LiveRegistry:
             entries.append(
                 LiveEntry(
                     id=session.id,
-                    name=session.workspace.name or 'session',
+                    name=session.directory.name or 'session',
                     conversation_id=session.conversation.conversation_id,
                     title=session.conversation.title or '',
-                    workspace=str(session.workspace),
+                    workspace=str(session.directory),
                     model=session.status.model,
                     status=status,
                     status_since=since,
                     waiting_for=session.waiting_for,
+                    queued=session.queued,
                 )
             )
         return Hello(op='hello_reply', instance=self.instance, sessions=entries)
@@ -485,17 +552,18 @@ class LiveRegistry:
             else:
                 raise OSError(f'Pax socket already active at {path}')
         self.socket_path = path
+        staged = _staged(path)
         listener = socket.socket(socket.AF_UNIX)
         try:
             # The umask is process-wide, so it only changes while no other task can run.
             previous_umask = os.umask(0o077)
             try:
-                listener.bind(str(path))
+                listener.bind(str(staged))
             finally:
                 os.umask(previous_umask)
             # Shielded so no cancellation lands between binding and knowing which inode to remove.
             with _shielded():
-                socket_inode = (await to_thread.run_sync(path.lstat)).st_ino
+                socket_inode = await to_thread.run_sync(_put_in_place, staged, path)
         except BaseException:
             listener.close()
             raise

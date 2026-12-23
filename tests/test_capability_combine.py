@@ -1374,6 +1374,35 @@ async def test_combining_keeps_the_lowest_authority_of_what_it_merged(level: str
     assert seen == [(('trusted', 'vendor'), 'none')]
 
 
+@pytest.mark.parametrize('deferred_first', [True, False], ids=['deferred-first', 'deferred-last'])
+async def test_combining_keeps_the_deferral_of_what_it_merged(deferred_first: bool) -> None:
+    """A deferred capability merged with a non-deferred duplicate stays deferred, whichever comes first.
+
+    The default merge takes the later `defer_loading`, so a plain `WebSearch()` after a deferred one
+    revealed it on the first request, with no `load_capability` call (#16731).
+    """
+    capabilities: list[AbstractCapability[Any]] = [WebSearch(defer_loading=True), WebSearch()]
+    if not deferred_first:
+        capabilities.reverse()
+
+    combined = find_capability(
+        [_combine_duplicate_capabilities(CombinedCapability(capabilities), [capabilities])], WebSearch
+    )
+    assert combined is not None
+    assert combined.defer_loading is True
+
+    seen: list[tuple[list[str], list[str]]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools = info.model_request_parameters.native_tools
+        seen.append((sorted(tool.name for tool in info.function_tools), [tool.kind for tool in native_tools]))
+        return ModelResponse(parts=[TextPart('done')])
+
+    await Agent(FunctionModel(model_fn), capabilities=capabilities).run('hi')
+
+    assert seen == [(['load_capability'], [])]
+
+
 async def test_two_capabilities_supplied_for_one_run_combine_before_for_run() -> None:
     """A run's layer is combined before `for_run`, as the agent's is at construction.
 
@@ -1447,3 +1476,60 @@ def test_a_deferred_mcp_capability_still_demands_an_id_of_its_own() -> None:
     # An explicit `id=` is all it ever needed, and the URL is then nowhere near the prompt.
     deferred = MCP[Any](url='https://mcp.example.com/s/sk-live-secret', defer_loading=True, id='docs')
     assert deferred.id == 'docs'
+
+
+def _in_a_bundle(capability: AbstractCapability[object]) -> AbstractCapability[object]:
+    return CombinedCapability([capability])
+
+
+@pytest.mark.parametrize(
+    ('agent_text', 'run_text', 'bundled', 'expected'),
+    [
+        ('agent', 'bundled', True, 'agent'),
+        ('agent', 'run', False, 'run'),
+        (None, 'bundled', True, 'bundled'),
+    ],
+    ids=['bundled', 'overrides', 'alone'],
+)
+@pytest.mark.parametrize('wrap', [_in_a_bundle, WrapperCapability], ids=['combined', 'wrapped'])
+async def test_a_run_level_bundled_default_keeps_the_agents_namesake(
+    agent_text: str | None,
+    run_text: str,
+    bundled: bool,
+    expected: str,
+    wrap: Callable[[AbstractCapability[object]], AbstractCapability[object]],
+) -> None:
+    """A default a run-level bundle adds doesn't replace what the agent configured under its `id`.
+
+    Not a VCR test: bundled-default precedence is settled before any provider-visible request, so a recording can't
+    observe it.
+    """
+
+    @dataclass
+    class Hint(AbstractCapability[object]):
+        text: str = ''
+
+        _: KW_ONLY
+
+        bundled: bool = False
+        id: str | None = 'hint'
+
+        def get_instructions(self) -> str:
+            return self.text
+
+        def is_bundled_default(self) -> bool:
+            return self.bundled
+
+    seen: list[str | None] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        request = messages[-1]
+        assert isinstance(request, ModelRequest)
+        seen.append(request.instructions)
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[] if agent_text is None else [Hint(agent_text)])
+
+    await agent.run('hi', capabilities=[wrap(Hint(run_text, bundled=bundled))])
+
+    assert seen == [expected]

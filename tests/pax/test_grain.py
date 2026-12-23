@@ -34,7 +34,6 @@ from pydantic_ai_pax.builtin_plugins.grain import (
     GrainPlugin,
     GrainSettings,
     choose_token,
-    grain_command,
 )
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, api_keys
@@ -379,9 +378,8 @@ async def test_completes_subcommands() -> None:
 
 async def test_grain_status_reports_signed_out() -> None:
     plugin = await load_grain(host())
-    assert isinstance(plugin.plugin, GrainPlugin)
     assert (
-        await grain_command(['status'], plugin=plugin.plugin) == 'Not signed in to Grain. Run /grain login to sign in.'
+        await plugin.commands.execute_async('/grain status') == 'Not signed in to Grain. Run /grain login to sign in.'
     )
     assert await plugin.commands.execute_async('/grain') == 'Not signed in to Grain. Run /grain login to sign in.'
 
