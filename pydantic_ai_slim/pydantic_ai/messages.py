@@ -1857,15 +1857,15 @@ class UserPromptPart:
         return UserSource()
 
     def __post_init__(self) -> None:
+        # Built by a capability at `'none'`, or for the conversation one holds: what it passes into that conversation
+        # goes out as its data there (see `conversation_owner`).
+        mark_capability_content(self)
         # Every model's message mapper walks this content and hands each item to an exhaustive match. What
         # is not `UserContent` gets there as a bare `AssertionError: Expected code to be unreachable`, and
         # what is iterable but not a sequence -- a `dict`, most of all -- is walked as its keys, silently
         # sending them to the model as the prompt. Both are caught here, where the value comes in, rather
         # than once per mapper. `ValueError`, not `UserError`: `__post_init__` also runs when Pydantic
         # deserializes message history, where a `ValueError` becomes a `ValidationError` with location info.
-        # Built by a capability at `'none'`, or for the conversation one holds: what it passes into that conversation
-        # goes out as its data there (see `conversation_owner`).
-        mark_capability_content(self)
         content = self.content
         if isinstance(content, str):
             return
