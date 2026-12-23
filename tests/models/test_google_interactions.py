@@ -3879,14 +3879,14 @@ CROSS_API_HISTORY: dict[str, ReplayExpectation] = {
                         {'type': 'thought', 'signature': IsStr()},
                         {
                             'type': 'function_call',
-                            'id': IsStr(regex=r'pyd_ai_\w+'),
+                            'id': (code_call_id := IsSameStr(regex=r'pyd_ai_\w+')),
                             'name': 'google_code_execution',
                             'arguments': {'code': 'print(17 * 23)\n'},
                         },
                         {
                             'type': 'function_result',
                             'name': 'google_code_execution',
-                            'call_id': IsStr(regex=r'pyd_ai_\w+'),
+                            'call_id': code_call_id,
                             'is_error': False,
                             'result': [{'type': 'text', 'text': '{"output":"391\\n","outcome":"OUTCOME_OK"}'}],
                         },
