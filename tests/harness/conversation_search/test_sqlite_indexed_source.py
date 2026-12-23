@@ -10,6 +10,7 @@ request for a cassette to cover.
 from __future__ import annotations
 
 import base64
+import importlib
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
@@ -54,7 +55,6 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SqliteIndexedHistorySource,
 )
-from pydantic_ai_harness.conversation_search._fts import _StoredRecords  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -1806,17 +1806,18 @@ class TestPartWords:
         # Every run's messages are read front to back first, as for a first index of a large database.
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._PREPARE_FROM_RUNS', 1)
         decoded: list[str] = []
-        messages = _StoredRecords.messages
+        # Patched by path, as the other internals here are, so the test doesn't import the private class.
+        messages = importlib.import_module('pydantic_ai_harness.conversation_search._fts')._StoredRecords.messages
 
         def counted(
-            self: _StoredRecords, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False
+            self: object, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False
         ) -> dict[str, ModelMessage]:
             # Showing a match decodes it, with its instructions; indexing must not.
             if not full:
                 decoded.extend(shas)
             return messages(self, conn, shas, full=full)
 
-        monkeypatch.setattr(_StoredRecords, 'messages', counted)
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._StoredRecords.messages', counted)
 
         await _same_excerpts(memory, sqlite, (None,))
 
