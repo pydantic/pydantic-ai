@@ -7,6 +7,7 @@ from typing import Literal, cast
 
 import httpx2
 
+from pydantic_ai._audio_utils import pcm_from_wav
 from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio
@@ -15,7 +16,6 @@ from pydantic_ai.models._decode_errors import map_decode_errors
 from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
-from pydantic_ai.realtime._utils import pcm_from_wav
 from pydantic_ai.transcription._helpers import warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
@@ -261,21 +261,24 @@ class GoogleSpeechModel(SpeechModel):
         ) as e:
             raise self._map_error(e) from e
 
-        yield StreamedSpeechResponse(
+        streamed_response = StreamedSpeechResponse(
             text=text,
             media_type=output_format_media_type(stream_format),
             output_format=stream_format,
             model_name=self.model_name,
             provider_name=self.system,
-            event_stream=self._iter_stream_events(stream, stream_format),
+            event_stream=iter(()),  # type: ignore[arg-type]
             sample_rate=_GOOGLE_SAMPLE_RATE,
             provider_url=self.base_url,
         )
+        streamed_response._event_stream = self._iter_stream_events(stream, stream_format, streamed_response)  # pyright: ignore[reportPrivateUsage]
+        yield streamed_response
 
     async def _iter_stream_events(
         self,
         stream: AsyncIterator[GenerateContentResponse],
         requested_format: SpeechOutputFormat | None,
+        streamed_response: StreamedSpeechResponse,
     ) -> AsyncIterator[SpeechStreamEvent]:
         last_response: GenerateContentResponse | None = None
         emitted_wav_header = False
@@ -301,11 +304,12 @@ class GoogleSpeechModel(SpeechModel):
         if not emitted_audio:
             raise UnexpectedModelBehavior(f'Google Gemini TTS model {self.model_name!r} returned no audio data.')
 
-        usage = (
-            _metadata_as_usage(last_response, self.system, self.base_url)
-            if last_response is not None
-            else RequestUsage(unmeasured_requests=1)
-        )
+        if last_response is not None:
+            streamed_response.model_name = last_response.model_version or self.model_name
+            streamed_response.provider_response_id = last_response.response_id
+            usage = _metadata_as_usage(last_response, self.system, self.base_url)
+        else:
+            usage = RequestUsage(unmeasured_requests=1)  # pragma: no cover
         yield SpeechFinishEvent(usage=usage)
 
 

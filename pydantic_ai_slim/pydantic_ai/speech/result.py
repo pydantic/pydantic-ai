@@ -153,10 +153,11 @@ class SpeechResult:
             self.provider_response_id,
             dict(self.provider_details) if self.provider_details is not None else None,
         )
+        audio = self.to_wav() if self.output_format == 'pcm' else self.audio
         return SpeechPart(
             speaker=speaker,
             transcript=self.text,
-            audio=self.audio,
+            audio=audio,
             timestamps=list(self.timestamps) or None,
             provider_name=self.provider_name or None,
             provider_details=provider_details,

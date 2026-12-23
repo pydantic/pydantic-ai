@@ -108,10 +108,7 @@ AudioMediaType: TypeAlias = Literal[
     'audio/aiff',
     'audio/aac',
     'audio/pcm',
-    'audio/l16',
     'audio/opus',
-    'audio/webm',
-    'audio/mp4',
 ]
 ImageMediaType: TypeAlias = Literal['image/jpeg', 'image/png', 'image/gif', 'image/webp']
 DocumentMediaType: TypeAlias = Literal[
@@ -136,7 +133,7 @@ VideoMediaType: TypeAlias = Literal[
     'video/3gpp',
 ]
 
-AudioFormat: TypeAlias = Literal['wav', 'mp3', 'oga', 'flac', 'aiff', 'aac', 'pcm', 'opus', 'webm', 'm4a']
+AudioFormat: TypeAlias = Literal['wav', 'mp3', 'oga', 'flac', 'aiff', 'aac', 'pcm', 'opus']
 ImageFormat: TypeAlias = Literal['jpeg', 'png', 'gif', 'webp']
 DocumentFormat: TypeAlias = Literal['csv', 'doc', 'docx', 'html', 'md', 'pdf', 'txt', 'xls', 'xlsx']
 VideoFormat: TypeAlias = Literal['mkv', 'mov', 'mp4', 'webm', 'flv', 'mpeg', 'mpg', 'wmv', 'three_gp']
@@ -1681,11 +1678,7 @@ _audio_format_lookup: dict[str, AudioFormat] = {
     'audio/mp3': 'mp3',
     'audio/x-wav': 'wav',
     'audio/pcm': 'pcm',
-    'audio/l16': 'pcm',
     'audio/opus': 'opus',
-    'audio/webm': 'webm',
-    'audio/mp4': 'm4a',
-    'audio/x-m4a': 'm4a',
 }
 _image_format_lookup: dict[str, ImageFormat] = {
     'image/jpeg': 'jpeg',

@@ -387,11 +387,7 @@ def test_repair_wav_header_and_helpers():
     ('media_type', 'expected_format'),
     [
         ('audio/pcm', 'pcm'),
-        ('audio/l16', 'pcm'),
         ('audio/opus', 'opus'),
-        ('audio/webm', 'webm'),
-        ('audio/mp4', 'm4a'),
-        ('audio/x-m4a', 'm4a'),
     ],
 )
 def test_speech_audio_media_types(media_type: str, expected_format: str):
@@ -399,6 +395,32 @@ def test_speech_audio_media_types(media_type: str, expected_format: str):
     assert BinaryAudio(data=b'bytes', media_type=media_type).format == expected_format
     assert BinaryContent(data=b'bytes', media_type=media_type).format == expected_format
     assert AudioUrl(url='https://example.com/a', media_type=media_type).format == expected_format
+
+
+def test_pcm_speech_result_to_speech_part_round_trip():
+    """Not a VCR test: verifies PCM `to_speech_part()` wraps WAV so sample rate survives history round-trip."""
+    from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, SpeechPart
+
+    pcm_result = SpeechResult(
+        audio=BinaryAudio(data=b'\x00\x00' * 120, media_type='audio/pcm'),
+        text='Hi.',
+        output_format='pcm',
+        sample_rate=24000,
+        model_name='m',
+        provider_name='p',
+    )
+    part = pcm_result.to_speech_part()
+    assert part.audio is not None
+    assert part.audio.media_type == 'audio/wav'
+    raw = ModelMessagesTypeAdapter.dump_json([ModelResponse(parts=[part])])
+    reloaded = ModelMessagesTypeAdapter.validate_json(raw)
+    assert isinstance(reloaded[0], ModelResponse)
+    reloaded_part = reloaded[0].parts[0]
+    assert isinstance(reloaded_part, SpeechPart)
+    assert reloaded_part.audio is not None
+    with wave.open(io.BytesIO(reloaded_part.audio.data), 'rb') as wav:
+        assert wav.getframerate() == 24000
+        assert wav.getnframes() == 120
 
 
 def test_binary_content_narrow_type_unchanged_for_audio():

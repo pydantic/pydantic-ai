@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import io
 import re
 import struct
-import wave
 
+from .._audio_utils import pcm_to_wav
 from .settings import SpeechOutputFormat
 
 __all__ = (
@@ -115,17 +114,6 @@ def repair_wav_header(data: bytes) -> bytes:
     if declared_data_size > actual_data_size:
         struct.pack_into('<I', patched, data_size_offset, actual_data_size)
     return bytes(patched)
-
-
-def pcm_to_wav(data: bytes, sample_rate: int) -> bytes:
-    """Wrap mono 16-bit PCM bytes in a WAV container at `sample_rate`."""
-    buffer = io.BytesIO()
-    with wave.open(buffer, 'wb') as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(sample_rate)
-        wav.writeframes(data)
-    return buffer.getvalue()
 
 
 def placeholder_wav_header(sample_rate: int) -> bytes:

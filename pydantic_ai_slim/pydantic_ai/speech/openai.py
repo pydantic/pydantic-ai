@@ -219,8 +219,9 @@ class OpenAISpeechModel(SpeechModel):
         return error  # pragma: lax no cover
 
     def _default_usage(self, text: str) -> RequestUsage:
-        # OpenAI's SSE-capable TTS models (`gpt-4o-mini-tts*`) are token-billed; `stream_format='audio'` omits usage.
-        if self.profile.get('supports_sse_stream_format'):
+        # OpenAI's `gpt-4o-mini-tts*` models are token-billed (`stream_format='audio'` omits usage);
+        # `tts-1` and `tts-1-hd` are character-billed. Keep billing independent of `supports_sse_stream_format`.
+        if self._model_name.startswith('gpt-4o-mini-tts'):
             return RequestUsage(unmeasured_requests=1)
         return RequestUsage(input_characters=len(text))
 

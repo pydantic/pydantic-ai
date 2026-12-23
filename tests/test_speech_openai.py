@@ -293,6 +293,21 @@ async def test_openai_edge_cases_and_errors():
         'openai_instructions': 'calm',
     }
     assert (await no_done_model.generate('Hi.', settings=no_done_settings)).usage.unmeasured_requests == 1
+    no_sse_mini = OpenAISpeechModel(
+        'gpt-4o-mini-tts',
+        provider=OpenAIProvider(
+            api_key='test-key',
+            http_client=httpx2.AsyncClient(
+                transport=httpx2.MockTransport(
+                    lambda req: httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
+                )
+            ),
+        ),
+        profile={'supports_sse_stream_format': False},
+    )
+    no_sse_res = await no_sse_mini.generate('Hi.', settings={'voice': 'alloy', 'output_format': 'mp3'})
+    assert no_sse_res.usage.unmeasured_requests == 1
+    assert no_sse_res.usage.input_characters == 0
     with pytest.raises(UnexpectedModelBehavior, match='Invalid SSE event') as sse_err:
         _parse_sse_body('gpt-4o-mini-tts', 'data: {OPENAI_AUDIO_SECRET')
     assert 'OPENAI_AUDIO_SECRET' not in str(sse_err.value)

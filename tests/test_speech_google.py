@@ -83,6 +83,8 @@ async def test_google_gemini_38_flash_tts_stream(gemini_api_key: str):
     assert chunks
     assert result.output_format == 'wav'
     assert result.usage.output_tokens > 0
+    assert result.model_name == 'gemini-3.8-flash-lite-tts'
+    assert result.provider_response_id is not None
     assert result.audio.data[:4] == b'RIFF'
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
