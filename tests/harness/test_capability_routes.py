@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -61,6 +62,26 @@ from .capability_runs import (
 
 with try_import() as ipython_installed:
     from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonKernel
+
+_FROZEN_NOW = datetime(2026, 12, 23, 3, 30, tzinfo=UTC)
+"""The stamp every request in this module carries, so no run crosses an hour boundary another doesn't."""
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        return _FROZEN_NOW.astimezone(tz) if tz is not None else _FROZEN_NOW.replace(tzinfo=None)
+
+
+@pytest.fixture(autouse=True)
+def _freeze_request_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin request stamps (`pydantic_ai._utils.now_utc` reads this `datetime`).
+
+    `LogfireMCP._current_utc` states the hour of the last request's stamp, appended when it changes. The native and
+    routed runs execute one after the other, so an hour boundary inside one run but not the other appended an extra
+    `InstructionDeltaPart` to that run alone (#19568). Frozen, both runs state the same hour.
+    """
+    monkeypatch.setattr('pydantic_ai._utils.datetime', _FrozenDatetime)
 
 
 Route = Literal[
