@@ -146,7 +146,6 @@ from pydantic_ai_harness.compaction._clamp_oversized_messages import (
 from pydantic_ai_harness.compaction._shared import (
     HARNESS_HISTORY_NOTE,
     _history_changed,  # pyright: ignore[reportPrivateUsage]
-    _is_safe_cutoff,  # pyright: ignore[reportPrivateUsage]
     compact_with_span,
     find_first_user_message,
     find_safe_cutoff,
@@ -632,59 +631,68 @@ class TestEstimateContextTokens:
 
 
 # ---------------------------------------------------------------------------
-# _is_safe_cutoff
+# find_safe_cutoff
 # ---------------------------------------------------------------------------
 
 
-class TestIsSafeCutoff:
-    def test_cutoff_beyond_end(self):
-        msgs: list[ModelMessage] = [_user('a'), _assistant('b')]
-        assert _is_safe_cutoff(msgs, 10) is True
+def _reused_id_history() -> list[ModelMessage]:
+    """Two turns on a server that numbers tool calls `call_0` in every response, and a third user turn."""
+    return [
+        _user('q1'),
+        _tool_call('fn', 'call_0'),
+        _tool_return('fn', 'call_0'),
+        _assistant('a1'),
+        _user('q2'),
+        _tool_call('fn', 'call_0'),
+        _tool_return('fn', 'call_0'),
+        _assistant('a2'),
+        _user('q3'),
+    ]
+
+
+class TestFindSafeCutoff:
+    """Not VCR tests: cutoff selection is a pure function of the message list, with no provider exchange to record."""
+
+    def test_fewer_messages_than_keep(self):
+        msgs: list[ModelMessage] = [_user('a')]
+        assert find_safe_cutoff(msgs, 5) == 0
 
     def test_no_tool_pairs(self):
         msgs: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c')]
-        assert _is_safe_cutoff(msgs, 1) is True
+        assert find_safe_cutoff(msgs, 2) == 1
 
-    def test_safe_when_both_sides_kept(self):
-        msgs: list[ModelMessage] = [
-            _user('a'),
-            _tool_call('fn', 'tc1'),
-            _tool_return('fn', 'tc1'),
-            _user('b'),
-        ]
-        # Cutting before the tool pair (index 0) is safe: both call and return are kept.
-        assert _is_safe_cutoff(msgs, 0) is True
-
-    def test_unsafe_when_splitting_pair(self):
-        msgs: list[ModelMessage] = [
-            _user('a'),
-            _tool_call('fn', 'tc1'),
-            _tool_return('fn', 'tc1'),
-            _user('b'),
-        ]
-        # Cutting at index 2: call (idx 1) is before cutoff, return (idx 2) is at cutoff (after).
-        assert _is_safe_cutoff(msgs, 2) is False
-
-    def test_safe_when_pair_entirely_discarded(self):
+    def test_cuts_after_a_pair_entirely_discarded(self):
         msgs: list[ModelMessage] = [
             _tool_call('fn', 'tc1'),
             _tool_return('fn', 'tc1'),
             _user('a'),
             _assistant('b'),
         ]
-        # Cutting at 2: both call and return are before cutoff (discarded together).
-        assert _is_safe_cutoff(msgs, 2) is True
+        assert find_safe_cutoff(msgs, 2) == 2
 
+    def test_reused_tool_call_id_does_not_block_the_cut(self):
+        """A later turn's return reusing an id doesn't pair with the earlier turn's call.
 
-# ---------------------------------------------------------------------------
-# find_safe_cutoff
-# ---------------------------------------------------------------------------
+        Matching any later reply with the id made every cut between the two turns look unsafe, so
+        the cutoff walked back to the first call and almost nothing was compacted.
+        """
+        assert find_safe_cutoff(_reused_id_history(), 5) == 4
 
-
-class TestFindSafeCutoff:
-    def test_fewer_messages_than_keep(self):
-        msgs: list[ModelMessage] = [_user('a')]
-        assert find_safe_cutoff(msgs, 5) == 0
+    def test_keeps_a_pair_whose_reply_is_far_from_its_call(self):
+        """A call more than a few messages before the cut whose reply comes after it still moves the cut."""
+        msgs: list[ModelMessage] = [
+            _user('a'),
+            _tool_call('fn', 'tc1'),
+            _user('b'),
+            _assistant('c'),
+            _user('d'),
+            _assistant('e'),
+            _user('f'),
+            _assistant('g'),
+            _tool_return('fn', 'tc1'),
+            _user('h'),
+        ]
+        assert find_safe_cutoff(msgs, 3) == 1
 
     def test_normal_cutoff(self):
         msgs: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
@@ -839,6 +847,79 @@ class TestSlidingWindowCompaction:
         result = await _handle(sw, ctx, rc)
         # Should not split the tool pair.
         assert _orphan_free(result.messages)
+
+    async def test_compacts_when_a_server_reuses_tool_call_ids(self):
+        sw = SlidingWindowCompaction(keep_messages=5, preserve_first_user_message=False)
+        messages = _reused_id_history()
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[4:])
+
+    async def test_cuts_right_after_a_provider_compaction_when_a_server_reuses_tool_call_ids(self):
+        """The first safe cut after a compaction in the tail isn't pushed past a later turn reusing an id."""
+        sw = SlidingWindowCompaction(keep_messages=6, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('q1'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+            ModelResponse(parts=[CompactionPart(content='Earlier summary.')]),
+            _user('q2'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+            _assistant('a2'),
+            _user('q3'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[4:])
+
+    async def test_cut_after_a_provider_compaction_keeps_a_far_reply_with_its_call(self):
+        """A compaction between a call and a reply many messages later moves the cut past the reply."""
+        sw = SlidingWindowCompaction(keep_messages=8, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('a'),
+            _tool_call('fn', 'tc1'),
+            _user('b'),
+            _assistant('c'),
+            _user('d'),
+            _assistant('e'),
+            ModelResponse(parts=[CompactionPart(content='Earlier summary.')]),
+            _user('f'),
+            _assistant('g'),
+            _tool_return('fn', 'tc1'),
+            _user('h'),
+            _assistant('i'),
+            _user('j'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[10:])
+
+    async def test_keep_tokens_zero_cuts_between_turns_that_reuse_a_tool_call_id(self):
+        sw = SlidingWindowCompaction(keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('q1'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+            _assistant('a1'),
+            _user('q2'),
+            _tool_call('fn', 'call_0'),
+            _tool_return('fn', 'call_0'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[5:])
+
+    async def test_keep_tokens_zero_keeps_a_far_reply_with_its_call(self):
+        sw = SlidingWindowCompaction(keep_tokens=0, tokenizer=len, preserve_first_user_message=False)
+        messages: list[ModelMessage] = [
+            _user('a'),
+            _tool_call('fn', 'tc1'),
+            _user('b'),
+            _assistant('c'),
+            _user('d'),
+            _assistant('e'),
+            _user('f'),
+            _tool_return('fn', 'tc1'),
+        ]
+        result = await handled(sw, messages)
+        assert _parts(_kept(result)) == _parts(messages[1:])
 
     async def test_keeps_tool_call_with_its_retry_prompt(self):
         sw = SlidingWindowCompaction(keep_messages=5, preserve_first_user_message=False)
