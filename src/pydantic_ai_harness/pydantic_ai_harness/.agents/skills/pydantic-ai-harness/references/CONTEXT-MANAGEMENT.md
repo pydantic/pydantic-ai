@@ -310,7 +310,9 @@ step. Failures, `not_smaller` and the `request_limit` decline work as on `Summar
 `ClampOversizedMessages(*, max_part_tokens=None, max_part_chars=None, keep_head_chars=2_000, keep_tail_chars=2_000, clamp_tool_call_args=True, tokenizer=None)`:
 head/tail-truncates one oversized `TextPart` or `ToolCallPart` args in a `ModelResponse`. Needs
 one of the two `max_part_*`. Keep head + tail well below the threshold. Never touches tool
-returns or user prompts.
+returns or user prompts. It edits in `process_history`, so what it returns is sent and kept, and it runs
+before every `before_model_request`: a request-only injector such as `SystemReminders` is never clamped
+into the history, whatever order the two are in.
 
 ### `FallbackCompaction`
 

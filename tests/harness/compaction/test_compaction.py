@@ -4310,6 +4310,35 @@ class TestClampOversizedMessages:
         assert isinstance(part, TextPart)
         assert '[clamped: removed' in part.content
 
+    def test_the_clamp_is_a_history_hook_not_a_request_hook(self):
+        """Which hook the clamp overrides, the one thing that pins its move to `process_history`.
+
+        A unit test: nothing reaches a provider, so there is nothing to record.
+        """
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        assert type(cap).process_history is not AbstractCapability.process_history
+        assert type(cap).before_model_request is AbstractCapability.before_model_request
+
+    async def test_what_the_model_sees_is_what_is_stored(self):
+        """The stored history is the clamped request plus the response, so replaying it sends the same messages.
+
+        This guards what the clamp keeps rather than which hook it uses: the hook it overrode before kept it too.
+        """
+        history: list[ModelMessage] = [_user('go'), _assistant('x' * 5_000)]
+        sent: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        result = await Agent(FunctionModel(respond), capabilities=[cap]).run('next', message_history=history)
+
+        [request] = sent
+        clamped = request[1].parts[0]
+        assert isinstance(clamped, TextPart) and '[clamped: removed' in clamped.content
+        assert request == result.all_messages()[: len(request)]
+
     def test_marker_format(self):
         assert _CLAMP_MARKER.format(removed=10, original=20) == '\n[clamped: removed 10 of 20 characters]\n'
 
