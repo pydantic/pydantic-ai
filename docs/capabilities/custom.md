@@ -2070,7 +2070,7 @@ invoke_agent agent                pydantic_ai.capabilities
     <pyai:data kind="reviewer.feedback" reviewer="loop_check">The second search repeats the first one.</pyai:data>
     ```
 
-    An instruction part your code wrote has no note and no frame: its text is the system message, or the `<system>` block.
+    An instruction part your code wrote has no note and no frame: its text is the system message, or the `<system>` block. A data part your code wrote keeps its frame, and has a note only if its kind declares one.
 
 - The recorded messages don't say which capability enqueued a part, except for [state](#state): the run span's `pydantic_ai.all_messages` records each statement with its `capability_kind`, `capability_id` and `state_statement`. To tie another part to the capability that sent it, record a decision when you enqueue it, as above.
 
