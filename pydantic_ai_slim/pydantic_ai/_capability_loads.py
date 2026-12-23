@@ -21,7 +21,7 @@ policy (see `CompactionSurvival`) that the compaction dropped, in the same place
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import groupby
 
@@ -62,6 +62,9 @@ class _Load:
     from_client: bool = False
     """Whether the load is in a client's history, as `sanitize_messages` marked it."""
 
+    private_tools: list[str] = field(default_factory=lambda: [])
+    """Which of `tools` a client is never sent, as the load's reveal recorded them."""
+
 
 def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None = ()) -> dict[str, _Load]:
     """The capabilities loaded in the post-compaction window of *messages*, in load order, with the tools each revealed.
@@ -83,7 +86,12 @@ def _loads(messages: Sequence[ModelMessage], host_only: Collection[str] | None =
     for part, previous, from_client in _parts_with_previous(post_compaction_window(messages)):
         if isinstance(part, ToolAvailabilityDeltaPart) and (owner := _reveal_owner(part, previous, calls)):
             load = loads.get(owner)
-            loads[owner] = _Load(owner, part.tools_added, from_client or (load is not None and load.from_client))
+            loads[owner] = _Load(
+                owner,
+                part.tools_added,
+                from_client or (load is not None and load.from_client),
+                list(part._private_tools),  # pyright: ignore[reportPrivateUsage]
+            )
         for capability_id in exchanges.unloads(part):
             loads.pop(capability_id)
         for capability_id in exchanges.loads(part):
@@ -179,7 +187,9 @@ def _recorded_loads(loads: Sequence[_Load]) -> list[ModelRequest]:
         for load in group:
             parts.append(CapabilityLoadDeltaPart(loaded=[load.capability_id]))
             if load.tools:
-                parts.append(ToolAvailabilityDeltaPart(tools_added=list(load.tools)))
+                parts.append(
+                    ToolAvailabilityDeltaPart(tools_added=list(load.tools), _private_tools=list(load.private_tools))
+                )
         request = ModelRequest(parts=parts)
         if from_client:
             request = replace(request, metadata=_sanitized_request_metadata(request, parts, []))
