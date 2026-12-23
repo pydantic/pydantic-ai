@@ -32,7 +32,7 @@ from pydantic_ai.messages import (
     post_compaction_window,
 )
 from pydantic_ai_harness._provenance import harness_origin
-from pydantic_ai_harness.memory._capability import MemorySnapshotPart
+from pydantic_ai_harness.memory._snapshot import MemorySnapshotPart
 
 _PIN_METADATA = 'pydantic-ai-harness.compaction.pin.v1'
 """Model-invisible metadata identifying a user pin (or a legacy tool/model pin via `origin`)."""
