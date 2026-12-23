@@ -1625,7 +1625,7 @@ class TestInjection:
             capabilities=[Memory(store=store, guidance='', max_tokens=30, max_memory_size=20)],
         ).run('go')
         assert captured[0].startswith('<pyai:data kind="memory.state" key="memory">')
-        # 30 tokens are 120 characters, 48 of them the frame's.
+        # 30 tokens are 120 characters, 58 of them the frame's with its key.
         assert len(captured[0]) <= 120
         assert 'x' * 21 not in captured[0]
         assert store.listing_limits == [22]
@@ -3108,7 +3108,8 @@ class TestInjection:
     async def test_an_id_no_state_key_can_hold_is_keyed_by_its_digest(self) -> None:
         """A capability `id` with a space can't be a state key, so the statement is keyed by a digest of it.
 
-        Not a VCR test: the key is chosen before any request, and a `FunctionModel` sees the recorded statement.
+        Not a VCR test: the key is chosen before any request, and a `TestModel` run records the keyed statement in
+        history, where it's read back.
         """
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- likes tea')
