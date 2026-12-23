@@ -385,9 +385,13 @@ def _plan_approval_required(args: dict[str, Any]) -> ApprovalRequired:
     return ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
 
 
-def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
-    """Whether `agent_name` resolves to a delegate marked `read_only=True`."""
-    tasks = DelegationTasks.current()
+def _tasks_of(ctx: RunContext[Any], owner: SubAgents[Any]) -> DelegationTasks | None:
+    """The task owner `owner`'s delegate tool uses in this run, such as the one a `SubAgents` loaded mid-run opened."""
+    return owner._tasks_of(ctx)  # pyright: ignore[reportPrivateUsage]
+
+
+def _is_read_only_delegate(owner: SubAgents[Any], tasks: DelegationTasks | None, agent_name: str) -> bool:
+    """Whether `agent_name` resolves to a delegate marked `read_only=True`, with `tasks` the run's task owner."""
     target = tasks.aliases.get(agent_name, agent_name) if tasks is not None else agent_name
     if owner.include_self and target == SELF_AGENT_NAME:
         return False
@@ -397,11 +401,11 @@ def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
 
 
 def _denied_delegation(
-    owner: SubAgents[Any], tool_def: ToolDefinition, args: dict[str, Any]
+    ctx: RunContext[Any], owner: SubAgents[Any], tool_def: ToolDefinition, args: dict[str, Any]
 ) -> tuple[_PlanAction, str] | None:
     if tool_name_exposes(tool_def.name, owner.tool_name):
         agent_name = args.get('agent_name')
-        if isinstance(agent_name, str) and not _is_read_only_delegate(owner, agent_name):
+        if isinstance(agent_name, str) and not _is_read_only_delegate(owner, _tasks_of(ctx, owner), agent_name):
             return (
                 'delegate',
                 f'Plan mode is active: delegating to {agent_name!r} is disabled because it is not read-only. '
@@ -411,12 +415,12 @@ def _denied_delegation(
         tool_def.name, ANSWER_TASK_TOOL_NAME
     ):
         task_id = args.get('task_id')
-        tasks = DelegationTasks.current()
+        tasks = _tasks_of(ctx, owner)
         if (
             isinstance(task_id, str)
             and tasks is not None
             and (record := tasks.records.get(task_id)) is not None
-            and not _is_read_only_delegate(owner, record.agent_name)
+            and not _is_read_only_delegate(owner, tasks, record.agent_name)
         ):
             verb = 'answering' if tool_name_exposes(tool_def.name, ANSWER_TASK_TOOL_NAME) else 'messaging'
             return (
@@ -481,7 +485,7 @@ def _denied_action(
     owner = ctx.capabilities.get(tool_def.capability_id or '')
     if owner is not None:
         for sub_agents in capabilities_of_type((owner,), SubAgents):
-            if (denied := _denied_delegation(sub_agents, tool_def, args)) is not None:
+            if (denied := _denied_delegation(ctx, sub_agents, tool_def, args)) is not None:
                 return denied
     return None
 

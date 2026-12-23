@@ -7,6 +7,7 @@ agent run (e.g. the path-traversal guard on `FileStepStore`).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -66,6 +67,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.step_persistence._context import current_run_id
 from pydantic_ai_harness.step_persistence._store import _validate_id  # pyright: ignore[reportPrivateUsage]
+from pydantic_graph import End
 from tests.conftest import IsStr, legacy_retry_prompt_part
 from tests.harness._tool_calls import call_tools
 from tests.harness.step_persistence._histories import (
@@ -1767,7 +1769,7 @@ class TestCrashMidToolCallContract:
 class TestOnRunErrorSnapshot:
     """`on_run_error` persists the live at-failure history as the run's resume point (#253, #385).
 
-    The stash contextvar holds the live message list by reference, so the
+    The run-scoped stash holds the live message list by reference, so the
     single save site captures states no node snapshot records -- for instance
     the `CallToolsNode` after a text response, where output validation raising
     skips its own `after_node_run`. Histories with unsettled tool work are
@@ -1975,7 +1977,7 @@ class TestOnRunErrorSnapshot:
     async def test_on_run_error_without_stashed_history_saves_nothing(self) -> None:
         """Direct-hook: no node boundary reached -> no snapshot, `run_failed` still emitted.
 
-        Covers the `stashed is None` branch -- `on_run_error` invoked before any
+        Covers the branch with no stashed history -- `on_run_error` invoked before any
         `after_node_run` stashed the live history.
         """
         store = InMemoryStepStore()
@@ -2829,7 +2831,7 @@ class TestInterruptedSnapshotRescue:
     async def test_resumed_run_first_request_failure_rescues_input_state(self) -> None:
         """Failure before any post-`UserPromptNode` boundary saves the input history.
 
-        Model-request hooks are contextvar-isolated from `on_run_error`, so the
+        Without `capture_frontier`, `before_model_request` doesn't stash, so the
         only stash available is the pre-rebind start-of-run list: the resumed
         input history without the new prompt request. No model work is lost --
         the caller still holds the prompt it just passed.
@@ -2934,6 +2936,40 @@ class TestLiveHistoryInvariant:
         assert isinstance(snap.messages[-1], ModelRequest)
         assert any(
             isinstance(part, ToolReturnPart) and part.tool_call_id == 'lookup-1' for part in snap.messages[-1].parts
+        )
+
+    async def test_rescue_when_each_node_runs_in_its_own_task(self) -> None:
+        """The stash is held by the run, so a node driven from another task still leaves it for `on_run_error`.
+
+        A context variable set in a task's `after_node_run` doesn't reach the task that later fails, which left the
+        error path with nothing to save.
+        """
+        store = InMemoryStepStore()
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not any(isinstance(m, ModelResponse) for m in messages):
+                return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='lookup-1')])
+            raise RuntimeError('provider down on request 2')
+
+        agent: Agent[object, str] = Agent(FunctionModel(model), capabilities=[StepPersistence(store=store)])
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'ok'
+
+        with pytest.raises(RuntimeError, match='provider down on request 2'):
+            async with agent.iter('go', run_id='per-task') as run:
+                node = run.next_node
+                while not isinstance(node, End):  # pragma: no branch
+                    node = await asyncio.create_task(run.next(node))
+
+        snapshots = await store.list_snapshots(run_id='per-task', include_interrupted=True)
+        # The settled `CallToolsNode` save, then the error path's save of the request it failed on, which
+        # `_prepare_request` stamped after the boundary.
+        assert [snapshot.state for snapshot in snapshots] == ['complete', 'complete']
+        assert any(
+            isinstance(part, ToolReturnPart) and part.tool_call_id == 'lookup-1'
+            for part in snapshots[-1].messages[-1].parts
         )
 
 

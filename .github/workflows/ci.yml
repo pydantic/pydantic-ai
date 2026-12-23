@@ -699,6 +699,8 @@ jobs:
     needs: classify
     if: needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Normally about a minute; a hung runner would otherwise hold the merge queue for the default 6 hours.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -32,7 +32,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from difflib import get_close_matches
 from functools import cache, cached_property, partial, wraps
 from types import TracebackType
@@ -822,6 +822,12 @@ class ModelRequestContext:
 
     Typed parts, such as a capability part, are still themselves here, and anything a hook removed from `messages`
     is gone, so a reader that needs both, such as a judge model, reads this instead of `RunContext.messages`.
+    """
+    _attempt_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, compare=False)
+    """The messages every attempt at the request starts from, as `before_model_request` left them.
+
+    `messages` is this attempt's copy, merged and rendered for the model, but it shares their parts, so a part an
+    `on_model_request_error` hook changes in place there is sent again with the next attempt, and held here.
     """
 
     @property
@@ -2429,6 +2435,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        messages = self._without_carried_thinking(messages)
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
@@ -3265,16 +3272,40 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         return []
 
+    def _without_carried_thinking(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """`messages` without the reasoning [`drops_carried_thinking`][pydantic_ai.profiles.ModelProfile.drops_carried_thinking] leaves out."""
+        if not self.profile.get('drops_carried_thinking', False) or not any(
+            self._drops_thinking(m, p) for m in messages if isinstance(m, ModelResponse) for p in m.parts
+        ):
+            return messages
+        return [
+            replace(m, parts=[p for p in m.parts if not self._drops_thinking(m, p)])
+            if isinstance(m, ModelResponse)
+            else m
+            for m in messages
+        ]
+
+    def _drops_thinking(self, message: ModelResponse, part: ModelResponsePart) -> bool:
+        """Whether `part` is reasoning from a provider this model can't verify, which it would send as text."""
+        return (
+            isinstance(part, ThinkingPart)
+            and part.provider_name is not None
+            and self._renders_thinking_as_text(message, part)
+            and not self.accepts_stateless_artifacts(message, part)
+        )
+
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
+        """Whether this adapter writes `part` of `message` out as text, as it can't replay it natively."""
+        return bool(part.content) and not (part.signature and self.accepts_stateless_artifacts(message, part))
+
     def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
         """Whether this adapter replays `part` of `message` as an `<assistant_thinking>` frame in a user turn.
 
-        Reasoning a model can't replay natively is written out as text, and goes in a user turn where the profile
-        sets `mimics_assistant_message_formatting`; see `render_replayed_thinking`.
+        Reasoning written out as text goes in a user turn where the profile sets
+        `mimics_assistant_message_formatting`; see `render_replayed_thinking`.
         """
-        return (
-            bool(part.content)
-            and self.profile.get('mimics_assistant_message_formatting', False)
-            and not (part.signature and self.accepts_stateless_artifacts(message, part))
+        return self.profile.get('mimics_assistant_message_formatting', False) and self._renders_thinking_as_text(
+            message, part
         )
 
     def _hides_deferred_schemas(self, params: ModelRequestParameters | None) -> bool:
@@ -5384,6 +5415,9 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
+_UNDATED_SUMMARY_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time a local summary renders with when its request has none, such as one a caller built: fixed, like the request's."""
+
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
     """Whether `part` is a summary the application or a capability wrote, which no provider produced."""
@@ -5410,6 +5444,9 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                 _ConversationSummaryPart(
                     content=part.content or '',
                     source=_SUMMARIZER,
+                    # The summary's own time, so the part renders the same on every request: a model that continues
+                    # server-side state compares a digest of the history it was sent.
+                    timestamp=message.timestamp or _UNDATED_SUMMARY_TIME,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,

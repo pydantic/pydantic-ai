@@ -369,6 +369,23 @@ async def test_a_nested_run_leaves_the_outer_one_cancellable() -> None:
     assert interrupts.elapsed == 0
 
 
+@pytest.mark.parametrize(
+    ('holds', 'held'),
+    [((True,), True), ((False,), False), ((False, True), True), ((True, False), True)],
+)
+async def test_a_cancel_holds_unless_every_cancel_says_not_to(holds: tuple[bool, ...], held: bool) -> None:
+    """`cancel(hold=False)` makes `last_hold` `False`, unless another cancel of the operation, such as Esc, holds."""
+    interrupts = Interrupts(signals=False)
+
+    async def operation() -> None:
+        for hold in holds:
+            assert interrupts.cancel(exit_on_repeat=False, hold=hold)
+        await asyncio.Event().wait()
+
+    assert not await interrupts.run(operation())
+    assert interrupts.last_hold is held
+
+
 async def test_a_wakeup_reader_that_cannot_be_added_restores_the_wakeup_fd(monkeypatch: pytest.MonkeyPatch) -> None:
     original = wakeup_fd()
     made: list[socket.socket] = []
