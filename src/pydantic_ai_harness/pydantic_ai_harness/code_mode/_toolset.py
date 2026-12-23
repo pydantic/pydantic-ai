@@ -1307,7 +1307,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     When `True`, the description keeps only the static base prose and the catalog is
     surfaced as a dynamic [`InstructionPart`][pydantic_ai.messages.InstructionPart] via
     [`get_instructions`][pydantic_ai_harness.code_mode.CodeModeToolset.get_instructions],
-    with the id `toolset:code_mode:catalog` and `on_change='append'`, so a change to it is
+    with the id `toolset:code_mode:catalog` (or `toolset:<id>:catalog` when `capability` is a
+    `CodeMode` with another `id`) and `on_change='append'`, so a change to it is
     appended to the conversation instead of rewriting the instructions. Deferred tools the
     selector sandboxes are then kept off the wire until they're revealed, and from then on are
     callable only inside `run_code`, so a discovery doesn't change the request's tools either.
@@ -1332,7 +1333,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     """The run's `CodeMode` instance, when this toolset was built by one.
 
     `run_code` is attributed to it the way a capability's own toolset tools are, so capability
-    events emitted from inside the sandbox dispatch carry the right owner.
+    events emitted from inside the sandbox dispatch carry the right owner. Its `id`, when set, also
+    keys the catalog block (see [`id`][pydantic_ai_harness.code_mode.CodeModeToolset.id]).
     """
 
     speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
@@ -1369,8 +1371,15 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     @property
     def id(self) -> str | None:
-        """`'code_mode'` with `dynamic_catalog`, which qualifies the catalog block into `toolset:code_mode:catalog`, else `None`."""
-        return _CODE_MODE_TOOLSET_ID if self.dynamic_catalog else None
+        """The id that qualifies the catalog block with `dynamic_catalog`, else `None`.
+
+        `'code_mode'`, so the block is `toolset:code_mode:catalog`, unless `capability` has an `id` of its
+        own, as a second `CodeMode` on the agent needs: then that `id`, so the two catalogs don't collide.
+        """
+        if not self.dynamic_catalog:
+            return None
+        capability_id = None if self.capability is None else self.capability.id
+        return capability_id or _CODE_MODE_TOOLSET_ID
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Return a fresh toolset instance with isolated REPL state for this agent run."""
@@ -1473,7 +1482,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Surface the tool catalog as a dynamic instruction when `dynamic_catalog` is set.
 
         The catalog is stashed by `get_tools` earlier in the same step. It's named `'catalog'`,
-        which this toolset's id qualifies into `toolset:code_mode:catalog`, and uses
+        which this toolset's id qualifies into `toolset:code_mode:catalog` by default, and uses
         `on_change='append'`, so a discovery appends the updated catalog to the message history
         instead of rewriting the instructions. It's returned even while empty, which renders as
         nothing, so the run's first instructions already hold it and the first function to appear

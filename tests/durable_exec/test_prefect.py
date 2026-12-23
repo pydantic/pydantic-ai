@@ -4558,6 +4558,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # which are never part of a task's inputs.
         '_enclosing_runs',
         '_tool_call',  # the call's args as sent; the validated args the tool task gets are hashed already
+        '_run_error',  # set only on the context `on_deactivate` gets when the run ends; no input to a task
         # Set only on a run replaying along a path recorded before a replay patch, which Prefect never takes: its
         # `_patched` always answers `True`, so a refused call is refused in flow code and never reaches a task.
         '_tool_refusal',

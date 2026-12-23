@@ -209,6 +209,11 @@ Nothing is cached, and only a window the model or registry states counts as real
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it,
 the budget follows.
 
+Under durable execution, a model request records the window of the model that served it on its
+response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read
+the window the latest response from that model recorded ahead of the one it reports now, so a
+replay under another release or pricing data decides as the recorded run did.
+
 ### When the window does not resolve
 
 Local endpoints, bespoke deployments, registry models without a recorded window, and a
@@ -895,10 +900,14 @@ agent = Agent(
 `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest
 `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model
 to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and
-`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. `clear_tool_inputs=True`
-also blanks the cleared calls' arguments, and those calls lose their item ID (`ToolCallPart.id`) as
-a clamped part does. A `load_capability` call keeps its argument, which Pydantic AI reads to know
-which capability is loaded.
+`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A read
+`DeduplicateFileReads` already blanked as superseded keeps its placeholder, and the other way round:
+the two strategies don't clear each other's results again, which would rewrite old messages and bust
+the prompt cache for nothing. A `PruneToolResults` summary or a `RelevanceCompaction` head is still
+cleared. `clear_tool_inputs=True` also blanks the cleared calls' arguments, those of reads
+`DeduplicateFileReads` blanked included, and those calls lose their item ID
+(`ToolCallPart.id`) as a clamped part does. A `load_capability` call keeps its argument, which
+Pydantic AI reads to know which capability is loaded.
 
 `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are,
 and `keep_pairs` then counts only their pairs, shared across the listed tools, so
@@ -951,8 +960,9 @@ Clearing a Code Mode `run_code` result also replaces the content of each nested 
 Each clear also leaves a `CompactionPart` right after the standing system prompt saying "N earlier
 tool results were cleared to save context. Call the tool again if you need its result.", so the
 model knows results are missing. A later clear takes the latest compaction part's place, keeping an
-earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less
-than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+earlier summary's text ahead of the note and adding up the counts. The note isn't part of the
+summary: an incremental summary update is sent the summary without it. With nothing to clear, or
+less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
 A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
 the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt

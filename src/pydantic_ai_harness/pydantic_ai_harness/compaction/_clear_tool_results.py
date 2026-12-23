@@ -202,7 +202,12 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         clear_return_positions, clear_input_positions = self._positions(clearable, start)
         cleared = [*rebuild_with_cleared(older, clear_return_positions, clear_input_positions, self.placeholder), *kept]
         count = cleared_count(messages, cleared)
-        if not count or self._reclaims_too_little(request, cleared, start):
+        # A call whose result another strategy already cleared still has its arguments blanked. The note only counts
+        # results, so a pass that only blanks arguments keeps the latest note as it is, and declines without one.
+        inputs_cleared = latest is not None and any(
+            before is not after for before, after in zip(older, cleared) if isinstance(before, ModelResponse)
+        )
+        if not (count or inputs_cleared) or self._reclaims_too_little(request, cleared, start):
             return None
         compacted, part = with_cleared_note(cleared, count)
         return handler_result(self.strategy_id, request, compacted, part)

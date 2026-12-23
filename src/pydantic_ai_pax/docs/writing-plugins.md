@@ -1762,7 +1762,12 @@ these rules works the same in both.
    session. A drop-in or Git plugin file runs again for each session, so its module
    state is not shared at all. Either way, keep state on `self`, set up in `__init__`
    or `on_session_start`. When sessions
-   should share one thing, make the plugin process-scoped (below).
+   should share one thing, make the plugin process-scoped (below). A part or event kind a single-file
+   drop-in defines is the same kind in every session and after `/plugins reload`; one a drop-in
+   package defines isn't yet. A reload that adds, removes or renames one of that kind's fields, inherited ones
+   included, is refused until you restart Pax, because a history may still hold parts made with the earlier
+   fields. Only field names are compared: a reload that only changes a field's type goes through, so restart
+   Pax yourself after one.
 4. **Do not assume a terminal.** A session the browser opened may have none: its
    console writes to a log or nowhere, and nobody can press a key in it. Check
    `self.host.console.is_terminal` before reading keys or drawing on the screen, such

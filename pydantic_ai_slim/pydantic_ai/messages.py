@@ -1621,6 +1621,15 @@ class ToolReturn(_RecordsContentFiles, Generic[_ToolReturnValueT]):
     tool, such as a typo or an always-visible tool, is a silent no-op by design.
     """
 
+    _private_tools: Annotated[list[str], pydantic.Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: [], repr=False
+    )
+    """Which of `tools` are `'private'`, set by the deferred loader that names them from definitions not yet prepared.
+
+    The executor merges it into the reveal part it builds from `tools`. Left out of the serialized return while
+    empty, so returns recorded before it existed are unchanged.
+    """
+
     kind: Literal['tool-return'] = 'tool-return'
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -6484,6 +6493,20 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
     _voice: ClassVar[CapabilityPartVoice | None] = 'data'
 
+    _delivers_tool_return: ClassVar[bool] = False
+    """Whether the body is a tool's return as the tool returned it, which can hold the tool's own registered frames.
+
+    Private: Pydantic AI Harness's background tool results set it, so their bodies aren't checked for tags registered
+    with `register_tag`, as a `ToolReturnPart` isn't (`_capability_parts._body_lookalikes`)."""
+
+    _writes_tags: ClassVar[frozenset[str]] = frozenset()
+    """Tags registered with `register_tag` that this kind writes in its own body, which the body isn't noted for.
+
+    Private: Pydantic AI Harness's background task reports set it for the `<partial_output>` frame a stopped sub-agent's
+    last text goes in, so the report doesn't disown the harness's own frame. Every other registered tag in the body, and
+    every built-in frame, is still noted; text that copies one of these tags is the same author's words as the rest of
+    the body (`_capability_parts._body_lookalikes`)."""
+
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return self.content
 
@@ -10488,6 +10511,10 @@ class EnqueuedMessagesEvent:
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]. Its `messages` then holds a request of its own
     with the delivered parts, a view of what was delivered rather than a message in history, and `parts`
     holds those parts as they sit in history. Events are emitted in the order their content lands in history.
+
+    An event can also settle content without delivering it, when the history the run started from already holds
+    it: [`already_in_history`][pydantic_ai.messages.EnqueuedMessagesEvent.already_in_history] is then `True`, and
+    `messages` and `parts` are empty.
     """
 
     enqueue_id: str
@@ -10500,6 +10527,13 @@ class EnqueuedMessagesEvent:
     parts: tuple[ModelRequestPart, ...] = ()
     """The parts added to an existing request (the one carrying a tool call's return, or the one holding the
     user prompt), as they sit in history, or `()` when the content was added as its own `messages`."""
+
+    already_in_history: bool = False
+    """Whether the content wasn't delivered because the history the run started from already holds it.
+
+    That's content a run took into its request before failing, which the request a host saved holds, and which its
+    owner enqueued again for the next run, as it hadn't seen it delivered. `messages` and `parts` are then empty: the
+    copy in history is the delivered one. An owner that settles content on this event settles it the same way."""
 
     event_kind: Literal['enqueued_messages'] = 'enqueued_messages'
     """Event type identifier, used as a discriminator."""
