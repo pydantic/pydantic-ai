@@ -11,6 +11,7 @@ import threading
 from collections.abc import AsyncIterator
 from io import StringIO
 from pathlib import Path
+from typing import Literal
 
 import anyio
 import pytest
@@ -89,6 +90,43 @@ async def test_worker_thread_does_not_install_signals() -> None:
     assert await asyncio.to_thread(worker)
     assert completed == [True]
     assert signal.getsignal(signal.SIGINT) == original
+
+
+async def test_interruption_is_about_its_owner_s_operation_not_the_newest() -> None:
+    """`interruption` reports the cancel of the operation run for its owner, even while a newer one runs."""
+    interrupts = Interrupts(signals=False)
+    owner = object()
+    turn_started, command_started, finish_turn = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def turn() -> None:
+        turn_started.set()
+        try:
+            await finish_turn.wait()
+        finally:
+            # A cancel of its own may come after one that doesn't hold, as when the user presses Esc.
+            assert interrupts.interruption(owner) is False
+            interrupts.cancel(exit_on_repeat=False, hold=True)
+            assert interrupts.interruption(owner) is True
+
+    async def command() -> None:
+        command_started.set()
+        await anyio.sleep_forever()
+
+    turn_run = asyncio.create_task(interrupts.run(turn(), owner=owner))
+    await turn_started.wait()
+    assert interrupts.interruption(owner) is None
+    command_run = asyncio.create_task(interrupts.run(command()))
+    await command_started.wait()
+    # Cancelling the newer operation, even to hold, is not a cancel of the owner's.
+    interrupts.cancel(exit_on_repeat=False)
+    assert interrupts.interrupting
+    assert interrupts.interruption(owner) is None
+    assert interrupts.interruption(object()) is None, 'none runs for another owner'
+    assert not await command_run
+    interrupts.cancel(exit_on_repeat=False, hold=False)
+    assert not await turn_run
+    assert interrupts.last_hold
+    assert interrupts.interruption(owner) is None, 'no operation runs for it any more'
 
 
 async def test_overlapping_runs_give_ctrl_c_back_whichever_ends_first() -> None:
@@ -905,16 +943,16 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
 
 
 @pytest.mark.parametrize('hold', [False, True])
-@pytest.mark.parametrize('stage', ['saving turn', 'closing model'])
+@pytest.mark.parametrize('stage', ['cleanup', 'saving turn', 'closing model'])
 async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_turn(
-    tmp_path: Path, stage: CancelStage, hold: bool
+    tmp_path: Path, stage: CancelStage | Literal['cleanup'], hold: bool
 ) -> None:
-    """A peer message that arrives once a cancelled turn's run reads no more input starts the next turn, as when idle.
+    """A peer message that arrives once a turn is being cancelled starts the next turn, as when idle.
 
-    It used to wait for a prompt as the cancelled turn's unread input, its sender told it was queued (#19610). It
-    arrives while the session saves the turn, its steering closed, or after the session's prompt returned, before
-    the turn marks its run ended. A cancel that holds the session's wake-ups, as Esc does, holds it too, and its
-    sender is told it is queued.
+    It used to wait for a prompt as the cancelled turn's unread input, its sender told it was queued (#19610,
+    #19861). It arrives while the run unwinds its cancellation, its steering still open, while the session saves the
+    turn, its steering closed, or after the session's prompt returned, before the turn marks its run ended. A cancel
+    that holds the session's wake-ups, as Esc does, holds it too, and its sender is told it is queued.
     """
     streaming = anyio.Event()
     handled = anyio.Event()
@@ -926,7 +964,12 @@ async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_
         if calls == 1:
             yield 'working '
             streaming.set()
-            await anyio.sleep_forever()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                if stage == 'cleanup':
+                    assert not shell.session.steering_closed
+                    deliveries.append(shell.send_message('peer hello', sender='bob'))
         yield 'handled peer'
         handled.set()
 

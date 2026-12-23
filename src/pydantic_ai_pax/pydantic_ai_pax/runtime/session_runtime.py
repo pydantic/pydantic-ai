@@ -1917,14 +1917,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
 
         Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
-        A message that arrives once the turn's run reads no more input starts the next turn, as when idle, however
-        that run ends (#19610), unless the user is interrupting the turn to hold its wake-ups.
+        A message that arrives once the turn's run reads no more input, or while the turn is being cancelled, starts
+        the next turn, as when idle, however that run ends (#19610, #19861), unless the user is interrupting the turn
+        to hold its wake-ups.
         """
         accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
         if not (accepts and self.session.reads_peer_input):
             raise RuntimeError(NO_MESSAGES)
-        running = self.turning and not self._run_over
-        held = self._wakes_held_by_interrupt or (self.turning and self.interrupts.holding)
+        # The turn's own operation, not the newest one `interrupts` runs, which may be another started meanwhile.
+        interruption = self.interrupts.interruption(self) if self.turning else None
+        running = self.turning and not self._run_over and interruption is None
+        held = self._wakes_held_by_interrupt or bool(interruption)
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
         if not running:
             self._peer_wake_requested = True
@@ -2883,7 +2886,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if batch and editor is not None:
             editor.guard_queued_escape(count=1 + len(self._plain_followups()))
         try:
-            return await self.interrupts.run(run_turn())
+            return await self.interrupts.run(run_turn(), owner=self)
         finally:
             # The terminal shares its editor across sessions: leave a guard another one set alone.
             if editor is not None and self.editor is editor:

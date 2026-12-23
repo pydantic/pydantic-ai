@@ -4059,8 +4059,8 @@ reads the message from stdin. The model reads it as a peer message from the name
 gives (default `cli`), never as your words, so it cannot run a `/command` or `!` line, answer
 an open question or approval, or carry your approvals. It prints how the session took it:
 
-- `started`: the session was idle (and not paused after a user interrupt), or its running turn's run reads no
-  more input as it finishes, and starts a turn on it.
+- `started`: the session was idle (and not paused after a user interrupt), or its running turn is being
+  cancelled or its run reads no more input as it finishes, and starts a turn on it.
 - `queued`: with `--when-idle`, a turn runs and reads it before it ends, without touching your queued input
   or draft, or the session is paused after a user interrupt and holds it until the user resumes. While a turn
   waits for you, it adds what it waits for.
@@ -4068,10 +4068,11 @@ an open question or approval, or carry your approvals. It prints how the session
   left, the next turn. This is the default while a turn runs; `--steer` asks for it explicitly.
 
 A `queued` or `steered` message the run never reads starts the next turn once that turn completes;
-after a failed or interrupted turn it waits for your next turn instead. A message that arrives once the
-run reads no more input is `started` rather than `queued` or `steered`: it starts the next turn however
-the run ended, unless a user interrupt holds the session, which reports it `queued` until they resume. `/clear`, `/new`, `/fork`
-and `/resume` drop unread messages, as closing the session does, which lists them.
+after a failed or interrupted turn it waits for your next turn instead. A message that arrives while the
+turn is being cancelled, or once its run reads no more input, is `started` rather than `queued` or `steered`:
+it starts the next turn however the run ended, unless a user interrupt holds the session, which reports it
+`queued` until they resume. `/clear`, `/new`, `/fork` and `/resume` drop unread messages, as closing the
+session does, which lists them.
 
 These replies confirm acceptance, not inclusion in history or provider acknowledgment.
 Use `pax sessions` to check status without starting a turn.
