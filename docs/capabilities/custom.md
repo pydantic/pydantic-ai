@@ -2262,6 +2262,7 @@ A capability tells durable execution engines what they need to know about it by 
 - `operations_need_id`: set it to `False` when an id-less instance should bind no [durable operations](#durable-capability-operations); the capability must then refuse its own id-less runs inside a durable workflow or flow.
 - `safe_at_runtime`: set it to `True` when the capability only observes the run, like [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], so it can be passed to `agent.run(capabilities=[...])` inside a durable workflow or flow, whatever it overrides.
 - `replay_patches`: the replay patch IDs the capability's `for_run` asks about. The run asks each once, in a fixed order, before any capability's `for_run`, so a durable engine records the answer at the same point every time. List only patches first asked at the start of a run, or new ones.
+- `deferred_replay_patches`: replay patch IDs the run asks as it starts only when the capability is deferred: with its own `defer_loading`, a wrapper's, or as a member of a deferred group. Use it for a patch the capability first asks when it's loaded mid-run, such as one gating work `on_activate` does for a copy that missed `before_run`: asked up front, an engine that resumes the run in a later attempt finds the answer the first attempt recorded. A capability that's always on doesn't ask them up front.
 
 ```python {title="observer_capability.py"}
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits

@@ -13,9 +13,11 @@ from pydantic_ai._appended_messages import append_to_history
 from pydantic_ai._enqueue import (
     CapabilityLoadRecord,
     PendingMessage,
+    all_already_held,
     deliver_asap_messages,
     resumes_suspended_response,
     run_queue,
+    skip_already_held,
     stamped_messages,
 )
 from pydantic_ai._history_mirroring import keep_mirroring
@@ -155,7 +157,7 @@ def _record_capability_unloads_at_end(
     append_to_history(ctx, request)
 
 
-def drain_pending_messages_at_end(
+async def drain_pending_messages_at_end(
     ctx: RunContext[Any],
     result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]],
     *,
@@ -183,6 +185,10 @@ def drain_pending_messages_at_end(
     yet (#19683).
     Emits one [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] per drained
     [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order.
+
+    Content the history the run started from already holds (`skip_already_held`) doesn't continue the run. When that's
+    all the final drain took, the run ends, unless it's a durable run recorded before that change
+    (`SKIP_ALREADY_HELD_AT_END_PATCH`), which redirects with it as it did.
     """
     if not isinstance(result, End):
         return result
@@ -199,7 +205,7 @@ def drain_pending_messages_at_end(
         return result
     if isinstance(result.data.output, DeferredToolRequests):
         queue = run_queue(ctx)
-        recorded = queue.drain_at_pause() or []
+        recorded = skip_already_held(ctx, queue.drain_at_pause() or [])
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
         _record_at_pause(ctx, recorded)
         return result
@@ -215,13 +221,25 @@ def drain_pending_messages_at_end(
     # final step (e.g. a background task completing while the model produced
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
-    leftover_asap, when_idle = queue.drain_at_end()
-    if not leftover_asap and not when_idle:
-        # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
-        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
-        return result
+    from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
+    from pydantic_ai.durable_exec._patches import replay_patched
 
-    return _redirect_with(ctx, [*leftover_asap, *when_idle])
+    while True:
+        leftover_asap, when_idle = queue.drain_at_end()
+        drained = [*leftover_asap, *when_idle]
+        if not drained:
+            # `drain_at_end` closed the queue under its lock, so nothing enqueued from another thread is stranded.
+            # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
+            _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
+            return result
+        if all_already_held(ctx, drained) and not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
+            # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
+            return _redirect_with(ctx, drained)
+        # What the history already held doesn't continue the run: drain again, until something does or the queue is
+        # closed empty.
+        kept = [*skip_already_held(ctx, leftover_asap), *skip_already_held(ctx, when_idle)]
+        if kept:
+            return _redirect_with(ctx, kept)
 
 
 def _redirect_with(ctx: RunContext[Any], drained: list[PendingMessage]) -> ModelRequestNode[Any, Any]:
