@@ -1916,6 +1916,11 @@ class SqliteIndexedHistorySource:
         self._store = store
         self._index = _SqliteSearchIndex(store)
 
+    @property
+    def _keeps_whole_history(self) -> bool:
+        """Whether the store keeps every snapshot, so a search can find anything said in a run it still holds."""
+        return self._store._max_snapshots_per_run is None  # pyright: ignore[reportPrivateUsage]
+
     async def search(
         self,
         query: str,

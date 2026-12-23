@@ -78,7 +78,12 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES, file_input_feature
+from pydantic_ai._file_input import (
+    KNOWN_DOCUMENT_MEDIA_TYPES,
+    KNOWN_IMAGE_MEDIA_TYPES,
+    KNOWN_VIDEO_MEDIA_TYPES,
+    file_input_feature,
+)
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
@@ -95,6 +100,7 @@ from pydantic_ai.messages import (
     ERROR_OUTCOMES,
     RETURN_VALUE_KEY,
     InstructionPart,
+    _document_format,  # pyright: ignore[reportPrivateUsage]
     _tool_result_provenance_tags,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
@@ -950,7 +956,19 @@ class BedrockConverseModel(Model[BaseClient]):
     # The Converse API has no audio content block, and names each image's and video's format, which only the media
     # types core knows have.
     _unsupported_file_inputs = frozenset({'audio'})
-    _supported_media_types = {'image': KNOWN_IMAGE_MEDIA_TYPES, 'video': KNOWN_VIDEO_MEDIA_TYPES}
+    _supported_media_types = {
+        'image': KNOWN_IMAGE_MEDIA_TYPES,
+        'video': KNOWN_VIDEO_MEDIA_TYPES,
+        # The documents `_make_document_block` sends: Converse's `DocumentBlock.format` has no `pptx`
+        # (`DocumentFormatType` in `mypy_boto3_bedrock_runtime.literals`), and the file-format probe in
+        # `tests/models/test_file_format_support.py` recorded the refusal. Derived from the adapter's own formats, so a
+        # new `DocumentMediaType` member isn't claimed until Converse takes it.
+        'document': frozenset(
+            media_type
+            for media_type in KNOWN_DOCUMENT_MEDIA_TYPES
+            if _document_format(media_type) in _SUPPORTED_DOCUMENT_FORMATS
+        ),
+    }
     # A tool's files that a tool result can't carry here go on the user channel, framed.
     _relocates_tool_files = True
 

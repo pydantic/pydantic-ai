@@ -587,7 +587,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Memory'],
         durable_steps=DurableSteps(
             requests=('memory.write',),
+            # `Memory` asks its snapshot load's replay patch as the run starts, which engines that record a patch
+            # answer as a step list first.
             dbos=(
+                'DBOS.patch-pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'capability__memory.write_memory',
                 'capability__memory.read_memory',
@@ -603,6 +606,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: delete_memory',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -610,6 +614,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__memory.call_tool:delete_memory',
             ),
             absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -617,6 +622,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__memory.call_tool:delete_memory',
             ),
             pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -1213,10 +1219,6 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['BackgroundTools'],
         durable_steps=ECHO_STEPS,
-        # The engines whose support table runs `BackgroundTools.runs_in_background` in the foreground (`limited`)
-        # and run the suite. Not read from the tables, as importing one imports its engine's SDK;
-        # `test_foreground_under_agrees_with_the_tables` checks it against them.
-        foreground_under=('dbos', 'aws_lambda', 'absurd', 'pgtask'),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
@@ -1302,7 +1304,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ReportStaleFiles': CapabilityCase(
         Combines(
-            'one stale-files notice per request; two would each send their own',
+            'one stale-files statement per run; two would each state the same key',
             lambda: (
                 ReportStaleFiles[None](max_tracked_files=50).with_authority('none'),
                 ReportStaleFiles[None](max_reported_files=5),

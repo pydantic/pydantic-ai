@@ -172,7 +172,7 @@ class TemporalEngine:
 class TestTemporal(BuiltInEngineSuite):
     support = engine_table('temporal').support
     recovery = engine_table('temporal').recovery
-    cases = suite_cases(DURABLE_TEMPORAL, 'temporal')
+    cases = suite_cases(DURABLE_TEMPORAL)
     durable_steps = 'temporal'
     model_request_units = ('model_request', 'model_request_stream')
 
