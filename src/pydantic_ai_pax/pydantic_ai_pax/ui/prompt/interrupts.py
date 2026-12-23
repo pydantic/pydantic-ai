@@ -73,6 +73,11 @@ class Interrupts:
         return bool(self._runs) and self._runs[-1].interrupted
 
     @property
+    def holding(self) -> bool:
+        """Whether the newest active operation is being interrupted to hold the session's wake-ups (`last_hold`)."""
+        return self.interrupting and self._runs[-1].hold
+
+    @property
     def stopped_by_user(self) -> bool:
         """Whether the newest active operation is stopping because the user cancelled it, not because its caller was."""
         return self.interrupting and not self._runs[-1].external

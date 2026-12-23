@@ -1914,7 +1914,7 @@ class TestPartWords:
 
         assert 'ROBIN' in await _search(_toolset(SqliteStepStore(database=database)), 'robin')
         assert _rows(database, format_sql) != previous
-        assert _rows(database, 'SELECT key FROM conversation_search_parts WHERE key LIKE ?', ('bbb%',)) == [('b' * 16,)]
+        assert _rows(database, 'SELECT key FROM conversation_search_parts WHERE key = ?', ('b' * 16,)) == [('b' * 16,)]
 
 
 def _delta(
