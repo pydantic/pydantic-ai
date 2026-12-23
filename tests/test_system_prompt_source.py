@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -48,6 +49,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
     UserSource,
     sanitize_messages,
@@ -102,7 +104,7 @@ def _run(capability: AbstractCapability[Any]) -> tuple[list[ModelMessage], Model
     return result.all_messages(), request
 
 
-def _contents(request: ModelRequest) -> list[Any]:
+def _contents(request: ModelRequest) -> list[str | Sequence[UserContent]]:
     return [part.content for part in request.parts if isinstance(part, SystemPromptPart | UserPromptPart)]
 
 
