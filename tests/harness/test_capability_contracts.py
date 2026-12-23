@@ -540,12 +540,12 @@ def test_capability_static_contracts(name: str, tmp_path: Path, monkeypatch: pyt
         return
     capability = _built(name, tmp_path, monkeypatch)
     ids = _toolset_ids(capability)
-    if UNSET_ID.applies(name, case):
+    if UNSET_ID.applies(name, case):  # pragma: no branch
         if ids is None:
             _assert_not_exempt(UNSET_ID, name, 'builds no toolset of its own')
         else:
             _assert_holds(UNSET_ID, name, _unset_id_breaks(capability))
-    if CUSTOM_ID.applies(name, case):
+    if CUSTOM_ID.applies(name, case):  # pragma: no branch
         if ids is None:
             _assert_not_exempt(CUSTOM_ID, name, 'builds no toolset of its own')
         else:
@@ -558,13 +558,13 @@ def test_capability_static_contracts(name: str, tmp_path: Path, monkeypatch: pyt
                 _assert_holds(
                     CUSTOM_ID, name, [] if reached else [f"with `id='custom'`, its toolset ids are {custom_ids}"]
                 )
-    if TOOLSET_ID.applies(name, case):
+    if TOOLSET_ID.applies(name, case):  # pragma: no branch
         chosen_ids = _toolset_ids(capability, chosen=True)
         if chosen_ids is None:
             _assert_not_exempt(TOOLSET_ID, name, 'builds no toolset of its own')
         else:
             _assert_holds(TOOLSET_ID, name, [f'its toolset ids are {chosen_ids}'] if None in chosen_ids else [])
-    if DECLARES_CALLS.applies(name, case):
+    if DECLARES_CALLS.applies(name, case):  # pragma: no branch
         contributes = _tool_contributions(capability)
         if not contributes:
             _assert_not_exempt(DECLARES_CALLS, name, 'contributes no toolset or tool hook')
