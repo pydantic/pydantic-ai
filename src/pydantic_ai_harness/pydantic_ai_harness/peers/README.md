@@ -85,7 +85,7 @@ Both built-in networks keep deduplication history (`max_pending * 4` recent ackn
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
 
-For send-only or deferred peer tools, use `OutboundPeers` over any `PeerOutboxNetwork` or `PeerNetwork` (both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement `PeerOutboxNetwork`, and custom `PeerNetwork` implementations are adapted automatically via `endpoint(address)`). `OutboundPeers` keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, and defaults to `id='outbound_peers'` so it pairs cleanly with an always-on receiving `Peers(network, tools=())`:
+For send-only or deferred peer tools, use `OutboundPeers` over any `PeerOutboxNetwork` or `PeerNetwork` (both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement `PeerOutboxNetwork`, and custom `PeerNetwork` implementations are adapted automatically via `endpoint(address)`). `OutboundPeers` keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, and defaults to `id='outbound_peers'` so it pairs cleanly with an always-on receiving `Peers(network, tools=())` (pass the same `address` string or per-run resolver to both capabilities when pairing them so outbound sends and inbox reads share one identity):
 
 ```python
 from pydantic_ai import Agent
