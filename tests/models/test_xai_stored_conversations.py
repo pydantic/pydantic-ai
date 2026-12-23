@@ -16,6 +16,7 @@ import pytest
 
 from pydantic_ai import (
     Agent,
+    CapabilityLoadDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -72,6 +73,38 @@ async def test_xai_continues_after_a_tool_withdrawal(allow_model_requests: None)
         ModelRequest(
             timestamp=datetime(2026, 1, 1, tzinfo=UTC),
             parts=[UserPromptPart('First.'), ToolAvailabilityDeltaPart(tools_removed=['lookup'])],
+        ),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ]
+
+    settings_by_question = [
+        XaiModelSettings(xai_store_messages=True),
+        XaiModelSettings(xai_store_messages=True, xai_previous_response_id='grok-123'),
+        XaiModelSettings(xai_store_messages=True, xai_previous_response_id='grok-123'),
+    ]
+    for question, settings in zip(('Has it shipped?', 'When?', 'Which carrier?'), settings_by_question, strict=True):
+        result = await agent.run(question, message_history=history, model_settings=settings)
+        history = result.all_messages()
+
+    _, first_follow_up, second_follow_up = get_mock_chat_create_kwargs(mock_client)
+    assert first_follow_up['previous_response_id'] == 'grok-123'
+    assert first_follow_up['messages'] == snapshot([{'content': [{'text': 'When?'}], 'role': 'ROLE_USER'}])
+    assert second_follow_up['previous_response_id'] == 'grok-123'
+    assert second_follow_up['messages'] == snapshot([{'content': [{'text': 'Which carrier?'}], 'role': 'ROLE_USER'}])
+
+
+async def test_xai_continues_after_a_capability_unload(allow_model_requests: None):
+    """A capability unload renders the same on every request, so both follow-ups continue the stored response with
+    only their new message instead of resending the history without the id."""
+    mock_client = MockXai.create_mock(
+        [create_response(content='first'), create_response(content='second'), create_response(content='third')]
+    )
+    m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
+    agent = Agent(m, instructions='Support policies.', model_settings=XaiModelSettings(xai_store_messages=True))
+    history: list[ModelMessage] = [
+        ModelRequest(
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            parts=[UserPromptPart('First.'), CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True)],
         ),
         ModelResponse(parts=[TextPart('Hello.')]),
     ]

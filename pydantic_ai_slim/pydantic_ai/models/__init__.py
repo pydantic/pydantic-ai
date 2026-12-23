@@ -6756,21 +6756,27 @@ def _drop_capability_load_deltas(messages: list[ModelMessage]) -> list[ModelMess
         return messages
     ended = unloaded_reveals(post_compaction_window(messages))
     return [
-        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended))
+        replace(message, parts=_request_parts_without_load_deltas(message.parts, ended, message.timestamp))
         if isinstance(message, ModelRequest)
         else message
         for message in messages
     ]
 
 
-def _request_parts_without_load_deltas(parts: Sequence[ModelRequestPart], ended: set[int]) -> list[ModelRequestPart]:
+def _request_parts_without_load_deltas(
+    parts: Sequence[ModelRequestPart], ended: set[int], timestamp: datetime | None
+) -> list[ModelRequestPart]:
     """`parts` without their `CapabilityLoadDeltaPart`s, each unload note in its place, and the reveals in `ended`."""
     result: list[ModelRequestPart] = []
     for part in parts:
         if isinstance(part, CapabilityLoadDeltaPart):
             if notes := capability_unload_notes(part):
                 # Fixed wording around ids `capability_unload_notes` checked to be identifier-shaped.
-                result.append(system_voice(OperatorText('\n'.join(notes))))
+                # The note's own time, so it renders the same on every request: a model that continues server-side
+                # state compares a digest of the history it was sent, timestamps included.
+                result.append(
+                    system_voice(OperatorText('\n'.join(notes)), timestamp=timestamp or _UNDATED_REQUEST_TIME)
+                )
         elif id(part) not in ended:
             result.append(part)
     return result

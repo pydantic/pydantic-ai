@@ -24,6 +24,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import (
     Agent,
     CachePoint,
+    CapabilityLoadDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -205,6 +206,30 @@ async def test_thread_continues_after_a_tool_withdrawal(allow_model_requests: No
             ModelRequest(
                 timestamp=datetime(2026, 1, 1, tzinfo=UTC),
                 parts=[UserPromptPart('First.'), ToolAvailabilityDeltaPart(tools_removed=['lookup'])],
+            ),
+            ModelResponse(parts=[TextPart('Hello.')]),
+        ]
+        for question in ('Has it shipped?', 'When?', 'Which carrier?'):
+            history = (await agent.run(question, message_history=history)).all_messages()
+
+    create, first_follow_up, second_follow_up = api.bodies
+    assert create['thread'] == {'type': 'create'}
+    assert first_follow_up['thread'] == {'type': 'continue', 'previous_message_id': 'msg_1'}
+    assert _user_texts(first_follow_up) == ['When?']
+    assert second_follow_up['thread'] == {'type': 'continue', 'previous_message_id': 'msg_2'}
+    assert _user_texts(second_follow_up) == ['Which carrier?']
+
+
+async def test_thread_continues_after_a_capability_unload(allow_model_requests: None):
+    """A capability unload renders the same on every request, so both follow-ups continue the thread with only
+    their new message instead of recreating it with the whole history."""
+    api = _Api()
+    async with _model(api) as model:
+        agent = Agent(model, instructions='Support policies.', model_settings=_SETTINGS)
+        history: list[ModelMessage] = [
+            ModelRequest(
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                parts=[UserPromptPart('First.'), CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True)],
             ),
             ModelResponse(parts=[TextPart('Hello.')]),
         ]
