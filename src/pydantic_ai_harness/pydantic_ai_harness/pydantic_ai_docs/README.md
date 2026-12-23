@@ -61,8 +61,8 @@ Each call resolves in this order:
 
 1. **Workspace checkout** -- when `local_docs_path` (or the `PYDANTIC_AI_HARNESS_DOCS_PATH`
    environment variable) is set and the topic's page exists under it inside the run workspace
-   (`{path}/{topic}.md`, or `{path}/capabilities/overview.md` for `capabilities`), that file is
-   read and returned.
+   (`{path}/{topic}.md`, or `{path}/capabilities/overview.md` for `capabilities`;
+   `PydanticAIDocsTopic.page` names it), that file is read and returned.
 2. **Remote fetch** -- otherwise the page is fetched from the same path under
    `https://raw.githubusercontent.com/pydantic/pydantic-ai/{remote_ref}/docs/`. `remote_ref` defaults to the installed `pydantic_ai` release tag, such as `v2.69.0`, so the page describes the APIs you have; a dev build without a release tag reads `main`. Pass `remote_ref='main'` to read the latest docs instead.
 3. **Neither resolves** -- a descriptive error naming the local path tried and the URL.
@@ -105,3 +105,7 @@ the capability shares its one toolset, so Temporal and Prefect accept it.
 
 Earlier releases declared no default `id`, so two always failed on the tool name when the run
 started. Two identical ones now become one, and two that differ fail when the agent is built.
+
+## Telemetry
+
+`PydanticAIDocs` emits no spans of its own. Each `read_pyai_docs` call is an ordinary tool call in core's tool spans. When the page isn't in the local checkout, the call fetches it from GitHub over HTTP inside that call, and the fetch is not traced separately.

@@ -13,8 +13,13 @@ import pydantic_core
 from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
-from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
-from .._http import HTTPTimeout, legacy_httpx
+from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
+from .._http import (
+    HTTPTimeout,
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from .._run_context import RunContext
 from .._utils import (
     generate_tool_call_id as _generate_tool_call_id,
@@ -30,6 +35,7 @@ from ..exceptions import (
     ModelEmptyResponseError,
     ModelHTTPError,
     ModelNotFoundError,
+    _FeatureUnsupportedNotImplementedError,  # pyright: ignore[reportPrivateUsage]
 )
 from ..messages import (
     AudioUrl,
@@ -131,20 +137,6 @@ except ImportError as e:  # pragma: lax no cover
         'you can use the `mistral` optional group — `pip install "pydantic-ai-slim[mistral]"`'
     ) from e
 
-# A deprecated legacy `httpx.AsyncClient` raises its own exceptions, which `mistralai` lets through unwrapped too.
-# TODO(v3): drop these, along with legacy `httpx.AsyncClient` support.
-if TYPE_CHECKING:
-    from httpx import (
-        HTTPStatusError as _LegacyHTTPStatusError,
-        TimeoutException as _LegacyTimeoutException,
-        TransportError as _LegacyTransportError,
-    )
-else:
-    # Without legacy `httpx` no error is one of its classes, so the `httpx2` ones, caught anyway, stand in.
-    _LegacyHTTPStatusError = legacy_httpx.HTTPStatusError if legacy_httpx is not None else httpx2.HTTPStatusError
-    _LegacyTransportError = legacy_httpx.TransportError if legacy_httpx is not None else httpx2.TransportError
-    _LegacyTimeoutException = legacy_httpx.TimeoutException if legacy_httpx is not None else httpx2.TimeoutException
-
 
 @contextmanager
 def _map_api_errors(model_name: str) -> Generator[None]:
@@ -157,7 +149,9 @@ def _map_api_errors(model_name: str) -> Generator[None]:
             raise _map_status_error(e, model_name) from e
         raise ModelAPIError(model_name=model_name, message=e.message) from e
     except (httpx2.HTTPStatusError, _LegacyHTTPStatusError) as e:
-        # A retrying transport raises this for a status it gave up on, and `mistralai` lets it through unwrapped.
+        # A retrying transport raises this for a status it gave up on, and `mistralai` lets it through unwrapped. A
+        # deprecated legacy `httpx.AsyncClient` raises its own errors, here and below, which it lets through too.
+        # TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
         body, _, text = _model_errors.transport_error_body(e.response)
         raise _status_error(
             model_name,
@@ -315,7 +309,7 @@ class MistralModel(Model[Mistral]):
     [API Documentation](https://docs.mistral.ai/)
     """
 
-    unsupported_settings = frozenset({'extra_body', 'logit_bias', 'service_tier', 'top_k'})
+    unsupported_settings = frozenset({'citations', 'extra_body', 'logit_bias', 'service_tier', 'top_k'})
 
     # Mistral's chat API reads PDFs and takes text files inlined into the prompt, and has no audio or video part.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
@@ -884,11 +878,19 @@ class MistralModel(Model[Mistral]):
                     case DocumentUrl():
                         content.append(await self._map_document_url(item))
                     case AudioUrl():
-                        raise NotImplementedError('AudioUrl is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'audio_input', 'AudioUrl is not supported in Mistral user prompts'
+                        )
                     case VideoUrl():
-                        raise NotImplementedError('VideoUrl is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name, 'video_input', 'VideoUrl is not supported in Mistral user prompts'
+                        )
                     case UploadedFile():
-                        raise NotImplementedError('UploadedFile is not supported in Mistral user prompts')
+                        raise _FeatureUnsupportedNotImplementedError(
+                            self.model_name,
+                            'uploaded_file_input',
+                            'UploadedFile is not supported in Mistral user prompts',
+                        )
                     case CachePoint():
                         pass
                     case _:
@@ -935,8 +937,10 @@ class MistralModel(Model[Mistral]):
         elif item.media_type == 'application/pdf':
             return MistralDocumentURLChunk(document_url=item.data_uri, type='document_url')
         else:
-            raise NotImplementedError(
-                'BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts'
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                file_input_feature(item),
+                'BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts',
             )
 
     async def _map_document_url(self, item: DocumentUrl) -> MistralContentChunk:
@@ -956,8 +960,10 @@ class MistralModel(Model[Mistral]):
             else:
                 return MistralDocumentURLChunk(document_url=item.url, type='document_url')
         else:
-            raise NotImplementedError(
-                'DocumentUrl other than text-like or PDF is not supported in Mistral user prompts'
+            raise _FeatureUnsupportedNotImplementedError(
+                self.model_name,
+                'document_input',
+                'DocumentUrl other than text-like or PDF is not supported in Mistral user prompts',
             )
 
 

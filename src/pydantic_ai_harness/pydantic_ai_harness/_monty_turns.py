@@ -18,13 +18,14 @@ import base64
 import io
 import math
 import pickle
-from collections.abc import Mapping
+from collections.abc import Callable, Container, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from types import EllipsisType, NotImplementedType
 from typing import Literal, assert_never, get_args
+from uuid import UUID
 
 from pydantic_core import PydanticSerializationError, to_json
 from pydantic_monty import (
@@ -296,6 +297,9 @@ class TurnRequest:
     """Downgrade `'read-write'` mounts to `'read-only'` for this turn (e.g. while `PlanMode` is active)."""
     escaped: bool = False
     """The engine sends JSON with non-ASCII text escaped, as Azure Durable Task does; see `wire_bytes`."""
+    value_names: tuple[str, ...] = ()
+    """Bound session tools (not output functions), empty when the run predates the gate: a lookup of one
+    binds it as a callable value, as `MontyExecutor` does live."""
 
 
 @dataclass
@@ -499,7 +503,7 @@ async def _run_turn(
         else:
             assert request.resume is not None, 'a turn that loads a snapshot resumes it'
             snapshot = pauses.seen(await _resume(paused, request.resume))
-        snapshot = await _answer_in_turn(snapshot, pauses)
+        snapshot = await _answer_in_turn(snapshot, pauses, request.value_names)
     except BaseException as error:
         failure = MontyFailure.from_error(error)
         # An activity cancelled while the snippet runs.
@@ -624,6 +628,30 @@ def _longest(texts: dict[str, str]) -> str:
     return max(texts, key=lambda key: len(texts[key]))
 
 
+def bound_tool_value(
+    variable_name: str, object_id: UUID | None, value_names: Container[str]
+) -> Callable[..., object] | None:
+    """The value a name lookup resumes with when the name is one of the session's tools, else `None`.
+
+    Only a plain undefined-name lookup binds: a lazy attribute lookup on a host-backed object
+    (`object_id` set) and any name that is not a tool stay undefined, so the sandbox raises. The
+    placeholder binds `variable_name` in the sandbox as that external function, so a call through
+    the bound name suspends as a call to `variable_name`, exactly as a direct call does; the
+    placeholder itself is never called on the host.
+    """
+    if object_id is None and variable_name in value_names:
+
+        def placeholder(*args: object, **kwargs: object) -> object:
+            raise AssertionError(
+                f'sandbox tool placeholder {variable_name!r} was called on the host'
+            )  # pragma: no cover
+
+        placeholder.__name__ = variable_name
+        placeholder.__qualname__ = variable_name
+        return placeholder
+    return None
+
+
 def _shown(value: object) -> str:
     """`value` as the model would read it: a string as itself, anything else as its `repr`."""
     if isinstance(value, str):
@@ -635,19 +663,24 @@ def _shown(value: object) -> str:
 
 
 async def _answer_in_turn(
-    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses
+    snapshot: AsyncSnapshot | MontyComplete, pauses: _Pauses, value_names: Container[str]
 ) -> AsyncFunctionSnapshot | AsyncFutureSnapshot | MontyComplete:
     """Answer the pauses CodeMode answers the same way every time, without leaving the turn.
 
-    A name lookup is left undefined, so the sandbox raises `NameError`. An OS call other than a sleep
-    is answered from the mounts, as CodeMode does without an `os_access` handler, which this path
-    never has. Its arguments, such as a `PurePosixPath`, need not then cross the activity boundary.
+    A name lookup for one of the session's tools binds that tool as a callable value, so a call
+    through it pauses as a direct call does; any other name lookup is left undefined, so the sandbox
+    raises `NameError`. An OS call other than a sleep is answered from the mounts, as CodeMode does
+    without an `os_access` handler, which this path never has. Its arguments, such as a
+    `PurePosixPath`, need not then cross the activity boundary.
     A call whose arguments `to_wire` cannot encode, or that take more than half of what a turn may
     return, cannot reach the tool, so it raises `TypeError` at the call site.
     """
     while True:
         if isinstance(snapshot, AsyncNameLookupSnapshot):
-            snapshot = pauses.seen(await snapshot.resume())
+            if (value := bound_tool_value(snapshot.variable_name, snapshot.object_id, value_names)) is not None:
+                snapshot = pauses.seen(await snapshot.resume(value=value))
+            else:
+                snapshot = pauses.seen(await snapshot.resume())
         elif not isinstance(snapshot, AsyncFunctionSnapshot):
             return snapshot
         elif snapshot.is_os_function and snapshot.function_name not in SLEEP_FUNCTIONS:

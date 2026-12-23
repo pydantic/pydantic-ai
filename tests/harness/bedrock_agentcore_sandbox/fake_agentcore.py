@@ -14,6 +14,7 @@ the real service only produces on its own schedule.
 from __future__ import annotations
 
 import builtins
+import functools
 import itertools
 import os
 import re
@@ -22,7 +23,7 @@ import subprocess
 import threading
 import traceback
 import types
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,8 +45,9 @@ Outcome = BaseException | Sequence[Mapping[str, object]]
 
 
 class ClientSettings(TypedDict):
-    """What `boto3.client` was given besides the service name."""
+    """What `boto3.client` was given besides the service name, and the `aws_session` it was built from."""
 
+    session: str | None
     region_name: str | None
     config: Config
 
@@ -242,6 +244,13 @@ class FakeClient:
         return _result(''.join(printed).removesuffix('\n'))
 
 
+@dataclass
+class FakeAwsSession:
+    """Stands in for a `boto3.Session`: the backend only calls its `client`."""
+
+    client: Callable[..., FakeClient]
+
+
 class FakeAgentCore:
     """Control surface for the fake: its `module` stands in for `boto3`."""
 
@@ -261,11 +270,17 @@ class FakeAgentCore:
         self._lock = threading.Lock()
         self.module = types.SimpleNamespace(client=self.client)
 
-    def client(self, service_name: str, *, region_name: str | None, config: Config) -> FakeClient:
+    def client(
+        self, service_name: str, *, region_name: str | None, config: Config, session: str | None = None
+    ) -> FakeClient:
         assert service_name == 'bedrock-agentcore'
-        self.clients.append({'region_name': region_name, 'config': config})
+        self.clients.append({'session': session, 'region_name': region_name, 'config': config})
         # `Config` sets its options as instance attributes, which botocore's type stubs do not declare.
         return FakeClient(self, single_attempt=vars(config)['retries'] == {'total_max_attempts': 1})
+
+    def aws_session(self, name: str) -> FakeAwsSession:
+        """A `boto3.Session` stand-in whose clients record `name`."""
+        return FakeAwsSession(functools.partial(self.client, session=name))
 
     def queue(self, name: str, outcome: Outcome) -> None:
         """Replace the next `name` call with `outcome`: an exception to raise, or stream events to return."""
@@ -310,6 +325,7 @@ class FakeAgentCore:
 __all__ = [
     'ClientSettings',
     'FakeAgentCore',
+    'FakeAwsSession',
     'FakeClient',
     'FakeSession',
     'Hold',

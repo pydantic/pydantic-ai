@@ -66,7 +66,7 @@ def triage_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('GITHUB_JOB', 'classify')
     monkeypatch.setenv('OPENCODE_API_KEY', 'go-key')
     monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
-    monkeypatch.delenv('ZAI_API_KEY', raising=False)
+    monkeypatch.delenv('REFUSELESS_API_KEY', raising=False)
     monkeypatch.delenv('PR_REVIEW_MODEL_CHAIN', raising=False)
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
     return runner_temp

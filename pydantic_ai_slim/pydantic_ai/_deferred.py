@@ -26,6 +26,13 @@ from .exceptions import ModelRetry, ToolFailed, UserError
 # TODO(v3): remove `RetryPromptPart`
 from .messages import RetryPromptPart, ToolCallPart, ToolReturn  # pyright: ignore[reportDeprecated]
 
+GATED_INVOCATION_KEY = 'pydantic_ai.gated_invocation'
+"""`DeferredToolRequests.metadata` key binding an approval to the gate tool call it was asked about."""
+GATE_TOOL_KEY = 'pydantic_ai.gate_tool'
+"""`DeferredToolRequests.metadata` key naming the gate tool a gated call was made through."""
+GATE_NAMESPACE_KEY = 'pydantic_ai.gate_namespace'
+"""`DeferredToolRequests.metadata` key naming the capability or toolset a gated call reaches."""
+
 DeferredToolKind: TypeAlias = Literal['approval', 'question', 'external']
 """What a deferred tool call waits for.
 
@@ -146,8 +153,12 @@ class DeferredToolRequests:
             for tool_call_id in approval_ids - set(approvals):
                 approvals[tool_call_id] = ToolApproved()
 
+        result_metadata = dict(metadata or {})
+        for call_id in approvals:
+            if binding := self.metadata.get(call_id, {}).get(GATED_INVOCATION_KEY):
+                result_metadata[call_id] = {**result_metadata.get(call_id, {}), GATED_INVOCATION_KEY: binding}
         return DeferredToolResults(
-            approvals=approvals, calls=calls, metadata=metadata or {}, answered_by=answered_by or {}
+            approvals=approvals, calls=calls, metadata=result_metadata, answered_by=answered_by or {}
         )
 
     def remaining(self, results: DeferredToolResults) -> DeferredToolRequests | None:
@@ -255,11 +266,11 @@ class DeferredToolResults:
     """Who answered each call, keyed by `tool_call_id`: a person's ID, a bot or a policy name.
 
     Reported as given in the [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]
-    of calls a handler resolves during the run, and recorded as the `pydantic_ai.approval.answered_by`
-    attribute of an approved call's `execute_tool` span, whether the handler or a new run's
-    `deferred_tool_results` approved it. A denied call, or an external call's result, has no
-    `execute_tool` span. It isn't recorded in the message history. Pydantic AI doesn't check it, so
-    authorize whoever answers before you record who they are.
+    and recorded on the [`ToolReturnPart.answered_by`][pydantic_ai.messages.ToolReturnPart.answered_by] of each
+    answered call's return in the message history, whether a handler answered it during the run or the results
+    were passed to a new run with `deferred_tool_results`. An approved call's `execute_tool` span also records it
+    as the `pydantic_ai.approval.answered_by` attribute. Pydantic AI doesn't check it, so authorize whoever
+    answers before you record who they are.
     """
 
     __setstate__ = _utils.dataclass_setstate

@@ -11,8 +11,6 @@ JavaScript-rendered SPAs, and interactive multi-step flows.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/playwright/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 > [!NOTE]
 > This README covers driving the browser from the host model: typed,
 > deterministic actions, one tool call at a time. To hand an open-ended goal to
@@ -199,6 +197,10 @@ share it are one browser stated twice: they become one when they agree, and the 
 `UserError` when it's built if they differ. Merging them instead could widen the egress one of them was given. To keep two, give each its own `id` and wrap them
 in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register the same browser tools.
 
+With `defer_loading=True`, a browser the model loads mid-run is closed when it's unloaded, or at run end, and loading
+it again starts a new session. One loaded in an earlier run, and so in the history from the start of this one, stays
+open until run end even if it's unloaded, and loading it again resumes the same session.
+
 ## Authenticated sites
 
 Pass `storage_state` to start the browser already logged in. It is a Playwright
@@ -379,6 +381,9 @@ above. A spec cannot carry a function, so `from_spec` takes only an endpoint
 string.
 
 ## Lifecycle
+
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
+[session scopes](../browser_use/README.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
 
 Each run gets a `PlaywrightBrowserSession` that starts or connects to Chromium
 on the first browser-tool call. A run with no browser use starts neither a
@@ -589,9 +594,12 @@ These paths stay outside the policy:
 - **`103 Early Hints` and `<link rel="preconnect">`.** HTTP/2 `103 Early Hints`
   `Link` preloads and preconnects, and `<link rel="preconnect">` hints, bypass
   DevTools `Fetch` interception.
-- **Browser-generated reports and payment manifests.** `Reporting API` reports,
-  Network Error Logging (NEL) reports, and `PaymentRequest` method-manifest
-  requests bypass DevTools `Fetch` interception wherever Chromium sends them.
+- **Browser-generated reports and payment manifests.** `PaymentRequest`
+  method-manifest requests bypass DevTools `Fetch` interception, and so do
+  `Reporting API` and Network Error Logging (NEL) reports in a browser reached
+  over `cdp_url`. A browser the session launches under an enforced policy sends
+  no such reports, unless the session cannot read Playwright's own
+  `--disable-features` list from its installed driver.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

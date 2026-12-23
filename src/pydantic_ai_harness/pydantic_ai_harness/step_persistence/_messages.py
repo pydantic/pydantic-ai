@@ -14,7 +14,7 @@ from typing_extensions import TypedDict
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 
 # Every request repeats the run's instructions, so any this long are stored once by SHA-256.
-_INSTRUCTIONS_THRESHOLD_BYTES = 1024
+INSTRUCTIONS_THRESHOLD_BYTES = 1024
 _INSTRUCTIONS_SHA256 = '__harness_instructions_sha256__'
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 
@@ -58,7 +58,7 @@ def extract_instructions(messages: list[object]) -> tuple[list[object], dict[str
             out.append(message)
             continue
         if (sha256 := hashes.get(instructions)) is None:
-            if len(instructions.encode('utf-8', errors='surrogatepass')) < _INSTRUCTIONS_THRESHOLD_BYTES:
+            if len(instructions.encode('utf-8', errors='surrogatepass')) < INSTRUCTIONS_THRESHOLD_BYTES:
                 out.append(message)
                 continue
             dumped = json.dumps(instructions)

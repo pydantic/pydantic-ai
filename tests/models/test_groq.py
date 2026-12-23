@@ -51,6 +51,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai.capabilities import AbstractCapability, NativeTool, WebSearch
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.models import ModelRequestParameters, ToolDefinition
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, ToolOutput
@@ -974,8 +975,12 @@ async def test_audio_as_binary_content_input(allow_model_requests: None, media_t
 
     base64_content = b'//uQZ'
 
-    with pytest.raises(NotImplementedError, match='Only images are supported for BinaryContent in Groq user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='Only images are supported for BinaryContent in Groq user prompts'
+    ) as exc_info:
         await agent.run(['hello', BinaryContent(data=base64_content, media_type=media_type)])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_uploaded_file_input(allow_model_requests: None):
@@ -984,8 +989,10 @@ async def test_uploaded_file_input(allow_model_requests: None):
     m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Groq user prompts'):
+    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Groq user prompts') as exc_info:
         await agent.run(['hello', UploadedFile(file_id='file-123', provider_name='anthropic')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'uploaded_file_input'
 
 
 async def test_image_as_binary_content_input(

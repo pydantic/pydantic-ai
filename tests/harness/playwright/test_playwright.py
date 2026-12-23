@@ -22,6 +22,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
 
@@ -40,6 +41,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
+import pydantic_ai_harness
 import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
@@ -80,6 +82,7 @@ from pydantic_ai_harness.playwright import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
     LEGACY_WRAPPER_NOUNS,
@@ -99,6 +102,17 @@ _STORAGE_STATE: StorageState = {'cookies': [{'name': 'session', 'value': 'abc', 
 
 _HISTORY_RESPONSE = object()
 
+_BLINK_SWITCH = '--disable-blink-features=FedCm,SharedWorker,WebSocketStream'
+
+_BUNDLE = """disabledFeatures = [
+      // A comment
+      "First",
+      "Second"
+    ].filter(Boolean);
+    enabledFeatures = () => [
+      "Enabled"
+    ].filter(Boolean);
+"""
 
 # --- Doubles for the Playwright API surface ---------------------------------
 
@@ -4152,6 +4166,134 @@ class TestPlaywrightBrowserLifecycle:
             await agent.run('screenshot the page')
         assert cm.exited is True  # driver exited despite the close error
 
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_holds_the_session_and_closes_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Loaded mid-run, the browser gets the run's context for `cdp_url` and is closed when the run ends."""
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        seen: list[str] = []
+
+        def endpoint(ctx: RunContext[str]) -> str:
+            seen.append(ctx.deps)
+            return 'http://localhost:9222'
+
+        calls = [
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        model = InstrumentedModel(FunctionModel(respond), InstrumentationSettings(tracer_provider=provider))
+        browser = PlaywrightBrowser[str](cdp_url=endpoint, defer_loading=True, description='A browser.')
+        result = await Agent(model, deps_type=str, capabilities=[browser]).run('go', deps='tenant')
+
+        assert result.output == 'done'
+        assert seen == ['tenant']
+        assert cm.driver.chromium.connected == ['http://localhost:9222']
+        assert cm.entries == 1 and cm.exited
+        # The run's tracer, adopted at the load, so browser spans follow the agent's instrumentation.
+        assert 'browser screenshot' in [span.name for span in exporter.get_finished_spans()]
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_unloading_a_copy_loaded_mid_run_closes_its_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unloaded mid-run, the browser is closed then, and loading it again starts a fresh session."""
+        page = _FakePage()
+        cm = _install_fake_driver(monkeypatch, page)
+        exited_at_unload: list[bool] = []
+        calls = [
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+            ToolCallPart('close_browser', {}, tool_call_id='unload'),
+            ToolCallPart('check_closed', {}, tool_call_id='check'),
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='reload'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot_again'),
+            ToolCallPart('console_messages', {}, tool_call_id='console'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[PlaywrightBrowser[None](defer_loading=True, description='A browser.')],
+        )
+
+        @agent.tool
+        def close_browser(ctx: RunContext[None]) -> str:
+            page.emit('console', _FakeConsoleMessage('error', 'from the closed browser'))
+            ctx.unload_capability('playwright_browser')
+            return 'unloaded'
+
+        @agent.tool_plain
+        def check_closed() -> str:
+            exited_at_unload.append(cm.exited)
+            return 'checked'
+
+        result = await agent.run('go')
+
+        assert result.output == 'done'
+        assert exited_at_unload == [True]
+        assert cm.entries == 2 and len(cm.driver.chromium.launched) == 2
+        # The new session's log doesn't carry the closed browser's console output.
+        [console] = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_call_id == 'console'
+        ]
+        assert console.content == 'No console messages recorded.'
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_loaded_mid_run_raises_its_close_error_at_run_end(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`on_deactivate` isn't told the run's outcome, so it raises a close error rather than dropping it."""
+        cm = _install_fake_driver(monkeypatch, _FakePage(), close_error=RuntimeError('close failed'))
+        calls = [
+            ToolCallPart('load_capability', {'id': 'playwright_browser'}, tool_call_id='load'),
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = sum(isinstance(message, ModelResponse) for message in messages)
+            return ModelResponse(parts=[calls[step] if step < len(calls) else TextPart('done')])
+
+        browser = PlaywrightBrowser[None](defer_loading=True, description='A browser.')
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[browser])
+        with pytest.raises(RuntimeError, match='close failed'):
+            await agent.run('go')
+        assert cm.exited is True
+
+    async def test_a_browser_active_from_the_start_keeps_the_run_error_over_a_close_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`wrap_run` holds it, not `on_activate`, so a close error on a failed run doesn't replace the run's error."""
+        cm = _install_fake_driver(monkeypatch, _FakePage(), close_error=RuntimeError('close failed'))
+        calls = [
+            ToolCallPart('screenshot', {}, tool_call_id='screenshot'),
+            ToolCallPart('fail', {}, tool_call_id='fail'),
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[calls[sum(isinstance(message, ModelResponse) for message in messages)]])
+
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[PlaywrightBrowser[None]()])
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise LookupError('run failed')
+
+        with pytest.raises(LookupError, match='run failed'):
+            await agent.run('screenshot, then fail')
+        assert cm.exited is True
+
     async def test_teardown_error_does_not_mask_run_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _FakePage()
         cm = _install_fake_driver(monkeypatch, page, close_error=RuntimeError('close failed'))
@@ -4223,6 +4365,11 @@ def test_public_exports() -> None:
     assert DEFAULT_ALLOWLIST_REACH == frozenset({'navigation', 'data'})
     assert DEFAULT_RESOLVED_KINDS == frozenset(get_args(RequestKind))
     assert set(get_args(RequestKind)) == {'navigation', 'subframe', 'data', 'subresource'}
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_ACTION_TIMEOUT_MS is DEFAULT_ACTION_TIMEOUT_MS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_MAX_CONTENT_TOKENS is DEFAULT_MAX_CONTENT_TOKENS
+    assert pydantic_ai_harness.PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT_MS is DEFAULT_NAVIGATION_TIMEOUT_MS
+    assert pydantic_ai_harness.DEFAULT_ALLOWLIST_REACH is DEFAULT_ALLOWLIST_REACH
+    assert pydantic_ai_harness.DEFAULT_RESOLVED_KINDS is DEFAULT_RESOLVED_KINDS
 
 
 # --- Embedded frames --------------------------------------------------------
@@ -4870,16 +5017,6 @@ class TestWebSocketEgress:
         ]
 
 
-@pytest.fixture(autouse=True)
-def no_proxy_set(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A launched browser keeps a proxy the host already sets, so a test of the relay needs none set."""
-    for name in ('http_proxy', 'https_proxy', 'all_proxy', 'socks_proxy'):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
-    for reader in ('getproxies_macosx_sysconf', 'getproxies_registry'):
-        monkeypatch.setattr(urllib.request, reader, dict, raising=False)
-
-
 class TestEnforcedPolicyPageApis:
     """An enforced policy limits the page APIs of every browser the session uses."""
 
@@ -4953,22 +5090,53 @@ class TestEnforcedPolicyPageApis:
 
     @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['enforced', 'nothing-enforced'])
     async def test_launch_switches_follow_the_policy(
-        self, monkeypatch: pytest.MonkeyPatch, block_private_addresses: bool
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, block_private_addresses: bool
     ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
         cm = _install_fake_driver(monkeypatch, _FakePage())
         agent = Agent(
             TestModel(call_tools=['screenshot']),
             capabilities=[PlaywrightBrowser(block_private_addresses=block_private_addresses)],
         )
         await agent.run('screenshot the page')
-        switches: list[str] = (
-            ['--disable-blink-features=FedCm,SharedWorker,WebSocketStream'] if block_private_addresses else []
+        switches = [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        assert cm.driver.chromium.launch_args == [switches if block_private_addresses else []]
+
+    async def test_the_installed_bundle_lists_playwrights_features(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        await agent.run('screenshot the page')
+        features = IsStr(
+            regex=r'--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,(\w+,)+Reporting,NetworkErrorLogging'
         )
-        assert cm.driver.chromium.launch_args == [switches]
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH, features]]
+
+    @pytest.mark.parametrize(
+        'bundle',
+        [
+            pytest.param('', id='empty'),
+            pytest.param('disabledFeatures = [].filter(Boolean)', id='no-list'),
+            pytest.param(_BUNDLE.replace('].filter', ']', 1), id='unbounded'),
+            pytest.param(_BUNDLE.replace('"Second"', 'process.env.X ? "Second" : ""'), id='expression'),
+            pytest.param(None, id='missing'),
+        ],
+    )
+    async def test_an_unreadable_bundle_keeps_playwrights_features(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None
+    ) -> None:
+        _use_bundle(monkeypatch, tmp_path, bundle)
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser()])
+        with pytest.warns(UserWarning, match="Playwright's disabled features could not be read") as record:
+            await agent.run('screenshot the page')
+            await agent.run('screenshot the page')
+        assert len(record) == 1
+        assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH], [_BLINK_SWITCH]]
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
         cm = _install_fake_driver(monkeypatch, _FakePage(), executable_missing=True)
 
         async def installed() -> None:
@@ -4979,9 +5147,19 @@ class TestEnforcedPolicyPageApis:
             TestModel(call_tools=['screenshot']), capabilities=[PlaywrightBrowser(auto_install_chromium=True)]
         )
         await agent.run('screenshot the page')
-        assert cm.driver.chromium.launch_args == [['--disable-blink-features=FedCm,SharedWorker,WebSocketStream']]
+        assert cm.driver.chromium.launch_args == [
+            [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        ]
         proxy = {'server': IsStr(regex=r'socks5://127\.0\.0\.1:\d+'), 'bypass': '<-loopback>'}
         assert cm.driver.chromium.proxies == [proxy]
+
+
+def _use_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bundle: str | None) -> None:
+    """Point the session at a Playwright driver bundle holding `bundle`, or at none."""
+    path = tmp_path / 'coreBundle.js'
+    if bundle is not None:
+        path.write_text(bundle)
+    monkeypatch.setattr(toolset_module, '_PLAYWRIGHT_BUNDLE', anyio.Path(path))
 
 
 class _AdmitsEverything(EgressPolicy):

@@ -94,7 +94,11 @@ async def test_calls_a_second_attempt_would_change_make_only_one(fake_agentcore:
         session = botocore.session.get_session()
         built = [
             session.create_client(
-                'bedrock-agentcore', aws_access_key_id='id', aws_secret_access_key='secret', **settings
+                'bedrock-agentcore',
+                aws_access_key_id='id',
+                aws_secret_access_key='secret',
+                region_name=settings['region_name'],
+                config=settings['config'],
             )
             for settings in fake_agentcore.clients
         ]

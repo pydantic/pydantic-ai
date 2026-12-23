@@ -6,8 +6,8 @@ the suite itself, a `pydantic_ai_harness` package or module the suite imports, o
 A name the suite imports from the package root, such as `from pydantic_ai_harness import Memory`, requires the package
 that defines it: the suite runs that package's code.
 They read the imports of the suite's own files and of the `tests/` helpers it imports, not those of the harness modules
-it reaches. So the line lists by hand the harness modules a store or backend imports, such as `_history.py` for the step
-stores, and the `pydantic_ai_slim` code a suite runs.
+it reaches. So the line lists by hand the harness modules a store or backend imports, such as
+`_mongo_driver_info.py` for the MongoDB stores, and the `pydantic_ai_slim` code a suite runs.
 """
 
 from __future__ import annotations

@@ -130,3 +130,9 @@ async def checkpoints(absurd: AsyncAbsurd, task_id: str) -> dict[str, JsonValue]
         (task_id,),
     )
     return {name: state for name, state in await cursor.fetchall()}
+
+
+def tool_result(stored: JsonValue) -> JsonValue:
+    """The result in a stored tool checkpoint, which also holds the call's arguments."""
+    assert isinstance(stored, dict) and stored.keys() == {'__pydantic_ai_harness_tool_args__', 'checkpoint'}, stored
+    return stored['checkpoint']

@@ -12,6 +12,7 @@
             - StructuredDict
             - Choice
             - Choices
+            - Rubric
             - BoolCriteria
             - DeferredToolRequests
             - PendingModelResponse

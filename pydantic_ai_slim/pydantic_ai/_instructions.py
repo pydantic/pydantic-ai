@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import warnings
 from collections import Counter
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard
 
 from pydantic.alias_generators import to_snake
 
-from pydantic_ai._deferred_capabilities import LoadCapabilityReturnPart, LoadExchanges
+from pydantic_ai._deferred_capabilities import (
+    DEFERRED_CAPABILITY_CATALOG_ID,
+    LoadCapabilityReturnPart,
+    LoadExchanges,
+    catalog_lists,
+)
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import dataclasses_no_defaults_repr, is_str_dict
 from pydantic_ai.exceptions import UserError
@@ -30,12 +35,14 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponsePart,
     ModelSettingsDeltaPart,
-    _instruction_text_hash,  # pyright: ignore[reportPrivateUsage]
+    ToolsetInstructionSource,
+    _delta_source_for_authority,  # pyright: ignore[reportPrivateUsage]
+    _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.template import TemplateStr
 
-from . import _system_prompt
+from . import _state, _system_prompt
 
 if TYPE_CHECKING:
     from .capabilities.abstract import AbstractCapability
@@ -513,19 +520,21 @@ class LoadedInstructionValues:
     doesn't restate it and its changes stay in effect across windows.
     """
 
-    values: dict[str, str | None] = field(default_factory=dict[str, str | None])
-    """Each loaded capability's block text, keyed by its registry id."""
+    _fold: _state.KeyedValues[str] = field(default_factory=_state.KeyedValues[str])
+    """Each loaded capability's last statement, keyed by its registry id: a load's, or an instruction change's."""
 
     _loads: LoadExchanges = field(default_factory=LoadExchanges, repr=False)
 
     _changed: set[str] = field(default_factory=set[str], repr=False)
     """The capabilities whose value an instruction change delivered, rather than their load return."""
 
-    _authorities: dict[str, Authority] = field(default_factory=dict[str, Authority], repr=False)
-    """The authority of each loaded capability's block as an instruction change last delivered it."""
-
     _unstated: dict[str, int] = field(default_factory=dict[str, int], repr=False)
     """The index of the message holding each load whose instructions nothing has stated since, as `of` folds them."""
+
+    @property
+    def values(self) -> dict[str, str | None]:
+        """Each loaded capability's block text, keyed by its registry id, in the order they were loaded."""
+        return {capability_id: statement.text for capability_id, statement in self._fold.statements.items()}
 
     @property
     def stated_in_history(self) -> list[str]:
@@ -534,7 +543,7 @@ class LoadedInstructionValues:
         The others are stated, if at all, by their load return, as a realtime session's loads and those from
         earlier versions are.
         """
-        return [capability_id for capability_id in self.values if capability_id in self._changed]
+        return [capability_id for capability_id in self._fold.statements if capability_id in self._changed]
 
     @classmethod
     def of(cls, messages: Sequence[ModelMessage]) -> LoadedInstructionValues:
@@ -548,13 +557,14 @@ class LoadedInstructionValues:
                     # A load is stated on the request holding it. Only a client's history, which `sanitize_messages`
                     # marks, can have lost that statement: server-held history is never rewritten, even for a load
                     # whose instructions were empty. A load return from an earlier version states them itself.
-                    if loaded.values[capability_id] is None and _holds_unstated_loads(messages[index]):
+                    if loaded._fold.text(capability_id) is None and _holds_unstated_loads(messages[index]):
                         loaded._unstated[capability_id] = index
         return loaded
 
     def authority_of(self, capability_id: str) -> Authority:
         """The authority `capability_id`'s block was last stated with, `'operator'` if no instruction change stated it."""
-        return self._authorities.get(capability_id, 'operator') if capability_id in self._changed else 'operator'
+        statement = self._fold.statements.get(capability_id)
+        return statement.authority if statement is not None and capability_id in self._changed else 'operator'
 
     def unstated_load_index(self, capability_id: str) -> int | None:
         """The index of the message holding `capability_id`'s load, if nothing has stated its instructions since.
@@ -573,24 +583,32 @@ class LoadedInstructionValues:
         if isinstance(part, InstructionBaselinePart):
             for block in part.instructions:
                 if isinstance(block, InstructionPart) and (capability_id := _loaded_block_capability_id(block.id)):
-                    self.values.pop(capability_id, None)
+                    self._fold.forget(capability_id)
                     self._changed.discard(capability_id)
                     self._unstated.pop(capability_id, None)
                     # The load no longer owns the block, so a later load of the capability counts again.
                     self._loads.forget(capability_id)
+        for capability_id in self._loads.unloads(part):
+            # The block leaves scope with the load, its withdrawal recorded ahead of the unload, so a later load of
+            # the capability states its instructions afresh.
+            self._fold.forget(capability_id)
+            self._changed.discard(capability_id)
+            self._unstated.pop(capability_id, None)
         loaded = self._loads.loads(part)
         for capability_id in loaded:
             # Moved to the end, so the values stay in load order.
-            self.values.pop(capability_id, None)
+            self._fold.forget(capability_id)
             # Only a load return from an earlier version, or in a realtime session, carries the instructions.
-            self.values[capability_id] = part.instructions if isinstance(part, LoadCapabilityReturnPart) else None
+            self._fold.apply(
+                capability_id, part.instructions if isinstance(part, LoadCapabilityReturnPart) else None, 'operator'
+            )
             self._changed.discard(capability_id)
             self._unstated.pop(capability_id, None)
         return loaded
 
     def tracks(self, part: ModelRequestPart | ModelResponsePart) -> TypeGuard[InstructionDeltaPart]:
         """Whether `part` is a change to a loaded capability's block."""
-        return isinstance(part, InstructionDeltaPart) and _loaded_block_capability_id(part.id) in self.values
+        return isinstance(part, InstructionDeltaPart) and _loaded_block_capability_id(part.id) in self._fold.statements
 
     def apply(self, change: InstructionDeltaPart) -> str | None:
         """Fold in a change `tracks` accepted, returning the value it replaces if an earlier change delivered it.
@@ -600,12 +618,23 @@ class LoadedInstructionValues:
         system voice: the first change after a load is rendered in full.
         """
         capability_id = _changed_capability_id(change)
-        previous = self.values[capability_id] if capability_id in self._changed else None
-        self.values[capability_id] = change.content
-        self._authorities[capability_id] = change.authority
+        replaced = self._fold.apply(capability_id, change.content, change.authority)
+        previous = replaced.text if replaced is not None and capability_id in self._changed else None
         self._changed.add(capability_id)
         self._unstated.pop(capability_id, None)
         return previous
+
+    def supersede(self, change: InstructionDeltaPart) -> bool:
+        """Fold in a statement below `'operator'` that `tracks` accepted, returning whether it replaces operator text.
+
+        That's text an instruction change or a load return stated in the application's voice. The next change at
+        `'operator'` is rendered in full, never as a diff against the text below it.
+        """
+        capability_id = _changed_capability_id(change)
+        replaced = self._fold.apply(capability_id, change.content, change.authority)
+        self._changed.discard(capability_id)
+        self._unstated.pop(capability_id, None)
+        return replaced is not None and replaced.text is not None and replaced.authority == 'operator'
 
 
 def loaded_window_parts(
@@ -703,9 +732,7 @@ def update_loaded_instruction_history(
     )
     for index, statements in restored.items():
         _restore_statements(messages, history, index, statements)
-    if changes:
-        for target in targets:
-            target.parts = [*target.parts, *changes]
+    _state.record_on(targets, changes)
 
 
 def _loaded_instruction_changes(
@@ -729,10 +756,9 @@ def _loaded_instruction_changes(
         if capability_id not in current and capability_id in keep_without_parts:
             continue
         authority = authorities.get(capability_id, 'operator')
+        content = current.get(capability_id)
         # Stated again when only its authority changed, so the model reads it at the authority it has now.
-        if (content := current.get(capability_id)) == previous and (
-            content is None or authority == loaded.authority_of(capability_id)
-        ):
+        if not _state.differs(_state.Statement(previous, loaded.authority_of(capability_id)), content, authority):
             continue
         change = _instruction_change(loaded_instruction_id(capability_id), previous, content, authority=authority)
         if index is not None and not on_target:
@@ -757,6 +783,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     compaction left it. Only those decide it: a legacy load result's `instructions` in `compacted` is ignored here.
     """
     before = LoadedInstructionValues.of(original)
+    before_values = before.values
     trusted = set(before.stated_in_history)
     after = LoadedInstructionValues()
     holders: dict[str, int] = {}
@@ -771,7 +798,7 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
         if (
             capability_id not in stated
             and capability_id in trusted
-            and (text := before.values[capability_id]) is not None
+            and (text := before_values[capability_id]) is not None
         ):
             statements.setdefault(holders[capability_id], []).append(
                 _instruction_change(
@@ -784,6 +811,23 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     for index, restated in statements.items():
         _restore_statements(messages, [], index, restated)
     return messages
+
+
+def loaded_instruction_withdrawal(messages: Sequence[ModelMessage], capability_id: str) -> InstructionDeltaPart | None:
+    """The change withdrawing `capability_id`'s loaded block, at the authority it was stated with, if it states anything.
+
+    Recorded ahead of an unload of the capability, which takes the block out of scope: after it, nothing could
+    withdraw it, and the model would keep following what it had been told.
+    """
+    loaded = LoadedInstructionValues.of(messages)
+    if loaded.values.get(capability_id) is None:
+        return None
+    return _instruction_change(
+        loaded_instruction_id(capability_id),
+        loaded.values[capability_id],
+        None,
+        authority=loaded.authority_of(capability_id),
+    )
 
 
 def _holds_unstated_loads(message: ModelMessage) -> bool:
@@ -827,10 +871,8 @@ class LoweredInstructions:
     block, and the next request states it again.
     """
 
-    values: dict[InstructionId, tuple[str, Authority]] = field(
-        default_factory=dict[InstructionId, tuple[str, Authority]]
-    )
-    """Each block's text and authority, by id. A withdrawn block isn't in it."""
+    fold: _state.KeyedValues[InstructionId] = field(default_factory=_state.KeyedValues[InstructionId])
+    """Each lowered block's last statement in the window, keyed by its id."""
 
     @classmethod
     def of(cls, messages: Sequence[ModelMessage]) -> LoweredInstructions:
@@ -844,9 +886,9 @@ class LoweredInstructions:
     def apply(self, change: InstructionDeltaPart) -> bool:
         """Fold in a statement `is_lowered_statement` accepted, returning whether an earlier one was in effect."""
         assert change.id is not None
-        restated = self.values.pop(change.id, None) is not None
+        restated = self.fold.forget(change.id) is not None
         if change.content is not None:
-            self.values[change.id] = (change.content, change.authority)
+            self.fold.apply(change.id, change.content, change.authority)
         return restated
 
 
@@ -858,14 +900,22 @@ def restated_lowered_instructions(
     Each with the text and authority the model last received in `original`, so the compacted request carries
     them, and `update_lowered_instruction_history` then finds nothing to state. A block a load owns is left to
     `restate_loaded_instructions`. Every statement comes from an instruction change, the framework's own record,
-    which `sanitize_messages` strips from a client's history. A block `compacted` states, a withdrawal included, is
-    left as the compaction left it.
+    which `sanitize_messages` strips from a client's history. A block `compacted` states is left as the compaction
+    left it, and so is one it withdraws, whatever authority the withdrawal carries.
     """
     loaded = {*LoadedInstructionValues.of(original).values, *LoadedInstructionValues.of(compacted).values}
-    kept = {part.id for _, part in loaded_window_parts(compacted) if is_lowered_statement(part)}
+    kept = {
+        part.id
+        for _, part in loaded_window_parts(compacted)
+        if is_lowered_statement(part) or (isinstance(part, InstructionDeltaPart) and part.content is None)
+    }
     return [
-        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
-        for instruction_id, (content, authority) in LoweredInstructions.of(original).values.items()
+        InstructionDeltaPart(
+            id=instruction_id,
+            content=statement.text,
+            source=_delta_source_for_authority(instruction_id, statement.authority),
+        )
+        for instruction_id, statement in LoweredInstructions.of(original).fold.statements.items()
         if instruction_id not in kept and _loaded_block_capability_id(instruction_id) not in loaded
     ]
 
@@ -875,9 +925,12 @@ def lowered_block_id(capability: AbstractCapability[Any]) -> str:
 
     Its `id`, or for a capability without one, its class's name in snake case after a `:`, which no `id` can contain:
     stable across runs, unlike the key a run registers such a capability under, and never the key of a capability with
-    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block.
+    an `id`, loaded or lowered. Capabilities of one class without an `id` share the block, unless the class names each
+    one itself, as the one `@agent.state` builds names itself after the key it states.
     """
-    return capability.id if capability.id is not None else f':{to_snake(type(capability).__name__)}'
+    if capability.id is not None:
+        return capability.id
+    return capability._unnamed_id or f':{to_snake(type(capability).__name__)}'  # pyright: ignore[reportPrivateUsage]
 
 
 def lowered_instruction_id(block_id: str) -> InstructionId:
@@ -894,6 +947,123 @@ def lowered_instruction_id(block_id: str) -> InstructionId:
 def is_lowered_statement(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[InstructionDeltaPart]:
     """Whether `part` states a block of instructions below `'operator'` authority, which never enters the prefix."""
     return isinstance(part, InstructionDeltaPart) and part.authority != 'operator' and part.id is not None
+
+
+_CATALOG_INSTRUCTION_ID = InstructionId(CapabilityInstructionSource(DEFERRED_CAPABILITY_CATALOG_ID))
+
+
+def named_capability_id(instruction_id: InstructionId | None) -> str | None:
+    """The capability whose text the lowered block `instruction_id` states, if it names one.
+
+    A capability's own block, `capability:<id>`, and its entry in the deferred capability catalog, stated as data while
+    it's lowered, both name it. A catalog entry keyed by a hash of the id, a block of a capability without an `id` and
+    a tool gate's catalog name none.
+    """
+    capability_id = _lowered_capability_id(instruction_id)
+    return capability_id if capability_id and not capability_id.startswith(':') else None
+
+
+def lowered_capability_ids(block_ids: Iterable[str]) -> set[str]:
+    """The capabilities the blocks below `'operator'` authority, by the id `lowered_instruction_id` takes, name."""
+    return {
+        capability_id
+        for block_id in block_ids
+        if (capability_id := named_capability_id(lowered_instruction_id(block_id))) is not None
+    }
+
+
+LoweredCapabilities = Mapping[str, Collection[ToolsetInstructionSource]]
+"""The capabilities below `'operator'` authority, by id, each with the sources of the toolsets it owns.
+
+A toolset's instructions are keyed by the toolset's own `id`, `toolset:<id>`, which needn't be its capability's.
+"""
+
+
+def _carried_at_operator(values: Mapping[InstructionId, str | None], capabilities: LoweredCapabilities) -> set[str]:
+    """The capabilities in `capabilities` whose text one of the prefix's append-mode blocks, `values`, carries.
+
+    One of the capability's own blocks, one of its toolsets', or its entry in the deferred capability catalog. These
+    blocks are the operator's: a block below it never enters the prefix.
+    """
+    owners = {source: capability_id for capability_id, sources in capabilities.items() for source in sources}
+    carried: set[str] = set()
+    for instruction_id, text in values.items():
+        if text is None:
+            continue
+        source = instruction_id.source
+        if instruction_id == _CATALOG_INSTRUCTION_ID:
+            carried.update(capability_id for capability_id in capabilities if catalog_lists(text, capability_id))
+        elif isinstance(source, CapabilityInstructionSource) and source.id in capabilities:
+            carried.add(source.id)
+        elif isinstance(source, ToolsetInstructionSource) and source in owners:
+            carried.add(owners[source])
+    return carried
+
+
+def lowered_from_operator(
+    recorded: Mapping[InstructionId, str | None],
+    current: Mapping[InstructionId, str | None],
+    lowered: LoweredCapabilities,
+) -> set[str]:
+    """The capabilities in `lowered`, now below `'operator'`, whose text the window's blocks carried and no longer do.
+
+    `recorded` are the append-mode blocks as the window last sent them, and `current` as the request has them. Each of
+    these capabilities had its authority lowered, and its text, which the prefix carried in the operator's voice, is
+    now stated as data: `update_instruction_history` opens a new window for it, so the earlier text isn't sent again.
+    """
+    return _carried_at_operator(recorded, lowered) - _carried_at_operator(current, lowered)
+
+
+def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
+    """The capabilities whose operator text the instruction window opened at `messages[index]` left out, lowered.
+
+    Each one's statement below `'operator'`, after the request's baseline, replaces text the window before carried in
+    the operator's voice (see `lowered_from_operator`), so it's rendered with a note saying so. History alone decides
+    it, so every later request, and a restart, renders it the same. The window is the request's first baseline's: a
+    request resumed in a window with no blocks records another empty baseline after the statements. A compaction in
+    the request supersedes nothing: it already took the earlier text out.
+
+    History doesn't say which capability owns a toolset's block, `toolset:<id>`: the block is the capability's when
+    its statement holds the text the window before sent for it, as a lowered capability's block holds its toolsets'.
+    A toolset whose text changes in the request that lowers its capability isn't recognized as the capability's: the
+    window still leaves out its earlier text, but the capability's statement goes without the note unless its own
+    block was carried too.
+    """
+    message = messages[index]
+    boundary = next((position for position, part in enumerate(message.parts) if is_window_boundary(part)), -1)
+    if boundary < 0 or any(isinstance(part, CompactionPart) for part in message.parts):
+        return set()
+    baseline = message.parts[boundary]
+    assert isinstance(baseline, InstructionBaselinePart)
+    stated: dict[str, list[str]] = {}
+    for part in message.parts[boundary + 1 :]:
+        if (
+            is_lowered_statement(part)
+            and part.content is not None
+            and (capability_id := named_capability_id(part.id)) is not None
+        ):
+            stated.setdefault(capability_id, []).append(part.content)
+    if not stated:
+        return set()
+    earlier = [*messages[:index], replace(message, parts=message.parts[:boundary])]
+    if (window := instruction_window(earlier)) is None:
+        return set()
+    recorded = _recorded_instruction_values(earlier, window) or {}
+    lowered = {capability_id: _toolsets_stated(recorded, contents) for capability_id, contents in stated.items()}
+    return lowered_from_operator(recorded, InstructionValues.at(baseline).values, lowered)
+
+
+def _toolsets_stated(
+    recorded: Mapping[InstructionId, str | None], contents: Sequence[str]
+) -> set[ToolsetInstructionSource]:
+    """The toolsets whose block, as `recorded` has it, a lowered capability's statements, `contents`, hold."""
+    return {
+        instruction_id.source
+        for instruction_id, text in recorded.items()
+        if isinstance(instruction_id.source, ToolsetInstructionSource)
+        and text
+        and any(text in content for content in contents)
+    }
 
 
 def update_lowered_instruction_history(
@@ -924,23 +1094,25 @@ def update_lowered_instruction_history(
         if text is not None
     }
     recorded = {
-        instruction_id: value
-        for instruction_id, value in LoweredInstructions.of(messages).values.items()
+        instruction_id: statement
+        for instruction_id, statement in LoweredInstructions.of(messages).fold.statements.items()
         if _loaded_block_capability_id(instruction_id) not in loaded
     }
     changes = [
-        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
+        InstructionDeltaPart(
+            id=instruction_id, content=content, source=_delta_source_for_authority(instruction_id, authority)
+        )
         for instruction_id, (content, authority) in current.items()
-        if recorded.get(instruction_id) != (content, authority)
+        if _state.differs(recorded.get(instruction_id), content, authority)
     ]
     changes.extend(
-        InstructionDeltaPart(id=instruction_id, content=None, authority=authority)
-        for instruction_id, (_, authority) in recorded.items()
+        InstructionDeltaPart(
+            id=instruction_id, content=None, source=_delta_source_for_authority(instruction_id, statement.authority)
+        )
+        for instruction_id, statement in recorded.items()
         if instruction_id not in current
     )
-    if changes:
-        for target in targets:
-            target.parts = [*target.parts, *changes]
+    _state.record_on(targets, changes)
 
 
 def _recorded_instruction_values(
@@ -1012,6 +1184,7 @@ def update_instruction_history(
     *,
     removed: Collection[InstructionId] = (),
     rewrites_outside_prefix: bool = False,
+    lowered: LoweredCapabilities | None = None,
 ) -> list[InstructionPart] | None:
     """Preserve the instruction prefix and append changed instruction blocks to the outgoing request.
 
@@ -1029,6 +1202,12 @@ def update_instruction_history(
     `resolve_sourced_instructions_and_removals` returns them: the model reads what a fresh run would send it rather
     than the block's earlier text and a withdrawal. `ModelInstructions` removes its block for a model it has no text
     for. A block that's left out without being removed is withdrawn instead.
+
+    `lowered` are the capabilities below `'operator'` authority, by id, with the toolsets they own. One whose text the
+    window's blocks carry in the operator's voice, its own block, a toolset's or its catalog entry, had its authority
+    lowered: the request opens a new window
+    without that text, so it's never sent again, and its statement as data replaces it (see `superseded_at`). A raised
+    authority needs nothing of the kind: its text is appended as any change is.
     """
     normalized = _normalize_append_parts(instructions or [])
     baseline = instruction_window(messages)
@@ -1051,6 +1230,7 @@ def update_instruction_history(
             removed=removed,
             recorded=recorded,
             rewrites_outside_prefix=rewrites_outside_prefix,
+            lowered=lowered,
         )
     ):
         _record_window_changes(targets, recorded, normalized)
@@ -1077,16 +1257,20 @@ def _stays_in_window(
     removed: Collection[InstructionId],
     recorded: Mapping[InstructionId, str | None],
     rewrites_outside_prefix: bool,
+    lowered: LoweredCapabilities | None,
 ) -> bool:
     """Whether the request can be sent with `baseline`'s prefix, as `continues_window` decides.
 
-    A removed block the model still reads, per `recorded`, opens a window without it rather than being withdrawn.
+    A removed block the model still reads, per `recorded`, opens a window without it rather than being withdrawn, and
+    so does text of a capability whose authority was lowered (see `lowered_from_operator`).
 
     A block a loaded capability holds that the prefix now carries, because the capability is eager, changes owner
     at a new window's baseline, so its changes from then on are the prefix's.
     """
     present = {part.id for part in normalized}
     if any(recorded.get(block_id) is not None for block_id in removed if block_id not in present):
+        return False
+    if lowered and lowered_from_operator(recorded, _append_values(normalized), lowered):
         return False
     takes_over = any(
         part.on_change == 'append' and _loaded_block_capability_id(part.id) in loaded for part in normalized
@@ -1116,7 +1300,7 @@ def _record_window_changes(
     targets: Sequence[ModelRequest], recorded: Mapping[InstructionId, str | None], normalized: list[InstructionPart]
 ) -> None:
     """Record each append-mode block whose value differs from `recorded`, the one its window last sent."""
-    current = {part.id: part.content or None for part in normalized if part.on_change == 'append' and part.id}
+    current = _append_values(normalized)
     changes = [
         _instruction_change(instruction_id, recorded.get(instruction_id), current.get(instruction_id))
         for instruction_id in dict.fromkeys([*recorded, *current])
@@ -1125,6 +1309,11 @@ def _record_window_changes(
     if changes:
         for target in targets:
             target.parts = [*target.parts, *changes]
+
+
+def _append_values(normalized: Sequence[InstructionPart]) -> dict[InstructionId, str | None]:
+    """Each append-mode block's current value, by id."""
+    return {part.id: part.content or None for part in normalized if part.on_change == 'append' and part.id}
 
 
 def recorded_prefix(
@@ -1192,7 +1381,7 @@ def _recorded_block_part(block: InstructionPart | InstructionDigest, text: str) 
     """The part `block` records for `text`, or `None` if `text` doesn't match its digest."""
     if isinstance(block, InstructionPart):
         return block
-    if _instruction_text_hash(text) != block.content_hash:
+    if _state.text_hash(text) != block.content_hash:
         return None
     return InstructionPart(content=text, id=block.id, dynamic=block.dynamic)
 
@@ -1224,8 +1413,10 @@ def _instruction_change(
     A change below `'operator'` is rendered as framed data, never as a diff, so it records no hash.
     """
     if authority != 'operator':
-        return InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
-    base_hash = _instruction_text_hash(previous) if previous is not None and content is not None else None
+        return InstructionDeltaPart(
+            id=instruction_id, content=content, source=_delta_source_for_authority(instruction_id, authority)
+        )
+    base_hash = _state.text_hash(previous) if previous is not None and content is not None else None
     return InstructionDeltaPart(id=instruction_id, content=content, base_hash=base_hash)
 
 

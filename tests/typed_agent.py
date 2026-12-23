@@ -20,6 +20,7 @@ from pydantic_ai.output import (
     NativeOutput,
     OutputSpec,
     PromptedOutput,
+    Rubric,
     StructuredDict,
     TextOutput,
     ToolOutput,
@@ -319,6 +320,8 @@ assert_type(Agent(output_type=Choices({'refund': 'Money back.', 'replace': 'A ne
 assert_type(Agent(output_type=Choices(['yes', 'no'])).run_sync('x').output, str)
 assert_type(Agent(output_type=Choices({0: 'It can wait.', 1: 'Handle it today.'})).run_sync('x').output, int)
 assert_type(Agent(output_type=Choices([200, 404])).run_sync('x').output, int)
+assert_type(Agent(output_type=Rubric(['It can wait.', 'Handle it today.'])).run_sync('x').output, int)
+assert_type(Agent(output_type=Rubric({1: 'Poor.', 2: 'Good.'})).run_sync('x').output, int)
 assert_type(
     Agent(output_type=Choices({doc.id: Choice(doc.title, value=doc) for doc in docs})).run_sync('x').output, Doc
 )

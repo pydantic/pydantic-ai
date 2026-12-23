@@ -6,6 +6,7 @@ from typing import overload
 from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
+from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from pydantic_ai._http import AsyncHTTPClient
 from pydantic_ai._json_schema import JsonSchema, JsonSchemaTransformerWithOutputOverride
 from pydantic_ai._utils import secret_value
@@ -61,6 +62,8 @@ def meta_groq_model_profile(model_name: str) -> ModelProfile | None:
 class GroqProvider(Provider[AsyncGroq]):
     """Provider for Groq API."""
 
+    credential_env_vars = ('GROQ_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'groq'
@@ -114,6 +117,9 @@ class GroqProvider(Provider[AsyncGroq]):
                 # a user turn keeps the whole prefix cached: https://github.com/pydantic/pydantic-ai/issues/14516
                 supports_inline_system_prompts=not model_name.startswith('openai/gpt-oss-'),
                 supports_json_object_output=True,
+                # Groq answers other images with a 400, "supported formats are jpeg, png, webp, gif"
+                # (`tests/models/test_file_format_support.py`).
+                supported_image_media_types=KNOWN_IMAGE_MEDIA_TYPES,
             ),
             ModelProfile(json_schema_transformer=_GroqQwenStrictOutputJsonSchemaTransformer)
             if model_name.startswith('qwen/qwen3.8-')
@@ -163,7 +169,7 @@ class GroqProvider(Provider[AsyncGroq]):
             assert base_url is None, 'Cannot provide both `groq_client` and `base_url`'
             self._client = groq_client
         else:
-            api_key = api_key or os.getenv('GROQ_API_KEY')
+            api_key = api_key or self.credential_from_env()
             base_url = base_url or os.getenv('GROQ_BASE_URL', 'https://api.groq.com')
 
             if not api_key:

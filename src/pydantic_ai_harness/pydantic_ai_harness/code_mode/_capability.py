@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -13,6 +13,7 @@ from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    DurableTraits,
     ToolSearch as _ToolSearch,
     durable_operation,
 )
@@ -29,12 +30,12 @@ from pydantic_ai.messages import (
     post_compaction_window,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
+from pydantic_ai_harness._code_tools import check_native_capabilities
 from pydantic_ai_harness._combine import one_per_id
 
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
 from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
 from pydantic_ai_harness.code_mode._speculation import (
@@ -48,11 +49,8 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeOSPolicy,
     CodeModeResourceLimits,
     CodeModeToolset,
-    as_os_handler,
     check_external_modules,
     downgrade_read_write_mounts,
-    in_durable_execution,
-    monty_sandbox_from_url,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
 
@@ -85,7 +83,6 @@ class DiscoveryAnnouncementPart(InstructionCapabilityPart, namespace='code_mode'
     """The names of the tools it announces, as the search found them. Never sent to the model."""
 
 
-@positional_args_deprecated('tools', 'max_retries')
 @dataclass
 class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability that exposes selected tools as callables inside a `run_code` sandbox.
@@ -100,7 +97,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     Pass a list of tool names or a callable predicate to `tools` to split the
     toolset: matching tools become callables inside the sandbox, and the rest
-    stay visible to the model as normal tool calls.
+    stay visible to the model as normal tool calls. List capability classes in
+    `native_capabilities` to keep all of their tools native without naming them.
 
     ```python
     from pydantic_ai import Agent
@@ -152,6 +150,14 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """
 
     _: KW_ONLY
+    native_capabilities: Sequence[type[AbstractCapability[Any]]] = ()
+    """Capability classes whose tools stay regular tool calls, whatever `tools` selects.
+
+    A tool matches when the capability that contributed it, or one it wraps (as `PrefixTools` does), is an
+    instance of a listed class. A deferred `CombinedCapability` contributes its children's tools itself, so
+    list the group's own class to keep them native. Takes classes, so an agent spec can't set it.
+    """
+
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
 
@@ -180,7 +186,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     handler is awaited on an event loop instead. Inside a Temporal workflow, clock, environment, and
     randomness calls run on the workflow's own thread, so the handler can use `workflow.now()`. Under
     Azure Durable Task, `CodeMode` refuses to run with a handler; see the Code Mode guide.
-    The positional `(name, args, kwargs)` form is deprecated.
     """
 
     mount: CodeModeMount | None = None
@@ -224,8 +229,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     `None` applies a 30-second execution and 256 MiB heap backstop. `max_duration_seconds` is per
     snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
-    `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
-    applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    `'unlimited'` removes the time and memory caps, but Monty's finite suspension and recursion
+    caps still apply. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
     """
 
     allow_final_output: bool = False
@@ -273,9 +278,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     reads them. Under Azure Durable Task, every turn runs as an activity.
     """
 
-    monty_sandbox_url: str | None = field(default=None, repr=False)
-    """Deprecated: pass `monty_sandbox=url` instead."""
-
     repl_store: CodeModeReplStore[AgentDepsT] | None = None
     """Keep the `run_code` REPL across agent runs in this store.
 
@@ -296,8 +298,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
       the tool-definitions block stays byte-stable across discoveries;
     - the "available functions" catalog (TypedDict definitions + signatures) goes into the agent's
       instructions as an [`InstructionPart`][pydantic_ai.messages.InstructionPart] with the id
-      `toolset:code_mode:catalog` and `on_change='append'`, so a discovery appends the updated catalog to the
-      message history instead of rewriting the instructions. Like other appending blocks, it's sent right after
+      `toolset:code_mode:catalog` (`toolset:<id>:catalog` with another `id`) and `on_change='append'`, so a
+      discovery appends the updated catalog to the message history instead of rewriting the instructions. Like other appending blocks, it's sent right after
       the static instructions, ahead of dynamic instructions that rewrite the prefix, and on Anthropic, Bedrock
       and OpenRouter's Anthropic routes it gets a cache point of its own, so new conversations reuse it;
     - deferred tools that `run_code` will take over stay off the wire until they're found through the local
@@ -327,8 +329,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     speculation_stats: SpeculationStats = field(default_factory=SpeculationStats, init=False, repr=False, compare=False)
     """Aggregate launch/adopt/evict counters across this instance's runs, when `speculate` is set."""
 
-    _durable_operations_need_id: ClassVar[bool] = False
-    """A `CodeMode` given `id=None` binds no `monty_turn` operation and runs every Monty turn in the workflow."""
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(operations_need_id=False)
 
     _speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -340,17 +342,13 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def __post_init__(self) -> None:
-        # Converted once here, so the per-run copies and the toolsets built from this do not warn again.
-        self.os_access = as_os_handler(self.os_access)
-        self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
-        self.monty_sandbox_url = None
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
         check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
             raise UserError(
                 f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
                 'To allowlist one tool, pass a one-element list.'
             )
+        check_native_capabilities(self.native_capabilities)
 
     @classmethod
     def from_spec(
@@ -426,12 +424,25 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         self._in_flight_announcements.clear()
         return request_context
 
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A tool it takes off the list stays callable through `run_code`, so leaving the list isn't a withdrawal.
+        return True
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # Its wrapper restricts nothing: every tool it takes off the list stays callable through `run_code`. So until a
+        # deferred instance loads, core skips it and the agent's tools are offered as they are without it. A subclass
+        # that overrides `get_wrapper_toolset` may restrict tools, so its wrapper applies before the load.
+        return type(self).get_wrapper_toolset is CodeMode.get_wrapper_toolset
+
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, splitting it into native + sandboxed subsets if needed."""
         if self.eager:
             return EagerCodeModeToolset(
                 wrapped=toolset,
-                tool_selector=self.tools,
+                tools=self.tools,
+                native_capabilities=self.native_capabilities,
                 max_retries=self.max_retries,
                 max_tool_calls=self.max_tool_calls,
                 resource_limits=self.resource_limits,
@@ -448,7 +459,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             )
         return CodeModeToolset(
             wrapped=toolset,
-            tool_selector=self.tools,
+            tools=self.tools,
+            native_capabilities=self.native_capabilities,
             max_retries=self.max_retries,
             max_tool_calls=self.max_tool_calls,
             resource_limits=self.resource_limits,
@@ -518,7 +530,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         execution, where overlapping non-deterministic work with the stream has no place in a
         replayed workflow.
         """
-        toolset = None if in_durable_execution(ctx) else CodeModeToolset.from_run_context(ctx)
+        toolset = None if ctx.durability.active else CodeModeToolset.from_run_context(ctx)
         async for event in stream:
             yield event
             if toolset is not None:

@@ -21,12 +21,11 @@ from dataclasses import dataclass, field
 from typing import Annotated, ClassVar, Literal, TypeAlias
 
 from pydantic import AliasChoices, Field, model_validator
-from typing_extensions import deprecated
 
 from pydantic_ai import AgentStreamEvent, CapabilityEvent
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 
 SUB_AGENTS_EVENTS = 'sub_agents'
 
@@ -37,7 +36,7 @@ DelegationOutcome = Literal['ok', 'timeout', 'budget', 'failed', 'contained', 'c
 """How a delegation ended, mirroring the failure-handling contract of `SubAgent`.
 
 - `ok`: the child finished and its output went back to the parent.
-- `timeout`: the child exceeded `SubAgent.timeout_seconds`; the parent got a steering message.
+- `timeout`: the child exceeded `SubAgent.timeout`; the parent got a steering message.
 - `budget`: the child reached its own `SubAgent.usage_limits`; the parent got a steering message.
 - `failed`: the child raised a soft model error (the parent got a `ModelRetry` or a tool result, per
   `SubAgent.on_model_error`),
@@ -76,13 +75,6 @@ class DelegationStartedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name=
     task_id: str | None = None
     parent_task_id: _ParentTaskId = None
     """The task whose run started this one, or `None` when the top-level run did."""
-    inherits_tools: bool
-    """Whether the parent's own tools were passed to the child run (`SubAgents.inherit_tools`)."""
-
-    @property
-    @deprecated('`parent_id` is deprecated, use `parent_task_id` instead.', category=HarnessDeprecationWarning)
-    def parent_id(self) -> str | None:
-        return self.parent_task_id
 
 
 @dataclass(kw_only=True)
@@ -109,6 +101,8 @@ class DelegationFinishedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name
     """The task whose run started this one, or `None` when the top-level run did."""
     duration_ms: float
     """Wall-clock milliseconds from just after the start event was emitted until the delegation settled."""
+    error_summary: str | None = None
+    """Framework-authored one-line summary for a classified model/provider error, or `None`."""
 
     @model_validator(mode='before')
     @classmethod
@@ -121,20 +115,6 @@ class DelegationFinishedEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, name
         ):
             return {**data, 'duration_ms': seconds * 1000}
         return data
-
-    @property
-    @deprecated(
-        '`duration_seconds` is deprecated, use `duration_ms` instead, which is in milliseconds.',
-        category=HarnessDeprecationWarning,
-    )
-    def duration_seconds(self) -> float:
-        """Deprecated: `duration_ms` in seconds."""
-        return self.duration_ms / 1000
-
-    @property
-    @deprecated('`parent_id` is deprecated, use `parent_task_id` instead.', category=HarnessDeprecationWarning)
-    def parent_id(self) -> str | None:
-        return self.parent_task_id
 
 
 @dataclass(kw_only=True)
@@ -182,17 +162,18 @@ class SubAgentMessageEvent(CapabilityEvent, namespace=SUB_AGENTS_EVENTS, dispatc
     def mailbox(self) -> str:
         """The address a transport delivers this message to.
 
-        `agent:<agent_name>` for a message that starts a run, `task:<task_id>:worker` for one the running
-        task receives, and `task:<task_id>:parent` for one its parent receives.
+        `task:<task_id>:worker` for a message the running task receives, and `task:<task_id>:parent` for one its
+        parent receives. A message that starts a run goes to its agent's mailbox, as `TaskRequestEvent.mailbox` says.
         """
-        if self.recipient == 'worker':
-            return agent_mailbox(self.agent_name)
         return task_mailbox(self.task_id, 'worker' if self.recipient == 'task' else 'parent')
 
 
-def agent_mailbox(agent_name: str) -> str:
-    """The mailbox of the worker serving `agent_name`, which receives the messages that start a run."""
-    return f'agent:{agent_name}'
+def agent_mailbox(agent_name: str, *, applies_task_authority: bool) -> str:
+    """The mailbox of the workers serving `agent_name` that receives the messages starting a run.
+
+    Only a worker that applies task authority serves the one for `applies_task_authority=True`.
+    """
+    return f'agent:{agent_name}:task-authority' if applies_task_authority else f'agent:{agent_name}'
 
 
 def task_mailbox(task_id: str, side: Literal['worker', 'parent']) -> str:
@@ -235,6 +216,17 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
     can_ask_questions: bool = True
     """Whether the sub-agent gets an `ask_parent` tool."""
 
+    task_authority: TaskAuthority = 'none'
+    """How much authority `prompt` carries with the sub-agent, as `SubAgent.task_authority`.
+
+    A listener can change it, such as to `'user'` for a prompt the application sends on the user's behalf."""
+
+    steering_authority: TaskAuthority = 'none'
+    """How much authority the delegating model's later messages to the task carry, as `TaskSteeredEvent.task_authority`:
+    the delegate's `task_authority`, which a listener can change.
+
+    A listener that raises `task_authority` to `'user'` raises the prompt alone, so this stays at `'none'`."""
+
     forward_events: bool = False
     """Whether the sub-agent's stream events are forwarded as `TaskProgressEvent`s."""
 
@@ -243,6 +235,16 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     trace_context: dict[str, str] = field(default_factory=dict[str, str])
     """W3C trace context of the delegation, so a worker in another process continues the delegating run's trace."""
+
+    @property
+    def mailbox(self) -> str:
+        """`agent:<agent_name>` if `task_authority` and `steering_authority` are `'user'`, else with `:task-authority`.
+
+        Only a worker that applies task authority serves the second. A worker from before it reads only the first and
+        runs the prompt and every later message as its user's own words, so it gets only a task that is all `'user'`.
+        """
+        all_user = self.task_authority == self.steering_authority == 'user'
+        return agent_mailbox(self.agent_name, applies_task_authority=not all_user)
 
 
 @dataclass(kw_only=True)
@@ -261,6 +263,10 @@ class TaskSteeredEvent(ParentMessageEvent, name='task_message'):
 
     message: str
     """The steering message. A listener can rewrite it."""
+
+    task_authority: TaskAuthority = 'none'
+    """How much authority `message` carries with the task: the delegate's `task_authority`, which a listener can
+    change. A start event's `task_authority` applies to its prompt alone, so a later message never inherits it."""
 
 
 @dataclass(kw_only=True)
@@ -417,8 +423,3 @@ class AgentCreatedEvent(_Vetoable, CapabilityEvent, namespace=SUB_AGENTS_EVENTS,
 
     model: str | None
     """The `SubAgents.models` key the sub-agent runs on, or `None` for the delegating run's model."""
-
-    @property
-    @deprecated('`name` is deprecated, use `agent_name` instead.', category=HarnessDeprecationWarning)
-    def name(self) -> str:
-        return self.agent_name

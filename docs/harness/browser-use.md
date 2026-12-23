@@ -14,8 +14,6 @@ recovery from failed actions), and the tool returns a text result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/browser_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 !!! note "Which browser capability?"
     This page covers the browser-use integration: one `browse_web` tool that
     hands a goal to an autonomous agent. To have the host model drive the
@@ -60,7 +58,7 @@ browser-use runs that loop as an agent: it indexes the
 live DOM into numbered elements, feeds the model page state (optionally with
 screenshots), plans, detects loops, and recovers from failed actions.
 `BrowserUse` integrates it the way the harness integrates other agents (see
-[Subagents](subagents.md) and `ExaAgent` on [Exa Search](exa-search.md)): as a
+[Sub-agents](subagents.md) and `ExaAgent` on [Exa Search](exa-search.md)): as a
 delegation target rather than a set of low-level tools. The host agent stays
 high-level and calls `browse_web` with a goal; the sub-agent does the browsing
 and reports back.
@@ -313,7 +311,17 @@ domain, so add `allowed_domains` to bound where such a request can go.
 
 ## Session reuse
 
-`session_scope` controls how long a browser lives:
+`session_scope` controls how long a browser lives, in words the three browser capabilities share: `'call'` is
+one tool call, `'run'` is one agent run, and `'agent'` is across the agent's runs until `aclose()` is called or the
+`async with` block ends. Which values each supports:
+
+| Capability | `'call'` | `'run'` | `'agent'` |
+| --- | --- | --- | --- |
+| [`PlaywrightBrowser`](playwright.md) | not available | always (no `session_scope` parameter) | not available |
+| [`CDPBrowser`](cdp-browser.md) | not available | default | supported |
+| `BrowserUse` | default | not available | supported |
+
+For `BrowserUse`:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
   when the call ends when cleanup succeeds. No browser state carries over, and
@@ -357,6 +365,10 @@ keep its tasks read-only or idempotent.
 
 The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
 engine such as Temporal names the toolset's activities after it.
+
+## Two of them
+
+`BrowserUse` declares the default `id` `'browser_use'`. Two on one agent that share it are one browser stated twice: they become one when they agree, and the agent raises a `UserError` when it's built if they differ, since merging them could widen the egress one of them was given. To keep two, give each its own `id` and wrap them in [PrefixTools](../capabilities/prefix-tools.md), since both register `browse_web`.
 
 ## Instructions
 
@@ -455,6 +467,14 @@ The `llm`, `browser_profile`, `output_schema`, `agent_settings`, and
 `browser_agent` fields are not spec-serializable; spec-loaded instances run the
 sub-agent on the host run's model, with default browser and agent configuration,
 prose output, and the default agent factory.
+
+## Telemetry
+
+`BrowserUse` emits no spans of its own. The `browse_web` call is one tool call in core's tool spans, and the browser launch or attach, DOM extraction, and page actions that happen inside it are not traced separately.
+
+- **Browser agent runs.** Each LLM step of the browser agent runs as a Pydantic AI agent named `browser_use`. Without an `llm`, those runs use the host run's `Instrumentation` settings, and are uninstrumented when the run has none. With an `llm`, they follow the process-wide instrumentation default.
+- **Logging.** A failed or timed-out browser session teardown is logged as a warning through `logging`, and the session is kept for a retry.
+- **browser-use's own telemetry.** browser-use sends a per-run product event to its PostHog project, which `BrowserUse` turns off for its own agents unless you set `browser_use_telemetry=True` (see [Sessions and safety](#sessions-and-safety)).
 
 ## Further reading
 
