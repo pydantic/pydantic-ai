@@ -4841,6 +4841,75 @@ async def test_two_unnamed_instances_of_a_class_arent_the_same_capability_across
     ]
 
 
+async def test_the_applications_own_statement_replaces_one_it_made_with_more_authority():
+    """A part no capability made is the application's, so it replaces the key's statement whatever source it names.
+
+    An application tool states a key at `'operator'`, then at `'user'`: in a later run, continuing from history stored
+    as JSON, and in one step, where the later of its two parts is recorded.
+    """
+
+    def _stored(result: AgentRunResult[str]) -> list[ModelMessage]:
+        return ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
+
+    def agent_enqueuing(*parts: StatePart) -> Agent[None, str]:
+        calls = iter([True])
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if next(calls, False):
+                return ModelResponse(parts=[ToolCallPart('state_ui', {})])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(FunctionModel(respond))
+
+        @agent.tool
+        def state_ui(ctx: RunContext[None]) -> str:
+            for part in parts:
+                ctx.enqueue(part)
+            return 'stated'
+
+        return agent
+
+    operator = StatePart(key='ui', content='operator value', source=OperatorSource())
+    user = StatePart(key='ui', content='user value', source=UserSource())
+    stored = _stored(await agent_enqueuing(operator).run('One'))
+    result = await agent_enqueuing(user).run('Two', message_history=stored)
+    assert [(part.text, part.source) for part in records(_stored(result), key='ui')] == [
+        ('operator value', OperatorSource()),
+        ('user value', UserSource()),
+    ]
+
+    result = await agent_enqueuing(operator, user).run('One')
+    assert [(part.text, part.source) for part in records(_stored(result), key='ui')] == [('user value', UserSource())]
+
+
+async def test_one_unnamed_capabilitys_later_statement_in_a_request_replaces_its_earlier_one():
+    """An unnamed capability that enqueues a key twice in one step, at falling authority, has its later part kept."""
+    capability = _EnqueuesPartsBeforeTheRequest(
+        [
+            StatePart(key='shared', content='operator value', source=OperatorSource()),
+            StatePart(key='shared', content='user value', source=UserSource()),
+        ]
+    )
+    result = await _shared_agent(capability).run('One')
+    assert [(part.text, part.source) for part in records(result.all_messages(), key='shared')] == [
+        ('user value', UserSource())
+    ]
+
+
+@dataclass
+class _EnqueuesPartsBeforeTheRequest(AbstractCapability[Any]):
+    """Enqueues each of `parts` from `before_model_request`, at the capability's authority."""
+
+    parts: list[StatePart]
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for part in self.parts:
+            ctx.enqueue(part)
+        return request_context
+
+
 async def test_an_operator_withdrawal_isnt_lost_to_a_lowered_part_that_is_dropped():
     """A lowered capability's part for the key, dropped against history, doesn't take the operator's withdrawal with it.
 

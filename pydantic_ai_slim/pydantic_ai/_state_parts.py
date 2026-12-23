@@ -497,26 +497,23 @@ def placed(parts: Sequence[ModelRequestPart], statements: Sequence[ModelRequestP
     return [*parts[:prompt_at], *before, *parts[prompt_at:], *after]
 
 
-def _may_supersede(
-    part: StatePart, latest: StatePart | None, *, same_request: bool = False, shared: Collection[str] = ()
-) -> bool:
+def _may_supersede(part: StatePart, latest: StatePart | None, *, shared: Collection[str] = ()) -> bool:
     """Whether `part` may replace or withdraw `latest`, an earlier statement of its key, in history or this request.
 
     Only a statement from the capability that made `latest`, or with at least its authority, as each is sent, may. A key
     is its kind and name alone, so otherwise a capability lowered below `'operator'` that states an operator
     capability's key could replace that capability's statement, or end it with `on_change='rewrite'` or a withdrawal.
     A withdrawn key holds nothing to replace, so any statement may state it again. The capability is the one that made
-    each part (`_maker`). An id Pydantic AI assigned a capability without one (`:<class_name>`, or a run-local `<...>`
-    key) is shared by every instance of its class, so two statements of a key naming one are two capabilities' in one
-    request (`same_request`), which can hold several instances, and in different requests when the agent has several
-    instances with that id (`shared`). Otherwise one capability without an `id` whose authority dropped between runs
-    still updates its own key.
+    each part (`_maker`). The id Pydantic AI assigns a capability without one, `:<class_name>`, is shared by every
+    instance of its class, so statements naming it are one capability's only when the run has one such instance (not
+    one of `shared`): otherwise one capability without an `id` whose authority dropped between runs still updates its
+    own key. A run-local `<...>` key names one instance. A part no capability made, the application's own from a plain
+    tool, a `Hooks` callback or `AgentRun.enqueue`, may replace any statement: a capability's always names it.
     """
-    if latest is None or latest.withdrawn:
+    if latest is None or latest.withdrawn or part.capability_id is None:
         return True
     maker = _maker(part)
-    assigned = maker is not None and maker.startswith((':', '<'))
-    if maker is not None and maker == _maker(latest) and not (assigned and (same_request or maker in shared)):
+    if maker is not None and maker not in shared and maker == _maker(latest):
         return True
     authority = effective_authority(latest)
     return _lower_authority(effective_authority(part), authority) == authority
@@ -832,7 +829,7 @@ def _picked(
     picked: dict[StateKey, StatePart] = {}
     for part in parts:
         key = state_key(part)
-        if _may_supersede(part, picked.get(key), same_request=True) and _may_supersede(
+        if _may_supersede(part, picked.get(key), shared=shared) and _may_supersede(
             part, history.parts.get(key), shared=shared
         ):
             picked[key] = part
