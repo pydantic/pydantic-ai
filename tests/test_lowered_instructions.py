@@ -2086,3 +2086,40 @@ async def test_a_loaded_blocks_statement_below_operator_says_it_replaces_the_ope
         '<pyai:data kind="pydantic_ai.capability_instructions" capability="docs">Always search the docs first.'
         '</pyai:data>',
     ]
+
+
+class _CountingServerToolset(_ServerToolset):
+    """Records each request for its instructions in `asked`, which the copies a run makes of it share."""
+
+    asked: list[None]
+
+    async def get_instructions(self, ctx: RunContext[None]) -> list[InstructionPart] | None:
+        self.asked.append(None)
+        return await super().get_instructions(ctx)
+
+
+@dataclass
+class _PassesAlong(AbstractCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return WrapperToolset[None](toolset)
+
+
+async def test_a_lowered_wrapper_toolset_that_writes_no_instructions_doesnt_ask_the_wrapped_toolset_again():
+    """Building the block asks a wrapper that only passes its children along with the toolset it wraps saying nothing.
+
+    So that toolset, such as an MCP server, is asked for its instructions as often as at `'operator'`, and they stay
+    in the prefix.
+    """
+    asked: dict[Authority, int] = {}
+    authorities: list[Authority] = ['operator', 'none']
+    for authority in authorities:
+        toolset = _CountingServerToolset(id='counted')
+        toolset.asked = []
+        received = Received()
+        agent = refunds_agent(received, _PassesAlong(id='passes').with_authority(authority))
+        result = await agent.run('Hi', toolsets=[toolset])
+
+        assert all('Always search the docs first.' in (instructions or '') for instructions in received.instructions)
+        assert statements(result.all_messages()) == []
+        asked[authority] = len(toolset.asked)
+    assert asked['none'] == asked['operator'] > 0
