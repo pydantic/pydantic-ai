@@ -533,7 +533,7 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
     """*messages* with the `<` of each tag the record is written in escaped in text from outside the conversation.
 
     The record's `<summary>` and `<quote>` elements are parsed from the model's reply, so a tool that returned text
-    spelling them could get the model to copy a forged quote into it. That's any tool return or retry feedback,
+    spelling them could get the model to copy a forged quote into it. That's any function tool return or retry feedback,
     whatever its content (text, a value sent as JSON, which leaves `<` as it is, or a text file the model reads as
     text), and a capability part at `'none'` authority, such as a background tool's result or a sub-agent's report.
     Only a message holding such text changes: the rest keeps the conversation's bytes, so the record request still
@@ -542,6 +542,8 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
     Left as they are: images, audio and video; a document given by URL, whose text only the model adapter or the
     provider downloads; and a capability part whose kind renders something other than its `content`, such as core's
     `StatePart`, which the application sets, since only the kind's own code knows how to rewrite what it renders.
+    A native tool's result, such as a fetched page, isn't escaped yet: it's in a model response, and some adapters
+    send it back tied to provider ids or encrypted fields, so rewriting it needs checking per adapter (#20050).
     Not `neutralize_tags` on these tags registered with `register_tag`: registration is process-wide, so every
     frame `wrap` renders would escape them and every capability part spelling them, such as HTML with a `<summary>`,
     would get a lookalike note, changing the conversation's own requests too.
@@ -565,9 +567,10 @@ def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
         # Only where `content` is what the model reads, as it is unless a kind renders something else.
         if effective_authority(part) != 'none' or part.model_content() is not content:
             return part
-    elif not isinstance(part, ToolReturnPart | RetryFeedbackPart):
+    elif isinstance(part, ToolReturnPart | RetryFeedbackPart):
+        content = part.content
+    else:
         return part
-    content = cast('Any', part).content
     try:
         escaped = _escaped(content)
     except _TooDeep:
@@ -591,7 +594,9 @@ def _escaped(value: Any, depth: int = 0) -> Any:
     match value:
         case str():
             return _RECORD_TAG_OPENERS.sub('&lt;', value) if _RECORD_TAG_OPENERS.search(value) else value
-        case _ if _is_atom(value) and not isinstance(value, BinaryContent):
+        case None | int() | float() | CachePoint():
+            return value
+        case _ if is_multi_modal_content(value) and not isinstance(value, BinaryContent):
             return value
         case _ if depth > _MAX_DEPTH:
             raise _TooDeep
@@ -636,7 +641,13 @@ def _escaped_json_text(value: object) -> object:
 
 def _escaped_file(file: BinaryContent) -> BinaryContent:
     """*file* with its record tags escaped when the model reads it as text, else *file* itself."""
-    if (text := _file_text(file)) is None or not _RECORD_TAG_OPENERS.search(text):
+    if not (is_text_like_media_type(file.media_type) or has_yaml_structured_suffix(file.media_type)):
+        return file
+    try:
+        text = file.data.decode()
+    except UnicodeDecodeError:
+        return file
+    if not _RECORD_TAG_OPENERS.search(text):
         return file
     # Rebuilt with its identifier, which is derived from the data otherwise.
     return BinaryContent(
@@ -645,22 +656,6 @@ def _escaped_file(file: BinaryContent) -> BinaryContent:
         identifier=file.identifier,
         vendor_metadata=file.vendor_metadata,
     )
-
-
-def _file_text(file: BinaryContent) -> str | None:
-    """The text of *file* when the model reads it as text, else `None`."""
-    media_type = file.media_type
-    if not (is_text_like_media_type(media_type) or has_yaml_structured_suffix(media_type)):
-        return None
-    try:
-        return file.data.decode()
-    except UnicodeDecodeError:
-        return None
-
-
-def _is_atom(value: object) -> bool:
-    """Whether *value* can't hold text the model reads as such: a file, a cache point, a number or `None`."""
-    return value is None or isinstance(value, int | float | CachePoint) or is_multi_modal_content(value)
 
 
 def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation_id: str | None) -> list[ModelMessage]:
