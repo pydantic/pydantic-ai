@@ -633,10 +633,11 @@ class _Session:
         """Attach pending `<system>`-framed mid-turn text to the running turn via `additionalContext`.
 
         Claude Code (`PostToolUse` / `PostToolUseFailure` hooks,
-        https://code.claude.com/docs/en/hooks#posttooluse) sends `additionalContext` in a `role: "system"` message
-        right after the batch's `tool_result` blocks (`"PostToolUse:<tool> hook additional context: ..."`, verified
-        against Claude Code 2.1.328), keeping the live session and prompt cache prefix intact without attributing the
-        text to the user.
+        https://code.claude.com/docs/en/hooks#posttooluse) delivers `additionalContext` as a text block wrapped in
+        `<system-reminder>` inside the `tool_result` block's `content`
+        (`"PostToolUse:<tool> hook additional context: ..."`; observed against Claude Code 2.1.328 and 2.1.357,
+        https://github.com/pydantic/pydantic-ai/issues/19914), keeping the live session and prompt cache prefix intact
+        without attributing the text to the user.
         """
         hook_event = input_data['hook_event_name']
         assert hook_event in ('PostToolUse', 'PostToolUseFailure')
@@ -818,10 +819,12 @@ def _split_tool_result_blocks(
             case _:
                 # Only Pydantic AI's own `<system>`-framed text blocks (counted by `MIDTURN_SYSTEM_TEXT_HEADER`)
                 # may be attached via `PostToolUse` / `PostToolUseFailure` `additionalContext`: Claude Code
-                # delivers hook `additionalContext` in a `role: "system"` message (verified against Claude Code
-                # 2.1.328), so user prompts and tool-controlled `ToolReturn.content` text must replay into a new
-                # session to stay on the user channel and prevent prompt-injection escalation, and non-text blocks
-                # (`document`, `image`) cannot be carried by `additionalContext`.
+                # delivers hook `additionalContext` as a text block wrapped in `<system-reminder>` inside the
+                # `tool_result` block's `content` (observed against Claude Code 2.1.328 and 2.1.357,
+                # https://github.com/pydantic/pydantic-ai/issues/19914), so user prompts and tool-controlled
+                # `ToolReturn.content` text must replay into a new session to stay on the user channel and prevent
+                # prompt-injection escalation, and non-text blocks (`document`, `image`) cannot be carried by
+                # `additionalContext`.
                 return None
     return results, extra
 
