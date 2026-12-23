@@ -288,6 +288,7 @@ async def test_a_nested_call_dispatched_raw_after_a_load_is_refused_with_the_raw
     async def dispatch(ctx: RunContext[None]) -> str:
         """Dispatch a nested call, as code mode does."""
         assert holder['run'].load_capability('guard') is True
+        assert ctx.tool_manager is not None
         with pytest.raises(ModelRetry) as exc_info:
             await ctx.tool_manager.handle_call(_call('work', 'inner'), wrap_validation_errors=False)
         return str(exc_info.value)
