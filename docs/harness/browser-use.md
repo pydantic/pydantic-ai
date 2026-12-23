@@ -305,10 +305,16 @@ domain, so add `allowed_domains` to bound where such a request can go.
   callable `(ctx: RunContext[Deps]) -> ...` resolved per `browse_web` call
   (requires `session_scope='call'`), so a single `Agent` instance can serve
   concurrent tenants with isolated CDP sessions, profiles, domain allowlists,
-  and secrets. Security-bearing callables fail closed: a `cdp_url` callable
-  must return a non-empty string, and an `allowed_domains` callable must return
-  a non-empty list of domain strings (because browser-use treats an empty list
-  as unrestricted).
+  and secrets. `cdp_url` and `allowed_domains` callables fail closed: a
+  `cdp_url` callable must return a non-empty string, and an `allowed_domains`
+  callable must return a non-empty list of domain strings (because browser-use
+  treats an empty list as unrestricted). A `browser_profile` callable may
+  return `None` (or a profile without `allowed_domains`), which leaves
+  navigation unrestricted unless `allowed_domains` is also configured. Sync
+  callables run in a worker thread; async callables run on the event loop. When
+  a callable `sensitive_data` is paired with a custom `agent_settings.tools`
+  instance, `evaluate` is excluded upfront so tool availability does not depend
+  on tenant call order.
 - **Telemetry.** browser-use reports every agent run to its PostHog project by
   default, including the task, the visited URLs, and the final result. The
   capability turns that per-run event off for its own agents without touching

@@ -2567,3 +2567,51 @@ class TestPerRunCallables:
                 session_scope='agent',
                 cdp_url=kwargs.get('cdp_url'),  # type: ignore[arg-type]
             )
+
+    async def test_callable_sensitive_data_excludes_evaluate_upfront_on_custom_tools(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        """With callable `sensitive_data` and custom `tools`, `evaluate` is excluded upfront regardless of call order."""
+        custom_tools = Tools[None]()
+        assert 'evaluate' in custom_tools.registry.registry.actions
+        factory = _success_factory()
+
+        def resolve_secrets(ctx: RunContext[bool]) -> dict[str, str | dict[str, str]] | None:
+            return {'https://example.com': {'x_password': 'hunter2'}} if ctx.deps else None
+
+        toolset = BrowserUse[bool](
+            sensitive_data=resolve_secrets,
+            agent_settings=BrowserAgentSettings(tools=custom_tools),
+            browser_agent=factory,
+        ).get_toolset()
+
+        # Excluded at construction, before any call runs, so tenant order cannot change behavior.
+        assert 'evaluate' not in custom_tools.registry.registry.actions
+
+        ctx_without_secrets = RunContext[bool](
+            deps=False, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1
+        )
+        ctx_with_secrets = RunContext[bool](
+            deps=True, model=TestModel(), usage=RunUsage(), prompt=None, messages=[], run_step=1
+        )
+
+        await toolset.browse_web(ctx_without_secrets, 'first')
+        await toolset.browse_web(ctx_with_secrets, 'second')
+
+        assert factory.requests[0].settings.tools is custom_tools
+        assert factory.requests[1].settings.tools is custom_tools
+        assert 'evaluate' not in custom_tools.registry.registry.actions
+
+    async def test_static_profile_without_secrets_is_not_copied_at_toolset_creation(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        """Static profiles without secrets keep existing behavior: edits before a call still reach the session."""
+        profile = BrowserProfile(user_agent='initial-ua')
+        factory = _success_factory()
+        capability = BrowserUse[None](browser_profile=profile, browser_agent=factory)
+        toolset = capability.get_toolset()
+        profile.user_agent = 'updated-ua'
+
+        await toolset.browse_web(_ctx(), 'task')
+
+        assert factory.requests[0].browser_session.browser_profile.user_agent == 'updated-ua'

@@ -10,7 +10,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
-from typing import Literal, Protocol, TypeAlias, TypeGuard, cast
+from typing import Literal, Protocol, TypeAlias, TypeGuard
 from urllib.parse import quote_plus, urlsplit
 
 import anyio
@@ -20,6 +20,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._typeguards import is_object_dict, is_object_list
 from pydantic_ai_harness.browser_use._model import RunChatModel, host_budget, host_budget_exhausted, resolve_chat_model
 from pydantic_ai_harness.browser_use._settings import BrowserAgentSettings
 
@@ -99,18 +100,33 @@ def has_per_run_callables(
     )
 
 
+def _is_str_list(value: object) -> TypeGuard[list[str]]:
+    return is_object_list(value) and all(isinstance(item, str) for item in value)
+
+
 def _is_valid_sensitive_data(value: object) -> TypeGuard[_SensitiveData]:
-    if not isinstance(value, dict):
+    if not is_object_dict(value):
         return False
-    for key, item in cast(dict[object, object], value).items():
+    for key, item in value.items():
         if not isinstance(key, str):
             return False
-        if isinstance(item, dict):
-            if not all(isinstance(k, str) and isinstance(v, str) for k, v in cast(dict[object, object], item).items()):
+        if is_object_dict(item):
+            if not all(isinstance(k, str) and isinstance(v, str) for k, v in item.items()):
                 return False
         elif not isinstance(item, str):
             return False
     return True
+
+
+async def _call_resolver(
+    resolver: Callable[[RunContext[AgentDepsT]], object],
+    ctx: RunContext[AgentDepsT],
+) -> object:
+    """Invoke a sync or async per-run resolver, running sync callables off the event loop."""
+    if inspect.iscoroutinefunction(resolver):
+        return await resolver(ctx)
+    raw = await anyio.to_thread.run_sync(resolver, ctx)
+    return await raw if inspect.isawaitable(raw) else raw
 
 
 def _build_secret_redactor(
@@ -734,12 +750,18 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self._extend_system_message = extend_system_message
         # Resolve the settings' chat models once, so every factory (custom
         # ones included) receives a `BrowserTask` with ready-to-use models.
-        self._settings = replace(
+        resolved_settings = replace(
             settings,
             page_extraction_llm=resolve_chat_model(settings.page_extraction_llm),
             fallback_llm=resolve_chat_model(settings.fallback_llm),
             judge_llm=resolve_chat_model(settings.judge_llm),
         )
+        # `browser_use.Tools` cannot be shallow-copied safely, so when a shared custom
+        # `settings.tools` is paired with a callable `sensitive_data`, exclude `evaluate`
+        # upfront so tenant call order cannot change another tenant's toolset.
+        if callable(sensitive_data) and resolved_settings.tools is not None:
+            resolved_settings = _without_evaluate(resolved_settings)
+        self._settings = resolved_settings
         self._session_scope: Literal['call', 'agent'] = session_scope
         self._cdp_url = cdp_url
         self._shared_session: BrowserSession | None = None
@@ -755,17 +777,10 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         self.add_function(self.browse_web, name=_TOOL_NAME, sequential=session_scope == 'agent')
 
     async def _resolve_browser_profile(self, ctx: RunContext[AgentDepsT]) -> BrowserProfile | None:
-        if not is_profile_resolver(self._browser_profile):
-            assert self._browser_profile is None or isinstance(self._browser_profile, BrowserProfile)
-            return self._browser_profile
-        assert callable(self._browser_profile)
-        if inspect.iscoroutinefunction(self._browser_profile):
-            resolved: object = await self._browser_profile(ctx)
-        else:
-            # Constructing a `BrowserProfile` touches the filesystem (`set_default_downloads_path`),
-            # so run sync resolvers off the event loop.
-            raw = await anyio.to_thread.run_sync(self._browser_profile, ctx)
-            resolved = await raw if inspect.isawaitable(raw) else raw
+        profile = self._browser_profile
+        if profile is None or isinstance(profile, BrowserProfile):
+            return profile
+        resolved = await _call_resolver(profile, ctx)
         if resolved is not None and not isinstance(resolved, BrowserProfile):
             raise UserError('`BrowserUse.browser_profile` callable must return a `BrowserProfile` or `None`.')
         return resolved.model_copy(deep=True) if resolved is not None else None
@@ -773,27 +788,22 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
     async def _resolve_allowed_domains(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
         if not callable(self._allowed_domains):
             return self._allowed_domains
-        raw = self._allowed_domains(ctx)
-        resolved = cast(object, await raw if inspect.isawaitable(raw) else raw)
-        if not isinstance(resolved, list) or not all(
-            isinstance(domain, str) for domain in cast(list[object], resolved)
-        ):
+        resolved = await _call_resolver(self._allowed_domains, ctx)
+        if not _is_str_list(resolved):
             raise UserError('`BrowserUse.allowed_domains` callable must return a list of domain strings.')
-        domains = cast(list[str], resolved)
-        if not domains:
+        if not resolved:
             raise UserError(
                 '`BrowserUse.allowed_domains` callable must return a non-empty list of domain strings; '
                 'browser-use treats an empty list as unrestricted.'
             )
-        return normalize_allowed_domains(domains)
+        return normalize_allowed_domains(resolved)
 
     async def _resolve_sensitive_data(
         self, ctx: RunContext[AgentDepsT]
     ) -> tuple[_SensitiveData | None, dict[str, str], re.Pattern[str] | None]:
         if not callable(self._sensitive_data):
             return self._sensitive_data, self._secret_placeholders, self._secret_pattern
-        raw = self._sensitive_data(ctx)
-        resolved: object = await raw if inspect.isawaitable(raw) else raw
+        resolved = await _call_resolver(self._sensitive_data, ctx)
         if resolved is not None and not _is_valid_sensitive_data(resolved):
             raise UserError(
                 '`BrowserUse.sensitive_data` callable must return a mapping of strings or domain-scoped string '
@@ -806,8 +816,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
     async def _resolve_cdp_url(self, ctx: RunContext[AgentDepsT]) -> str | None:
         if not callable(self._cdp_url):
             return self._cdp_url
-        raw = self._cdp_url(ctx)
-        resolved: object = await raw if inspect.isawaitable(raw) else raw
+        resolved = await _call_resolver(self._cdp_url, ctx)
         if not isinstance(resolved, str) or not resolved.strip():
             raise UserError('`BrowserUse.cdp_url` callable must return a non-empty URL string.')
         return resolved

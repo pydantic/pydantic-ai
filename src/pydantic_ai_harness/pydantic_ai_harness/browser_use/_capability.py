@@ -190,7 +190,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
 
     Accepts a static mapping, or a sync/async callable `(ctx: RunContext) -> dict | None`
     resolved per `browse_web` call so concurrent tenant runs use isolated secrets and output
-    redactors (requires `session_scope='call'`).
+    redactors (requires `session_scope='call'`). When paired with a custom `agent_settings.tools`
+    instance, `evaluate` is excluded upfront so tool availability does not depend on tenant call order.
 
     Kept out of `repr()`, so the values do not reach a traceback, a log line, or a span
     attribute.
@@ -386,7 +387,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
                 self.sensitive_data if callable(self.sensitive_data) else copy_sensitive_data(self.sensitive_data)
             )
             browser_profile = self.browser_profile
-            if isinstance(browser_profile, BrowserProfile):
+            if sensitive_data is not None and isinstance(browser_profile, BrowserProfile):
                 browser_profile = browser_profile.model_copy(deep=True)
             allowed_domains = (
                 self.allowed_domains
