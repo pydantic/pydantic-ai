@@ -1181,6 +1181,57 @@ class TestToolset:
         assert ["Couldn't load capability 'repo'" in text for text in seen] == [False, True, True]
         assert ['Always answer in haiku.' in text for text in seen] == [False, False, True]
 
+    async def test_a_load_that_fails_after_queuing_a_file_sends_it_once_when_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A load that failed partway starts again from scratch, so a file it queued as data isn't sent twice."""
+        root = tmp_path.resolve()
+        _write(root / 'AGENTS.md', 'repo rules')
+        _write(root / 'packages' / 'AGENTS.md', 'package rules')
+        working_dir = root / 'packages' / 'foo'
+        working_dir.mkdir(parents=True)
+
+        # Each file below `'operator'` gets its source as it's queued as data: the second one fails, once.
+        from_workspace = WorkspaceSource.from_workspace
+        sources: list[str] = []
+
+        async def _fails_on_the_second(
+            cls: type[WorkspaceSource], workspace: Workspace, path: str, *, label: str | None = None
+        ) -> WorkspaceSource:
+            sources.append(path)
+            if len(sources) == 2:
+                raise RuntimeError('the lookup failed')
+            return await from_workspace(workspace, path, label=label)
+
+        monkeypatch.setattr(WorkspaceSource, 'from_workspace', classmethod(_fails_on_the_second))
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) <= 2:
+                call = DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id=f'c{len(seen)}')
+                yield {0: call}
+            else:
+                yield 'done'
+
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=working_dir)), authority='none')
+        repo = RepoContext[object](
+            id='repo', description='Repository context.', defer_loading=True, home_dir=root, nested_traversal=False
+        )
+        result = await Agent(FunctionModel(stream_function=respond), capabilities=[repo]).run('go', workspace=workspace)
+
+        # The first load queued one file before failing on the second; the retry queued both.
+        assert len(sources) == 4
+        assert ["Couldn't load capability 'repo'" in text for text in seen] == [False, True, True]
+        paths = [
+            part.path
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        ]
+        assert sorted(paths) == ['../../AGENTS.md', '../AGENTS.md']
+
     async def test_a_copy_loaded_mid_run_without_a_workspace_fails_the_run(self) -> None:
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
             yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
