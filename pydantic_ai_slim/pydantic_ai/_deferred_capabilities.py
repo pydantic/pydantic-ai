@@ -70,6 +70,19 @@ class LoadCapabilityReturn(TypedDict):
 DEFERRED_CAPABILITY_CATALOG_ID = 'deferred_capabilities'
 """The source key of the deferred capability catalog's instruction block, whose id is `capability:deferred_capabilities`."""
 
+
+def catalog_lists(catalog: str, capability_id: str) -> bool:
+    """Whether the catalog's text `catalog`, as the model received it, lists `capability_id` in the operator's voice.
+
+    The catalog is the framework's own block, rendered from the capabilities' ids and descriptions, never stored from
+    a client: `sanitize_messages` drops every instruction record. Each entry is a line of its own after the catalog's
+    first line, `- <id>: <description>` or `- <id>`, and an id can't contain `:`. Only the operator's own description,
+    spanning lines, could hold a line that reads as another entry.
+    """
+    entry = f'- {capability_id}'
+    return any(line == entry or line.startswith(f'{entry}: ') for line in catalog.splitlines()[1:])
+
+
 CAPABILITY_LOAD_KIND = ToolKind._core(  # pyright: ignore[reportPrivateUsage]
     'capability-load', args=LoadCapabilityArgs, content=LoadCapabilityReturn
 )

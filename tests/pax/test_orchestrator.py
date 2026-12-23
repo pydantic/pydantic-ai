@@ -492,6 +492,9 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
             'a message the interrupted turn left unread reached the next one'
         )
 
+        # Sent before the answered turn settles, the prompt would wait behind it, and `session_wait` would report that
+        # turn's answer instead of the new question (#19778).
+        await made.settled(first)
         await tools.session_send(made.ctx, first, 'ask')
         assert 'asks:' in await tools.session_wait(made.ctx, first, timeout=10)
         [blocked] = in_flight.live()
