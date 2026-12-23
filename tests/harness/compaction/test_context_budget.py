@@ -17,6 +17,7 @@ from typing_extensions import TypeVar
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionRequest, CompactionResult, Hooks
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
@@ -42,10 +43,8 @@ from pydantic_ai.models.instrumented import InstrumentationSettings, Instrumente
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
-    ContextUsage,
     ContextUsageMeasuredEvent,
     RelevanceCompaction,
     ReportContextUsage,
@@ -58,7 +57,6 @@ from pydantic_ai_harness.compaction import (
     estimate_token_count,
     resolve_context_window,
 )
-from pydantic_ai_harness.compaction._shared import resolve_token_trigger
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
 
 from ._compact import CompactPastMessages, compacted
@@ -82,8 +80,12 @@ class _FakeModel:
     model_id: str = 'anthropic:claude-sonnet-4-6'
     context_window: int | None = None
 
+    @property
+    def model_name(self) -> str:
+        return self.model_id.rpartition(':')[2]
 
-def _ctx(model: Any = None) -> Any:
+
+def _ctx(model: Any = None, *, emitted: list[ContextUsageMeasuredEvent] | None = None) -> Any:
     """Minimal `RunContext`-like object for driving a monitor's `before_model_request` hook."""
 
     @dataclasses.dataclass
@@ -101,7 +103,21 @@ def _ctx(model: Any = None) -> Any:
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
 
-    return _FakeCtx(model=model)
+    ctx = _FakeCtx(model=model)
+    if emitted is not None:
+        ctx.emitted = emitted
+    return ctx
+
+
+def _usage_hooks() -> tuple[Hooks[object], list[ContextUsageMeasuredEvent]]:
+    hooks = Hooks[object]()
+    seen: list[ContextUsageMeasuredEvent] = []
+
+    @hooks.on.event(ContextUsageMeasuredEvent)
+    async def record(ctx: RunContext[object], event: ContextUsageMeasuredEvent) -> None:
+        seen.append(event)
+
+    return hooks, seen
 
 
 def _request_context(messages: list[ModelMessage], model: _FakeModel | None = None) -> ModelRequestContext:
@@ -238,24 +254,16 @@ class TestReportContextUsageInARun:
 
     async def test_test_model_resolves_to_the_fallback(self):
         """`test:test` is not in the registry, so `max_fraction` is inert without a fallback."""
-        seen: list[ContextUsage] = []
-        agent = Agent(TestModel(), capabilities=[ReportContextUsage(on_usage=seen.append)])
+        hooks, seen = _usage_hooks()
+        agent = Agent(TestModel(), capabilities=[ReportContextUsage(), hooks])
 
         await agent.run('go')
 
         assert (seen[0].window_tokens, seen[0].resolved) == (DEFAULT_CONTEXT_WINDOW, False)
 
     async def test_a_model_profile_window_resolves(self):
-        """With a model that can't stream: measuring doesn't make the run stream its requests."""
-        seen: list[ContextUsage] = []
-
-        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart('ok')])
-
-        agent = Agent(
-            FunctionModel(respond, profile={'context_window': 32_000}),
-            capabilities=[ReportContextUsage(on_usage=seen.append)],
-        )
+        hooks, seen = _usage_hooks()
+        agent = Agent(TestModel(profile={'context_window': 32_000}), capabilities=[ReportContextUsage(), hooks])
 
         await agent.run('go')
 
@@ -263,10 +271,10 @@ class TestReportContextUsageInARun:
 
     async def test_a_real_fallback_model_uses_the_configured_fallback(self):
         """A real `FallbackModel` reports a composite id, so resolution fails and the fallback stands in."""
-        seen: list[ContextUsage] = []
+        hooks, seen = _usage_hooks()
         agent = Agent(
             FallbackModel(TestModel(), TestModel()),
-            capabilities=[ReportContextUsage(on_usage=seen.append, fallback_context_window=32_000)],
+            capabilities=[ReportContextUsage(fallback_context_window=32_000), hooks],
         )
 
         await agent.run('go', message_history=_history(2))
@@ -275,12 +283,11 @@ class TestReportContextUsageInARun:
 
     async def test_by_default_a_compaction_is_not_measured_again(self):
         """Without `measure_after_compaction` there's no event listener, so a model that can't stream still works."""
-        seen: list[ContextUsage] = []
 
         def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[TextPart('ok')])
 
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append, context_window=20_000)
+        monitor: ReportContextUsage[None] = ReportContextUsage(context_window=20_000)
         agent = Agent(
             FunctionModel(respond),
             deps_type=type(None),
@@ -290,17 +297,22 @@ class TestReportContextUsageInARun:
         await agent.run('go', message_history=_history(6))
 
         assert not monitor.has_on_event
-        assert [reading.used_tokens for reading in seen] == snapshot([1215])
-
-    async def test_a_compaction_is_followed_by_a_reading_of_the_compacted_history(self):
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(
-            on_usage=seen.append, context_window=20_000, measure_after_compaction=True
-        )
+        hooks, seen = _usage_hooks()
         agent = Agent(
             TestModel(),
             deps_type=type(None),
-            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor, hooks],
+        )
+        await agent.run('go', message_history=_history(6))
+        assert [reading.used_tokens for reading in seen] == snapshot([1215])
+
+    async def test_a_compaction_is_followed_by_a_reading_of_the_compacted_history(self):
+        hooks, seen = _usage_hooks()
+        monitor: ReportContextUsage[None] = ReportContextUsage(context_window=20_000, measure_after_compaction=True)
+        agent = Agent(
+            TestModel(),
+            deps_type=type(None),
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor, hooks],
         )
 
         await agent.run('go', message_history=_history(6))
@@ -335,10 +347,10 @@ class TestRequestModelIsTheOneResolved:
 
     async def test_report_context_usage(self, monkeypatch: pytest.MonkeyPatch):
         self._windows(monkeypatch, run=10_000_000, request=1_000)
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
+        seen: list[ContextUsageMeasuredEvent] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage()
 
-        await monitor.before_model_request(_ctx(self.RUN), _request_context(_history(2), self.REQUEST))
+        await monitor.before_model_request(_ctx(self.RUN, emitted=seen), _request_context(_history(2), self.REQUEST))
 
         assert seen[0].window_tokens == 1_000
 
@@ -573,6 +585,46 @@ class TestLimitWarnerFraction:
 
         assert 'Context window:' in ctx.enqueued[-1].content
 
+    async def test_a_recorded_window_wins_over_the_models(self, monkeypatch: pytest.MonkeyPatch):
+        """The window the history recorded for the request's model is read first, as `CompactionThreshold` reads it.
+
+        A durable replay then warns as the recorded run did, even when the model now reports another window.
+
+        Not a VCR test: the window is chosen from metadata on the recorded history before any provider exchange, and a
+        recorded request can't give a model a registry window that differs from the one its history recorded.
+        """
+        _fixed_window(monkeypatch, 10_000_000)
+        capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
+        model = _FakeModel()
+        history = _history(6)
+        response = history[-1]
+        assert isinstance(response, ModelResponse)
+        mark_context_window(response, model.model_name, 1_000)
+        request_context = _request_context([*history, ModelRequest(parts=[UserPromptPart('next')])], model)
+
+        ctx = _ctx()
+        await capability.before_model_request(ctx, request_context)
+
+        assert 'Context window:' in ctx.enqueued[-1].content, 'the resolved 10M window would have stayed quiet'
+
+    async def test_a_window_recorded_for_another_model_is_ignored(self, monkeypatch: pytest.MonkeyPatch):
+        """Only a window recorded for the request's model counts; one recorded for another model is skipped.
+
+        Not a VCR test: the window is chosen from metadata on the recorded history before any provider exchange.
+        """
+        _fixed_window(monkeypatch, 10_000_000)
+        capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
+        history = _history(6)
+        response = history[-1]
+        assert isinstance(response, ModelResponse)
+        mark_context_window(response, 'another-model', 1_000)
+        request_context = _request_context([*history, ModelRequest(parts=[UserPromptPart('next')])])
+
+        ctx = _ctx()
+        await capability.before_model_request(ctx, request_context)
+
+        assert ctx.enqueued == []
+
     async def test_stays_quiet_below_the_threshold(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 10_000_000)
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.9)
@@ -605,14 +657,9 @@ class TestLimitWarnerFraction:
 # ---------------------------------------------------------------------------
 
 
-class TestContextUsage:
-    def test_fraction_is_used_over_window(self):
-        assert ContextUsage(used_tokens=250, window_tokens=1_000, resolved=True).fraction == 0.25
-
-
 class TestReportContextUsage:
     async def test_emits_without_a_callback(self, monkeypatch: pytest.MonkeyPatch):
-        """The documented shape: no `on_usage`, so the event is the only reading."""
+        """The event is the only reading."""
         _fixed_window(monkeypatch, 1_000)
         monitor: ReportContextUsage[None] = ReportContextUsage()
         ctx = _ctx()
@@ -628,11 +675,11 @@ class TestReportContextUsage:
 
     async def test_reports_before_each_request(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 1_000)
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
+        seen: list[ContextUsageMeasuredEvent] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage()
 
         request_context = _request_context(_history(2))
-        assert await monitor.before_model_request(_ctx(), request_context) is request_context
+        assert await monitor.before_model_request(_ctx(emitted=seen), request_context) is request_context
 
         assert len(seen) == 1
         assert seen[0].window_tokens == 1_000
@@ -641,7 +688,7 @@ class TestReportContextUsage:
 
     async def test_never_edits_the_history(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 1_000)
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=lambda _: None)
+        monitor: ReportContextUsage[None] = ReportContextUsage()
         messages = _history(3)
         request_context = _request_context(messages)
 
@@ -649,57 +696,44 @@ class TestReportContextUsage:
 
         assert request_context.messages == messages
 
-    async def test_an_async_callback_is_awaited(self, monkeypatch: pytest.MonkeyPatch):
-        _fixed_window(monkeypatch, 1_000)
-        seen: list[ContextUsage] = []
-
-        async def record(usage: ContextUsage) -> None:
-            seen.append(usage)
-
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=record)
-
-        await monitor.before_model_request(_ctx(), _request_context(_history(2)))
-
-        assert len(seen) == 1
-
     async def test_override_skips_resolution(self, monkeypatch: pytest.MonkeyPatch):
         def _explode(_model_ref: str) -> int | None:  # pragma: no cover -- must not be called
             raise AssertionError('an explicit window must not consult the registry')
 
         _patch_snapshot(monkeypatch, _explode)
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append, context_window=4_242)
+        seen: list[ContextUsageMeasuredEvent] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage(context_window=4_242)
 
-        await monitor.before_model_request(_ctx(), _request_context(_history(2)))
+        await monitor.before_model_request(_ctx(emitted=seen), _request_context(_history(2)))
 
         assert (seen[0].window_tokens, seen[0].resolved) == (4_242, True)
 
     async def test_falls_back_for_an_unknown_model(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, None)
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
+        seen: list[ContextUsageMeasuredEvent] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage()
 
-        await monitor.before_model_request(_ctx(), _request_context(_history(2)))
+        await monitor.before_model_request(_ctx(emitted=seen), _request_context(_history(2)))
 
         assert (seen[0].window_tokens, seen[0].resolved) == (DEFAULT_CONTEXT_WINDOW, False)
 
     async def test_custom_fallback(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, None)
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append, fallback_context_window=32_000)
+        seen: list[ContextUsageMeasuredEvent] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage(fallback_context_window=32_000)
 
-        await monitor.before_model_request(_ctx(), _request_context(_history(2)))
+        await monitor.before_model_request(_ctx(emitted=seen), _request_context(_history(2)))
 
         assert seen[0].window_tokens == 32_000
 
     async def test_each_request_resolves_independently(self, monkeypatch: pytest.MonkeyPatch):
-        seen: list[ContextUsage] = []
-        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append)
+        seen: list[ContextUsageMeasuredEvent] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage()
 
         _fixed_window(monkeypatch, 1_000)
-        await monitor.before_model_request(_ctx(), _request_context(_history(2)))
+        await monitor.before_model_request(_ctx(emitted=seen), _request_context(_history(2)))
         _fixed_window(monkeypatch, 2_000)
-        await monitor.before_model_request(_ctx(), _request_context(_history(2)))
+        await monitor.before_model_request(_ctx(emitted=seen), _request_context(_history(2)))
 
         assert [reading.window_tokens for reading in seen] == [1_000, 2_000]
 
@@ -841,14 +875,9 @@ class TestCompactNow:
         assert span.attributes['compaction.handler'] == 'sliding_window'
         assert len(result) < 8
 
-    async def test_a_tokenizer_is_ignored_in_favor_of_the_strategys(self):
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`compact_now\(tokenizer=\.\.\.\)` is deprecated and ignored'
-        ):
-            result = await compact_now(
-                SlidingWindowCompaction(keep_messages=2), _history(4), model=TestModel(), tokenizer=len
-            )
-        assert len(result) < 8
+    async def test_tokenizer_is_removed(self):
+        with pytest.raises(TypeError, match='tokenizer'):
+            await compact_now(SlidingWindowCompaction(keep_messages=2), _history(4), model=TestModel(), tokenizer=len)  # pyright: ignore[reportCallIssue]
 
 
 class TestManualCompactionSemantics:
@@ -1089,35 +1118,6 @@ class TestSummarizerMustWriteText:
                 content='Summary.', metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()}
             )
         ]
-
-
-class _FakeRealtimeModel(AbstractModel):
-    """A realtime model: an `AbstractModel` that is deliberately not a request-response `Model`."""
-
-    @property
-    def model_name(self) -> str:
-        return 'gpt-4o-realtime-preview'
-
-    @property
-    def system(self) -> str:
-        return 'openai'
-
-
-class TestRealtimeModel:
-    """A realtime session never compacts (its history can't change mid-run), so these are type-level guards."""
-
-    def test_a_realtime_model_resolves_to_no_trigger(self):
-        model = _FakeRealtimeModel()
-        assert model.model_id == 'openai:gpt-4o-realtime-preview'
-        assert resolve_token_trigger(None, 0.5, model) is None
-        assert resolve_token_trigger(1_000, None, model) is None
-
-    def test_a_request_response_model_still_resolves(self):
-        assert resolve_token_trigger(1_000, None, TestModel()) == 1_000
-        assert resolve_token_trigger(None, None, TestModel()) is None
-
-
-pytestmark = [pytest.mark.filterwarnings('ignore::pydantic_ai_harness.HarnessDeprecationWarning')]
 
 
 class _RealtimeModel(AbstractModel):

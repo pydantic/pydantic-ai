@@ -682,6 +682,94 @@ class TestPermissions:
         """The defaults match a program named with a Windows suffix such as `.exe`, as rules do."""
         assert await _verdict(command, [], 'auto') == verdict
 
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('git -C sub clean -fd', 'ask'),
+            ('git -C sub reset --hard', 'ask'),
+            ('git -C sub push origin main', 'ask'),
+            ('git --no-pager push', 'ask'),
+            ('git -P clean -fd', 'ask'),
+            ('git -c core.pager=cat clean -fd', 'ask'),
+            ('git --work-tree=tree reset --hard', 'ask'),
+            ('git --work-tree tree clean -fd', 'ask'),
+            ('git --namespace ns push', 'ask'),
+            ('git --git-dir x push', 'ask'),
+            ('git --config-env x push', 'ask'),
+            ('git --attr-source x push', 'ask'),
+            ('git --shallow-file x push', 'ask'),
+            ('git --super-prefix x push', 'ask'),
+            ('git --bare push', 'ask'),
+            ('git --exec-path push', 'ask'),
+            ('git --help push', 'ask'),
+            ('git -C a -C b push', 'ask'),
+            ('git --no-pager -c core.pager=cat -C sub clean -fd', 'ask'),
+            ('git -C "sub dir" clean -fd', 'ask'),
+            ("git -C 'sub dir' push", 'ask'),
+            ('git -C sub\\ dir clean -fd', 'ask'),
+            ('git -C "a \\" b" push', 'ask'),
+            ('git -C C:\\repo\\ push', 'ask'),
+            ('git -C "C:\\my repo\\" clean', 'ask'),
+            ('GIT.EXE -C sub PUSH', 'ask'),
+            ('& "C:\\Program Files\\Git\\bin\\git.exe" -C sub push', 'ask'),
+            ('cd sub && git -C .. push', 'ask'),
+            ('git -C sub status', 'allow'),
+            ('git --no-pager log --oneline', 'allow'),
+            ('git --no-pager log push', 'allow'),
+            ('git -p stash push', 'allow'),
+            ('git -C push status', 'allow'),
+            ('git -C sub log --grep=push', 'allow'),
+            ('git -C sub commit -m push', 'allow'),
+            ('git --unknown value push', 'allow'),
+            ('ls .git -la push', 'allow'),
+            ('git -C sub; echo push', 'allow'),
+            ('git -C x; -c y push', 'allow'),
+            ('git -C x& -c y push', 'allow'),
+            ('git -C x| -c y push', 'allow'),
+            ('git -C x< -c y push', 'allow'),
+            ('git -C x> -c y push', 'allow'),
+            ('git -C sub"push', 'allow'),
+            ('git -C' + ' a\\ -c\\' * 20 + ' status', 'allow'),
+            ('git' + ' -c "a"' * 20 + ' status', 'allow'),
+            ('git' + ' -c git' * 20 + ' status', 'allow'),
+        ],
+    )
+    async def test_ask_commands_skip_git_global_options(self, command: str, verdict: str) -> None:
+        """`git -C sub push` runs `git push`, so the options before git's subcommand are skipped, with their values.
+
+        An option outside git's value-taking options takes no value, so `git --no-pager log push` is still a `git log`, and
+        `git --unknown value push` is not a push. The last three rows repeat an option whose value could be read more than
+        one way, or holds another `git`.
+        """
+        assert await _verdict(command, [], 'auto') == verdict
+
+    @pytest.mark.parametrize(
+        ('ask_commands', 'command', 'verdict'),
+        [
+            (['git commit'], 'git -C sub commit -m note', 'ask'),
+            (['\\bgit\\s+commit\\b'], 'git -C sub commit -m note', 'ask'),
+            (['\\bgit\\s+commit\\b'], 'git -C sub status', 'allow'),
+            (['\\bgit\\s+-C\\b'], 'git -C sub status', 'ask'),
+            (['\\brm\\b'], 'git -C sub push', 'allow'),
+            ([], 'git -C sub push', 'allow'),
+        ],
+    )
+    async def test_own_ask_commands_skip_git_global_options(
+        self, ask_commands: list[str], command: str, verdict: str
+    ) -> None:
+        """A caller's own patterns are searched for the same way, and a list without the git patterns asks about none."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': command})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_SHELL_TOOL],
+            capabilities=[Permissions('auto', ask_commands=ask_commands)],
+        )
+
+        result = await agent.run('go')
+
+        assert ('ask' if isinstance(result.output, DeferredToolRequests) else 'allow') == verdict
+
 
 def _run_command(command: str) -> str:
     return 'ran'
@@ -4550,7 +4638,6 @@ class TestInheritedInDurableUnits:
         return SubAgentToolset[object](
             agents={'worker': SubAgent(worker)},
             forward_usage=False,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',

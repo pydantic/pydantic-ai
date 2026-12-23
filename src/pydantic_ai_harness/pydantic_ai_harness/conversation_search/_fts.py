@@ -122,6 +122,7 @@ def _keys_fingerprint() -> str:
         ModelRequest(
             parts=[
                 SystemPromptPart(content='probe', timestamp=at),
+                SystemPromptPart(content='probe', timestamp=at, scope='request'),
                 UserPromptPart(
                     content=[
                         'probe',
@@ -413,7 +414,7 @@ def _keys(message: ModelMessage, parts: Sequence[str] | None = None) -> _Keys:
 
 
 def _words(message: ModelMessage) -> list[str]:
-    return tokenize(format_message(message, terms=None))
+    return tokenize(format_message(message))
 
 
 @dataclass(eq=False)

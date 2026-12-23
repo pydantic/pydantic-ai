@@ -1019,8 +1019,8 @@ async def test_busy_delivery_waits_for_tools_and_reaches_next_feasible_model_req
         if expected:
             assert not live.interrupts.active
             live.paint()
-            check_checkpoint('Steering delivered: 1')
-            assert 'Steering at next checkpoint' not in '\n'.join(live.frame())
+            assert Text.from_ansi(live.frame()[-1]).plain.startswith(toolbar)
+            assert 'Steering' not in '\n'.join(live.frame())
             assert live.buffer.text == ''
         assert 'older' not in prompts
         assert any(
