@@ -17,6 +17,7 @@ from typing import Final, Literal, TypeGuard, assert_never
 
 from typing_extensions import TypedDict
 
+from ._capability_code import owns_no_conversation
 from ._file_input import InlinesTextFile, text_file_content
 from ._framing import (
     _NOTE_IDENTIFIER,  # pyright: ignore[reportPrivateUsage]
@@ -108,12 +109,17 @@ def is_lowered_system_prompt_part(
     """Whether `part` is a `SystemPromptPart` below `'operator'` that isn't its conversation's own system prompt.
 
     In a conversation the capability `owner` holds with a model of its own (see `conversation_owner`), a system prompt
-    that capability built is the conversation's system prompt.
+    that capability built is the conversation's system prompt. One a capability with no `id` built is no conversation's
+    own, even where the owner's `id` is the name it was stamped with (see `UnownedCapabilityId`).
     """
     if not isinstance(part, SystemPromptPart) or part.source.authority == 'operator':
         return False
     source = part.source
-    return owner is None or not (isinstance(source, CapabilitySource) and source.capability_id == owner[0])
+    return owner is None or not (
+        isinstance(source, CapabilitySource)
+        and source.capability_id == owner[0]
+        and not owns_no_conversation(source.capability_id)
+    )
 
 
 def _as_data(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> ModelRequestPart:

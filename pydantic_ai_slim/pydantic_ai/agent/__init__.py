@@ -86,7 +86,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
-from .._capability_code import CONVERSATION_OWNER_VAR, is_synthetic_capability_id, running_capability
+from .._capability_code import CONVERSATION_OWNER_VAR, owns_no_conversation, running_capability
 from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
@@ -533,7 +533,7 @@ def _conversation_owner(run_ctx: RunContext[Any]) -> tuple[str, _messages.Author
     stamp, so the run frames every system prompt below `'operator'`, the owner's own included.
     """
     running = running_capability()
-    if running is None or is_synthetic_capability_id(running[0]):
+    if running is None or owns_no_conversation(running[0]):
         return None
     # Read via `__dict__`: a durable unit's context doesn't carry the registry and raises on regular attribute access.
     if running[0] in (run_ctx.__dict__.get('capabilities') or {}):

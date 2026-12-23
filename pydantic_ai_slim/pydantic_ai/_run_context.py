@@ -38,7 +38,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
-from ._capability_code import capability_code, operator_scope, running_capability
+from ._capability_code import UnownedCapabilityId, capability_code, operator_scope, running_capability
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
@@ -2461,7 +2461,8 @@ def capability_ceiling(
     ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
     if ceiling == 'operator':
         return None
-    return capability_id or type(capability).__name__, ceiling
+    # Without an id, its class names it: not a stable key, so it owns no conversation (see `UnownedCapabilityId`).
+    return capability_id or UnownedCapabilityId(type(capability).__name__), ceiling
 
 
 def running_capability_code(ctx: RunContext[Any], hook: _CapabilityHook | None = None) -> AbstractContextManager[None]:

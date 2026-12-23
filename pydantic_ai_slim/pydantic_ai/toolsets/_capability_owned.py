@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Generic, Self
 
 import anyio
 
-from .._capability_code import capability_code, operator_scope
+from .._capability_code import UnownedCapabilityId, capability_code, operator_scope
 from .._run_context import AgentDepsT, RunContext, running_capability_code
 from ..messages import InstructionPart
 from ._definition_authority import DefinitionAuthorityToolset
@@ -403,7 +403,7 @@ def _running_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapa
     registry: dict[str, AbstractCapability[AgentDepsT]] = ctx.__dict__.get('capabilities') or {}
     return next(
         (capability_id for capability_id, registered in registry.items() if registered is capability),
-        type(capability).__name__,
+        UnownedCapabilityId(type(capability).__name__),
     )
 
 
