@@ -180,6 +180,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     trust_scope,
 )
 from pydantic_ai_pax.ui import telemetry
+from pydantic_ai_pax.ui.copy_response import copy_command
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
@@ -212,6 +213,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
+from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text, local_copy_command
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
@@ -954,6 +956,15 @@ def _register_builtin_commands(
             description='Show retained history and auxiliary cost and tokens',
             handler=lambda _: sessions.cost(),
             during_turn=True,
+        )
+    )
+    commands.register(
+        Command(
+            name='copy',
+            description="Copy the last response's Markdown to the clipboard; /copy N copies the Nth-latest",
+            handler=lambda args: copy_command(args, messages=shell().session.messages, copy=shell().copy),
+            during_turn=True,
+            args_during_turn=True,
         )
     )
     commands.register(Command(name='exit', description='Quit Pax', handler=lambda _: 'Goodbye.'))
@@ -1960,6 +1971,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self._inbox.wake()
         self.live_session.changed()
+        return True
+
+    def copy(self, text: str) -> bool:
+        """Put `text` on the clipboard, as a drag over the transcript does; `False` when nothing can.
+
+        Without a clipboard command, only the terminal can copy, over OSC 52: a session with no terminal, like one
+        the browser opened on a server, has none to ask.
+        """
+        # While the editor is open this is its surface, which sends the OSC 52 request to the terminal between frames.
+        output = self.console.file
+        if local_copy_command() is None and not output.isatty():
+            return False
+        copy_text(text, output=output)
         return True
 
     def request_reload(self, args: list[str]) -> str:
