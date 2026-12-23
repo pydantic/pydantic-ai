@@ -1033,12 +1033,7 @@ class TestRunControls:
 
         def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             step = len([message for message in messages if isinstance(message, ModelResponse)])
-            return ModelResponse(
-                parts=[
-                    ToolCallPart('act', {}, tool_call_id=f'{step}-a'),
-                    ToolCallPart('act', {}, tool_call_id=f'{step}-b'),
-                ]
-            )
+            return ModelResponse(parts=[ToolCallPart('act', {}, tool_call_id=f'act-{step}')])
 
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
@@ -1053,10 +1048,11 @@ class TestRunControls:
             capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
         )
         usage = RunUsage()
-        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 3'):
-            await parent.run('go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=3))
-        # The `delegate_task` call and the child's first two: its second batch of two would pass the limit.
-        assert ran == ['act', 'act']
+        with pytest.raises(UsageLimitExceeded, match='tool_calls_limit of 2'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=2))
+        # The `delegate_task` call, reserved while it runs, and the child's first: its second would pass the limit,
+        # which it would leave room for if the delegating call didn't count.
+        assert ran == ['act']
 
     async def test_nested_child_with_own_budget_stops_at_the_top_level_limit(self) -> None:
         # The limit of every run above a child applies to it, not only its parent's own budget.
