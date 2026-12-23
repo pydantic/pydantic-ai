@@ -3190,7 +3190,13 @@ async def test_report_delivered_into_a_request_whose_model_fails_is_queued_again
                 capabilities=[DelegationReports(owner, conversation_id='parent', priority='asap')],
             )
             result = await followup.run('next turn', conversation_id='parent')
-        reports = [part for message in result.all_messages() for part in message.parts if is_task_report(part)]
+        reports = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if is_task_report(part)
+        ]
         assert len(reports) == 1
         assert record.delivered
         assert not owner.reports(conversation_id='parent')

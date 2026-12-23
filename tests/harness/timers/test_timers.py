@@ -504,7 +504,7 @@ async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again
     """A wake-up counts as delivered only once the model answers the request that carried it (#19678).
 
     The model fails after the wake-up entered its request, and the host retries from the history it had before that
-    run, which doesn't hold the wake-up: the retry still gets it. `run_stream()` confirms it once the stream finishes.
+    run, which doesn't hold the wake-up: the retry still gets it, under `run_stream()` too.
     """
     clock = FakeClock()
     woken: list[str | None] = []
@@ -549,8 +549,12 @@ async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again
         assert woken == ['c1', 'c1']
 
 
-async def test_wakeup_the_model_answered_is_delivered_even_if_a_later_step_fails() -> None:
-    """Once the model answers the request carrying a wake-up, it's delivered, though a tool it then calls fails."""
+@pytest.mark.parametrize('streaming', [False, True], ids=['run', 'run_stream'])
+async def test_wakeup_the_model_answered_is_delivered_even_if_a_later_step_fails(streaming: bool) -> None:
+    """Once the model answers the request carrying a wake-up, it's delivered, though a tool it then calls fails.
+
+    Under `run_stream()` too, where the run fails before it ends, so only the answer confirms the wake-up.
+    """
     clock = FakeClock()
     woken: list[str | None] = []
     registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
@@ -570,7 +574,11 @@ async def test_wakeup_the_model_answered_is_delivered_even_if_a_later_step_fails
             raise RuntimeError('tool failed')
 
         with pytest.raises(RuntimeError, match='tool failed'):
-            await agent.run(None)
+            if streaming:
+                async with agent.run_stream(None) as stream:
+                    await stream.get_output()  # pragma: no cover
+            else:
+                await agent.run(None)
         assert not registry.waiting(conversation_id='c1')
         assert woken == ['c1']
 
