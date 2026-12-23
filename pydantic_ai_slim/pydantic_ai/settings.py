@@ -206,7 +206,8 @@ class ModelSettings(TypedDict, total=False):
 
     * OpenAI
     * Anthropic (not sent with thinking, unless it is `1`)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -240,7 +241,8 @@ class ModelSettings(TypedDict, total=False):
     * OpenAI
     * Anthropic (not sent below `0.95` with thinking, nor together with a temperature on Claude Haiku 4.5,
       Sonnet 4.5 and 4.6, and Opus 4.5 and 4.6)
-    * Google
+    * Google (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Groq
     * Cohere
     * Mistral
@@ -270,6 +272,8 @@ class ModelSettings(TypedDict, total=False):
 
     * Anthropic (not sent with thinking)
     * Google GenerateContent
+      (not sent for Gemini 3.5 Flash and 3.5 Flash-Lite on the Gemini API, or for Gemini 3.6 Flash,
+      3.7 Flash, 3.8 Flash or Gemini 4 models, which Google documents as ignoring it)
     * Cohere
     * Bedrock (Anthropic and Amazon Nova models only, and not with thinking on Claude)
     """
@@ -793,7 +797,7 @@ class ModelSettings(TypedDict, total=False):
       and Vertex SDK clients)
     * Bedrock (Anthropic and Amazon Nova models; as `bedrock_cache_instructions`,
       `bedrock_cache_tool_definitions` and `bedrock_cache_messages`; Amazon Ergo models instructions only,
-      as `bedrock_cache_instructions` without an explicit `ttl` from `cache`)
+      as `bedrock_cache_instructions` without an explicit `ttl`)
     * OpenRouter (Anthropic and Gemini models only; as `openrouter_cache_instructions`,
       `openrouter_cache_tool_definitions` and `openrouter_cache_messages`)
     * OpenAI (GPT-5.6 and later on the OpenAI API and the Azure OpenAI v1 API; as `openai_prompt_cache_options` and

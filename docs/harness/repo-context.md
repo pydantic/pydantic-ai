@@ -9,8 +9,6 @@ Load a repository's coding-assistant instruction files (`AGENTS.md`/`CLAUDE.md`)
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/repo_context/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Repo Context: load the instruction files a repo already has
@@ -203,11 +201,20 @@ resolving symlinks, so a link such as
 skipped, while the directories above it are still surfaced. A directory holding
 a `.git` file is skipped as well: that's how Git marks a submodule (and a linked
 worktree), a separate repository whose instruction files aren't the project's.
+So is a directory that the working directory's `.gitmodules` lists as a submodule
+`path`, whatever its own `.git` entry is: an old-form submodule keeps its
+repository in a `.git` directory, and one checked out without its `.git` file
+has none. Only the working directory's `.gitmodules` is read, once per run, so
+below the repository root submodules are told apart by their `.git` entry
+alone; a missing `.gitmodules`, or a directory in its place, lists none. If it
+exists but can't be read, `RepoContext` warns and sends every nested instruction
+file as data for that run, since it can't tell a submodule without its `.git`
+file from an ordinary directory.
 The working directory itself is never skipped, and `nested_exclude=()` leaves
-the `.git` check in place. A directory holding a `.git` directory, such as a
-repository cloned into the project, is surfaced, but only as data: its files
-are the workspace's, not necessarily the project's, so they never go out in the
-application's voice.
+the `.git` and `.gitmodules` checks in place. A directory holding a `.git`
+directory that `.gitmodules` doesn't list, such as a repository cloned into the
+project, is surfaced, but only as data: its files are the workspace's, not
+necessarily the project's, so they never go out in the application's voice.
 
 With nested traversal on, the instructions also tell the model how instruction
 files relate: each applies to its own directory and everything below it, the
@@ -226,12 +233,6 @@ traversal that resolves outside the working directory is ignored: it is not nest
 the workspace, so there is no nested context to surface. Each directory in the
 chain must itself resolve inside the working directory, so a symlinked directory
 in the path can't surface an instruction file from outside it.
-
-`traversal_tool_names` and `traversal_path_arg` are deprecated. Setting either
-to a non-default value emits `HarnessDeprecationWarning` and keeps the old
-tool-name and argument sniffing path active for hosts that do not emit events.
-With the defaults, sniffing is disabled, so a `FileSystem` event cannot deliver
-the same note twice.
 
 ## Trust
 
@@ -287,6 +288,10 @@ Injecting file contents into the system prompt costs prompt-cache stability: a c
 - Strategy 1 reads its files once at run start and injects them as system instructions, so the cached prefix stays byte-identical across the turns of a run. If a file changes between runs of the same conversation, the change is [appended](../agent.md#appending-instruction-changes), as a diff when that's shorter, instead of rewriting the prefix.
 - Strategy 3 is volatile (it depends on which directory was just touched), so its note is enqueued in the message tail, never in the system prompt, and cannot invalidate the cached prefix.
 
+## Two of them
+
+`RepoContext` declares the default `id` `'repo_context'`, since two would read the same files from the run's workspace. Two on one agent, such as one of your own beside the one `Coder` bundles, combine into one: list options such as `filenames` are unioned, and any other option both set takes the later value. A `RepoContext` passed to a run replaces the agent's instead of combining with it. To keep two apart, give one its own `id`.
+
 ## Configuration
 
 ```python {test="skip - signature listing with defaults, not a complete call"}
@@ -305,13 +310,9 @@ RepoContext(
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party'),  # fnmatch patterns Strategy 3 skips
     nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
-    traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
-    traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
 )
 ```
-
-`workspace_dir=` is deprecated and ignored: the working directory comes from the workspace.
 
 ## Scope
 
@@ -329,9 +330,11 @@ Nested traversal now sends a nested instruction file in the voice its own author
 
 Nested traversal now sends a nested instruction file again when it changed since a note in the conversation inlined it. To compare them, a run's first traversal of such a directory makes the workspace calls a first surface makes, so a durable run that traversed one before the upgrade records fewer workspace calls than its replay makes: let such runs finish or version the deployment first.
 
+Nested traversal now also skips a directory the working directory's `.gitmodules` lists as a submodule, even when its `.git` entry is a directory or missing; before, such a directory was surfaced as data or, without a `.git` entry, as an ordinary directory. With nested traversal on, each run reads `.gitmodules` once as it starts, one more workspace call. A durable run recorded before the upgrade replays without that read on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
+
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](../logfire.md#workspace-spans). Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](../logfire.md#workspace-spans).
 
 ## Further reading
 

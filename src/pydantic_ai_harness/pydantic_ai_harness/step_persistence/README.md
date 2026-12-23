@@ -26,8 +26,6 @@ also run the agent on
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/step_persistence/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Step Persistence: save a run so you can continue or fork it later
@@ -778,8 +776,7 @@ async def move_heads(
 local session store behind Pax's resume browser: alongside the messages it
 keeps Pax's workspace, title, naming, and busy-process metadata. It was
 called `SqliteConversationStore` before the [conversation
-stores](../conversation_store/) took that name; the old name still imports from
-this module, with a `HarnessDeprecationWarning`. For conversations in an
+stores](../conversation_store/) took that name. For conversations in an
 application, use core's `ConversationStore`; to copy heads already saved here,
 see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
 A conversation head is separate from run checkpoints: it includes accepted
@@ -839,13 +836,6 @@ it. `listing(forked_from=...)` filters by it.
 
 The database is created owner-only where supported and is not encrypted. There
 is no automatic conversation TTL or media garbage collection.
-
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import; Pax now has its own copy, and the
-conversation store is unaffected. Copy what you use before the module is removed
-in a future release. Until then, `SessionNamer` users must join the worker
-before closing its model clients or storage; failed or timed-out naming requests
-may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 

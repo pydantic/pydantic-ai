@@ -636,6 +636,8 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
+        *,
+        can_continue: bool = True,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         """Run the node's lifecycle with this run's `user_id` as what a run started from it inherits.
 
@@ -643,6 +645,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         another task, each start nested runs as their own user. The node is a step of the run (see `run_step_scope`):
         its run context, and what the run's `wrap_run` and `before_run` set, are current for the node alone too, so
         each step of each run sees that run's own, and the caller's code between steps sees its own.
+
+        Without `can_continue`, the caller ends the run whatever the node returns, so content still queued as it ends
+        stays queued rather than being drained into a model request that never runs.
         """
         run_context = _agent_graph.build_run_context(self.ctx)
         try:
@@ -650,7 +655,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 _run_user.bind_user_id(self.ctx.state.user_id),
                 run_step_scope(run_context, self.ctx.deps.step_context_values),
             ):
-                return await self._run_node_with_hooks_unbound(run_context, node, step_fn, events_handler)
+                return await self._run_node_with_hooks_unbound(
+                    run_context, node, step_fn, events_handler, can_continue=can_continue
+                )
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
             del self, run_context, node, step_fn, events_handler
@@ -664,6 +671,8 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
+        *,
+        can_continue: bool = True,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         """Run the complete node lifecycle inside `wrap_node_run`.
 
@@ -718,7 +727,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             if isinstance(result, End):
                 # An ending run records the unloads still queued at the end of its history.
                 await _agent_graph.record_queued_unload_tools(self.ctx)
-            result = drain_pending_messages_at_end(run_context, result)
+            result = drain_pending_messages_at_end(run_context, result, can_continue=can_continue)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)
             await self._deliver_leftover_events(result, events_handler)

@@ -9,8 +9,6 @@ Code Mode lets the model call your tools from one sandboxed Python program inste
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/code_mode/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart LR
     accTitle: Code Mode: one program instead of a tool call per step
@@ -254,7 +252,7 @@ CodeMode(
 )
 ```
 
-Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay. `max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a warning.
+Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits: it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd or pgtask workflow, or a workflow of a [custom engine](../durable_execution/backends.md) that doesn't declare [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code], `CodeMode` disables `max_duration_seconds`, even an explicit override (which warns once per engine per process that it's ignored), because measuring elapsed time could make replay diverge from the recorded workflow. Under Prefect and Render Workflows, which run their flow or workflow code once, it still applies. Turns that run as Temporal activities keep it (see [Remote turns as activities](#remote-turns-as-activities)), and under [Azure Durable Task](#azure-durable-task-durability) every turn does. The sleep, memory, suspension, and recursion caps still apply, but nothing stops a loop that neither allocates nor calls a tool, apart from a remote pool's `request_timeout`. Put time-bounded work behind a durable step or activity.
 
@@ -504,7 +502,7 @@ The lifecycle is also emitted as [capability events](../capabilities/overview.md
 - `SpeculativeCallSettledEvent`: only while the stream is flowing; a call that finishes later reports on its claimed or evicted event.
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once the snippet runs.
 
-`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and `sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still load.
+A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into `closed_statement_count` and `sandbox_function_name`.
 
 ### Why isn't a call speculating?
 
@@ -795,7 +793,7 @@ def my_os(*, name, args, kwargs, **_):
 agent = Agent('{{ anthropic:medium }}', capabilities=[CodeMode(os_access=my_os)])
 ```
 
-The callback takes keyword arguments and may be `async`. The deprecated positional form, `my_os(name, args, kwargs)`, works until the next breaking release.
+The callback takes keyword arguments and may be `async`.
 
 The return value decides the call's fate:
 

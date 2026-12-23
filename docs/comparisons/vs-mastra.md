@@ -40,7 +40,7 @@ Pydantic AI is one part of a stack: the [Harness SDK](https://pydantic.dev/docs/
 
 **Can I build a coding agent on Pydantic AI?** Yes. Give your agent the [`Coder()`](https://pydantic.dev/docs/ai/harness/coder/) capability, and try it in [Pax](../harness/pax.md) with `pax --agent my_module:agent`.
 
-*Last checked: 2026-09-24*
+*Last checked: 2026-12-22*
 
 ## Sources
 

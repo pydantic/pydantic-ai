@@ -6,6 +6,7 @@ from typing import assert_never
 
 from . import exceptions, messages
 from ._mcp_compat import mcp_field, mcp_field_value, mcp_optional_field
+from ._system_voice import system_voice
 from .models import (
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -28,7 +29,12 @@ def map_from_mcp_params(params: mcp_types.CreateMessageRequestParams) -> list[me
     pai_messages: list[messages.ModelMessage] = []
     request_parts: list[messages.ModelRequestPart] = []
     if system_prompt := mcp_optional_field(params, 'system_prompt', str):
-        request_parts.append(messages.SystemPromptPart(content=system_prompt))
+        # The server's text. It speaks for the application only when the capability connecting the server is at
+        # operator authority: `mcp._held_system_prompts` holds it to that capability's authority otherwise, when
+        # there's a run and a toolset owner to hold it to.
+        # Outside a run, or in a durable unit with no `tool_manager`, `_sampling_request` refuses the request instead
+        # when a capability below operator authority connects the server (#18914, #18896).
+        request_parts.append(system_voice(messages.OperatorText(system_prompt)))
     response_parts: list[messages.ModelResponsePart] = []
     tool_names: dict[str, str] = {}
     for msg in params.messages:
