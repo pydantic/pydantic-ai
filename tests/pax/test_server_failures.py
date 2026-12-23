@@ -189,8 +189,8 @@ def test_a_failure_the_user_must_fix_promises_no_reconnect() -> None:
     failures.report(UserError('Sign in to Flaky again with `/login flaky`.'))
     assert warnings == [
         "Flaky tools are off for this prompt: couldn't connect to Flaky's MCP server "
-        '(UserError: Sign in to Flaky again with `/login flaky`.).'
-    ]
+        '(UserError: Sign in to Flaky again with `/login flaky`).'
+    ], 'the message ends the parenthesis without its own period'
 
 
 def test_a_capability_without_a_toolset_has_none_to_tolerate() -> None:

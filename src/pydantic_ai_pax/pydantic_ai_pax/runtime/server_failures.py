@@ -40,9 +40,11 @@ class ServerFailures:
         elif not self._failing:
             self._failing = True
             retry = '' if isinstance(error, UserError) else ' Pax connects again on your next prompt.'
+            # A message's own closing period would read as `.).` before the warning's.
+            message = redact_echoed_header_value(str(error)).rstrip('.')
             self._warn(
                 f"{self.server} tools are off for this prompt: couldn't connect to {self.server}'s MCP server "
-                f'({type(error).__name__}: {redact_echoed_header_value(str(error))}).{retry}'
+                f'({type(error).__name__}: {message}).{retry}'
             )
 
     def tolerate(self, capability: AgentCapability[AgentDepsT]) -> AgentCapability[AgentDepsT]:
