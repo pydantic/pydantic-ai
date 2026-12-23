@@ -924,7 +924,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                             ),
                         )
                     )
-                case SpeechPart():  # pragma: no cover
+                case SpeechPart():
                     pass  # Realtime audio parts are not rendered in the UI
                 case _:
                     assert_never(part)

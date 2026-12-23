@@ -841,6 +841,12 @@ class ModelRequestContext:
     Typed parts, such as a capability part, are still themselves here, and anything a hook removed from `messages`
     is gone, so a reader that needs both, such as a judge model, reads this instead of `RunContext.messages`.
     """
+    _attempt_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, compare=False)
+    """The messages every attempt at the request starts from, as `before_model_request` left them.
+
+    `messages` is this attempt's copy, merged and rendered for the model, but it shares their parts, so a part an
+    `on_model_request_error` hook changes in place there is sent again with the next attempt, and held here.
+    """
 
     @property
     def _usage_responses(self) -> tuple[ModelResponse, ...]:
