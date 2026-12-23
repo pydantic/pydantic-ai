@@ -385,6 +385,7 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
     dbos_db = tmp_path / 'dbos.sqlite'
     peers_db = tmp_path / 'peers.sqlite'
@@ -413,8 +414,7 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
         return _peer_texts(res.all_messages())
 
     cfg: DBOSConfig = {'name': 'test_peers_dbos', 'system_database_url': f'sqlite:///{dbos_db}'}
-    DBOS(config=cfg)
-    DBOS.launch()
+    launch_dbos(cfg)
     try:
         with SetWorkflowID(f'wf-peers-acme-{uuid.uuid4().hex}'):
             r1 = await run_tenant('acme', 'c1')

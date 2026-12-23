@@ -360,7 +360,7 @@ async def test_durability_base_default_hooks(monkeypatch: pytest.MonkeyPatch) ->
     assert function_only._wrap_leaf_toolset(DynamicToolset(lambda _: FunctionToolset())) is None  # pyright: ignore[reportPrivateUsage]
     assert (
         function_only._wrap_leaf_toolset(  # pyright: ignore[reportPrivateUsage]
-            MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
+            MCPToolset(FastMCPTransport(test_mcp_server))
         )
         is None
     )
@@ -1210,7 +1210,7 @@ complex_agent = Agent(
     output_type=Response,
     toolsets=[
         FunctionToolset[Deps](tools=[get_country], id='country'),
-        MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=20),
+        MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', init_timeout=20),
         ExternalToolset(tool_defs=[ToolDefinition(name='external')], id='external'),
     ],
     tools=[get_weather],
@@ -1233,7 +1233,6 @@ runtime_handler_stream_agent = Agent(
 runtime_handler_stream_prefect_agent = PrefectAgent(runtime_handler_stream_agent)  # pyright: ignore[reportDeprecated]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: CaptureLogfire) -> None:
     """Test a complex agent with tools, MCP servers, and event stream handler."""
 
@@ -1969,7 +1968,7 @@ async def test_prefect_toolset_legacy_constructors() -> None:
             await wrapped_function.call_tool('fail', {}, ctx, tool)
     assert calls == 2
 
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server))
     with pytest.warns(PydanticAIDeprecationWarning, match='PrefectMCPToolset'):
         wrapped_mcp = PrefectMCPToolset(mcp_toolset, task_config={})  # pyright: ignore[reportDeprecated]
     assert wrapped_mcp.wrapped is mcp_toolset
@@ -2562,14 +2561,14 @@ RUNTIME_TOOLSET_REJECTION_CASES = [
     ),
     RuntimeToolsetRejectionCase(
         id='anonymous-mcp',
-        toolsets=(MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server'])),),
+        toolsets=(MCPToolset(FastMCPTransport(test_mcp_server)),),
         expected=snapshot(
             'MCPToolset cannot be added at runtime with Prefect, because toolsets that execute their own tools or resolve dynamically must be registered for durable execution when the agent is constructed. Pass them to the agent constructor instead -- not to `run(toolsets=...)` or `override(toolsets=...)`, and not via a post-construction `@agent.toolset`. Non-executing toolsets like `ExternalToolset` can be passed at runtime.'
         ),
     ),
     RuntimeToolsetRejectionCase(
         id='anonymous-custom-mcp',
-        toolsets=(CustomLabelMCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server'])),),
+        toolsets=(CustomLabelMCPToolset(FastMCPTransport(test_mcp_server)),),
         expected=snapshot(
             'custom MCP toolset cannot be added at runtime with Prefect, because toolsets that execute their own tools or resolve dynamically must be registered for durable execution when the agent is constructed. Pass them to the agent constructor instead -- not to `run(toolsets=...)` or `override(toolsets=...)`, and not via a post-construction `@agent.toolset`. Non-executing toolsets like `ExternalToolset` can be passed at runtime.'
         ),
@@ -2603,7 +2602,7 @@ async def test_prefect_agent_run_rejects_executing_runtime_toolsets(kind: str) -
     # can't be introspected ahead of time, so none of them can be added per-run.
     toolset_factories = {
         'function': lambda: FunctionToolset(),
-        'mcp': lambda: MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='runtime_mcp'),
+        'mcp': lambda: MCPToolset(FastMCPTransport(test_mcp_server), id='runtime_mcp'),
         'dynamic': lambda: DynamicToolset(lambda _: FunctionToolset(), id='runtime_dynamic'),
     }
     labels = {'function': 'FunctionToolset', 'mcp': 'MCPToolset', 'dynamic': 'DynamicToolset'}
@@ -5675,7 +5674,7 @@ def test_a_hostname_derived_toolset_id_leaves_tool_cache_keys_as_they_were() -> 
     derived = MCPToolset[None]('https://mcp.example.com/mcp')
     assert derived.id == 'mcp.example.com'
     # A toolset with no `id` at all, as the URL toolset was before ids were derived.
-    without_id = MCPToolset[None](StdioTransport(command='python', args=['-m', 'tests.mcp_server']))
+    without_id = MCPToolset[None](FastMCPTransport(test_mcp_server))
     assert without_id.id is None
     assert projection(derived) == projection(without_id)
 
@@ -5695,7 +5694,7 @@ def test_prefect_durability_rejects_idless_toolsets(kind: str) -> None:
 
     toolset_factories = {
         'function': lambda: FunctionToolset([greet]),
-        'mcp': lambda: MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server'])),
+        'mcp': lambda: MCPToolset(FastMCPTransport(test_mcp_server)),
         'mcp-url': lambda: MCPToolset('https://mcp.example.com/mcp'),
     }
     with pytest.raises(UserError, match='need to have a unique `id` in order to be used with Prefect'):
@@ -5734,7 +5733,7 @@ async def test_prefect_durability_rejects_executing_runtime_toolsets(kind: str) 
     """Capability-path equivalent of `test_prefect_agent_run_rejects_executing_runtime_toolsets`."""
     toolset_factories = {
         'function': lambda: FunctionToolset(),
-        'mcp': lambda: MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='runtime_mcp'),
+        'mcp': lambda: MCPToolset(FastMCPTransport(test_mcp_server), id='runtime_mcp'),
         'dynamic': lambda: DynamicToolset(lambda _: FunctionToolset(), id='runtime_dynamic'),
     }
     labels = {'function': 'FunctionToolset', 'mcp': 'MCPToolset', 'dynamic': 'DynamicToolset'}
@@ -5933,7 +5932,7 @@ async def test_prefect_durability_allows_per_run_capabilities_outside_flow() -> 
 async def test_prefect_durability_rejects_overridden_executing_toolsets(kind: str) -> None:
     toolsets = {
         'function': FunctionToolset(id='override_fn'),
-        'mcp': MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='override_mcp'),
+        'mcp': MCPToolset(FastMCPTransport(test_mcp_server), id='override_mcp'),
         'dynamic': DynamicToolset(lambda _: FunctionToolset(), id='override_dynamic'),
     }
     agent = Agent(TestModel(), name=f'durability_reject_override_{kind}', capabilities=[PrefectDurability()])
@@ -7503,7 +7502,7 @@ async def test_prefect_mcp_task_wrapped_call_rejects_enqueue(monkeypatch: pytest
     Unlike the `PrefectDurability` capability's tasks, the wrapper's task result doesn't carry what the
     call enqueues, so the message would be dropped on a cache hit.
     """
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='enqueue_mcp')
 
     async def enqueue_call_tool(
         tool_name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
@@ -7540,7 +7539,7 @@ async def test_prefect_mcp_tool_metadata_configures_task(monkeypatch: pytest.Mon
     The default `retries` is 0, so the retry only happens if the per-tool config is honored.
     """
     calls = 0
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='config_mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='config_mcp')
 
     async def flaky_call_tool(
         tool_name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
@@ -7571,7 +7570,7 @@ async def test_prefect_mcp_tool_metadata_configures_task(monkeypatch: pytest.Mon
 
 async def test_prefect_mcp_tool_metadata_false_is_rejected() -> None:
     """MCP tools perform I/O and cannot opt out of their durable task."""
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='opt_out_mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='opt_out_mcp')
 
     durable = prefectify_mcp_toolset(mcp_toolset, task_config={})
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
@@ -7590,7 +7589,6 @@ async def test_prefect_mcp_tool_metadata_false_is_rejected() -> None:
         await run_tool()
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 @pytest.mark.parametrize('blockbuster_enabled', [False])
 async def test_prefect_durability_mcp_tool_metadata_false_is_rejected(
     monkeypatch: pytest.MonkeyPatch, blockbuster_enabled: bool
@@ -7598,7 +7596,7 @@ async def test_prefect_durability_mcp_tool_metadata_false_is_rejected(
     """The capability path rejects disabling the durable unit for an MCP tool."""
     assert blockbuster_enabled is False
     mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        FastMCPTransport(test_mcp_server),
         id='cap_opt_out_mcp',
         init_timeout=READINESS_WAIT_TIMEOUT,
     )

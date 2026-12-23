@@ -41,6 +41,7 @@ from pydantic_ai_harness.planning import (
 )
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.dbos_utils import launch_dbos
 from tests.harness._recording_durability import RecordingDurability
 
 from ..capability_cases import DURABLE_DBOS, engine_table
@@ -57,9 +58,7 @@ except ImportError:  # pragma: lax no cover
 
 def _launch(directory: Path, name: str) -> DBOS:
     config: DBOSConfig = {'name': name, 'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}'}
-    instance = DBOS(config=config)
-    DBOS.launch()
-    return instance
+    return launch_dbos(config)
 
 
 @pytest.fixture
@@ -137,6 +136,7 @@ async def _recorded_steps(workflow_id: str) -> list[StepInfo]:
     return [step for step in steps if step['function_name'] != 'DBOS.patch-pydantic_ai:concurrent_units']
 
 
+@pytest.mark.xdist_group(name='harness-dbos-tool-io')
 class TestDBOS(BuiltInEngineSuite):
     support = engine_table('dbos').support
     recovery = engine_table('dbos').recovery

@@ -39,6 +39,7 @@ from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Perm
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
 from tests.conftest import try_import
+from tests.dbos_utils import launch_dbos
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
 from tests.harness.sub_agents._delegation import (
@@ -71,8 +72,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'subagents_dynamic',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:
