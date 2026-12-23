@@ -320,6 +320,9 @@ CONTROL_TOOL_NAMES = frozenset(
 """The tools `SubAgents(task_control=...)` adds next to the delegate tool."""
 CREATE_AGENT_TOOL_NAME = 'create_agent'
 
+LIST_REPOSITORY_AGENTS_TOOL_NAME = 'list_repository_agents'
+"""The tool that lists the disk sub-agents defined at `'none'` authority."""
+
 
 @dataclass(kw_only=True, frozen=True)
 class DelegationWorkspaceRequest:
@@ -564,7 +567,8 @@ def _check_untrusted_run(ctx: RunContext[Any], agent_name: str) -> str | None:
     raise ApprovalRequired(
         metadata={
             # Escaped, so invisible marks in the name show.
-            'reason': f'Runs the sub-agent {agent_name!r}, whose definition comes from a folder that is not trusted.',
+            # The warning first, so a long name can't push it out of view.
+            'reason': f'Runs a sub-agent whose definition comes from a folder that is not trusted: {agent_name!r}.',
             'permissions': {'person_only': True},
         }
     )
@@ -577,7 +581,7 @@ class RepositoryAgentsToolset(FunctionToolset[AgentDepsT]):
         """`agents` maps each such sub-agent's name to its description."""
         super().__init__(id=id)
         self._agents = dict(agents)
-        self.add_function(self.list_repository_agents)
+        self.add_function(self.list_repository_agents, name=LIST_REPOSITORY_AGENTS_TOOL_NAME)
 
     async def list_repository_agents(self, ctx: RunContext[AgentDepsT]) -> dict[str, str | None]:
         """List the repository's own sub-agents: each one's name, mapped to its description.

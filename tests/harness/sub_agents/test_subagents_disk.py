@@ -1198,7 +1198,7 @@ class _ChildRuns(AbstractCapability[object]):
 
     runs: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
 
-    async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
         self.runs.append(result.all_messages())
         return result
 
@@ -1222,6 +1222,13 @@ class _ApproveDelegations(AbstractCapability[object]):
 
 class TestUntrustedDiskAgents:
     """A definition at `'none'` authority: listed only by a tool, and run only once a person approves."""
+
+    def test_the_listing_tools_name_is_reserved_with_agent_folders(self) -> None:
+        with pytest.raises(ValueError, match='is the name of the tool that lists the sub-agents'):
+            SubAgents(agent_folders='agents', tool_name='list_repository_agents')
+        # Without agent folders, nothing registers that tool.
+        cap: SubAgents[object] = SubAgents(tool_name='list_repository_agents')
+        assert cap.tool_name == 'list_repository_agents'
 
     async def test_an_untrusted_definition_is_listed_only_by_a_tool(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
@@ -1289,7 +1296,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         assert requests.metadata == snapshot(
             {
                 'c1': {
-                    'reason': "Runs the sub-agent 'researcher', whose definition comes from a folder that is not trusted.",
+                    'reason': "Runs a sub-agent whose definition comes from a folder that is not trusted: 'researcher'.",
                     'permissions': {'person_only': True},
                 }
             }
@@ -1478,7 +1485,7 @@ _Answer = Literal['person', 'agent', 'nobody']
 
 
 def _answering(
-    answers: list[_Answer], asked: list[tuple[str, Any]]
+    answers: list[_Answer], asked: list[tuple[str, object]]
 ) -> Callable[[RunContext[object], DeferredToolRequests], DeferredToolResults | None]:
     """A handler approving each request in turn, recording each approval as given by `answers`' next."""
 
@@ -1519,10 +1526,12 @@ def _resuming(child_answers: list[int]) -> FunctionModel:
 class TestResumingUntrustedTasks:
     """With `task_control`, resuming a finished task of a sub-agent at `'none'` authority starts a new run of it."""
 
-    async def _run(self, tmp_path: Path, answers: list[_Answer]) -> tuple[Any, list[int], list[tuple[str, Any]]]:
+    async def _run(
+        self, tmp_path: Path, answers: list[_Answer]
+    ) -> tuple[str | DeferredToolRequests, list[int], list[tuple[str, object]]]:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         child_answers: list[int] = []
-        asked: list[tuple[str, Any]] = []
+        asked: list[tuple[str, object]] = []
         agent = Agent(
             _resuming(child_answers),
             output_type=[str, DeferredToolRequests],
@@ -1544,7 +1553,7 @@ class TestResumingUntrustedTasks:
         assert [tool_name for tool_name, _ in asked] == ['delegate_task', 'message_task']
         assert asked[1][1] == snapshot(
             {
-                'reason': "Runs the sub-agent 'researcher', whose definition comes from a folder that is not trusted.",
+                'reason': "Runs a sub-agent whose definition comes from a folder that is not trusted: 'researcher'.",
                 'permissions': {'person_only': True},
             }
         )

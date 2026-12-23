@@ -55,6 +55,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     CONTROL_TOOL_NAMES,
     CREATE_AGENT_TOOL_NAME,
     DEFAULT_MAX_DEPTH,
+    LIST_REPOSITORY_AGENTS_TOOL_NAME,
     PLAIN_DELEGATION_PATCH,
     SELF_AGENT_NAME,
     CountedDelegations,
@@ -497,6 +498,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     _run_delegations: ClassVar[CapabilityState[RunDelegations]] = CapabilityState(RunDelegations)
 
     def __post_init__(self) -> None:
+        if self.agent_folders is not None and self.tool_name == LIST_REPOSITORY_AGENTS_TOOL_NAME:
+            raise ValueError(
+                f'`tool_name` {self.tool_name!r} is the name of the tool that lists the sub-agents `agent_folders` '
+                "loads at `'none'` authority."
+            )
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
             self._deferred_state_store = self.deferred_state_store
