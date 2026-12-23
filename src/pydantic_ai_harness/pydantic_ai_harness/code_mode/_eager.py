@@ -62,8 +62,8 @@ class EagerCoordinator(Generic[AgentDepsT]):
 
     calls: dict[str, StreamedCodeCall] = field(default_factory=dict[str, StreamedCodeCall], init=False)
     call_ids_by_part_index: dict[int, str] = field(default_factory=dict[int, str], init=False)
-    abandoned: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False)
-    """Pump tasks that outlived their cancel budget, held so they aren't garbage-collected while still running."""
+    pumps: list[InFlightWork[None]] = field(default_factory=list[InFlightWork[None]], init=False)
+    """Every pump the run started, kept after its call is dispatched or dropped so `close` sees an abandoned one."""
     feed_lock: anyio.Lock = field(default_factory=lambda: anyio.Lock(fast_acquire=True), init=False)
     run_step: int | None = field(default=None, init=False)
     first_tool_part_index: int | None = field(default=None, init=False)
@@ -258,12 +258,15 @@ class EagerCoordinator(Generic[AgentDepsT]):
             call.pumps_started += 1
             call.pump_running = True
             call.pump = ctx.in_flight.start(
-                lambda: self.run_bounded_pump(call, ctx, executor),
+                lambda: self.run_pump(call, ctx, executor),
                 kind=PUMP_KIND,
                 name='Code Mode eager execution',
                 id=f'{call.tool_call_id}{suffix}',
                 on_end='cancel',
+                # A nested tool that swallows the cancellation would otherwise hold up whatever waits for the pump.
+                cancel_timeout=CANCEL_TIMEOUT_SECONDS,
             )
+            self.pumps.append(call.pump)
 
     def _decode_args_text(self, call: StreamedCodeCall) -> Mapping[str, object] | None:
         """Decode the streamed argument text, or `None` while it does not decode or once the scan budget is spent."""
@@ -291,7 +294,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
                 call.halted = True
                 self.drop_queued(call)
                 return
-            while call.queue and call.error is None:
+            while call.queue and call.error is None and not _cancel_requested():
                 source = call.queue.popleft()
                 feed_ctx = replace(ctx, tool_call_id=call.tool_call_id, tool_name=RUN_CODE_TOOL_NAME)
                 try:
@@ -300,40 +303,20 @@ class EagerCoordinator(Generic[AgentDepsT]):
                 except Exception as error:
                     call.error = error
                     call.queue.clear()
-        finally:
-            # Cleared synchronously as the pump ends, since the registry handle settles a loop iteration later and
-            # a statement queued in between must start a new pump.
-            call.pump_running = False
-
-    async def run_bounded_pump(
-        self,
-        call: StreamedCodeCall,
-        ctx: RunContext[AgentDepsT],
-        executor: EagerCodeModeToolset[AgentDepsT],
-    ) -> None:
-        """Run the pump so that cancelling it waits for it to stop only within `CANCEL_TIMEOUT_SECONDS`.
-
-        The registry waits for cancelled work without a deadline, and a nested tool that swallows the
-        cancellation would then hang run teardown. The pump therefore runs as an inner task that is
-        abandoned once the budget is spent, and kept in `abandoned` until it finishes.
-        """
-        pump = asyncio.create_task(self.run_pump(call, ctx, executor))
-        try:
-            # Not `await pump`: that would forward our cancellation and then wait for it without a deadline.
-            await asyncio.wait({pump})
+            if _cancel_requested():
+                # A sequential nested tool runs in this task and can swallow its cancellation, so the pump stops
+                # here, still cancelled.
+                raise asyncio.CancelledError
         except asyncio.CancelledError:
             # Anything holding the run's registry can cancel the pump, not just `discard`. The statement it was
             # running and those queued behind it are lost, so no later pump may continue past them: `drain`
             # reports the cancelled pump and dispatch restarts the session.
             call.halted = True
-            pump.cancel()
-            stopped, _ = await asyncio.wait({pump}, timeout=CANCEL_TIMEOUT_SECONDS)
-            if not stopped:
-                self.abandoned.add(pump)
-                pump.add_done_callback(self.abandoned.discard)
             raise
-        # Re-raise what the pump ended with, so the work settles as failed rather than succeeded.
-        pump.result()
+        finally:
+            # Cleared synchronously as the pump ends, since the registry handle settles a loop iteration later and
+            # a statement queued in between must start a new pump.
+            call.pump_running = False
 
     @staticmethod
     async def drain(call: StreamedCodeCall) -> bool:
@@ -355,11 +338,19 @@ class EagerCoordinator(Generic[AgentDepsT]):
         The registry has already cancelled the pumps by the time the run's toolset exits, and an
         abandoned pump that has since finished no longer counts.
         """
+        stopped = not any(pump.abandoned for pump in self.pumps)
+        self.pumps.clear()
         self.calls.clear()
         self.call_ids_by_part_index.clear()
         self.run_step = None
         self.first_tool_part_index = None
-        return not self.abandoned
+        return stopped
+
+
+def _cancel_requested() -> bool:
+    """Whether the running task was cancelled, even if the code it awaited swallowed the cancellation."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 @dataclass

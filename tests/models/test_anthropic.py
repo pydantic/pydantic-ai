@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import base64
 import json
 import os
 import re
@@ -134,6 +135,7 @@ from .conftest import (
     content_blocks,
     json_objects,
     message_shape,
+    mock_downloads,
 )
 from .mock_async_stream import MockAsyncStream
 
@@ -152,6 +154,7 @@ with try_import() as imports_successful:
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
         AsyncStream,
         omit as OMIT,
@@ -4145,6 +4148,96 @@ async def test_anthropic_speed_omitted_on_non_direct_clients(allow_model_request
     assert 'fast-mode-2026-02-01' not in call_kwargs['betas']
 
 
+def _speed_transport(captured: list[tuple[dict[str, Any], dict[str, str]]]) -> httpx2.MockTransport:
+    """A transport that records each request's JSON body and headers and answers with one text reply."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append((json.loads(request.content), dict(request.headers)))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_1',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'text', 'text': 'hi'}],
+                'stop_reason': 'end_turn',
+                'stop_sequence': None,
+                'usage': {
+                    'input_tokens': 5,
+                    'output_tokens': 10,
+                    'cache_creation_input_tokens': 0,
+                    'cache_read_input_tokens': 0,
+                },
+            },
+        )
+
+    return httpx2.MockTransport(handler)
+
+
+async def test_anthropic_opus_5_6_speed_fast_omitted_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.6 rejects `speed: 'fast'` on the Claude API itself, so a plain `AsyncAnthropic` client omits it and warns."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    # An explicit `max_tokens` keeps this a plain request rather than one streamed behind the scenes.
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+
+    with pytest.warns(UserWarning, match='anthropic_speed=.fast. is not supported'):
+        await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body.get('speed') is None
+    assert 'fast-mode-2026-02-01' not in headers.get('anthropic-beta', '')
+
+
+async def test_anthropic_opus_5_6_speed_fast_sent_on_google_cloud_client(allow_model_requests: None) -> None:
+    """Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so that client still sends it.
+
+    The Google Cloud client builds its own transport, so the request is captured at `messages.create`
+    instead of on the wire.
+    """
+    c = completion_message([BetaTextBlock(text='hi', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
+    client = AsyncAnthropicGoogleCloud(
+        project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
+    )
+    client.beta.messages.create = AsyncMock(return_value=c)
+
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    call_kwargs = client.beta.messages.create.call_args.kwargs
+    assert call_kwargs['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in call_kwargs['betas']
+
+
+async def test_anthropic_opus_5_5_speed_fast_sent_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.5 still accepts `speed: 'fast'` on the plain `AsyncAnthropic` client."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in headers.get('anthropic-beta', '')
+
+
 async def test_stream_structured(allow_model_requests: None):
     """Test streaming structured responses with Anthropic's API.
 
@@ -4400,7 +4493,7 @@ async def test_image_url_force_download() -> None:
     with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
-            'content_type': 'image/png',
+            'data_type': 'image/png',
         }
 
         messages = [
@@ -4424,6 +4517,152 @@ async def test_image_url_force_download() -> None:
 
         mock_download.assert_called_once()
         assert mock_download.call_args[0][0].url == 'https://example.com/image.png'
+
+
+PNG_BYTES = b'\x89PNG\r\n\x1a\n'
+JPEG_BYTES = b'\xff\xd8\xff\xe0'
+WEBP_BYTES = b'RIFF\x00\x00\x00\x00WEBP'
+GIF_BYTES = b'GIF89a'
+GIF87A_BYTES = b'GIF87a'
+UNRECOGNIZED_BYTES = b'opaque'
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'content_type', 'content', 'media_type'),
+    [
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/png', PNG_BYTES, 'image/png', id='png-bytes-behind-jpg-url'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/webp; charset=binary', WEBP_BYTES, 'image/webp', id='webp-bytes'
+        ),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/png', PNG_BYTES, 'image/png', id='no-extension'),
+        pytest.param(
+            'https://93.184.215.14/logo.png', 'image/webp', PNG_BYTES, 'image/png', id='server-type-contradicts-bytes'
+        ),
+        pytest.param(
+            'https://93.184.215.14/logo.png',
+            'image/png',
+            JPEG_BYTES,
+            'image/jpeg',
+            id='bytes-contradict-url-and-server',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg',
+            'application/octet-stream',
+            UNRECOGNIZED_BYTES,
+            'image/jpeg',
+            id='generic-type',
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'text/html', UNRECOGNIZED_BYTES, 'image/jpeg', id='non-image-type'
+        ),
+        pytest.param(
+            'https://93.184.215.14/anim.gif', 'image/jpeg', GIF_BYTES, 'image/gif', id='gif-bytes-server-jpeg'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/gif', GIF_BYTES, 'image/gif', id='gif-bytes-behind-jpg-url'
+        ),
+        pytest.param(
+            'https://93.184.215.14/photo.jpg', 'image/jpeg', GIF87A_BYTES, 'image/gif', id='gif87a-bytes-behind-jpg-url'
+        ),
+    ],
+)
+async def test_image_url_force_download_media_type(
+    allow_model_requests: None,
+    url: str,
+    content_type: str,
+    content: bytes,
+    media_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A force-downloaded image is sent with the type its bytes sniff to, else the type its URL implies.
+
+    The download is mocked, not recorded: it needs an image CDN that serves a type other than its URL's extension,
+    which no provider endpoint can be made to record. The Anthropic client is mocked too, because the request has to
+    carry those mocked bytes; `test_image_url_input_force_download` records a real Anthropic exchange with a force-downloaded
+    image. The `vcr` marker only lets the mocked host through.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=content, headers={'content-type': content_type}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(content).decode()},
+        }
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+async def test_image_url_force_download_unrecognized_bytes_without_url_type(
+    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bytes Claude can't read behind a URL with no extension still fail locally, as they did before the bytes were sniffed.
+
+    Not a VCR test: the error is raised before any request, so a recording would add nothing; the download is mocked
+    like the others here.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=UNRECOGNIZED_BYTES, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    with pytest.raises(ValueError, match='Could not infer media type'):
+        await Agent(m).run([ImageUrl(url='https://93.184.215.14/render?id=42', force_download=True)])
+
+    assert get_mock_chat_completion_kwargs(mock_client) == []
+
+
+@pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
+@pytest.mark.parametrize(
+    ('url', 'explicit_media_type', 'media_type'),
+    [
+        pytest.param('https://93.184.215.14/logo.png', 'image/jpeg', 'image/jpeg', id='explicit-differs-from-url'),
+        pytest.param('https://93.184.215.14/render?id=42', 'image/jpeg', 'image/jpeg', id='explicit-without-extension'),
+        pytest.param('https://93.184.215.14/photo.jpg', 'image/jpeg', 'image/png', id='explicit-equals-url'),
+    ],
+)
+async def test_image_url_force_download_explicit_media_type(
+    allow_model_requests: None, url: str, explicit_media_type: str, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit `media_type` that the URL doesn't imply is sent as passed, whatever the bytes sniff to.
+
+    One equal to the type the URL implies is not told apart from an inferred one that a serialized history loads
+    back as explicit, as in `download_item`, so the bytes decide.
+
+    Not a VCR test, for the reason `test_image_url_force_download_media_type` gives: the download and the Anthropic
+    client are mocked, and the label it asserts is the SDK payload.
+    """
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(200, content=PNG_BYTES, headers={'content-type': 'image/png'}, request=request),
+    )
+    response = completion_message([BetaTextBlock(text='ok', type='text')], BetaUsage(input_tokens=5, output_tokens=6))
+    mock_client = MockAnthropic.create_mock(response)
+    m = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+
+    await Agent(m).run([ImageUrl(url=url, media_type=explicit_media_type, force_download=True)])
+
+    assert content_blocks(get_mock_chat_completion_kwargs(mock_client)[0], 'image') == [
+        {
+            'type': 'image',
+            'source': {'type': 'base64', 'media_type': media_type, 'data': base64.b64encode(PNG_BYTES).decode()},
+        }
+    ]
 
 
 async def test_image_url_no_force_download() -> None:
@@ -4919,7 +5158,7 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
     ]
 
     with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
-        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
+        mock_download.return_value = {'data': b'%PDF-1.4 policy', 'data_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 
     tool_result = get_mock_chat_completion_kwargs(mock_client)[0]['messages'][-1]['content'][0]
@@ -6827,12 +7066,44 @@ async def test_anthropic_opus_5_5_features(allow_model_requests: None, anthropic
     assert any(isinstance(p, TextPart) for p in response.parts)
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-fable-5', 'claude-fable-5-1'])
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_5_6_features(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
+):
+    """Claude Opus 5.6 and Sonnet 5.6 accept adaptive thinking at `xhigh` effort with a thinking summary.
+
+    Recorded evidence for the shared part of both 5.6 profiles, mirroring `test_anthropic_opus_5_5_features`.
+    """
+    settings = AnthropicModelSettings(
+        anthropic_thinking={'type': 'adaptive', 'display': 'summarized'},
+        anthropic_effort='xhigh',
+    )
+    m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(m, model_settings=settings)
+
+    result = await agent.run('What is 2+2?')
+    response = message(result.all_messages(), ModelResponse, index=-1)
+    assert response.model_name == model_name
+    request_body = single_request_body(vcr)
+    assert {k: request_body[k] for k in ('model', 'thinking', 'output_config')} == snapshot(
+        {
+            'model': model_name,
+            'thinking': {'type': 'adaptive', 'display': 'summarized'},
+            'output_config': {'effort': 'xhigh'},
+        }
+    )
+    assert any(isinstance(p, TextPart) for p in response.parts)
+
+
+@pytest.mark.parametrize(
+    'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
+)
 async def test_anthropic_thinking_false_uses_lowest_effort_where_thinking_cant_be_turned_off(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):
-    """Claude Opus 5.5 and Fable reject `thinking: {'type': 'disabled'}` and `{'type': 'between_tools'}`, so unified
-    `thinking=False` asks for the least thinking they accept: adaptive thinking at `low` effort.
+    """Claude Opus 5.5, Opus 5.6, Sonnet 5.6, and Fable reject `thinking: {'type': 'disabled'}` and
+    `{'type': 'between_tools'}`, so unified `thinking=False` asks for the least thinking they accept: adaptive
+    thinking at `low` effort.
     """
     m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(m, model_settings={'thinking': False})
@@ -7892,6 +8163,89 @@ async def test_unknown_streamed_content_block_and_delta_are_skipped(allow_model_
         [
             "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'future_block'",
             "Handling of this content block delta type is not yet implemented, so it was skipped. Please report on our GitHub: 'future_delta'",
+        ]
+    )
+
+
+def fallback_block() -> BetaContentBlock:
+    # Built the way the SDK builds a response: from the wire dict, without validation.
+    return cast(
+        BetaContentBlock,
+        construct_type(
+            type_=BetaContentBlock,
+            value={
+                'type': 'fallback',
+                'from': {'model': 'claude-fable-5-1'},
+                'to': {'model': 'claude-opus-5-5'},
+                'trigger': {'type': 'refusal', 'category': 'cyber'},
+            },
+        ),
+    )
+
+
+async def test_fallback_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a server-side fallback block can't be recorded in a cassette; it is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), BetaTextBlock(text='hello', type='text')], BetaUsage(input_tokens=5, output_tokens=10)
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning, match='fallback'):
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+
+
+async def test_multiple_fallback_content_blocks_are_skipped(allow_model_requests: None):
+    """Unit test: a live multi-hop fallback response can't be recorded in a cassette; each hop's block is skipped with a warning."""
+    c = completion_message(
+        [fallback_block(), fallback_block(), BetaTextBlock(text='hello', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=10),
+    )
+    m = AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_mock(c)))
+
+    with pytest.warns(UserWarning) as warned:
+        result = await Agent(m).run('hello')
+    assert result.output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
+        ]
+    )
+
+
+async def test_fallback_streamed_content_block_is_skipped(allow_model_requests: None):
+    """Unit test: a streamed server-side fallback block can't be recorded in a cassette; it is skipped with a warning like an unknown block, and its deltas are dropped with it."""
+    stream: list[MockRawMessageStreamEvent] = [
+        BetaRawMessageStartEvent(message=anth_msg(BetaUsage(input_tokens=4, output_tokens=0)), type='message_start'),
+        BetaRawContentBlockStartEvent(content_block=fallback_block(), index=0, type='content_block_start'),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='ignored', type='text_delta'), index=0, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=0, type='content_block_stop'),
+        BetaRawContentBlockStartEvent(
+            content_block=BetaTextBlock(text='', type='text'), index=1, type='content_block_start'
+        ),
+        BetaRawContentBlockDeltaEvent(
+            delta=BetaTextDelta(text='hello', type='text_delta'), index=1, type='content_block_delta'
+        ),
+        BetaRawContentBlockStopEvent(index=1, type='content_block_stop'),
+        BetaRawMessageDeltaEvent(
+            delta=Delta(stop_reason='end_turn'), usage=BetaMessageDeltaUsage(output_tokens=2), type='message_delta'
+        ),
+        BetaRawMessageStopEvent(type='message_stop'),
+    ]
+    m = AnthropicModel(
+        'claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=MockAnthropic.create_stream_mock(stream))
+    )
+
+    with pytest.warns(UserWarning) as warned:
+        async with Agent(m).run_stream('hello') as result:
+            output = await result.get_output()
+    assert output == 'hello'
+    assert [str(w.message) for w in warned] == snapshot(
+        [
+            "Handling of this content block type is not yet implemented, so it was skipped. Please report on our GitHub: 'fallback'",
         ]
     )
 

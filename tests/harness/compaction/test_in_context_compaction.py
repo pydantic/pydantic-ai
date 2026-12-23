@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy
 from dataclasses import dataclass, field
+from decimal import Decimal
 from functools import partial
 
 import anyio
@@ -30,6 +32,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -94,7 +97,7 @@ class Recorder:
                 raise self.record
             if isinstance(self.record, ModelResponse):
                 return self.record
-            return ModelResponse(parts=[TextPart(self.record)], usage=RECORD_USAGE)
+            return ModelResponse(parts=[TextPart(self.record)], usage=copy(RECORD_USAGE))
         self.requests.append(messages)
         return ModelResponse(parts=[TextPart('done')])
 
@@ -111,6 +114,60 @@ class Summarize(AbstractCapability[AgentDepsT]):
         standing = [p for p in request.messages[0].parts if isinstance(p, SystemPromptPart)]
         opening = ModelRequest(parts=[*standing, part])
         return CompactionResult(messages=[opening, request.messages[-1]], part=part, handler='summarize')
+
+
+class _RecordCounted(FunctionModel):
+    """A function model that counts 500 input tokens ahead of a record request, and 10 ahead of any other.
+
+    With `count_fails`, counting ahead of a record request fails as a provider's counting endpoint can.
+    """
+
+    def __init__(self, function: Recorder, *, count_fails: bool = False, model_name: str | None = None) -> None:
+        super().__init__(function, model_name=model_name)
+        self.count_fails = count_fails
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        last = messages[-1].parts[-1]
+        if not (isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)):
+            return RequestUsage(input_tokens=10)
+        if self.count_fails:
+            raise ModelAPIError(self.model_name, 'counting failed')
+        return RequestUsage(input_tokens=500)
+
+
+class _RecordCountedPriced(_RecordCounted):
+    """`_RecordCounted` as a model genai-prices knows, so the 500 tokens counted ahead of a record cost $0.00125."""
+
+    def __init__(self, function: Recorder) -> None:
+        super().__init__(function, model_name='gpt-4o')
+
+    @property
+    def system(self) -> str:
+        return 'openai'
+
+
+COUNTED_COST_LIMITS = UsageLimits(cost_limit=Decimal('0.001'), count_tokens_before_request=True)
+"""A cost limit the record request's priced input tokens alone are over, and the run's own requests are under."""
+
+
+@dataclass
+class _GatewayCredential(AbstractCapability[None]):
+    """Adds a credential to each model request where it's sent, as a gateway's tenant token would be."""
+
+    async def resolve_model_settings(self, ctx: ModelResolutionContext[None], *, model: Model) -> ModelSettings | None:
+        return {'extra_headers': {'Authorization': 'Bearer tenant-token'}}
+
+
+class _DurableUnitModel(FunctionModel):
+    """A function model standing in for a durable engine's model, which hands its requests to a durable unit."""
+
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return True
 
 
 def _rejects_records(response: ModelResponse) -> bool:
@@ -185,7 +242,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_keeps_the_tool_call_being_answered(self):
         recorder = Recorder(record='<quote source="user">never closed <summary>Searched.</summary>')
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages = [*history()[:2], ModelRequest(parts=[ToolReturnPart('search', 'FL123', tool_call_id='c1')])]
 
         await agent.run(message_history=messages, compact=True)
@@ -287,7 +344,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     @pytest.mark.parametrize('reason', ['threshold', 'model_requested'])
     async def test_automatic_leaves_an_unparseable_record_to_the_next_handler(self, reason: str):
-        recorder = Recorder(record=ModelResponse(parts=[ToolCallPart('search', {'query': 'x'})], usage=RECORD_USAGE))
+        recorder = Recorder(
+            record=ModelResponse(parts=[ToolCallPart('search', {'query': 'x'})], usage=copy(RECORD_USAGE))
+        )
         summarize = Summarize()
         agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction(), summarize])
 
@@ -538,7 +597,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_a_tool_result_turn_keeps_its_call_request_instructions(self):
         recorder = Recorder(record='<summary>s</summary>')
-        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
+        agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
         messages: list[ModelMessage] = [
             ModelRequest(parts=[UserPromptPart('hi')], instructions='Be brief.'),
             ModelResponse(parts=[ToolCallPart('search', {'query': 'x'}, tool_call_id='c1')]),
@@ -612,7 +671,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
     async def test_a_skipped_record_is_priced(self):
         unpriced = ModelResponse(
-            parts=[TextPart('no record')], usage=RECORD_USAGE, model_name='gpt-4o', provider_name='openai'
+            parts=[TextPart('no record')], usage=copy(RECORD_USAGE), model_name='gpt-4o', provider_name='openai'
         )
         model = FunctionModel(Recorder(record=unpriced), model_name='gpt-4o')
         agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
@@ -620,6 +679,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
 
         assert result.usage.cost
+
+    async def test_a_skipped_record_with_a_cost_is_not_repriced(self):
+        priced = ModelResponse(
+            parts=[TextPart('no record')],
+            usage=RequestUsage(input_tokens=900, cache_read_tokens=850, output_tokens=60, cost=Decimal('0.01')),
+            model_name='gpt-4o',
+            provider_name='openai',
+        )
+        model = FunctionModel(Recorder(record=priced), model_name='gpt-4o')
+        agent = Agent(model, capabilities=[InContextCompaction(), Summarize()])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert priced.usage.cost == Decimal('0.01')
+        assert result.usage.cost is not None and result.usage.cost >= Decimal('0.01')
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_a_compaction_on_a_span(self, capfire: CaptureLogfire):
@@ -675,6 +749,182 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
                 usage_limits=UsageLimits(output_tokens_limit=10),
             )
         assert summarize.calls == 0
+
+    @pytest.mark.parametrize(
+        ('limits', 'usage'),
+        [
+            pytest.param(
+                UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
+                None,
+                id='per-request',
+            ),
+            pytest.param(
+                UsageLimits(input_tokens_limit=600, count_tokens_before_request=True),
+                RunUsage(input_tokens=200),
+                id='run-total',
+            ),
+        ],
+    )
+    async def test_automatic_leaves_a_record_request_over_a_counted_token_limit_to_the_next_handler(
+        self, limits: UsageLimits, usage: RunUsage | None
+    ):
+        """With `count_tokens_before_request`, the record request is counted first and isn't sent over a limit.
+
+        A limit on the request counts its own tokens, and one on the run's total adds them to what the run has used:
+        the 500 counted are under the 600 limit alone, but not on top of the 200 used before.
+        """
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run(
+            'next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=limits, usage=usage
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    @pytest.mark.parametrize(
+        ('limits', 'usage', 'match'),
+        [
+            pytest.param(
+                UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
+                None,
+                'per_request_input_tokens_limit of 300',
+                id='per-request',
+            ),
+            pytest.param(
+                UsageLimits(input_tokens_limit=600, count_tokens_before_request=True),
+                RunUsage(input_tokens=200),
+                r'Exceeded the input_tokens_limit of 600 \(input_tokens=700\)',
+                id='run-total',
+            ),
+        ],
+    )
+    async def test_manual_is_stopped_by_a_counted_token_limit(
+        self, limits: UsageLimits, usage: RunUsage | None, match: str
+    ):
+        recorder = Recorder()
+        agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction()])
+
+        with pytest.raises(UsageLimitExceeded, match=match):
+            await agent.run('next', message_history=history(), compact=True, usage_limits=limits, usage=usage)
+        assert recorder.compactions == []
+
+    async def test_automatic_leaves_a_record_request_over_a_counted_cost_limit_to_the_next_handler(self):
+        """The counted input tokens are priced, as core prices a request it counts, and checked against `cost_limit`."""
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(_RecordCountedPriced(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run(
+            'next', message_history=history(), compact={'reason': 'threshold'}, usage_limits=COUNTED_COST_LIMITS
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_manual_is_stopped_by_a_counted_cost_limit(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCountedPriced(recorder), capabilities=[InContextCompaction()])
+
+        with pytest.raises(UsageLimitExceeded, match=r'Exceeded the `cost_limit` of 0\.001'):
+            await agent.run('next', message_history=history(), compact=True, usage_limits=COUNTED_COST_LIMITS)
+        assert recorder.compactions == []
+
+    @pytest.mark.parametrize('durable_unit', [False, True], ids=['sent-here', 'sent-by-a-durable-unit'])
+    async def test_the_record_request_gets_the_settings_capabilities_resolve(self, durable_unit: bool):
+        """The record request goes through `pydantic_ai.direct`, but gets the run's `resolve_model_settings` like its own.
+
+        A model that hands its requests to a durable unit is sent the request's settings alone: the unit adds the
+        resolved ones where it sends the request, so they're never recorded with its input.
+        """
+        recorder = Recorder()
+        model = _DurableUnitModel(recorder) if durable_unit else FunctionModel(recorder)
+        agent = Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[_GatewayCredential(), InContextCompaction()],
+            model_settings={'extra_headers': {'X-Route': 'eu'}},
+        )
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        headers = (info.model_settings or {}).get('extra_headers')
+        if durable_unit:
+            assert headers == {'X-Route': 'eu'}
+        else:
+            assert headers == {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
+
+    async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCounted(recorder), capabilities=[InContextCompaction()])
+
+        result = await agent.run(
+            'next',
+            message_history=history(),
+            compact=True,
+            usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+        )
+
+        assert len(recorder.compactions) == 1
+        assert [record.handler for record in result.compactions] == ['in_context']
+
+    async def test_automatic_leaves_the_request_to_the_next_handler_when_counting_fails(self):
+        recorder = Recorder()
+        summarize = Summarize()
+        agent = Agent(_RecordCounted(recorder, count_fails=True), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': 'threshold'},
+            usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+        )
+
+        assert recorder.compactions == []
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    async def test_manual_raises_when_counting_fails(self):
+        recorder = Recorder()
+        agent = Agent(_RecordCounted(recorder, count_fails=True), capabilities=[InContextCompaction()])
+
+        with pytest.raises(ModelAPIError, match='counting failed'):
+            await agent.run(
+                'next',
+                message_history=history(),
+                compact=True,
+                usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+            )
+        assert recorder.compactions == []
+
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    @pytest.mark.parametrize(
+        ('count_fails', 'skipped', 'error_type'),
+        [
+            pytest.param(False, 'usage_limit', 'pydantic_ai.exceptions.UsageLimitExceeded', id='over-limit'),
+            pytest.param(True, 'summary_failed', 'pydantic_ai.exceptions.ModelAPIError', id='count-failed'),
+        ],
+    )
+    async def test_records_a_declined_counted_record_request_on_a_span(
+        self, capfire: CaptureLogfire, count_fails: bool, skipped: str, error_type: str
+    ):
+        agent = Agent(
+            _RecordCounted(Recorder(), count_fails=count_fails), capabilities=[InContextCompaction(), Summarize()]
+        )
+        agent.instrument = InstrumentationSettings()
+
+        await agent.run(
+            'next',
+            message_history=history(),
+            compact={'reason': 'threshold'},
+            usage_limits=UsageLimits(per_request_input_tokens_limit=300, count_tokens_before_request=True),
+        )
+
+        [span] = [span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'compact_messages']
+        assert span['attributes']['compaction.skipped'] == skipped
+        assert span['attributes']['error.type'] == error_type
 
     async def test_keeps_pinned_parts_after_the_summary(self):
         recorder = Recorder(record='<summary>s</summary>')

@@ -21,7 +21,7 @@ from typing import Annotated, Any, Literal, cast
 import anyio
 import pydantic_core
 import pytest
-from griffe import Docstring
+from griffe import Docstring, load
 from pydantic import (
     AfterValidator,
     AliasChoices,
@@ -469,6 +469,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -516,6 +517,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -571,6 +573,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -674,6 +677,7 @@ def test_google_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -727,6 +731,7 @@ def test_sphinx_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -786,6 +791,7 @@ def test_numpy_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -832,6 +838,7 @@ def test_only_returns_type():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -870,6 +877,7 @@ def test_docstring_unknown():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -926,6 +934,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1006,6 +1015,7 @@ def test_takes_just_model():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1064,6 +1074,7 @@ def test_takes_model_and_int():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1409,7 +1420,7 @@ def test_dynamic_tool_use_messages():
             ('response', ['tool-call']),
             ('request', ['tool-return']),
             ('response', ['tool-call']),
-            ('request', ['tool-return']),
+            ('request', ['tool-return', 'tool-availability-delta']),
             ('response', ['text']),
         ]
     )
@@ -1428,6 +1439,143 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
     """)
     result = mod.agent.run_sync('foobar', deps=5)
     assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_decorator(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_tools_list(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_output_type(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+
+def output_fn(ctx: Ctx) -> str:
+    return f'deps={ctx.deps}'
+
+
+agent = Agent('test', output_type=output_fn, deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == 'deps=5'
+
+
+def test_typing_extensions_type_alias_ctx(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing_extensions import TypeAliasType
+
+from pydantic_ai import Agent, RunContext
+
+Ctx = TypeAliasType('Ctx', RunContext[int])
+
+
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_nested_type_alias_ctx(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+type NestedCtx = Ctx
+
+
+def ctx_tool(ctx: NestedCtx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_recursive_type_alias_ctx():
+    from pydantic_ai._utils import is_call_ctx
+
+    namespace: dict[str, Any] = {}
+    exec('type Loop = Loop', namespace)
+    # A self-referential alias unwraps to itself, so it must not be treated as a `RunContext` (or loop forever).
+    assert is_call_ctx(namespace['Loop']) is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_generic_type_alias_ctx_decorator(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx[T] = RunContext[T]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Ctx[int], x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_type_alias_ctx_second_position(create_module: Callable[[str], Any]):
+    with pytest.raises(UserError, match='RunContext annotations can only be used as the first argument'):
+        create_module("""
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(x: int, ctx: Ctx) -> int:
+    return x
+    """)
 
 
 async def tool_without_return_annotation_in_docstring() -> str:  # pragma: no cover
@@ -1467,6 +1615,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1563,6 +1712,17 @@ def test_parsing_a_tool_docstring_leaves_logging_alone(caplog: LogCaptureFixture
     assert logging.root.level == root_level
 
 
+@pytest.mark.parametrize(
+    ('alias', 'usage'),
+    [('ToolFuncContext', 'ToolFuncContext[AgentDepsT, ToolParams]'), ('ToolFuncPlain', 'ToolFuncPlain[ToolParams]')],
+)
+def test_tool_func_alias_docstring_usage_names_real_alias(alias: str, usage: str) -> None:
+    # Not a VCR test: these alias docstrings live in the module source, not on runtime objects, so griffe reads them.
+    docstring = load('pydantic_ai.tools').members[alias].docstring
+    assert docstring is not None
+    assert f'Usage `{usage}`.' in docstring.value
+
+
 async def missing_parameter_descriptions_docstring(foo: int, bar: str) -> str:  # pragma: no cover
     """Describes function ops, but missing parameter descriptions."""
     return f'{foo} {bar}'
@@ -1640,6 +1800,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1668,6 +1829,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1856,6 +2018,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1883,6 +2046,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1933,6 +2097,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -6239,6 +6404,29 @@ def test_tool_annotations_serialization_round_trip():
     dumped_unannotated = ta.dump_python(unannotated)
     assert dumped_unannotated['annotations'] is None
     assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_definition_description_authority_is_dumped_only_below_operator():
+    """A `ToolDefinition` at the default `'operator'` authority dumps without `description_authority`, so stored runs and
+    durable payloads keep their shape; a lowered one keeps it.
+
+    Not a VCR test: no request is made; this pins the serialized shape. `pydantic_core.to_json` on the dataclass skips
+    the field's `exclude_if`, which is why the docstring snapshots above, built with it, show `'operator'`.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    operator = ToolDefinition(name='t')
+    assert 'description_authority' not in ta.dump_python(operator)
+    assert 'description_authority' not in ta.dump_python(operator, mode='json')
+    assert 'description_authority' not in json.loads(ta.dump_json(operator))
+    assert ta.validate_json(ta.dump_json(operator)) == operator
+
+    lowered = ToolDefinition(name='t', description_authority='none')
+    assert ta.dump_python(lowered)['description_authority'] == 'none'
+    assert json.loads(ta.dump_json(lowered))['description_authority'] == 'none'
+    assert ta.validate_json(ta.dump_json(lowered)) == lowered
+
+    assert json.loads(pydantic_core.to_json(operator))['description_authority'] == 'operator'
 
 
 def test_tool_annotations_do_not_leak_to_wire():

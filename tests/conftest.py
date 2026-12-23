@@ -5,6 +5,7 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -12,7 +13,7 @@ import secrets
 import sys
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -45,6 +46,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
@@ -58,6 +60,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -66,7 +69,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -79,7 +84,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, import_writer_probe, io_reinit_probe, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -141,6 +146,7 @@ __all__ = (
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -166,6 +172,8 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
+    config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
+    config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -193,6 +201,33 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     """
     if hasattr(session.config, 'workerinput') and (coverage := Coverage.current()) is not None:
         coverage.save()
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """On Windows, report the dynamic TCP port range and how much of it is spent, for #19426.
+
+    A Windows job ran out of ephemeral ports (`WinError 10055`) creating an event loop. Each test's loop takes
+    loopback ports for its self-pipe, which wait in `TIME_WAIT` after it closes. This shows whether that, or a
+    small dynamic range left by excluded port ranges, is what ran out.
+    """
+    if sys.platform != 'win32':
+        return
+    import subprocess
+
+    terminalreporter.section('Windows dynamic TCP ports (#19426)')
+    for command in (
+        ['netsh', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'],
+        ['netsh', 'int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+    ):
+        shown = subprocess.run(command, capture_output=True, encoding='oem', errors='replace', check=False)
+        terminalreporter.write_line(f'$ {" ".join(command)}\n{shown.stdout.strip()}')
+    connections = subprocess.run(
+        ['netstat', '-ano', '-p', 'tcp'], capture_output=True, encoding='oem', errors='replace', check=False
+    )
+    terminalreporter.write_line(f'TCP connections in TIME_WAIT: {connections.stdout.count("TIME_WAIT")}')
+    # Sockets this process still holds open, which a leak would grow; the last column is the owner's process ID.
+    held = sum(line.split()[-1:] == [str(os.getpid())] for line in connections.stdout.splitlines())
+    terminalreporter.write_line(f'TCP connections held by this process: {held}')
 
 
 if TYPE_CHECKING:
@@ -615,7 +650,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -1157,6 +1192,7 @@ def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1255,6 +1291,25 @@ def replay_deprecated_models(request: pytest.FixtureRequest) -> None:
     ignore_deprecated_models_in_recordings(request.config.getoption('record_mode'))
 
 
+def drop_root_log_handlers_on_closed_streams() -> None:
+    """Remove the root logger's handlers whose stream is closed, which can never write a record again.
+
+    Importing `prefect.main` adds a console handler to the root logger that writes to whatever `sys.stderr` is
+    then. When a test that uses `capsys`, or runs an in-process pytest session, is the first to import Prefect,
+    that is a capture stream closed when the test ends, and every later warning that reaches the root logger
+    prints a `--- Logging error ---` traceback into the `sys.stderr` of whichever test is running.
+    """
+    for handler in logging.root.handlers[:]:
+        if getattr(getattr(handler, 'stream', None), 'closed', False):
+            logging.root.removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
+    yield
+    drop_root_log_handlers_on_closed_streams()
+
+
 @pytest.fixture
 def restore_native_tool_types() -> Iterator[None]:
     """Restore `NATIVE_TOOL_TYPES` after the test, which defines native tool types that register for the process."""
@@ -1329,7 +1384,6 @@ def prefect_test_server() -> Iterator[None]:
         PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED,
         temporary_settings,
     )
-    from prefect.testing.utilities import prefect_test_harness
 
     # The task-run recorder is a background writer against the same sqlite file the flows write to.
     # Prefect PRAGMAs a 60s `busy_timeout` onto every connection, and under CI contention the
@@ -1354,8 +1408,49 @@ def prefect_test_server() -> Iterator[None]:
         # for the 15-25s uvicorn takes to bind it. A server another worker starts meanwhile, such as a
         # Temporal dev server, can be handed it and answer the harness's health check, failing its setup.
         monkeypatch.setattr(prefect.testing.utilities, '_find_available_port', reserve_loopback_port)
-        with prefect_test_harness(server_startup_timeout=120):
+        with _started_prefect_harness():
             yield
+
+
+_PREFECT_HARNESS_ATTEMPTS = 3
+
+
+@contextmanager
+def _started_prefect_harness() -> Generator[None]:
+    """`prefect_test_harness`, started again on a new port when its server exited before it could serve.
+
+    `reserve_loopback_port` keeps the harness's port from another `bind(0)`, but a server that binds it explicitly
+    with `SO_REUSEADDR`, as uvicorn and Go's `net.Listen` do, can still take it before uvicorn binds it. uvicorn then
+    exits on the bind error, and the harness polls the other server until its startup timeout, failing every Prefect
+    test in the worker (#19810). A server process still running when the harness gives up is slow, not displaced,
+    so that failure is raised as it is.
+    """
+    from prefect.server.api.server import SubprocessASGIServer
+    from prefect.testing.utilities import prefect_test_harness
+
+    instances = SubprocessASGIServer._instances  # pyright: ignore[reportPrivateUsage]
+    default_server = instances.get(None)
+    with ExitStack() as stack:
+        # The last attempt either breaks or raises, so the loop never runs out.
+        for attempt in range(1, _PREFECT_HARNESS_ATTEMPTS + 1):  # pragma: no branch
+            try:
+                stack.enter_context(prefect_test_harness(server_startup_timeout=120))
+            except Exception:
+                server = instances.get(None)
+                process = None if server is None or server is default_server else server.server_process
+                if process is None or process.poll() is None or attempt == _PREFECT_HARNESS_ATTEMPTS:
+                    raise
+                assert server is not None
+                server.stop()
+                # The harness registers its server as the default before starting it, and only restores the previous
+                # default once its body ends, which a failed start never reaches.
+                if default_server is None:
+                    instances.pop(None, None)
+                else:
+                    instances[None] = default_server
+            else:
+                break
+        yield
 
 
 def raise_if_exception(e: Any) -> None:
@@ -1918,6 +2013,16 @@ def elevenlabs_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def fishaudio_api_key() -> str:
+    return os.getenv('FISH_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def tavily_api_key() -> str:
     return os.getenv('TAVILY_API_KEY', 'mock-api-key')
 
@@ -2276,6 +2381,13 @@ def message_part(
     part = msg.parts[part_index]
     assert isinstance(part, part_type)
     return part
+
+
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
 
 
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:

@@ -52,9 +52,12 @@ openai_dependencies = [Requirement(value) for value in requires('openai') or []]
 assert not any(requirement.name == 'httpx' for requirement in openai_dependencies)
 assert any(requirement.name == 'httpx2' for requirement in openai_dependencies)
 
+anthropic_extras = {'anthropic', 'claude-agent'}
 anthropic_requirements = [requirement for requirement in slim if requirement.name == 'anthropic']
-assert len(anthropic_requirements) == 1
-assert str(anthropic_requirements[0].marker) == 'extra == "anthropic"'
+assert len(anthropic_requirements) == len(anthropic_extras)
+for requirement in anthropic_requirements:
+    assert requirement.marker is not None
+    assert str(requirement.marker).removeprefix('extra == ').strip('"') in anthropic_extras
 
 anthropic_dependencies = [Requirement(value) for value in requires('anthropic') or []]
 assert not any(requirement.name == 'httpx' for requirement in anthropic_dependencies)
@@ -67,9 +70,10 @@ for requirement in google_requirements:
     assert requirement.marker is not None
     assert str(requirement.marker).removeprefix('extra == ').strip('"') in google_extras
 
-# Google Gen AI accepts injected HTTPX2 clients, but still depends directly on legacy HTTPX.
+# Google Gen AI 3 is built on HTTPX2 and installs legacy HTTPX only through its own `httpx` extra.
 google_dependencies = [Requirement(value) for value in requires('google-genai') or []]
-assert any(requirement.name == 'httpx' for requirement in google_dependencies)
+assert not any(requirement.name == 'httpx' and requirement.marker is None for requirement in google_dependencies)
+assert any(requirement.name == 'httpx2' for requirement in google_dependencies)
 
 # `pydantic_ai.mcp` imports no HTTP client of its own: FastMCP's client brings legacy HTTPX on FastMCP 3
 # and HTTPX2 on FastMCP 4, and `tests/test_mcp.py` checks the toolset runs without legacy HTTPX.

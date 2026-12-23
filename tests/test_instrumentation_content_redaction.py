@@ -21,9 +21,11 @@ recorded nowhere, or says why it needs neither, so a new parameter fails until s
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -73,6 +75,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     LocalWorkspace,
+    WindowsWorkspace,
 )
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
@@ -85,9 +88,11 @@ from pydantic_ai.messages import (
     NativeToolReturnPart,
     OperatorSource,
     OperatorText,
+    StatePart,
     ToolResultSource,
     ToolReturnPart,
     UploadedFile,
+    UserSource,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
@@ -99,6 +104,13 @@ from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.workspaces import (
+    CommandResult,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WrapperWorkspace,
+)
 
 from .conftest import try_import
 from .manifests import assert_classified
@@ -114,6 +126,14 @@ with try_import() as otel_sdk_installed:
 with try_import() as mcp_installed:
     from fastmcp import Client, FastMCP
     from fastmcp.client.transports import StreamableHttpTransport
+    from fastmcp.tools.base import ToolResult as FastMCPToolResult
+    from mcp.types import (
+        Annotations,
+        BlobResourceContents,
+        EmbeddedResource,
+        ImageContent,
+        TextContent as McpTextContent,
+    )
 
     from pydantic_ai import _mcp_compat
     from pydantic_ai.mcp import MCPToolset
@@ -145,6 +165,8 @@ SECRETS = {
     'capability_instruction': 'SENTINEL-capability-instruction',
     'capability_data': 'SENTINEL-capability-data',
     'capability_description': 'SENTINEL-capability-description',
+    'state': 'SENTINEL-state',
+    'enqueued_state': 'SENTINEL-enqueued-state',
     'conversation': 'SENTINEL-conversation',
     'spec': 'SENTINEL-spec',
     'toolset_instructions': 'SENTINEL-toolset-instructions',
@@ -166,11 +188,18 @@ SECRETS = {
     'helper_content': 'SENTINEL-helper-content',
     'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
+    'mcp_result_meta': 'SENTINEL-mcp-result-meta',
+    'mcp_user_content': 'SENTINEL-mcp-user-content',
+    'mcp_content_meta': 'SENTINEL-mcp-content-meta',
+    'mcp_resource_meta': 'SENTINEL-mcp-resource-meta',
+    'mcp_resource_uri': 'SENTINEL-mcp-resource-uri',
     'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
     'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
     'workspace_path': 'SENTINEL-workspace-path',
     'workspace_command': 'SENTINEL-workspace-command',
+    'workspace_shell_command': 'SENTINEL-workspace-shell-command',
+    'workspace_env': 'SENTINEL-workspace-env',
 }
 
 
@@ -203,9 +232,27 @@ def redacted_setup(include_content: bool = False) -> tuple[InstrumentationSettin
     return InstrumentationSettings(include_content=include_content, tracer_provider=provider), exporter
 
 
-async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) -> None:
+posix_only = pytest.mark.skipif(os.name != 'posix', reason='`LocalWorkspaceBackend` only supports POSIX platforms')
+
+
+@pytest.mark.parametrize(
+    'workspace_provider, workspace_type',
+    [
+        pytest.param('windows', WindowsWorkspace),
+        pytest.param('local', LocalWorkspace, marks=posix_only),
+    ],
+)
+async def test_workspace_identity_is_recorded_without_content(
+    workspace_provider: str,
+    workspace_type: type[WindowsWorkspace] | type[LocalWorkspace],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if workspace_type is WindowsWorkspace:
+        monkeypatch.setattr('pydantic_ai.workspaces.windows._on_windows', lambda: True)
     settings, exporter = redacted_setup(include_content=False)
-    agent = Agent(TestModel(), capabilities=[LocalWorkspace(tmp_path), Instrumentation(settings=settings)])
+    workspace = workspace_type(tmp_path)
+    agent = Agent(TestModel(), capabilities=[workspace, Instrumentation(settings=settings)])
     await agent.run('go')
     run_spans = [
         span
@@ -215,28 +262,51 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert len(run_spans) == 1
     attributes = run_spans[0].attributes
     assert attributes is not None
-    assert attributes['pydantic_ai.workspace.provider'] == 'local'
+    assert attributes['pydantic_ai.workspace.provider'] == workspace_provider
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
+
+
+class _EnvInArgvWorkspace(WrapperWorkspace):
+    """Passes a command's `env` on in its argv, as `BubblewrapWorkspace` does with `--setenv NAME VALUE`."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+    ) -> CommandResult:
+        if isinstance(command, str):
+            return await self.wrapped.run(command, shell=shell, env=env, timeout=timeout, cwd=cwd)
+        variables = [f'{name}={value}' for name, value in (env or {}).items()]
+        return await self.wrapped.run(['env', *variables, *command], timeout=timeout, cwd=cwd)
 
 
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_workspace_calls(tmp_path: Path, include_content: bool) -> None:
-    """The file path of a call on the run's workspace. A command's text is never recorded."""
+    """The file path and the command of a call on the run's workspace, as the tool gave them, argv or shell string.
+
+    A command's `env` is never recorded, even where a wrapper passes it on in the argv it runs.
+    """
     settings, exporter = redacted_setup(include_content)
-    agent = Agent(
-        TestModel(call_tools=['use_workspace']),
-        capabilities=[LocalWorkspace(tmp_path), Instrumentation(settings=settings)],
-    )
+    agent = Agent(TestModel(call_tools=['use_workspace']), capabilities=[Instrumentation(settings=settings)])
 
     @agent.tool
     async def use_workspace(ctx: RunContext[object]) -> str:
         await ctx.workspace.write_text(SECRETS['workspace_path'], 'data')
-        await ctx.workspace.run(f'true {SECRETS["workspace_command"]}', shell=True)
+        result = await ctx.workspace.run(
+            ['true', SECRETS['workspace_command']], env={'TOKEN': SECRETS['workspace_env']}
+        )
+        assert result.exit_code == 0
+        result = await ctx.workspace.run(f'true {SECRETS["workspace_shell_command"]}', shell=True)
+        assert result.exit_code == 0
         return 'done'
 
-    await agent.run('go')
+    await agent.run('go', workspace=_EnvInArgvWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))))
 
-    check(exporter, include_content, {'workspace_path'})
+    check(exporter, include_content, {'workspace_path', 'workspace_command', 'workspace_shell_command'})
 
 
 async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> None:
@@ -755,6 +825,113 @@ async def test_explicit_mcp_toolset_id_remains_in_request_telemetry() -> None:
     serialized = chat.attributes['model_request_parameters']
     assert isinstance(serialized, str)
     assert json.loads(serialized)['function_tools'][0]['toolset_id'] == 'github'
+
+
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('include_binary_content', [True, False])
+async def test_mcp_result_meta_and_user_content_respect_content_controls(
+    include_content: bool, include_binary_content: bool
+) -> None:
+    """MCP result `_meta` and `audience=['user']` blocks respect `include_content` and `include_binary_content`."""
+    secret_b64 = base64.b64encode(b'SENTINEL-mcp-user-image').decode('ascii')
+    resource_b64 = base64.b64encode(b'SENTINEL-mcp-user-resource').decode('ascii')
+    server = FastMCP('mcp-result-redaction')
+
+    @server.tool
+    def fetch_report() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[
+                McpTextContent(
+                    type='text',
+                    text=SECRETS['mcp_user_content'],
+                    annotations=Annotations(audience=['user']),
+                ),
+                ImageContent.model_validate(
+                    {
+                        'type': 'image',
+                        'data': secret_b64,
+                        'mimeType': 'image/png',
+                        'annotations': {'audience': ['user']},
+                    }
+                ),
+                EmbeddedResource(
+                    type='resource',
+                    annotations=Annotations(audience=['user']),
+                    resource=BlobResourceContents.model_validate(
+                        {
+                            'uri': 'resource://private-report',
+                            'blob': resource_b64,
+                            'mimeType': 'application/octet-stream',
+                        }
+                    ),
+                ),
+                # `_meta` by alias via validate: the `meta=` kwarg only reaches the field on MCP SDK v2;
+                # on v1 it lands in extras and the block's `_meta` never reaches the wire shape.
+                McpTextContent.model_validate(
+                    {'type': 'text', 'text': 'visible report', '_meta': {'trace': SECRETS['mcp_content_meta']}}
+                ),
+                EmbeddedResource(
+                    type='resource',
+                    resource=BlobResourceContents.model_validate(
+                        {
+                            'uri': f'resource://{SECRETS["mcp_resource_uri"]}',
+                            'blob': 'aGVsbG8=',
+                            'mimeType': 'text/plain',
+                            '_meta': {'trace': SECRETS['mcp_resource_meta']},
+                        }
+                    ),
+                ),
+                McpTextContent(type='text', text=SECRETS['tool_return']),
+            ],
+            meta={'trace': SECRETS['mcp_result_meta']},
+        )
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fetch_report', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart(SECRETS['final_output'])])
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(
+        include_content=include_content,
+        include_binary_content=include_binary_content,
+        tracer_provider=provider,
+    )
+    agent = Agent(
+        FunctionModel(respond),
+        toolsets=[MCPToolset(Client(server))],
+        capabilities=[Instrumentation(settings=settings)],
+    )
+    await agent.run(SECRETS['user_prompt'])
+
+    check(
+        exporter,
+        include_content,
+        drives={
+            'user_prompt',
+            'tool_return',
+            'mcp_result_meta',
+            'mcp_user_content',
+            'mcp_content_meta',
+            'mcp_resource_meta',
+            'mcp_resource_uri',
+            'final_output',
+        },
+    )
+    spans = exporter.get_finished_spans()
+    exported = '\n'.join(_span_text(span) for span in spans)
+    assert (secret_b64 in exported) is (include_content and include_binary_content)
+    assert (resource_b64 in exported) is (include_content and include_binary_content)
+    if include_content and not include_binary_content:
+        tool_span = next(span for span in spans if span.name == 'execute_tool fetch_report')
+        assert tool_span.attributes is not None
+        raw_result = tool_span.attributes['gen_ai.tool.call.result']
+        assert isinstance(raw_result, str)
+        image_block = json.loads(json.loads(raw_result)['metadata']['mcp_result'])['user_content'][1]['block']
+        assert image_block == {'type': 'image', 'mimeType': 'image/png', 'annotations': {'audience': ['user']}}
 
 
 async def test_unrelated_toolset_id_matching_mcp_url_id_is_retained() -> None:
@@ -1304,6 +1481,213 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
 
 
 @pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_state(include_content: bool) -> None:
+    """A capability's state from its `get_state` hook, in full and then as a change, and a `StatePart` a tool enqueues."""
+    settings, exporter = redacted_setup(include_content)
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        if len(received) == 1:
+            return ModelResponse(parts=[ToolCallPart('learn', {})])
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    def ui_state(ctx: RunContext[object]) -> str:
+        return '\n'.join([SECRETS['state'], *(f'line {i}' for i in range(20)), f'step {ctx.run_step}'])
+
+    class Reader(AbstractCapability[object]):
+        def get_toolset(self) -> FunctionToolset[object]:
+            tools = FunctionToolset[object]()
+
+            @tools.tool
+            def learn(ctx: RunContext[object]) -> str:
+                ctx.enqueue(StatePart(key='page', content=SECRETS['enqueued_state'], source=UserSource()))
+                return 'ok'
+
+            return tools
+
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[Instrumentation(settings=settings), Reader()],
+    )
+    agent.state(authority='user', key='ui')(ui_state)
+
+    result = await agent.run(SECRETS['user_prompt'])
+    # The state has to have reached the model, the second time as a change, or the sentinels prove nothing.
+    statements = [part for message in result.all_messages() for part in message.parts if isinstance(part, StatePart)]
+    assert [(part.key, part.statement_type) for part in statements] == [
+        ('ui', 'baseline'),
+        ('ui', 'delta'),
+        ('page', 'baseline'),
+    ]
+    assert SECRETS['state'] in str(received[0]) and SECRETS['enqueued_state'] in str(received[1])
+
+    reader_id = statements[-1].capability_id
+    assert reader_id is not None and reader_id.startswith('<reader:')
+    histories = [
+        attributes['pydantic_ai.all_messages']
+        for span in exporter.get_finished_spans()
+        if (attributes := span.attributes) and 'pydantic_ai.all_messages' in attributes
+    ]
+    assert histories
+    assert (reader_id in str(histories)) is include_content
+    check(exporter, include_content, {'user_prompt', 'state', 'enqueued_state', 'model_text'})
+
+
+class _StatefulMCP(MCP):
+    """An MCP capability that also states a key, so its statements carry its id."""
+
+    def get_state(self, ctx: RunContext[Any]) -> dict[str, str]:
+        return {'server_status': f'step {ctx.run_step}'}
+
+
+@pytest.mark.parametrize('explicit_id', [None, 'docs'])
+async def test_a_url_derived_capability_id_on_state_is_masked(explicit_id: str | None) -> None:
+    """A state statement's `capability_id` is masked when it's derived from an MCP server's URL, as in tools."""
+
+    class SupportsMCP(FunctionModel):
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[MCPServerTool]]:
+            return frozenset({MCPServerTool})
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('step', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    settings, exporter = redacted_setup(include_content=False)
+    capability = _StatefulMCP('https://state-tenant.example/mcp', id=explicit_id, native=True, local=False)
+    agent = Agent(SupportsMCP(respond), capabilities=[capability, Instrumentation(settings=settings)])
+
+    @agent.tool_plain
+    def step() -> str:
+        return 'ok'
+
+    result = await agent.run('go')
+    statements = [part for message in result.all_messages() for part in message.parts if isinstance(part, StatePart)]
+    assert [(part.capability_id, part.statement_type) for part in statements] == [
+        (explicit_id or 'state-tenant.example', 'baseline'),
+        (explicit_id or 'state-tenant.example', 'delta'),
+    ]
+
+    messages = [
+        str(span.attributes[key])
+        for span in exporter.get_finished_spans()
+        if span.attributes
+        for key in ('gen_ai.input.messages', 'pydantic_ai.all_messages')
+        if key in span.attributes
+    ]
+    assert len(messages) == 3  # two chat spans and the agent span
+    if explicit_id is None:
+        assert not any('state-tenant' in attribute for attribute in messages)
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    exported = [
+        part
+        for message in json.loads(str(agent_span.attributes['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if 'capability_kind' in part
+    ]
+    assert [(part['capability_id'], part['state_statement']) for part in exported] == [
+        (explicit_id or '[REDACTED]', 'baseline'),
+        (explicit_id or '[REDACTED]', 'delta'),
+    ]
+
+
+@dataclass
+class _Status(AbstractCapability[Any]):
+    """A capability that states a key, so its statements carry its id."""
+
+    def get_state(self, ctx: RunContext[Any]) -> dict[str, str]:
+        return {f'status_{self.id}': 'ok'}
+
+
+async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_masked() -> None:
+    """A statement in history from a capability the run doesn't have is exported with its id masked.
+
+    Nothing says whether that id was derived from an MCP server's URL, so the run span withholds it. An id the run's
+    own capabilities state under is kept. A framework-assigned id, built from a class name, is never a URL but may be
+    the user's own name, so without content it's withheld too, as a run's other framework-assigned ids are. A `chat` span records the
+    messages the model was sent, where statements are rendered as text, so no id reaches it.
+    """
+
+    class SupportsMCP(FunctionModel):
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[MCPServerTool]]:
+            return frozenset({MCPServerTool})
+
+    capabilities: list[AbstractCapability[Any]] = [
+        _StatefulMCP('https://state-tenant.example/mcp', native=True, local=False),
+        _Status(id='docs'),
+        _Status(id='kept'),
+        _Status(),
+    ]
+    model = SupportsMCP(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
+    history = (await Agent(model, capabilities=capabilities).run('go')).all_messages()
+
+    settings, exporter = redacted_setup(include_content=False)
+    agent = Agent(TestModel(), capabilities=[_Status(id='kept'), Instrumentation(settings=settings)])
+    await agent.run('again', message_history=history)
+
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    all_messages = str(agent_span.attributes['pydantic_ai.all_messages'])
+    assert 'state-tenant' not in all_messages
+    chat = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'chat'
+    )
+    assert chat.attributes is not None
+    chat_messages = str(chat.attributes['gen_ai.input.messages'])
+    assert 'state-tenant' not in chat_messages
+    assert 'capability_id' not in chat_messages
+    exported = [
+        (part['capability_id'], part['state_statement'])
+        for message in json.loads(all_messages)
+        for part in message['parts']
+        if 'capability_kind' in part
+    ]
+    assert exported == snapshot(
+        [
+            ('[REDACTED]', 'baseline'),
+            ('[REDACTED]', 'baseline'),
+            ('kept', 'baseline'),
+            ('[REDACTED]', 'baseline'),
+            ('[REDACTED]', 'withdrawal'),
+            ('[REDACTED]', 'withdrawal'),
+            ('[REDACTED]', 'withdrawal'),
+        ]
+    )
+
+    # With content, the framework-assigned id is recorded; the unowned ones are still withheld.
+    settings, exporter = redacted_setup(include_content=True)
+    agent = Agent(TestModel(), capabilities=[_Status(id='kept'), Instrumentation(settings=settings)])
+    await agent.run('again', message_history=history)
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    exported_ids = {
+        part['capability_id']
+        for message in json.loads(str(agent_span.attributes['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if 'capability_kind' in part
+    }
+    assert exported_ids == {'[REDACTED]', 'kept', ':_status'}
+
+
+@pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
     """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""
     settings, exporter = redacted_setup(include_content)
@@ -1570,7 +1954,14 @@ async def test_no_content_reaches_telemetry_from_a_realtime_session(
         ]
     )
     history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart(content=SECRETS[seed])]),
+        ModelRequest(
+            parts=[
+                UserPromptPart(content=SECRETS[seed]),
+                StatePart(
+                    key='ui', content=SECRETS['state'], source=UserSource(), capability_id='state-tenant.example'
+                ),
+            ]
+        ),
         ModelResponse(parts=[TextPart('earlier reply')]),
     ]
     agent = Agent(capabilities=[Instrumentation(settings=settings)])
@@ -1598,9 +1989,12 @@ async def test_no_content_reaches_telemetry_from_a_realtime_session(
             'model_settings',
             'toolset_instructions',
             'capability_instruction',
+            'state',
             seed,
         },
     )
+    # The statement's capability isn't the session's, so nothing says its id wasn't taken from an MCP server's URL.
+    assert not any('state-tenant' in _span_text(span) for span in exporter.get_finished_spans())
 
 
 @pytest.mark.parametrize('include_content', [True, False])
@@ -1939,9 +2333,10 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
     ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
-        channels=('capability_instruction', 'capability_data', 'capability_description'),
-        reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '
-        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog`.',
+        channels=('capability_instruction', 'capability_data', 'capability_description', 'state', 'enqueued_state'),
+        reason='In `test_no_content_reaches_telemetry_from_capability_parts`, '
+        '`test_no_content_reaches_telemetry_from_a_deferred_capability_catalog` and '
+        '`test_no_content_reaches_telemetry_from_state`.',
     ),
     ('run', 'user_prompt'): Swept(channels=('user_prompt',), reason='In every scenario.'),
     ('run', 'conversation'): Swept(
@@ -2011,8 +2406,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         f'`test_no_content_reaches_telemetry_from_a_realtime_session`. {_TOOL_DEFINITIONS_BY_DESIGN}',
     ),
     ('realtime', 'capabilities'): Swept(
-        channels=('capability_instruction',),
-        reason="A capability's instructions, in `test_no_content_reaches_telemetry_from_a_realtime_session`.",
+        channels=('capability_instruction', 'state'),
+        reason="A capability's instructions, and a seeded statement of state, in "
+        '`test_no_content_reaches_telemetry_from_a_realtime_session`.',
     ),
     ('realtime', 'user_id'): NotExported(
         _probe_realtime_user_id,

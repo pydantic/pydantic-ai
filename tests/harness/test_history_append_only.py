@@ -28,7 +28,13 @@ from pydantic_ai.capabilities import (
     Toolset,
 )
 from pydantic_ai.capabilities.abstract import leaf_capabilities
-from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    InstructionDeltaPart,
+    InstructionId,
+    ModelMessage,
+    ToolReturnPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
@@ -41,7 +47,7 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
 )
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, read_peer_message
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, PeerSender, read_peer_message
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.report_stale_files import StaleFilesPart
 from pydantic_ai_harness.shell import Shell, ShellJobFinishedPart, ShellJobWatcher
@@ -408,6 +414,25 @@ ALLOWED: dict[str, Allowed] = {
         'Compaction rewrites history by design, once per accepted `compact_context` request from the model',
         _HISTORY,
     ),
+    # Chat Completions has no deferred-tool channel, so a loaded capability's tools join `tools` (docs/tools-advanced.md).
+    # The working directory it names moves nothing: Anthropic and OpenAI Responses keep the prefix.
+    'FileSystem(defer_loading=True)': Allowed(
+        "On Chat Completions a load adds the capability's tools to `tools`, as documented",
+        tuple(
+            ('tools', f'tool:{name}')
+            for name in (
+                'read_file',
+                'write_file',
+                'edit_file',
+                'list_directory',
+                'search_files',
+                'find_files',
+                'create_directory',
+                'file_info',
+            )
+        ),
+        providers=('openai-chat',),
+    ),
     # A compaction: it clears the superseded read and puts its note of what it cleared ahead of the history.
     'DeduplicateFileReads': Allowed(
         f'{_COMPACTION}: it clears superseded file reads, as documented, once the model reads a file again',
@@ -453,6 +478,14 @@ ALLOWED: dict[str, Allowed] = {
     'ReportRemainingBudget': Allowed(
         f'Request-scoped system prompt ({_ISSUES}9019): sent for one request, then left out. Anthropic clears it '
         'natively with `clear_at`; elsewhere it is a request-only tail',
+        (('messages', 'system-prompt'),),
+        tail=True,
+        records=('request-scoped system prompt',),
+        providers=('openai-responses', 'openai-chat'),
+    ),
+    'Freehand': Allowed(
+        'Request-scoped per-turn status meter (`FreehandMeterPart`): sent for one request, then left out. Anthropic '
+        'clears it natively with `clear_at`; elsewhere it is a request-only tail',
         (('messages', 'system-prompt'),),
         tail=True,
         records=('request-scoped system prompt',),
@@ -591,13 +624,14 @@ def _peer_message(
 ) -> tuple[list[AbstractCapability[object]], Scenario, Callable[[ConversationResult], None]]:
     """A peer message that arrives between the runs enters the second run's history once, as peer data."""
     network = InMemoryPeerNetwork()
-    inbox = LocalPeerInbox(path=tmp_path / 'inbox.json')
-    view = network.join(handle='self', inbox=inbox)
-    sender = network.join(handle='ops')
 
     async def send() -> None:
-        (recipient,) = await sender.peers()
-        await sender.send(recipient.id, _PEER_NOTE, key='ops:1')
+        await network.deliver(
+            sender=PeerSender(id='ops', handle='ops'),
+            recipient='self',
+            text=_PEER_NOTE,
+            idempotency_key='ops:1',
+        )
 
     def delivered_once(result: ConversationResult) -> None:
         parts = [
@@ -606,7 +640,7 @@ def _peer_message(
         assert len(parts) == 1, f'expected the peer message in history once, found {len(parts)}'
         assert read_peer_message(parts[0]) is not None, f'expected a peer message, found {parts[0]!r}'
 
-    return [Peers(network=view, inbox=inbox)], Scenario(between_runs=send), delivered_once
+    return [Peers(network=network, address='self')], Scenario(between_runs=send), delivered_once
 
 
 def _stale_files(
@@ -636,6 +670,38 @@ def _stale_files(
         between_runs=change,
     )
     return [ReportStaleFiles(), FileSystem(), LocalWorkspace(tmp_path)], scenario, notified
+
+
+def _deferred_workspace(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[None]], Scenario, Callable[[ConversationResult], None]]:
+    """A deferred `FileSystem` names the working directory in its loaded block; the second run restates it unchanged."""
+    (tmp_path / 'notes.md').write_text('Sunny.\n')
+    line = f'The working directory is "{tmp_path.resolve()}".'
+
+    def stated_once(result: ConversationResult) -> None:
+        # The load in the first run records the block with the line; the second run doesn't record it again.
+        block_id = InstructionId(CapabilityInstructionSource('file_system'))
+        # Every delta of the block counts, so a later withdrawal or a restatement without the line fails too.
+        statements = [
+            part.content
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, InstructionDeltaPart) and part.id == block_id
+        ]
+        assert len(statements) == 1, f'expected the block stated once, found {statements!r}'
+        assert line in (statements[0] or ''), f'expected the working directory in the block, found {statements!r}'
+        # Only the second run reads the file, so this fails if the loaded capability's tools were refused there.
+        reads = [
+            part.content
+            for message in result.history
+            for part in getattr(message, 'parts', ())
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'read_file'
+        ]
+        assert len(reads) == 1 and 'Sunny.' in str(reads[0]), f'the second run could not read the file: {reads!r}'
+
+    scenario = Scenario(state_calls=(('load_capability', {'id': 'file_system'}), ('read_file', {'path': 'notes.md'})))
+    return [FileSystem(id='file_system', defer_loading=True), LocalWorkspace(tmp_path)], scenario, stated_once
 
 
 def _shell_job_reports(
@@ -713,6 +779,7 @@ def _shell_job_reports(
 
 
 CONVERSATIONS = {
+    'FileSystem(defer_loading=True)': _deferred_workspace,
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,

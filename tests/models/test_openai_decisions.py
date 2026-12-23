@@ -54,6 +54,8 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     NativeToolCallPart,
     NativeToolReturnPart,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextContent,
     ThinkingPart,
@@ -1511,6 +1513,10 @@ async def test_image_urls_in_tool_returns_are_downloaded_and_labeled(allow_model
             {'type': 'function_call', 'call_id': 'tool-1', 'name': 'lookup', 'arguments': '{}'},
             {'type': 'function_call_output', 'call_id': 'tool-1', 'output': tool_output},
         ]
+    # The history shows the model calling `lookup`, which this agent doesn't define.
+    removal: list[JsonValue] = (
+        [] if native else [{'role': 'system', 'content': 'The following tool(s) are no longer available: `lookup`'}]
+    )
     request_body: JsonValue = json.loads(captured.requests[0].content)
     assert request_body == {
         'model': 'gpt-6-luna',
@@ -1518,6 +1524,7 @@ async def test_image_urls_in_tool_returns_are_downloaded_and_labeled(allow_model
             {'role': 'user', 'content': 'Look up the image.'},
             *expected_history,
             {'role': 'user', 'content': 'Does the lookup contain an image?'},
+            *removal,
         ],
         'questions': [{'type': 'predicate', 'name': 'response', 'instructions': 'Does the lookup contain an image?'}],
     }
@@ -1584,6 +1591,12 @@ async def test_failed_tool_return_image_keeps_order_and_one_error_wrapper(allow_
                 ],
             },
             {'role': 'user', 'content': 'Does the failed lookup retain its image?'},
+            # The history shows the model calling `lookup`, which this agent doesn't define.
+            *(
+                []
+                if native
+                else [{'role': 'system', 'content': 'The following tool(s) are no longer available: `lookup`'}]
+            ),
         ],
         'questions': [
             {'type': 'predicate', 'name': 'response', 'instructions': 'Does the failed lookup retain its image?'}
@@ -1625,6 +1638,7 @@ async def test_failed_tool_return_keeps_a_structured_item_beside_an_image(allow_
                 ],
             },
             {'role': 'user', 'content': 'Is it warm?'},
+            {'role': 'system', 'content': 'The following tool(s) are no longer available: `weather`'},
         ]
     )
 
@@ -2647,6 +2661,7 @@ async def test_history_goes_as_native_items(allow_model_requests: None):
         ),
         ModelResponse(parts=[CompactionPart(content='Earlier: a double charge.'), CompactionPart(content=None)]),
         ModelRequest(parts=[legacy_retry_prompt_part('Answer with a tool call.')]),
+        ModelRequest(parts=[RetryFeedbackPart('Please call a tool.', retry=RetryInfo(cause='no_output'))]),
         ModelRequest(parts=[CompactionPart(content='Earlier: a refund was promised.')]),
         ModelRequest(parts=[UserPromptPart('Is this about billing?')]),
     ]
@@ -2689,7 +2704,7 @@ The user needs billing help.
             },
             {'role': 'assistant', 'content': 'Earlier: a double charge.'},
             {
-                'role': 'developer',
+                'role': 'user',
                 'content': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
 <pyai:retry_feedback>
@@ -2697,6 +2712,7 @@ Answer with a tool call.
 </pyai:retry_feedback>\
 """,
             },
+            {'role': 'developer', 'content': 'Please call a tool.'},
             {
                 'role': 'user',
                 'content': """\

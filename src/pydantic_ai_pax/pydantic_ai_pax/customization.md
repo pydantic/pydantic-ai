@@ -202,10 +202,10 @@ before reinstalling. Plugin code runs as the user; install only trusted reposito
 The second built-in is ask_user (pydantic_ai_pax.builtin_plugins.ask_user_menu): the
 harness AskUser capability with an inline numbered picker as its answerer, so
 the model can ask the user multiple-choice questions mid-run through
-ask_user_question. /plugins disable ask_user removes the tool. To answer the
-questions somewhere other than the terminal, declare ask_user again with a
-module whose Plugin returns AskUser(answerer=...) from get_capabilities with your
-own async answerer; see PLUGINS.md.
+ask_user_question. Disabling the plugin denies calls held for approval. In
+/plugins configure ask_user, questions: false drops only the tool, and
+question_timeout_seconds lets the model choose if nobody answers (not for
+approvals). Other answerers: see PLUGINS.md.
 
 With input.questions set to composer, pending questions and approvals keep
 composer focus, cursor, undo history, draft and attachments intact. F2
@@ -666,7 +666,7 @@ command or ! line, never before a command.
 For named validated fields, reuse FieldSource, FieldMenu and run_flow_async in
 field_menu.py rather than write another editor. SettingsSource in set_menu.py
 shows the adapter; model_menu.py uses the same editor for model settings. Tests
-inject Runners with scripted widget results (tests/menu_script.py). These are
+inject Runners with scripted widget results (tests/pax/menu_script.py). These are
 internal shell helpers, not a promise of a stable third-party UI API. Plugins do
 not currently receive CommandContext through PluginHost; do not invent host.context.
 
@@ -812,8 +812,8 @@ CatalogModel values in model_catalog.py and merge it in catalog(). Adding a
 catalog row does not implement provider support. Editable per-model settings
 are declared in ModelSettingsForm in model_settings.py; extend that form, not a
 second editor. Credentials belong in provider-supported storage, not model
-settings. /login signs in to subscriptions: /login openai-codex,
-/login github-copilot, and any sign-in a plugin returns from get_logins.
+settings. /login signs in to subscriptions: openai-codex, github-copilot,
+claude-agent, and any sign-in a plugin returns from get_logins.
 
 ## Test and verify
 

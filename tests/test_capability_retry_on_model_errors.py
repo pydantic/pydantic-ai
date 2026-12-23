@@ -2,8 +2,8 @@
 
 These are offline tests with `FunctionModel` rather than recorded requests to providers: which errors are retried,
 how long the agent waits between attempts and what each attempt records doesn't depend on the provider, and a
-scripted model can fail on cue with the normalized errors every model raises. The waits are recorded through
-`Agent.using_sleep` rather than slept.
+scripted model can fail on cue with the normalized errors every model raises. Custom waits are recorded through
+`Agent.using_sleep` rather than slept; the tests that exercise the default sleep intercept `anyio.sleep` instead.
 """
 
 from __future__ import annotations
@@ -11,13 +11,13 @@ from __future__ import annotations
 import inspect
 import warnings
 from collections.abc import AsyncIterator, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import anyio
 import pytest
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart, _agent_graph
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     TRANSIENT_MODEL_ERRORS,
@@ -62,6 +62,7 @@ from pydantic_ai.usage import RequestUsage
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .clock_utils import Clock
+from .durable_exec.test_durable_unit_side_effects import JournalDurability
 
 
 def _http_error(
@@ -97,6 +98,17 @@ def _recorded_sleeps() -> Generator[list[float]]:
 
     with Agent.using_sleep(sleep):
         yield delays
+
+
+@pytest.fixture
+def stock_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(anyio, 'sleep', sleep)
+    return delays
 
 
 def _kinds(attempts: Sequence[ModelRequestAttempt] | None) -> list[tuple[str, str, str | None, float | None]]:
@@ -136,6 +148,24 @@ async def test_gives_up_after_max_attempts():
 
     assert answered == ['primary'] * 4
     assert len(delays) == 3
+
+
+@pytest.mark.parametrize('custom_sleep', [False, True], ids=['default sleep', 'custom sleep'])
+async def test_only_skips_default_sleep_at_the_graph_attempt_limit(
+    monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float], custom_sleep: bool
+):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)
+    answered: list[str] = []
+    primary = _flaky('primary', [ModelOverloadedError('primary', 'overloaded', retry_after=1)] * 2, answered)
+    fallback = _flaky('fallback', [ModelOverloadedError('fallback', 'overloaded', retry_after=1)], answered)
+    agent = Agent(primary, capabilities=[ModelFallback(fallback), RetryOnModelErrors(max_attempts=2)])
+
+    sleep = _recorded_sleeps() if custom_sleep else nullcontext(stock_sleeps)
+    with sleep as delays, pytest.raises(UserError, match='maximum of 3 times'):
+        await agent.run('x')
+
+    assert answered == ['primary', 'primary', 'fallback']
+    assert delays == ([1, 1] if custom_sleep else [1])
 
 
 async def test_counts_attempts_at_a_wrapped_model():
@@ -383,6 +413,106 @@ async def test_two_instances_count_the_same_attempts():
     with _recorded_sleeps(), pytest.raises(ModelServerError):
         await agent.run('x')
     assert answered == ['primary'] * 3
+
+
+async def test_an_instance_registered_twice_counts_each_registration_apart():
+    """Each registration of one instance counts the attempts on its own, as two instances do."""
+    answered: list[str] = []
+    errors: list[Exception] = [_http_error(ModelServerError, 'primary', status_code=500)] * 2
+    retry = RetryOnModelErrors(max_attempts=3)
+    agent = Agent(_flaky('primary', errors, answered), capabilities=[retry, retry])
+    with _recorded_sleeps():
+        result = await agent.run('x')
+    assert result.output == 'primary answered'
+    assert answered == ['primary'] * 3
+
+
+async def test_concurrent_runs_keep_their_own_budget():
+    """Two runs of one agent at the same time each get `max_attempts` attempts, however their attempts interleave."""
+    answered: list[str] = []
+    both_attempted = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        answered.append('primary')
+        if len(answered) <= 2:
+            # Each run's first attempt fails once both runs have made one, so their attempts interleave.
+            if len(answered) == 2:
+                both_attempted.set()
+            await both_attempted.wait()
+            raise ModelConnectionError('primary', 'reset')
+        return ModelResponse(parts=[TextPart('primary answered')])
+
+    agent = Agent(FunctionModel(respond, model_name='primary'), capabilities=[RetryOnModelErrors(max_attempts=2)])
+    outputs: list[str] = []
+
+    async def run() -> None:
+        outputs.append((await agent.run('x')).output)
+
+    with _recorded_sleeps():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run)
+            tg.start_soon(run)
+    assert outputs == ['primary answered'] * 2
+    assert answered == ['primary'] * 4
+
+
+async def test_a_durable_recovery_counts_the_same_attempts():
+    """A recovery after a durable tool call counts each step's attempts again over the journaled responses.
+
+    The attempts live on the run, in hooks that run in the durable container's code: the recovery rebuilds them as it
+    replays the run, so a retried attempt whose response was journaled is replayed as the same attempt, and the step
+    after the tool call gets its own budget.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    model_calls: list[int] = []
+    tool_runs: list[str] = []
+    crash = True
+    # One instance for both runs, as a worker's agent would hold.
+    retry = RetryOnModelErrors[None](max_attempts=2)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        answered = sum(isinstance(message, ModelResponse) for message in messages)
+        model_calls.append(answered)
+        # The first attempt of each step fails, in each run: a failed request isn't journaled.
+        if model_calls.count(answered) % 2:
+            raise ModelConnectionError('primary', 'reset')
+        if answered == 0:
+            return ModelResponse(parts=[ToolCallPart('look', {}, tool_call_id='look-1')])
+        if crash:
+            raise RuntimeError('worker crashed')
+        return ModelResponse(parts=[TextPart('done')])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(respond, model_name='primary'),
+            name='retry_on_model_errors_journal',
+            deps_type=type(None),
+            capabilities=[retry, JournalDurability(journal)],
+        )
+
+        @agent.tool_plain
+        def look() -> str:
+            tool_runs.append('look')
+            return 'seen'
+
+        return agent
+
+    # The worker crashes on the second attempt of the step after the tool call.
+    with _recorded_sleeps() as delays, pytest.raises(RuntimeError, match='worker crashed'):
+        await build().run('x')
+    assert model_calls == [0, 0, 1, 1]
+    assert (tool_runs, len(delays)) == (['look'], 2)
+
+    crash = False
+    with _recorded_sleeps() as delays:
+        result = await build().run('x')
+
+    assert result.output == 'done'
+    # The first step's failed attempt was sent again, and its retry was replayed from the journal along with the tool
+    # call. The step after it was retried once within its two attempts.
+    assert model_calls == [0, 0, 1, 1, 0, 1, 1]
+    assert (tool_runs, len(delays)) == (['look'], 2)
+    assert _kinds(result.response.failed_attempts) == snapshot([('primary', 'retry', 'ModelConnectionError', None)])
 
 
 async def test_a_usage_limit_is_not_retried():
@@ -793,6 +923,27 @@ async def test_retries_a_rejected_response():
     )
     # The rejected response was billed, so it counts towards the run's usage.
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.requests) == (20, 10, 1)
+
+
+async def test_does_not_wait_after_rejecting_the_last_graph_attempt(
+    monkeypatch: pytest.MonkeyPatch, stock_sleeps: list[float]
+):
+    monkeypatch.setattr(_agent_graph, 'MAX_MODEL_REQUEST_ATTEMPTS', 3)
+    answered: list[str] = []
+    agent = Agent(
+        _answers('primary', ['nope', 'nope'], answered),
+        capabilities=[
+            ModelFallback(_answers('fallback', ['nope'], answered), fallback_on=_is_refusal),
+            RetryOnModelErrors(retry_on=_is_refusal, max_attempts=2, max_delay=1),
+        ],
+    )
+
+    with pytest.raises(UserError, match='maximum of 3 times'):
+        await agent.run('x')
+
+    assert answered == ['primary', 'primary', 'fallback']
+    assert len(stock_sleeps) == 1
+    assert 0.5 <= stock_sleeps[0] <= 1
 
 
 async def test_accepts_the_last_rejected_response():

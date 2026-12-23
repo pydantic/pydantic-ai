@@ -54,7 +54,8 @@ from pydantic_ai.exceptions import (
     SkipToolValidation,
     UserError,
 )
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.realtime.codec import ResponseDone, ToolCall
@@ -64,6 +65,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, 
 from pydantic_ai.usage import RunUsage
 
 from .conftest import Instrumented, try_import
+from .gated_calls import gated_call
 from .realtime.test_session import FakeRealtimeConnection, FakeRealtimeModel
 
 with try_import() as otel_sdk_installed:
@@ -525,8 +527,12 @@ async def test_a_capability_cannot_attribute_its_context_to_another(from_tool: b
         def get_toolset(self) -> AbstractToolset[object]:
             return FunctionToolset([borrow])
 
-    model = TestModel(call_tools=['borrow'] if from_tool else [])
-    agent = Agent(model, capabilities=[trusted, Plugin().with_authority('none')])
+    def call_borrow(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Lowered, the plugin's tools are called through its gate tool.
+        return ModelResponse(parts=[gated_call('plugin', 'borrow', {}, tool_call_id='borrow')])
+
+    model = FunctionModel(call_borrow) if from_tool else TestModel(call_tools=[])
+    agent = Agent(model, capabilities=[trusted, Plugin(id='plugin').with_authority('none')])
     with pytest.raises(UserError, match='already belongs to capability'):
         await agent.run('hi')
 

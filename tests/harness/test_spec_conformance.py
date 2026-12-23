@@ -22,7 +22,7 @@ from functools import cache
 from pathlib import Path
 
 import pytest
-from pydantic import PydanticUserError
+from pydantic import PydanticInvalidForJsonSchema
 from pydantic_core import SchemaError
 
 from pydantic_ai.agent.spec import AgentSpec
@@ -56,15 +56,13 @@ OPT_OUT: dict[str, dict[str, str]] = {
         "Kept out of specs by `from_spec`: a spec-loaded instance uses the host run's model, the default browser and "
         'prose output.',
     ),
-    'Coder': {'workspace': "Deprecated and ignored: the working directory is the workspace capability's."},
     'DaytonaSandbox': {'client': _RUNTIME_ONLY},
-    'E2BSandbox': {'client': _RUNTIME_ONLY, 'network': 'The deprecated name of `network_options`.'},
+    'E2BSandbox': {'client': _RUNTIME_ONLY},
     'KubernetesSandbox': {'defer_loading': _NO_DEFERRED_WORKSPACE},
     'ManagedPrompt': {'logfire_instance': 'A `Logfire` instance, which a spec has no form for.'},
     'ModalSandbox': {
         'client': _RUNTIME_ONLY,
         'defer_loading': _NO_DEFERRED_WORKSPACE,
-        'workdir': 'The deprecated name of `working_dir`.',
     },
     'OpenSandbox': {'connection': _RUNTIME_ONLY, 'defer_loading': _NO_DEFERRED_WORKSPACE},
     'Permissions': {'remembered': 'The approvals remembered during runs, not configuration.'},
@@ -75,7 +73,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
 _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
 KNOWN: dict[str, dict[str, str]] = {
     'CDPBrowser': {'policy': _DISAGREEMENT},
-    'CodeMode': dict.fromkeys(('os_policy', 'monty_sandbox_url'), _DISAGREEMENT),
+    'CodeMode': {'os_policy': _DISAGREEMENT},
     'E2BSandbox': {'network_options': _DISAGREEMENT},
     'Memory': {'write_metadata': _DISAGREEMENT},
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
@@ -92,7 +90,7 @@ KNOWN_REJECTED: dict[str, str] = {
 _SCHEMA_FAILURE = 'https://github.com/pydantic/pydantic-ai/issues/13978'
 _HOSTED_MCP = 'The spec surface for `client` and `auth` is pending a decision.'
 _SCHEMA_ERRORS: dict[str, tuple[type[Exception], str]] = {
-    _SCHEMA_FAILURE: (PydanticUserError, 'is not fully defined'),
+    _SCHEMA_FAILURE: (PydanticInvalidForJsonSchema, 'Cannot generate a JsonSchema for core_schema.CallableSchema'),
     _HOSTED_MCP: (SchemaError, "'cls' must be valid as the first argument to 'isinstance'"),
 }
 KNOWN_SCHEMA_FAILURES: dict[str, str] = {

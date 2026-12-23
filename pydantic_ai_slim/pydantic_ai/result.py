@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from . import _run_user, _utils, exceptions, messages as _messages, models
 from ._context_size import context_input_tokens
+from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._genai_prices import best_effort_price
 from ._output import (
     BaseObjectOutputProcessor,
@@ -367,6 +368,16 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         final_result_event = self._raw_stream_response.final_result_event
         if final_result_event is None:
             raise exceptions.UnexpectedModelBehavior('Invalid response, unable to find output')  # pragma: no cover
+
+        if not allow_partial and message.finish_reason == 'error' and not message.parts:
+            # The adapter discarded the streamed output (e.g. Anthropic's `schema_enforcement_failed`); the
+            # events already yielded it, and run_stream() can't retry, so say so instead of failing opaquely.
+            raw_finish_reason = (message.provider_details or {}).get('finish_reason', 'error')
+            raise exceptions.UnexpectedModelBehavior(
+                f'The model ended the response with provider finish reason `{raw_finish_reason}`, so its '
+                'streamed output was discarded and there is no output to validate. '
+                '`run_stream()` cannot retry a discarded response; use `run()` instead.'
+            )
 
         output_tool_name = final_result_event.tool_name
 
@@ -1521,10 +1532,16 @@ def _get_deferred_tool_requests(
     """Get the deferred tool requests from the model response tool calls."""
     approvals: list[_messages.ToolCallPart] = []
     calls: list[_messages.ToolCallPart] = []
+    # A call to a tool of a capability the application unloaded, and nothing has loaded again, is refused when tool
+    # calls are processed, as `ToolManager` does, so it isn't a request for the application to carry out.
+    ctx = tool_manager.ctx
+    unloaded = (
+        context_code_unloaded_capability_ids(ctx).keys() - ctx.active_capability_ids if ctx is not None else set[str]()
+    )
 
     for tool_call in tool_calls:
         tool_def = tool_manager.get_tool_def(tool_call.tool_name)
-        if tool_def is not None:  # pragma: no branch
+        if tool_def is not None and tool_def.capability_id not in unloaded:
             if tool_def.kind == 'unapproved':
                 approvals.append(tool_call)
             elif tool_def.kind == 'external':
