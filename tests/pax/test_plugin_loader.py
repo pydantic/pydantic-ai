@@ -11,7 +11,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import anyio
 import pytest
@@ -23,7 +23,9 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CAPABILITY_EVENT_TYPES,
     CAPABILITY_PART_TYPES,
+    CUSTOM_EVENT_TYPES,
     Authority,
     InstructionDeltaPart,
     ModelRequest,
@@ -1678,6 +1680,64 @@ def test_loading_a_drop_in_whose_kind_keeps_a_per_import_name_again_waits_for_a_
         forget_file(sibling)
         for kind in ('dropin_package.report', 'dropin_sibling.report', 'dropin_twice.report'):
             CAPABILITY_PART_TYPES.pop(kind, None)
+
+
+KIND_SOURCES = [
+    pytest.param(
+        'from pydantic_ai.messages import DataCapabilityPart\n\n\n@dataclass(kw_only=True)\n'
+        "class {cls}(DataCapabilityPart[str], namespace='{ns}', name='kind', tag='kind'):\n    pass\n",
+        CAPABILITY_PART_TYPES,
+        'Duplicate capability part kind',
+        id='part',
+    ),
+    pytest.param(
+        'from pydantic_ai.messages import CustomEvent\n\n\n@dataclass(kw_only=True)\n'
+        "class {cls}(CustomEvent, name='{ns}.kind'):\n    pass\n",
+        CUSTOM_EVENT_TYPES,
+        'Duplicate custom event name',
+        id='custom-event',
+    ),
+    pytest.param(
+        'from pydantic_ai.messages import CapabilityEvent\n\n\n@dataclass(kw_only=True)\n'
+        "class {cls}(CapabilityEvent, namespace='{ns}', name='kind'):\n    pass\n",
+        CAPABILITY_EVENT_TYPES,
+        'Duplicate capability event kind',
+        id='capability-event',
+    ),
+]
+
+
+@pytest.mark.parametrize(('source', 'registry', 'duplicate'), KIND_SOURCES)
+def test_each_kind_a_package_loaded_again_defines_waits_for_a_restart(
+    tmp_path: Path, source: str, registry: dict[str, type[Any]], duplicate: str
+) -> None:
+    """A part kind, a custom event and a capability event a package defines each get the restart notice (#19737).
+
+    Two classes claiming one kind within a single import of a package still get core's error: the earlier class is
+    from that same import, not an earlier one.
+
+    Not a VCR test: importing a drop-in file makes no model request.
+    """
+    header = 'from dataclasses import dataclass\n\n'
+    reloaded = tmp_path / 'reloaded'
+    reloaded.mkdir()
+    (reloaded / '__init__.py').write_text(header + source.format(cls='Kind', ns='dropin_reloaded'))
+    twice = tmp_path / 'twice'
+    twice.mkdir()
+    (twice / '__init__.py').write_text(
+        header + source.format(cls='Kind', ns='dropin_twice') + source.format(cls='Other', ns='dropin_twice')
+    )
+    first = import_file('reloaded', reloaded / '__init__.py')
+    try:
+        with pytest.raises(RedefinedKindError, match='^Restart Pax to load reloaded again: '):
+            import_file('reloaded', reloaded / '__init__.py')
+        assert registry['dropin_reloaded.kind'] is first.Kind
+        with pytest.raises(UserError, match=f"^{duplicate} 'dropin_twice.kind'"):
+            import_file('twice', twice / '__init__.py')
+    finally:
+        forget_file(first)
+        registry.pop('dropin_reloaded.kind', None)
+        registry.pop('dropin_twice.kind', None)
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:
