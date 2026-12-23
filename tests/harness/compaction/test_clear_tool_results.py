@@ -576,7 +576,10 @@ async def test_clear_tool_inputs_blanks_the_call_of_a_result_deduplicate_file_re
 
 async def test_clear_tool_inputs_alone_adds_no_note():
     """A pass that would only blank call arguments, with no note to keep, declines rather than note zero results."""
-    marked = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    marked = {
+        'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+        'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+    }
     messages: list[ModelMessage] = [
         _user('go'),
         _call('read_file', 'r1', '{"path": "a.py"}'),
@@ -588,6 +591,37 @@ async def test_clear_tool_inputs_alone_adds_no_note():
 
     assert cleared is messages
     assert not any(isinstance(part, CompactionPart) for message in cleared for part in message.parts)
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        pytest.param('[tool result pruned] grep matched build fingerprints only', id='pruned'),
+        pytest.param(
+            'id=doc-1 title=First result\n'
+            '[2500 characters of this tool result were removed by compaction. Call the tool again if you need them.]',
+            id='truncated',
+        ),
+    ],
+)
+async def test_clears_a_pruned_summary_or_a_truncated_head(content: str):
+    """`PruneToolResults` and `RelevanceCompaction` mark what they leave as cleared, but it's still cleared later."""
+    marked = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    messages: list[ModelMessage] = [
+        _user('go'),
+        _call('grep', 'g1'),
+        _return('grep', 'g1', content, metadata=marked),
+        _call('grep', 'g2'),
+        _return('grep', 'g2', 'g2 result'),
+    ]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1), messages)
+
+    assert _contents(cleared) == {'g1': CLEARED, 'g2': 'g2 result'}
+    assert _returns(cleared)['g1'].metadata == {
+        'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+        'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+    }
 
 
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])

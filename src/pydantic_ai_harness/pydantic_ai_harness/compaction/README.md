@@ -895,11 +895,12 @@ agent = Agent(
 `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest
 `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model
 to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and
-`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A result another strategy
-already cleared, such as a read `DeduplicateFileReads` blanked as superseded, keeps its placeholder:
+`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A read
+`DeduplicateFileReads` already blanked as superseded keeps its placeholder, and the other way round:
 the two strategies don't clear each other's results again, which would rewrite old messages and bust
-the prompt cache for nothing. `clear_tool_inputs=True` also blanks the cleared calls' arguments,
-those of results another strategy cleared included, and those calls lose their item ID
+the prompt cache for nothing. A `PruneToolResults` summary or a `RelevanceCompaction` head is still
+cleared. `clear_tool_inputs=True` also blanks the cleared calls' arguments, those of reads
+`DeduplicateFileReads` blanked included, and those calls lose their item ID
 (`ToolCallPart.id`) as a clamped part does. A `load_capability` call keeps its argument, which
 Pydantic AI reads to know which capability is loaded.
 
