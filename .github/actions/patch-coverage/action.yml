@@ -27,7 +27,7 @@ runs:
         .venv/bin/python - <<'PY'
         import coverage, coverage.sysmon
         assert coverage.sysmon.ByteToLine
-        cov = coverage.Coverage(data_file=None, config_file='pyproject.toml')
+        cov = coverage.Coverage(data_file=None)
         cov.start()
         cov.stop()
         core = cov._collector.tracer_name()

@@ -4,7 +4,8 @@ With the released version, the workers of the 3.14 all-extras CI shards outgrow 
 It backports two changes to `coverage/bytecode.py` and `coverage/sysmon.py`:
 
 - From https://github.com/coveragepy/coveragepy/pull/2422: keep nothing for a code object that isn't measured.
-- Our own: map a code object's bytecode offsets to line numbers with an array (`ByteToLine`) instead of a dict.
+- From https://github.com/coveragepy/coveragepy/pull/2464, for https://github.com/coveragepy/coveragepy/issues/2463:
+  map a code object's bytecode offsets to line numbers with an array (`ByteToLine`) instead of a dict.
 
 Delete this directory and the steps that use it once `uv.lock` has a coverage release with both changes.
 For a release without both, regenerate the patch against it: `action.yml` accepts only the version named above.
