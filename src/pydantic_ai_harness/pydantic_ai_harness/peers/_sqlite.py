@@ -117,7 +117,7 @@ def _check_parent_dir(parent: Path) -> None:
 
 
 def _ensure_private_file(path: Path) -> None:
-    """Create parent directory (`0o700`) and file (`0o600`, refusing a symlink path or parent and foreign owners)."""
+    """Create parent directory (`0o700`) and file (`0o600`), refusing a symlink path or parent and a file another user owns."""
     if path.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     _check_parent_dir(path.parent)
@@ -141,7 +141,7 @@ def _ensure_private_file(path: Path) -> None:
 
 
 def _verify_private_file(path: Path) -> None:
-    """Re-verify a symlink path or parent, ownership, and `0o600` permissions before reopening the database."""
+    """Re-verify a symlink path or parent, ownership, and no group or other access before reopening the database."""
     if path.is_symlink() or path.parent.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     geteuid = getattr(os, 'geteuid', None)
