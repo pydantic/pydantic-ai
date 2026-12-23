@@ -377,6 +377,14 @@ class DurableEngineSuite:
         """
         return False
 
+    _runs_background_in_foreground: bool = False
+    """The `runs_background_in_foreground` fixture's value for the current test."""
+
+    @pytest.fixture(autouse=True)
+    def _keep_runs_background_in_foreground(self, runs_background_in_foreground: bool) -> None:
+        """Keep the fixture's value for `test_case` and `test_scenario`, whose parameters are stable."""
+        self._runs_background_in_foreground = runs_background_in_foreground
+
     @pytest.fixture
     def count_requests(self) -> Callable[[], Mapping[str, int]]:
         """Count the requests the cases' stand-ins make from now on, by kind.
@@ -435,7 +443,6 @@ class DurableEngineSuite:
         can_fork_mid_run: bool,
         count_requests: Callable[[], Mapping[str, int]],
         tmp_path: Path,
-        runs_background_in_foreground: bool,
     ) -> None:
         """A case's calls, made one per response, recover the way the cell says."""
         await self._check(
@@ -443,7 +450,7 @@ class DurableEngineSuite:
             self.cases[case_name],
             None,
             engine,
-            _Fixtures(can_fork_mid_run, count_requests, runs_background_in_foreground),
+            _Fixtures(can_fork_mid_run, count_requests, self._runs_background_in_foreground),
             tmp_path,
         )
 
@@ -454,7 +461,6 @@ class DurableEngineSuite:
         can_fork_mid_run: bool,
         count_requests: Callable[[], Mapping[str, int]],
         tmp_path: Path,
-        runs_background_in_foreground: bool,
     ) -> None:
         """What a scenario's run observes, its events and enqueued messages, comes back the same, each once."""
         scenario = self.scenarios[scenario_name]
@@ -463,7 +469,7 @@ class DurableEngineSuite:
             scenario.calls,
             scenario.observed,
             engine,
-            _Fixtures(can_fork_mid_run, count_requests, runs_background_in_foreground),
+            _Fixtures(can_fork_mid_run, count_requests, self._runs_background_in_foreground),
             tmp_path,
         )
 

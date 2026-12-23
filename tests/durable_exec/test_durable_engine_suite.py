@@ -173,7 +173,9 @@ async def _judge(
 ) -> None:
     """Run the cell `name` of `suite`, a case unless the suite has it as a scenario, under `engine`."""
     test = suite.test_scenario if name in suite.scenarios else suite.test_case
-    await test(name, engine, can_fork_mid_run, _counted(*counts), directory, foreground)
+    # What the suite's autouse fixture keeps from `runs_background_in_foreground` when pytest runs the test.
+    suite._runs_background_in_foreground = foreground  # pyright: ignore[reportPrivateUsage]
+    await test(name, engine, can_fork_mid_run, _counted(*counts), directory)
 
 
 async def _breaks(
@@ -670,9 +672,9 @@ async def test_a_refusal_when_the_case_is_built_is_judged_by_its_cell(tmp_path: 
     """
     cases = {'case': Calls((('work', {}),), build=_refused_at_build)}
     refused = _suite({'case': Support('refused', 'unit', match='inside a durable', issue=1)}, cases=cases)
-    await refused.test_case('case', _Engine([]), True, dict, tmp_path, False)
+    await refused.test_case('case', _Engine([]), True, dict, tmp_path)
     with pytest.raises(AssertionError, match='the run raised UserError'):
-        await _suite(cases=cases).test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await _suite(cases=cases).test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 def _needs_a_missing_dependency(directory: Path, /) -> Sequence[AbstractCapability[None]]:
@@ -699,7 +701,7 @@ async def test_a_case_whose_dependency_is_missing_is_skipped(
     monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
     suite = _suite(cases={'case': Calls((('work', {}),), build=build)})
     with pytest.raises(pytest.skip.Exception, match='case needs `missing_sdk`, from an optional dependency'):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 async def test_a_missing_dependency_fails_when_extras_are_required(
@@ -714,7 +716,7 @@ async def test_a_missing_dependency_fails_when_extras_are_required(
     with pytest.raises(
         pytest.fail.Exception, match=r'case needs `missing_sdk`.*`PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS`'
     ):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 async def test_an_import_error_that_is_no_missing_module_fails(tmp_path: Path) -> None:
@@ -724,7 +726,7 @@ async def test_an_import_error_that_is_no_missing_module_fails(tmp_path: Path) -
     """
     suite = _suite(cases={'case': Calls((('work', {}),), build=_imports_a_missing_name)})
     with pytest.raises(ImportError, match="cannot import name 'gone'"):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 def _misses_its_own_module(directory: Path, /) -> Sequence[AbstractCapability[None]]:
@@ -741,7 +743,7 @@ async def test_a_module_missing_from_the_suites_own_packages_fails(
     monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
     suite = _suite(cases={'case': Calls((('work', {}),), build=_misses_its_own_module)})
     with pytest.raises(ModuleNotFoundError, match=r'pydantic_ai_harness\.gone'):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 @pytest.mark.parametrize('value', ['0', 'false', ''])
@@ -753,7 +755,7 @@ async def test_extras_are_optional_unless_required(value: str, tmp_path: Path, m
     monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', value)
     suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
     with pytest.raises(pytest.skip.Exception):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 async def test_an_unknown_value_of_the_extras_variable_is_rejected(
@@ -766,7 +768,7 @@ async def test_an_unknown_value_of_the_extras_variable_is_rejected(
     monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', 'yes')
     suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
     with pytest.raises(ValueError, match='must be `1`, `true`, `0` or `false`'):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
 
 
 @dataclass
@@ -783,7 +785,7 @@ async def test_a_missing_module_in_the_engine_fails(tmp_path: Path, monkeypatch:
     monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
     suite = _suite(cases={'case': Calls((('work', {}),), build=_builds_nothing)})
     with pytest.raises(ModuleNotFoundError, match='engine_sdk'):
-        await suite.test_case('case', _BrokenEngine([]), True, dict, tmp_path, False)
+        await suite.test_case('case', _BrokenEngine([]), True, dict, tmp_path)
 
 
 async def test_a_refused_unit_records_no_result(tmp_path: Path) -> None:
