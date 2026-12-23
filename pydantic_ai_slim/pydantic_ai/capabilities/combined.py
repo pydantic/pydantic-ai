@@ -918,7 +918,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> AgentRunResult[Any]:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                with running_capability_code(cap_ctx, 'after_run'):
+                with running_capability_code(cap_ctx, 'after_run'), _run_hook_held('after_run', capability, cap_ctx):
                     result = await capability.after_run(cap_ctx, result=result)
         return result
 
@@ -2280,9 +2280,10 @@ class _RunHistory:
     snapshot: MessagesSnapshot
     # The capability that runs the hook, and its ceiling.
     held: tuple[str, Authority]
-    # Set once `wrap_run`'s handler returns: its `ctx.messages` is then the history the run started from, which the run
-    # has replaced, so nothing appended there is stored or held.
-    closed: bool = False
+    # Set once `ctx.messages` is the history the run started from, which the run has replaced: after `wrap_run`'s
+    # handler returns, and in `after_run`. A message appended there isn't stored, so it isn't held, but the stored
+    # history still holds the messages the hook received there, so a part changed in place in one of those is.
+    replaced: bool = False
 
     @classmethod
     def of(
@@ -2313,12 +2314,11 @@ class _RunHistory:
 
         Those are held already, as the request's.
         """
-        if self.closed:
-            return
         in_checked = {id(message) for message in checked}
-        hold_added_messages(
-            [message for message in self.history if id(message) not in in_checked], self.snapshot, *self.held
-        )
+        messages = [message for message in self.history if id(message) not in in_checked]
+        if self.replaced:
+            messages = [message for message in messages if id(message) in self.snapshot.said]
+        hold_added_messages(messages, self.snapshot, *self.held)
 
     def snapshot_again(self) -> None:
         """Take the history as it stands now, so what a handler added to it isn't taken for the hook's."""
@@ -2335,16 +2335,17 @@ class _RunHistory:
 
     @contextmanager
     def handing_on_the_run(self) -> Generator[None]:
-        """Around `wrap_run`'s handler: hold what the hook added before calling it, and nothing after it returns.
+        """Around `wrap_run`'s handler: hold what the hook added before calling it, and after it only edits in place.
 
         By then the hook's `ctx.messages` is the history the run started from, which the run has replaced, as at
-        `after_run`: a message added to it isn't stored or sent.
+        `after_run`: a message added to it isn't stored or sent, but the stored history shares the messages it holds.
         """
         self.hold_added()
         try:
             yield
         finally:
-            self.closed = True
+            self.snapshot_again()
+            self.replaced = True
 
 
 _kept_run_history: ContextVar[list[ModelMessage] | None] = ContextVar(
@@ -2391,6 +2392,8 @@ def _run_hook_held(
         yield None
         return
     history = _RunHistory.of(cap_ctx, held)
+    # By `after_run`, the run has replaced the history `ctx.messages` holds, but stores the messages it shares with it.
+    history.replaced = hook == 'after_run'
     try:
         yield history
     except BaseException as error:

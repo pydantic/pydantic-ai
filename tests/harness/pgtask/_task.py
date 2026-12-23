@@ -70,7 +70,7 @@ async def run_in_task(
                     (handle.id, name, occurrence, Jsonb(value)),
                 )
 
-    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.05, max_query_connections=4)
+    worker = Worker(db.dsn, registry, concurrency=1, poll_interval=0.01, max_query_connections=4)
     async with anyio.create_task_group() as tg:
         tg.start_soon(worker.run)
         try:

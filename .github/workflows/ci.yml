@@ -403,6 +403,7 @@ jobs:
           .github/scripts/test_release_path_caches.py
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
+          .github/scripts/test_ci_duration.py
           .github/scripts/test_pyright_trend.py
           .github/scripts/test_ci_matrix.py
           .github/scripts/test_harness_integration_paths.py
@@ -1235,6 +1236,9 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       # `tests/test_examples.py` type-checks the docs examples with pyright; once per run is enough.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
+      # Every leg except 3.11 enforces the `FunctionModel` prefix check; skip its per-test
+      # overhead on 3.11's legacy coverage tracer.
+      FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
       # Per-test time budget enforced by `tests/cost_guards.py` (see "Test cost" in `tests/AGENTS.md`). The 3.13
       # cells run nearly every test without coverage or blocking-call detection, so their timings carry the least
       # instrumentation noise. 8s sits above the fresh-interpreter tests (4-6s on these runners) with headroom for runner
@@ -1393,17 +1397,20 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          # On 3.14, `tests/test_examples.py` runs in the `run the docs examples` step below instead.
+          # On 3.12 and 3.15 (non-coverage, non-budget legs), 3.11/3.13/3.14 already cover doc examples.
+          examples_args=()
+          shard_exclude_args=(--exclude tests/durable_exec)
+          if [[ "$PYTHON_VERSION" == "3.14" || "$PYTHON_VERSION" == "3.12" || "$PYTHON_VERSION" == "3.15" ]]; then
+            examples_args=(--ignore=tests/test_examples.py)
+            shard_exclude_args+=(--exclude tests/test_examples.py)
+          fi
           # `--all-packages` so the extras of every workspace member are installed, not just the
           # root package's: that is where `pydantic-ai-harness`'s optional integrations get tested.
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
-          # On 3.14, `tests/test_examples.py` runs in the `run the docs examples` step below instead.
-          examples_args=()
-          if [[ "$PYTHON_VERSION" == "3.14" ]]; then
-            examples_args=(--ignore=tests/test_examples.py)
-          fi
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
             --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
@@ -1856,6 +1863,8 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       # The docs examples are type-checked in the Python 3.14 all-extras jobs.
       TYPECHECK_EXAMPLES: false
+      # The `FunctionModel` prefix check is enforced on the locked all-extras and standard legs.
+      FUNCTION_MODEL_PREFIX_CHECK: false
       DURATIONS_PREFIX: test-durations-${{ matrix.python-version }}-lowest-versions-
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
@@ -1939,18 +1948,27 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          # Keep `tests/test_examples.py` on 3.14 (which runs on PRs and collects coverage) so docs examples
+          # still run against the declared dependency floors; skip repeating it on the other lowest-versions legs.
+          examples_args=()
+          shard_exclude_args=(--exclude tests/durable_exec)
+          if [[ "$PYTHON_VERSION" != "3.14" ]]; then
+            examples_args=(--ignore=tests/test_examples.py)
+            shard_exclude_args+=(--exclude tests/test_examples.py)
+          fi
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" > "$RUNNER_TEMP/shard-args.txt"
           mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
           logger=$!
           trap 'kill "$logger" 2>/dev/null || true' EXIT
           uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
 
       # Only `main` push runs are ever read back as the baseline (`shard_durations.py fetch`).
       - name: store test durations

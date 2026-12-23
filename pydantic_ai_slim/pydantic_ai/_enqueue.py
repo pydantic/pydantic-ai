@@ -1201,13 +1201,16 @@ def _held_at_start(ctx: RunContext[Any]) -> list[ModelRequestPart]:
 def _unanswered_capability_parts(ctx: RunContext[Any]) -> list[ModelRequestPart]:
     """The capability parts of the requests after the last model response in the history the run was given.
 
-    That history includes a request the run resumes by sending it again.
+    That history includes a request the run resumes by sending it again. An interrupted response, which a cancelled
+    run records, isn't an answer: its owner didn't see the content it carried delivered, so it enqueues it again.
     """
     appended = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
     given = ctx.messages if appended.messages is None else appended.messages[: appended.new_message_index]
     parts: list[ModelRequestPart] = []
     for message in reversed(given):
         if isinstance(message, ModelResponse):
+            if message.state == 'interrupted':
+                continue
             break
         parts[:0] = [part for part in message.parts if isinstance(part, CapabilityPart)]
     return parts
