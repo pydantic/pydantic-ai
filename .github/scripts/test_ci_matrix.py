@@ -380,10 +380,10 @@ def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
 def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
-        return 5 if route == 'harness_only' else 12
+        return 6 if route == 'harness_only' else 16
     if version == '3.14':
-        return 4 if route == 'harness_only' else 8
-    return 3 if route == 'harness_only' else 6
+        return 4 if route == 'harness_only' else 10
+    return 4 if route == 'harness_only' else 8
 
 
 def _all_extras_test_paths(route: str, shard: object) -> str:
