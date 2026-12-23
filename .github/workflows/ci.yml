@@ -1383,8 +1383,7 @@ jobs:
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
-      # The background `free`/`df` log below shows how close a shard gets to the runner's limits:
-      # the 3.14 shard 2 runner was lost late in its shard (https://github.com/pydantic/pydantic-ai/issues/19821).
+      # The background `free`/`df` log below shows how close a shard gets to the runner's limits.
       - name: run tests
         shell: bash
         run: |
