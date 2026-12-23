@@ -88,6 +88,7 @@ from .capability_models import make_text_response
 from .conftest import IsDatetime
 from .continuation_utils import ScriptedContinuationModel, scripted_response
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
+from .restart_replay import assert_restart_reproduces_every_request
 
 _REFUNDS_BLOCK = InstructionId(source=CapabilityInstructionSource(id='refunds'))
 _WITHDRAWN = InstructionDeltaPart(id=_REFUNDS_BLOCK, content=None)
@@ -301,6 +302,158 @@ async def test_unload_from_a_tool_call() -> None:
     assert parse_loaded_capabilities(messages) == set()
     # The tool is offered on every request after its load, the unload's included: the tools array doesn't move.
     assert script.tools[1:] == [['load_capability', 'close_case', 'close_for_good', 'open_case', 'refund_status']] * 4
+
+
+_REFUNDS_GATE = 'call_toolset_4fdc1db8_tool'
+"""The gate tool `refunds` lowered below `'operator'` offers `refund_status` through."""
+
+
+def _lowered_refunds_agent(model: FunctionModel) -> Agent[object, str]:
+    agent = Agent(model, capabilities=[_refunds().with_authority('none')])
+    _with_unloading_tool(agent)
+    return agent
+
+
+def _call_through_the_gate_around_an_unload(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Load `refunds`, call `refund_status` through its gate, unload it from a tool, then call through the gate again."""
+    gated_call = {'tool_name': 'refund_status', 'args_json': '{"order_id": "A1"}'}
+    calls: list[tuple[str, dict[str, str]]] = [
+        ('load_capability', {'id': 'refunds'}),
+        (_REFUNDS_GATE, gated_call),
+        ('close_case', {}),
+        (_REFUNDS_GATE, gated_call),
+    ]
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    if step >= len(calls):
+        return make_text_response('done')
+    name, args = calls[step]
+    return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call-{step}')])
+
+
+async def test_unload_from_a_tool_call_keeps_the_gate_tool_of_a_lowered_capability() -> None:
+    """Below `'operator'`, the gate tool the capability's tools are offered through stays after the unload, as they do.
+
+    The tools array doesn't move, and a call through the gate is refused as a call to the tool itself is, without
+    running it. A restart from any point sends the same request.
+    """
+    reference = await assert_restart_reproduces_every_request(
+        _lowered_refunds_agent, _call_through_the_gate_around_an_unload, ['Was I refunded?']
+    )
+
+    always = ['load_capability', 'close_case', 'close_for_good', 'open_case']
+    assert [[tool.name for tool in request.function_tools] for request in reference.requests] == [always] + [
+        [*always, _REFUNDS_GATE]
+    ] * 4
+    assert all(request.function_tools == reference.requests[1].function_tools for request in reference.requests[1:])
+    messages = reference.history
+    assert code_unloaded_capability_ids(messages) == {'refunds': True}
+    assert [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == _REFUNDS_GATE
+    ] == ['A1: refunded', _REFUSED]
+    # The block that states the catalog is withdrawn on the request carrying the unload, and never stated again.
+    unload = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded == ['refunds'] for part in message.parts)
+    )
+    *stated, withdrawn = [
+        (index, part.content)
+        for index, message in enumerate(messages)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and part.id is not None and part.id.source == _REFUNDS_BLOCK.source
+    ]
+    assert withdrawn == (unload, None)
+    assert [index < unload and _REFUNDS_GATE in str(content) for index, content in stated] == [True]
+
+
+async def test_unloading_an_operator_group_withdraws_the_catalog_of_its_lowered_member() -> None:
+    """The catalog its gate states in a block of its own is withdrawn, and never restated without `prepare_tools`.
+
+    The member's `prepare_tools` stops running with the unload, so its toolset's own definitions, with the description
+    it redacted and the tool it hid, never reach the model or the history. The gate tool stays, and a call through it
+    is refused.
+    """
+
+    @dataclass
+    class RedactingMember(_Redacting):
+        defer_loading: bool = False
+
+        async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            # The member's tools are owned under the group's `id`, so they're picked by name.
+            return [
+                replace(tool_def, description=self.redaction) if tool_def.name == 'refund_status' else tool_def
+                for tool_def in tool_defs
+                if tool_def.name != 'refund_override'
+            ]
+
+    group_gate = 'call_toolset_ad936fcb_tool'
+    calls: list[tuple[str, dict[str, str]]] = [
+        ('load_capability', {'id': 'group'}),
+        ('close_group', {}),
+        (group_gate, {'tool_name': 'refund_status', 'args_json': '{"order_id": "A1"}'}),
+    ]
+    seen: list[tuple[list[ModelMessage], list[ToolDefinition]]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append((messages, info.function_tools))
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step >= len(calls):
+            return make_text_response('done')
+        name, args = calls[step]
+        return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call-{step}')])
+
+    group = CombinedCapability[object](
+        [RedactingMember().with_authority('none')], id='group', description='Refunds.', defer_loading=True
+    )
+    agent = Agent(FunctionModel(model), capabilities=[group])
+
+    @agent.tool
+    def close_group(ctx: RunContext[object]) -> str:
+        return f'unloaded: {ctx.unload_capability("group")}'
+
+    result = await agent.run('Was I refunded?')
+
+    messages = result.all_messages()
+    assert code_unloaded_capability_ids(messages) == {'group': True}
+    assert [[tool.name for tool in tools] for _, tools in seen] == [['load_capability', 'close_group']] + [
+        ['load_capability', 'close_group', group_gate]
+    ] * 3
+    assert seen[2][1] == seen[1][1] and seen[3][1] == seen[1][1]
+    sent = [
+        ModelMessagesTypeAdapter.dump_json(request_messages).decode() + repr(tools) for request_messages, tools in seen
+    ]
+    for text in [*sent, ModelMessagesTypeAdapter.dump_json(messages).decode()]:
+        assert 'refund_override' not in text
+        assert 'Admin only.' not in text
+        assert 'INTERNAL' not in text
+    unload = next(
+        index
+        for index, message in enumerate(messages)
+        if any(isinstance(part, CapabilityLoadDeltaPart) and part.unloaded == ['group'] for part in message.parts)
+    )
+    statements = [
+        (index, part.content)
+        for index, message in enumerate(messages)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability::toolset.group'
+    ]
+    [(stated_at, catalog), withdrawn] = statements
+    assert stated_at < unload and 'Check a refund.' in str(catalog)
+    assert withdrawn == (unload, None)
+    assert [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == group_gate
+    ] == [
+        "Tool 'refund_status' is not available yet: it belongs to capability 'group'. Call `load_capability` for "
+        "it first, then call the tool again once you've read the capability's instructions."
+    ]
 
 
 async def test_unloaded_capability_stays_unloaded_when_the_conversation_resumes() -> None:
