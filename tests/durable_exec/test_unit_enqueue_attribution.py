@@ -61,10 +61,11 @@ def test_a_capability_operations_context_enqueues_a_statement():
     assert (statement.key, statement.content) == ('status', 'Ready.')
 
 
-def test_an_application_tools_context_enqueues_a_statement():
-    """A tool the dispatch names as no capability's is the application's, which may state a key."""
-    [statement] = _recorded_statements(_unit_context(_tool_capability_id=None))
-    assert (statement.key, statement.content) == ('status', 'Ready.')
+def test_an_application_tools_context_needs_a_source_for_a_statement():
+    """A tool the dispatch names as no capability's is the application's: as in-process, no capability's authority
+    stands behind its statement, so it must say where the value came from."""
+    with pytest.raises(UserError, match="has no `source`, and no capability is enqueueing it"):
+        _recorded_statements(_unit_context(_tool_capability_id=None))
 
 
 def test_a_context_that_names_no_caller_refuses_to_attribute_an_enqueue():
