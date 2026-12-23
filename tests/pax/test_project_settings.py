@@ -203,6 +203,25 @@ async def test_startup_reports_unknown_keys_once(tmp_path: Path) -> None:
     assert '\nTrue\n' in text, '/set still applies to this session'
 
 
+async def test_startup_prints_a_project_plugin_id_as_written(tmp_path: Path) -> None:
+    """#19183: a project file names its plugins, so an id that reads as Rich markup is printed, not interpreted."""
+    plugin: dict[str, JsonValue] = {'id': '[red]hello[/red]', 'factory': 'pydantic_ai.capabilities:Capability'}
+    write(tmp_path, {'plugins': [plugin]})
+    project = load_project_settings(tmp_path)
+    output = io.StringIO()
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text('/exit\r')
+        await chat(
+            Agent(TestModel(), deps_type=type(None)),
+            deps=None,
+            console=Console(file=output, width=200),
+            store=SettingsStore(tmp_path / 'config.db'),
+            settings=resolve_settings(project.overrides),
+            project=project,
+        )
+    assert 'Project plugins not loaded; approve one with /plugins enable NAME: [red]hello[/red]' in output.getvalue()
+
+
 @pytest.mark.parametrize('with_file', [True, False])
 async def test_startup_reports_a_clean_file_or_nothing(tmp_path: Path, with_file: bool) -> None:
     output = io.StringIO()

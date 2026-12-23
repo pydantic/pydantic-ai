@@ -19,13 +19,14 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import SessionStart
+from pydantic_ai_pax.plugins import Plugin, SessionStart
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
+from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import is_save_and_close
 from pydantic_ai_pax.ui.menus.plugin_menu import Configure, PluginMenu, open_plugins_menu
-
-pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
+from tests.pax.dialog_script import ScriptedDialogs
 
 
 def unstyled(text: str) -> str:
@@ -36,23 +37,47 @@ PLUGIN = 'from pydantic_ai_pax.plugins import Plugin\nclass Quiet(Plugin):\n    
 TUNED = """
 from pydantic import BaseModel
 from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.plugins.menus import ActionFieldSource, FieldRow, SettingsMenu
 
 
 class Settings(BaseModel):
     greeting: str = 'hi'
 
 
+class TuneSource(ActionFieldSource):
+    title = 'Tuned'
+
+    def rows(self):
+        return (FieldRow(key='tune', label='Tune', description='Tune the greeting.', default=''),)
+
+    def current(self, row):
+        return ''
+
+
 class Tuned(Plugin[Settings]):
-    async def configure(self) -> str:
+    def settings_menu(self):
+        return SettingsMenu(source=TuneSource(), actions={'tune': self.tune})
+
+    async def tune(self, dialogs):
         host = self.host
         if host.name == 'grumpy':
             host.save_settings(Settings(greeting='grr'))
             raise ValueError('grumpy refuses to be configured')
         if self.settings.greeting != 'hi':
-            return f'{host.name} already says {self.settings.greeting}.'
+            return [f'{host.name} already says {self.settings.greeting}.']
         host.save_settings(Settings(greeting='hello'))
-        return f'Configured {host.name}.'
+        return [f'Configured {host.name}.']
 """
+
+
+@pytest.fixture(autouse=True)
+def choose_the_tune_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for the terminal settings menu: choose `Tuned`'s only row, as a user would."""
+
+    async def run_settings_menu(menu: SettingsMenu, runners: object = None) -> list[str]:
+        return [*await menu.actions['tune'](ScriptedDialogs([]))]
+
+    monkeypatch.setattr(dialogs, 'run_settings_menu', run_settings_menu)
 
 
 class FakeMenu:
@@ -72,7 +97,8 @@ def make_loader(tmp_path: Path, *names: str, tuned: tuple[str, ...] = ()) -> Plu
         (store.plugins_dir / f'{name}.py').write_text(TUNED)
     return PluginLoader(
         store=store,
-        console=Console(file=io.StringIO()),
+        # A terminal, so a declared settings menu opens rather than pointing at one.
+        console=Console(file=io.StringIO(), force_terminal=bool(tuned)),
         commands=Commands(),
         session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
@@ -605,6 +631,19 @@ async def test_enable_and_add_commands_open_the_settings_menu(tmp_path: Path, mo
     (module / 'tuned_module.py').write_text(TUNED)
     monkeypatch.setattr(sys, 'path', [str(module), *sys.path])
     assert await loader.command(['add', 'added', 'tuned_module']) == 'Added and loaded added.\nConfigured added.'
+
+
+def test_overriding_configure_raises() -> None:
+    """Pax 1.0 no longer calls a `Plugin.configure()` override, which showed a terminal-only menu before.
+
+    Not a VCR test: the claim is the class-definition guard, which runs before any model request could.
+    """
+
+    async def configure(self: Plugin) -> str:  # pragma: no cover - defining the class raises before it could run
+        return 'custom'
+
+    with pytest.raises(TypeError, match=r'Custom overrides `Plugin\.configure\(\)`.*`settings_menu\(\)` instead'):
+        type('Custom', (Plugin,), {'configure': configure})
 
 
 def test_a_long_plugin_name_leaves_the_details_room(

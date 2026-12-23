@@ -190,8 +190,28 @@ CONCURRENT_UNITS = 'DurableEngineSuite.concurrent_units'
 _CONCURRENT_CALLS = ('first', 'second')
 _second_unit_started = threading.Event()
 """Set when the second call's unit runs, which the first call's first unit waits for when it runs."""
-_first_unit_returned: list[anyio.Event] = []
-"""Set once the first call's first unit returned, which the second call waits for, for at most half a second."""
+_first_unit_returned: anyio.lowlevel.RunVar[tuple[object, anyio.Event]] = anyio.lowlevel.RunVar('_first_unit_returned')
+"""Set once the first call's first unit returned, which the second call waits for, for at most half a second.
+
+One per event loop, on any backend: an engine may run the agent on a new loop each time it replays the run, as Durable
+Task does on each orchestration turn, and an event can't be awaited on a loop other than the one it was first awaited
+on. Each is held with the `_first_unit_reset` it was made after, so a loop that outlives a reset, such as an engine's
+worker loop, makes a new one rather than reuse an event a run before the reset already set.
+"""
+_first_unit_reset: list[object] = [object()]
+"""A new object at each of the cell's resets, before its run and before its recovery."""
+
+
+def _first_unit_event() -> anyio.Event:
+    """The current loop's `_first_unit_returned` event since the latest reset."""
+    reset = _first_unit_reset[0]
+    held = _first_unit_returned.get(None)
+    if held is None or held[0] is not reset:
+        held = (reset, anyio.Event())
+        _first_unit_returned.set(held)
+    return held[1]
+
+
 _swapped: list[str] = []
 """Each unit that returned another unit's recorded result."""
 
@@ -225,15 +245,14 @@ class _EchoAfterToolCall(AbstractCapability[None]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        if not _first_unit_returned:
-            _first_unit_returned.append(anyio.Event())
+        first_unit_returned = _first_unit_event()
         if call.tool_name == _CONCURRENT_CALLS[0]:
             await self._check_echo(f'{call.tool_name}:1')
-            _first_unit_returned[0].set()
+            first_unit_returned.set()
             await self._check_echo(f'{call.tool_name}:2')
         else:
             with anyio.move_on_after(0.5):
-                await _first_unit_returned[0].wait()
+                await first_unit_returned.wait()
             # Lets the first call start its second unit first, once its first returned.
             for _ in range(20):
                 await anyio.lowlevel.checkpoint()
@@ -421,10 +440,10 @@ class DurableEngineSuite:
             pytest.skip(f'{engine.name} sets `steps_identified_by_start_order`')
         _swapped.clear()
         _second_unit_started.clear()
-        _first_unit_returned.clear()
+        _first_unit_reset[0] = object()
         run = await engine.run(_concurrent_calls_agent(durability), PROMPT)
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
-        _first_unit_returned.clear()
+        _first_unit_reset[0] = object()
         recovered = await engine.recover(run)
         if recovered.output != run.output:
             breaks.append(f'recovery returned {_describe(recovered.output)}, not {_describe(run.output)}')
