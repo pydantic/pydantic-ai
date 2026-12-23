@@ -83,7 +83,8 @@ def test_lost_worker_coverage_fails_the_session(
             [
                 '*lost worker coverage*',
                 'gw1: * is gone',
-                "gw2: *isn't a coverage data file*",
+                # `coverage`'s own error, whose wording depends on its version.
+                'gw2: * file *.coverage.*',
                 'gw3: * has no measured lines',
                 'gw4: * has no measured lines',
                 'gw5: it ended before it saved any',
