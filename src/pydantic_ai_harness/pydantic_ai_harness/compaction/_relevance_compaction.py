@@ -101,7 +101,13 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import (
+    MigratesLegacySummaries,
+    WrittenSummary,
+    is_legacy_summary,
+    is_summary_part,
+    summary_request,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -178,7 +184,7 @@ class _Judged:
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class RelevanceCompaction(AbstractCapability[AgentDepsT]):
+class RelevanceCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
     """Compact by judging each older step of the history: keep it verbatim, reduce it, or drop it.
 
     A *step* is a model response together with the requests that answer it (its tool results, retry

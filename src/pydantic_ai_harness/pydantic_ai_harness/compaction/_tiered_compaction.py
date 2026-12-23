@@ -24,6 +24,7 @@ from pydantic_ai_harness.compaction._shared import (
     record_span_attributes,
     validate_token_trigger,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 _logger = logging.getLogger(__name__)
 _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
@@ -31,7 +32,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class TieredCompaction(AbstractCapability[AgentDepsT]):
+class TieredCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the

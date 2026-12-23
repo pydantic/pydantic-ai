@@ -28,6 +28,7 @@ from pydantic_ai_harness.compaction._shared import (
     rebuild_with_cleared,
     user_turn_starts,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 _FRACTION_CEILING = 0.9
 """Share of the serving model's context window past which `min_clear_fraction` no longer applies.
@@ -41,7 +42,7 @@ can. It's above `CompactionThreshold`'s default `0.85`, so past that threshold a
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class ClearToolResults(AbstractCapability[AgentDepsT]):
+class ClearToolResults(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of old tool results.
 
     Replaces the content of the oldest tool *results* with a short placeholder while

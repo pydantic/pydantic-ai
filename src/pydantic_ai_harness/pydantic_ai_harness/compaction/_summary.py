@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, TypeGuard
 
@@ -10,11 +10,13 @@ from typing_extensions import TypeIs
 
 from pydantic_ai.messages import (
     CompactionPart,
+    ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponsePart,
     SystemPromptPart,
 )
+from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._provenance import harness_origin
 
@@ -108,3 +110,49 @@ def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[S
         and part.content.startswith(SUMMARY_PREFIX)
         and harness_origin(part.metadata) is None
     )
+
+def migrate_legacy_summaries(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """*messages* with the summary an earlier release stored as a system prompt rewritten as today's summary.
+
+    A model wrote that summary, but as a `SystemPromptPart` it's sent as the application's own words. It becomes the
+    `CompactionPart` `SummarizingCompaction` writes today, which is sent as data from the summarization model, in the
+    request it was in, after that request's leading system prompts. Each pass of those releases put its summary ahead
+    of the older ones and folded them into it, so the first is the newest, and the older ones are left out. A
+    request-scoped prompt, such as a `SystemReminders` reminder, is never a summary, whatever its text. Returns
+    *messages* itself when there's none.
+    """
+    if not any(isinstance(message, ModelRequest) and any(map(_migrates, message.parts)) for message in messages):
+        return messages
+    migrated: list[ModelMessage] = []
+    newest_found = False
+    for message in messages:
+        if not (isinstance(message, ModelRequest) and any(map(_migrates, message.parts))):
+            migrated.append(message)
+            continue
+        parts = [part for part in message.parts if not _migrates(part)]
+        if not newest_found:
+            newest_found = True
+            newest = next(part for part in message.parts if _migrates(part))
+            [summary] = summary_request(newest.content[len(SUMMARY_PREFIX) :], newest.timestamp).parts
+            leading = next(
+                (index for index, part in enumerate(parts) if not isinstance(part, SystemPromptPart)), len(parts)
+            )
+            parts.insert(leading, summary)
+        if parts:
+            migrated.append(replace(message, parts=parts))
+    return migrated
+
+
+def _migrates(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
+    return is_legacy_summary(part) and part.scope != 'request'
+
+
+class MigratesLegacySummaries:
+    """Rewrites the summaries earlier releases stored as system prompts, in the run's history, before each request.
+
+    Mixed into every compaction strategy, so an agent compacting with any of them stops sending a model-written summary
+    as the application's own words. See `migrate_legacy_summaries`.
+    """
+
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        return migrate_legacy_summaries(messages)

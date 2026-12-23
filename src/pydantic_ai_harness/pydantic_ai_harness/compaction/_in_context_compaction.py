@@ -48,6 +48,7 @@ from pydantic_ai_harness.compaction._handler import (
 )
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import record_failed_compaction, record_span_attributes
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 __all__ = ('InContextCompaction',)
 
@@ -210,7 +211,7 @@ def _cut(text: str, max_chars: int) -> str:
 
 
 @dataclass
-class InContextCompaction(AbstractCapability[AgentDepsT]):
+class InContextCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
     """Compacts the history with the conversation's own model, settings and tools, so the request reads the prompt cache.
 
     It sends the history before the turn being answered, the prefix the conversation's last request cached, with

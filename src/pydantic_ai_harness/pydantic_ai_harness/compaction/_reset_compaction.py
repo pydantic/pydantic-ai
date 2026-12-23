@@ -53,6 +53,7 @@ from pydantic_ai_harness.compaction._shared import (
     safe_cutoff_from,
     user_turn_starts,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 from pydantic_ai_harness.planning import Planning
 
 if TYPE_CHECKING:
@@ -182,7 +183,7 @@ def default_reset_notice(notice: ResetNotice) -> str:
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class ResetCompaction(AbstractCapability[AgentDepsT]):
+class ResetCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
     """Clear the conversation down to a small kept shape, and leave a notice pointing the model at its work log.
 
     When compaction is requested, everything is cleared except the first user request, what
