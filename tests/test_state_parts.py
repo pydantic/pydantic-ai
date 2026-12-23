@@ -4859,7 +4859,7 @@ async def test_the_applications_own_statement_replaces_one_it_made_with_more_aut
                 return ModelResponse(parts=[ToolCallPart('state_ui', {})])
             return ModelResponse(parts=[TextPart('ok')])
 
-        agent = Agent(FunctionModel(respond))
+        agent: Agent[None, str] = Agent(FunctionModel(respond))
 
         @agent.tool
         def state_ui(ctx: RunContext[None]) -> str:
