@@ -187,7 +187,7 @@ class _Server:
         if skill not in ctx.loaded_capability_ids:
             raise exceptions.ModelRetry(f'Load the skill `{skill}` with `load_capability` before reading its files.')
         path = posixpath.normpath(path)
-        if path.startswith(('/', '../')) or path in ('.', '..'):
+        if '\\' in path or path.startswith(('/', '../')) or path in ('.', '..'):
             raise exceptions.ModelRetry(f'`path` must be a file inside the skill, relative to it; got {path!r}.')
         try:
             return await self.read(skill, path)

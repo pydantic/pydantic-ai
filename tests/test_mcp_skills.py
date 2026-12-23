@@ -240,30 +240,48 @@ async def test_binary_file_is_binary_content(server: FastMCP):
     assert read_results(result.all_messages()) == [BinaryContent(LOGO, media_type='image/png')]
 
 
-async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP):
+async def test_reads_outside_a_loaded_skill_are_refused(server: FastMCP, monkeypatch: pytest.MonkeyPatch):
     """Files are read only from a loaded skill, only if its listing names them, and only inside it."""
+    capability = MCP(local=server, id='docs', include_skills=True)
+
+    def with_outside_resource(entries: list[MCPSkill]) -> list[MCPSkill]:
+        out: list[MCPSkill] = []
+        for entry in entries:
+            if entry.uri.endswith('pdf-processing/SKILL.md'):
+                assert isinstance(entry.resources, list)
+                outside = entry.resources[0].model_copy(update={'uri': 'skill://csv-tools/SKILL.md'})
+                relative = entry.resources[0].model_copy(update={'uri': 'references/OUTSIDE.md'})
+                entry = entry.model_copy(update={'resources': [*entry.resources, outside, relative]})
+            out.append(entry)
+        return out
+
+    with_listing(capability, with_outside_resource, monkeypatch)
     agent = Agent(
         FunctionModel(
             calls_then_text(
                 read('references/FORMS.md'),
                 load(),
                 read('../other/SKILL.md'),
+                read('..\\other\\SKILL.md'),
                 read('SKILL.md', skill='docs/docx'),
                 read('SKILL.md', skill='docs/csv-tools'),
                 read('references/MISSING.md'),
+                read('references/OUTSIDE.md'),
             )
         ),
-        capabilities=[MCP(local=server, id='docs', include_skills=True)],
-        retries=5,
+        capabilities=[capability],
+        retries=7,
     )
     result = await agent.run('Fill in the form.')
     assert read_results(result.all_messages()) == snapshot(
         [
             'Load the skill `docs/pdf-processing` with `load_capability` before reading its files.',
             "`path` must be a file inside the skill, relative to it; got '../other/SKILL.md'.",
+            "`path` must be a file inside the skill, relative to it; got '..\\\\other\\\\SKILL.md'.",
             'There is no MCP skill `docs/docx`. The skills are: docs/csv-tools, docs/pdf-processing.',
             'Load the skill `docs/csv-tools` with `load_capability` before reading its files.',
             "The skill has no file 'references/MISSING.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
+            "The skill has no file 'references/OUTSIDE.md'. Its files are: SKILL.md, logo.png, references/FORMS.md.",
         ]
     )
 
@@ -385,7 +403,7 @@ async def test_skill_md_against_its_listing(
     server: FastMCP,
     monkeypatch: pytest.MonkeyPatch,
     skill_md: str,
-    frontmatter: dict[str, Any] | None,
+    frontmatter: dict[str, str] | None,
     expected: str,
 ):
     """A `SKILL.md` whose frontmatter doesn't parse, uses an alias or differs from its listing isn't shown.
@@ -407,10 +425,16 @@ async def test_skill_md_against_its_listing(
                 listed = entry.resources[0].model_copy(
                     update={'size': len(content), 'digest': f'sha256:{hashlib.sha256(content).hexdigest()}'}
                 )
-                update: dict[str, Any] = {'resources': [listed, *entry.resources[1:]]}
-                if frontmatter is not None:
-                    update['frontmatter'] = SkillFrontmatter.model_validate(frontmatter)
-                entry = entry.model_copy(update=update)
+                entry = entry.model_copy(
+                    update={
+                        'resources': [listed, *entry.resources[1:]],
+                        **(
+                            {'frontmatter': SkillFrontmatter.model_validate(frontmatter)}
+                            if frontmatter is not None
+                            else {}
+                        ),
+                    }
+                )
             entries.append(entry)
         return entries
 
