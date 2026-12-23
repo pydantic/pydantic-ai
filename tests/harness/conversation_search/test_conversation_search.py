@@ -10,13 +10,17 @@ and source edge cases are exercised through the public
 from __future__ import annotations
 
 import re
+import threading
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import cast
 
 import anyio.lowlevel
+import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
@@ -75,6 +79,7 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
+    _source as conversation_search_source,
     _toolset as conversation_search_toolset,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
@@ -91,6 +96,7 @@ from pydantic_ai_harness.step_persistence import (
 )
 from pydantic_ai_harness.system_reminders import ReminderPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
@@ -204,6 +210,32 @@ _work_log = WorkLog[None](InMemoryWorkLogStore())
 
 
 class TestSnapshotHistorySource:
+    async def test_a_cancellation_ends_the_wait_for_a_merge(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The snapshots are merged in a worker thread, so a search deadline doesn't wait for a long run's merge."""
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_merge(snapshots: Sequence[ContinuableSnapshot]) -> list[ModelMessage]:
+            started.set()
+            release.wait(READINESS_WAIT_TIMEOUT)
+            finished.set()
+            return []
+
+        monkeypatch.setattr(conversation_search_source, '_merged_snapshots', slow_merge)
+        store = InMemoryStepStore()
+        await _seed_run(store, 'r1', [_user('hello')])
+        try:
+            with anyio.CancelScope() as scope:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(partial(SnapshotHistorySource(store).run_history, run_id='r1'))
+                    await anyio.to_thread.run_sync(started.wait, READINESS_WAIT_TIMEOUT)
+                    scope.cancel()
+            assert scope.cancelled_caught
+            assert not finished.is_set()
+        finally:
+            release.set()
+        # The abandoned merge still runs to its end in its thread.
+        assert await anyio.to_thread.run_sync(finished.wait, READINESS_WAIT_TIMEOUT)
+
     async def test_union_recovers_precompaction_originals(self) -> None:
         store = InMemoryStepStore()
         original = _user('the ZEBRA passphrase is 42')
