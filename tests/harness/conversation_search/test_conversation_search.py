@@ -79,9 +79,9 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
+    _source as conversation_search_source,
     _toolset as conversation_search_toolset,
 )
-from pydantic_ai_harness.conversation_search import _source as conversation_search_source
 from pydantic_ai_harness.conversation_search._source import message_hash
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.step_persistence import (

@@ -839,7 +839,7 @@ class TestSqliteListSnapshots:
         assert await store.list_snapshots(run_id='missing') == []
 
     async def test_checkpoints_between_rows(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Decoding yields to the event loop for each row, so a deadline, such as a search's, can end it between rows."""
+        """Decoding yields to the event loop for each row, so a deadline, such as a search's, can end it early."""
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         for step_index in range(3):
             await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
