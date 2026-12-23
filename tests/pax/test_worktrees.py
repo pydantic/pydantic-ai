@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from pydantic_ai import models
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_pax.runtime import session as pax_session
 from pydantic_ai_pax.runtime.worktrees import Worktree, open_worktree
 from tests.pax.cli_runner import CliResult, CliRunner
 
@@ -175,13 +178,23 @@ def test_startup_error_keeps_created_worktree(repository: Path, launch: Launcher
     assert git(workspace, 'branch', '--show-current') == 'pax-retained'
 
 
-def test_headless_worktree_notice_stays_off_stdout(repository: Path, launch: Launcher) -> None:
-    # The exit code is not asserted: `TestModel` calls every default tool, which the notice does not depend on.
+def test_headless_worktree_notice_stays_off_stdout(
+    repository: Path, launch: Launcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The default `TestModel` calls every default tool, which the notice does not depend on; answer directly instead.
+    model = TestModel(call_tools=[], custom_output_text='hello')
+
+    def infer_cheap_model(*args: object, **kwargs: object) -> TestModel:
+        return model
+
+    monkeypatch.setattr(models, 'infer_model', infer_cheap_model)
+    monkeypatch.setattr(pax_session, 'infer_model', infer_cheap_model)
     result = launch(repository, '-w', 'headless', '-p', 'hello', prompt='')
     workspace = repository / '.worktrees/headless'
     notice = f'Worktree: {workspace} (branch: pax-headless). Kept unless removal is confirmed on exit.'
+    assert result.returncode == 0, result.stderr
     assert notice in result.stderr
-    assert 'Worktree' not in result.stdout
+    assert result.stdout == 'hello\n'
 
 
 def test_named_worktree_is_reopened(repository: Path, launch: Launcher) -> None:
