@@ -5,7 +5,9 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -332,3 +334,136 @@ def test_main_module_guard_fails_and_removes_a_main_the_test_added(monkeypatch: 
 
 def test_the_suite_runs_with_the_main_module_guard(request: pytest.FixtureRequest) -> None:
     assert request.config.pluginmanager.has_plugin(main_module_guard.PLUGIN_NAME)
+
+
+@dataclass
+class _ServerProcess:
+    returncode: int | None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+
+@dataclass
+class _HarnessServer:
+    """Stands in for `SubprocessASGIServer`: the harness registers it as the default server before starting it."""
+
+    server_process: _ServerProcess | None
+    stopped: bool = False
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+@dataclass
+class _Harness:
+    """Stands in for `prefect_test_harness`, whose server exits during startup on each of its first `failures` starts."""
+
+    instances: dict[str | None, object]
+    failures: int
+    exit_code: int | None = 1
+    registers: bool = True
+    """Whether a start registers its server before failing; one that fails earlier leaves the previous default."""
+    launches: bool = True
+    """Whether a registered server got as far as launching its process."""
+    servers: list[_HarnessServer] = field(default_factory=list[_HarnessServer])
+    defaults: list[object | None] = field(default_factory=list[object | None])
+    """The default server registered as each start began."""
+    entered: int = 0
+
+    @contextmanager
+    def __call__(self, server_startup_timeout: int | None = 30) -> Generator[None]:
+        displaced = len(self.servers) < self.failures
+        server = _HarnessServer(_ServerProcess(self.exit_code if displaced else None) if self.launches else None)
+        self.defaults.append(self.instances.get(None))
+        self.servers.append(server)
+        if self.registers:
+            self.instances[None] = server
+        if displaced:
+            raise RuntimeError("Client error '404 Not Found' for url '.../api/health'")
+        self.entered += 1
+        yield
+
+
+def _harness(
+    monkeypatch: pytest.MonkeyPatch,
+    failures: int,
+    exit_code: int | None = 1,
+    *,
+    has_default: bool = True,
+    registers: bool = True,
+    launches: bool = True,
+) -> _Harness:
+    pytest.importorskip('prefect')
+    import prefect.testing.utilities
+    from prefect.server.api.server import SubprocessASGIServer
+
+    # A default server registered before the harness, as a Prefect test that started its own can leave.
+    instances: dict[str | None, object] = {None: object()} if has_default else {}
+    monkeypatch.setattr(SubprocessASGIServer, '_instances', instances)
+    harness = _Harness(instances, failures, exit_code, registers=registers, launches=launches)
+    monkeypatch.setattr(prefect.testing.utilities, 'prefect_test_harness', harness)
+    return harness
+
+
+@pytest.mark.parametrize('has_default', [True, False])
+def test_prefect_harness_starts_again_when_its_server_was_displaced(
+    monkeypatch: pytest.MonkeyPatch, has_default: bool
+) -> None:
+    # Another server took the harness's port before uvicorn bound it, so uvicorn exited and the health check
+    # reached the other server (#19810).
+    harness = _harness(monkeypatch, failures=1, has_default=has_default)
+
+    with conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        assert harness.entered == 1
+
+    first, second = harness.servers
+    assert first.stopped and not second.stopped
+    # The failed start's server doesn't stay registered as the default: the previous default, or none, is restored.
+    assert (harness.defaults[0] is not None) is has_default
+    assert harness.defaults[1] is harness.defaults[0]
+    assert harness.instances[None] is second
+
+
+def test_prefect_harness_failure_with_its_server_running_is_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A server still starting when the harness gives up is slow, not displaced: starting another wouldn't help.
+    harness = _harness(monkeypatch, failures=1, exit_code=None)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    assert len(harness.servers) == 1
+
+
+@pytest.mark.parametrize(
+    ('has_default', 'registers', 'launches'),
+    [(True, False, True), (False, False, True), (True, True, False)],
+    ids=['unregistered-with-default', 'unregistered-without-default', 'not-launched'],
+)
+def test_prefect_harness_failure_without_a_server_process_is_raised(
+    monkeypatch: pytest.MonkeyPatch, has_default: bool, registers: bool, launches: bool
+) -> None:
+    # A start that failed before registering its server, or before launching its process, has no exited process to
+    # blame a displaced port on: the failure is raised after one attempt, and no server is stopped.
+    harness = _harness(monkeypatch, failures=1, has_default=has_default, registers=registers, launches=launches)
+    previous_default = harness.instances.get(None)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    [server] = harness.servers
+    assert not server.stopped
+    if not registers:
+        assert harness.instances.get(None) is previous_default
+
+
+def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _harness(monkeypatch, failures=3)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    assert len(harness.servers) == 3
+    assert harness.entered == 0
+    assert [server.stopped for server in harness.servers] == [True, True, False]
+    assert harness.instances[None] is harness.servers[-1]
