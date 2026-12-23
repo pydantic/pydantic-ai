@@ -269,12 +269,15 @@ class _Harness:
     failures: int
     exit_code: int | None = 1
     servers: list[_HarnessServer] = field(default_factory=list[_HarnessServer])
+    defaults: list[object | None] = field(default_factory=list[object | None])
+    """The default server registered as each start began."""
     entered: int = 0
 
     @contextmanager
     def __call__(self, server_startup_timeout: int | None = 30) -> Iterator[None]:
         displaced = len(self.servers) < self.failures
         server = _HarnessServer(_ServerProcess(self.exit_code if displaced else None))
+        self.defaults.append(self.instances.get(None))
         self.servers.append(server)
         self.instances[None] = server
         if displaced:
@@ -283,29 +286,37 @@ class _Harness:
         yield
 
 
-def _harness(monkeypatch: pytest.MonkeyPatch, failures: int, exit_code: int | None = 1) -> _Harness:
+def _harness(
+    monkeypatch: pytest.MonkeyPatch, failures: int, exit_code: int | None = 1, *, has_default: bool = True
+) -> _Harness:
     pytest.importorskip('prefect')
     import prefect.testing.utilities
     from prefect.server.api.server import SubprocessASGIServer
 
-    instances: dict[Any, Any] = {None: object()}
+    # A default server registered before the harness, as a Prefect test that started its own can leave.
+    instances: dict[Any, Any] = {None: object()} if has_default else {}
     monkeypatch.setattr(SubprocessASGIServer, '_instances', instances)
     harness = _Harness(instances, failures, exit_code)
     monkeypatch.setattr(prefect.testing.utilities, 'prefect_test_harness', harness)
     return harness
 
 
-def test_prefect_harness_starts_again_when_its_server_was_displaced(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize('has_default', [True, False])
+def test_prefect_harness_starts_again_when_its_server_was_displaced(
+    monkeypatch: pytest.MonkeyPatch, has_default: bool
+) -> None:
     # Another server took the harness's port before uvicorn bound it, so uvicorn exited and the health check
     # reached the other server (#19810).
-    harness = _harness(monkeypatch, failures=1)
+    harness = _harness(monkeypatch, failures=1, has_default=has_default)
 
     with conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
         assert harness.entered == 1
 
     first, second = harness.servers
     assert first.stopped and not second.stopped
-    # The failed start's server doesn't stay registered as the default.
+    # The failed start's server doesn't stay registered as the default: the previous default, or none, is restored.
+    assert (harness.defaults[0] is not None) is has_default
+    assert harness.defaults[1] is harness.defaults[0]
     assert harness.instances[None] is second
 
 
