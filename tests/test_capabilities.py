@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import math
 import re
 import threading
 import time
@@ -49,7 +50,11 @@ from pydantic_ai.capabilities.abstract import (
     WrapNodeRunHandler,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.capabilities.hooks import Hooks, HookTimeoutError
+from pydantic_ai.capabilities.hooks import (
+    Hooks,
+    HookTimeoutError,
+    _HookDeadline,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import (
     AgentRunError,
     CallDeferred,
@@ -1404,6 +1409,109 @@ class TestHooksCapability:
             await agent.run('hello')
         assert exc_info.value.hook_name == 'before_model_request'
         assert exc_info.value.func_name == 'slow_sync_hook'
+
+    async def test_wrap_hook_timeout_excludes_handler(self):
+        """A wrap hook's timeout bounds only its own work, not the model request its handler runs."""
+        hooks = Hooks()
+
+        async def slow_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            await anyio.sleep(0.05)  # real-wait: the model request must outlast the wrap hook's timeout
+            return make_text_response('slow response')
+
+        @hooks.on.model_request(timeout=0.01)
+        async def wrap(ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any) -> ModelResponse:
+            return await handler(request_context)
+
+        agent = Agent(FunctionModel(slow_model), capabilities=[hooks])
+        result = await agent.run('hello')
+        assert result.output == 'slow response'
+
+    async def test_wrap_hook_timeout_bounds_work_after_handler(self):
+        """The deadline resumes once the handler returns, so slow work after it still times out."""
+        hooks = Hooks()
+
+        @hooks.on.model_request(timeout=0.01)
+        async def slow_after(
+            ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any
+        ) -> ModelResponse:
+            response = await handler(request_context)
+            await anyio.sleep(10)
+            return response  # pragma: no cover
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.hook_name == 'wrap_model_request'
+        assert exc_info.value.func_name == 'slow_after'
+
+    async def test_wrap_hook_timeout_keeps_inner_hook_timeout(self):
+        """A `HookTimeoutError` from an inner wrap hook passes through an outer one with a timeout unchanged."""
+        hooks = Hooks()
+
+        @hooks.on.model_request(timeout=10)
+        async def outer(ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any) -> ModelResponse:
+            return await handler(request_context)
+
+        @hooks.on.model_request(timeout=0.01)
+        async def inner(ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any) -> ModelResponse:
+            await anyio.sleep(10)
+            return await handler(request_context)  # pragma: no cover
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'inner'
+        assert exc_info.value.timeout == 0.01
+
+    async def test_timeout_error_raised_by_hook(self):
+        """A `TimeoutError` a hook with a timeout raises itself is reported as its `HookTimeoutError`."""
+        hooks = Hooks()
+
+        @hooks.on.before_model_request(timeout=10)
+        async def raising_hook(ctx: RunContext[Any], request_context: ModelRequestContext) -> ModelRequestContext:
+            raise TimeoutError('own')
+
+        agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
+        with pytest.raises(HookTimeoutError) as exc_info:
+            await agent.run('hello')
+        assert exc_info.value.func_name == 'raising_hook'
+
+    async def test_hook_deadline_resumes_after_concurrent_handlers(self):
+        """The deadline stays paused until the last of several concurrent handler calls returns."""
+        deadline = _HookDeadline(0.01)
+        started = 0
+        both_started = anyio.Event()
+
+        async def handler() -> None:
+            nonlocal started
+            started += 1
+            if started == 2:
+                both_started.set()
+            await both_started.wait()
+
+        paused_handler = deadline.paused_during(handler)
+        with deadline.scope:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(paused_handler)
+                tg.start_soon(paused_handler)
+            assert deadline.scope.deadline != math.inf
+            await anyio.sleep(10)
+        assert deadline.scope.cancelled_caught
+
+    async def test_hook_deadline_already_passed_cancels_handler(self):
+        """A deadline that passed before the handler is called isn't paused, so the handler is cancelled."""
+        deadline = _HookDeadline(0.01)
+        handler_finished: list[bool] = []
+
+        async def handler() -> None:
+            await anyio.sleep(10)
+            handler_finished.append(True)  # pragma: no cover
+
+        with deadline.scope:
+            time.sleep(0.02)  # real-wait: blocks the event loop past the deadline, before the handler is called
+            await deadline.paused_during(handler)()
+        assert deadline.scope.cancelled_caught
+        assert handler_finished == []
 
     async def test_has_wrap_node_run(self):
         hooks = Hooks()
