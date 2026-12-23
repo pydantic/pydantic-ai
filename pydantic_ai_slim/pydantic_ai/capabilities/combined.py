@@ -929,10 +929,19 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
+            # `ctx.messages` is the history the run started from. Until the run's first node replaces it, the run keeps
+            # it, and what the hook appends there stays, whether it recovers or raises. Once replaced, nothing
+            # appended there is stored, so nothing is held, as after `wrap_run`'s handler returns.
+            kept = cap_ctx.messages is _kept_run_history.get()
+            history = _RunHistory.held_by(cap_ctx, _held_to_ceiling(cap_ctx, 'on_run_error')) if kept else None
             try:
-                return await capability.on_run_error(cap_ctx, error=error)
+                recovered = await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
+                _hold_added_on_run_error(history, new_error)
                 error = new_error
+                continue
+            _hold_added_on_run_error(history, error)
+            return recovered
         raise error
 
     # --- Node run lifecycle hooks ---
@@ -2247,6 +2256,27 @@ class _RunHistory:
             self.closed = True
 
 
+_kept_run_history: ContextVar[list[ModelMessage] | None] = ContextVar(
+    'pydantic_ai.capabilities.kept_run_history', default=None
+)
+"""The history the run keeps, while its `on_run_error` hooks run, see `_keeping_run_history`."""
+
+
+@contextmanager
+def _keeping_run_history(history: list[ModelMessage] | None) -> Generator[None]:
+    """Around the run's `on_run_error` hooks: `history` is the one the run keeps, `None` when it keeps none here.
+
+    Their `ctx.messages` is the history the run started from. The run's first node replaces it with a new list, and a
+    realtime session keeps its own once it opens, so what they append there is only stored, and held, while it's still
+    `history`: when the run failed before its first node, or the session before it opened.
+    """
+    token = _kept_run_history.set(history)
+    try:
+        yield
+    finally:
+        _kept_run_history.reset(token)
+
+
 def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMessage]) -> bool:
     """Whether `history` holds the very messages `messages` does, in the same order."""
     return len(history) == len(messages) and all(a is b for a, b in zip(history, messages))
@@ -2354,6 +2384,17 @@ def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:
     """
     if history is not None:
         history.hold_added()
+
+
+def _hold_added_on_run_error(history: _RunHistory | None, error: BaseException) -> None:
+    """Hold what an `on_run_error` hook added to the run's history, when it's held.
+
+    A refusal is raised from `error`, the one the hook raised or recovered from, so the run's error keeps its traceback.
+    """
+    try:
+        _hold_added_to(history)
+    except UserError as refused:
+        raise refused from error
 
 
 async def _request_hook_held(

@@ -703,6 +703,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.agent.abstract.AgentRunEvents.all_messages',
             'pydantic_ai.agent.abstract.AgentRunEvents.new_messages',
             'pydantic_ai.agent.abstract._recorded_at_pause',
+            'pydantic_ai.agent._RealtimeRunEdge.kept_history',
             'pydantic_ai.exceptions.RunCancelled.all_messages',
             'pydantic_ai.exceptions.RunCancelled.new_messages',
             'pydantic_ai.realtime._core.SessionCore.all_messages',
