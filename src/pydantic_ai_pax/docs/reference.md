@@ -1969,7 +1969,8 @@ terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
 `/copy` copies the last response the same way, as its Markdown source rather than
 the rendered text, without thinking or tool calls; `/copy 2` copies the one before it.
 It works while a turn runs, copying from the turns before it. In the web UI it
-copies on the machine Pax runs on.
+copies on the machine Pax runs on; with no clipboard command there and no
+terminal to ask over OSC 52, as on a server, it says it couldn't copy.
 Holding Shift (Option in iTerm2) still uses the terminal's own selection in most
 terminals. On exit, Pax prints the retained
 transcript into native terminal scrollback, without output cleared by Ctrl+L. Typing updates the draft row; a

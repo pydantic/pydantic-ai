@@ -213,7 +213,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.screen import Screen
 from pydantic_ai_pax.ui.prompt.source_span import SelectedSpan
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
-from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text
+from pydantic_ai_pax.ui.prompt.text_clipboard import copy_text, local_copy_command
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.duration import format_duration
@@ -1970,10 +1970,18 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.live_session.changed()
         return True
 
-    def copy(self, text: str) -> None:
-        """Put `text` on the clipboard, as a drag over the transcript does."""
+    def copy(self, text: str) -> bool:
+        """Put `text` on the clipboard, as a drag over the transcript does; `False` when nothing can.
+
+        Without a clipboard command, only the terminal can copy, over OSC 52: a session with no terminal, like one
+        the browser opened on a server, has none to ask.
+        """
         # The terminal itself: while the editor is open, the console writes into its transcript instead.
-        copy_text(text, output=self.editor.output.output if self.editor is not None else self.console.file)
+        output = self.editor.output.output if self.editor is not None else self.console.file
+        if local_copy_command() is None and not output.isatty():
+            return False
+        copy_text(text, output=output)
+        return True
 
     def request_reload(self, args: list[str]) -> str:
         if args:

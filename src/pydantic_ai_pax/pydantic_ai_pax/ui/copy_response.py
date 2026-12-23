@@ -16,8 +16,14 @@ def response_texts(messages: Sequence[ModelMessage]) -> list[str]:
     ]
 
 
-def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Callable[[str], None]) -> str:
-    """`/copy [N]`: copy the `N`th-latest response's text, by default the last one, and say what was copied."""
+NO_CLIPBOARD = 'Pax found no clipboard command here, and no terminal to ask to copy over OSC 52'
+
+
+def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Callable[[str], bool]) -> str:
+    """`/copy [N]`: copy the `N`th-latest response's text, by default the last one, and say what was copied.
+
+    `copy` returns whether anything could take the text.
+    """
     if len(args) > 1 or (args and not (args[0].isdecimal() and int(args[0]) > 0)):
         raise ValueError(USAGE)
     nth = int(args[0]) if args else 1
@@ -27,8 +33,9 @@ def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Cal
     if nth > len(texts):
         return f'There {"is" if len(texts) == 1 else "are"} only {_count(len(texts), "response")} to copy.'
     text = texts[nth - 1]
-    copy(text)
     which = 'the last response' if nth == 1 else f'response {nth} from the end'
+    if not copy(text):
+        return f"Couldn't copy {which}: {NO_CLIPBOARD}."
     return f'Copied {which} ({_count(len(text), "character")}).'
 
 

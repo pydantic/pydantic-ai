@@ -30,7 +30,9 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.copy_response import copy_command, response_texts
+from pydantic_ai_pax.ui.prompt import text_clipboard
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
+from pydantic_ai_pax.ui.prompt.text_clipboard import ClipboardCommand
 
 HISTORY: list[ModelMessage] = [
     ModelRequest(parts=[UserPromptPart('first')]),
@@ -52,7 +54,19 @@ HISTORY: list[ModelMessage] = [
 
 def copied(args: list[str], messages: list[ModelMessage] = HISTORY) -> tuple[str, list[str]]:
     clipboard: list[str] = []
-    return copy_command(args, messages=messages, copy=clipboard.append), clipboard
+
+    def copy(text: str) -> bool:
+        clipboard.append(text)
+        return True
+
+    return copy_command(args, messages=messages, copy=copy), clipboard
+
+
+class _Terminal(io.StringIO):
+    """Output that says it is a terminal, as the one Pax runs in does."""
+
+    def isatty(self) -> bool:
+        return True
 
 
 def test_copies_the_latest_response_with_text_without_thinking_or_tool_calls() -> None:
@@ -72,6 +86,14 @@ def test_empty_conversation_copies_nothing() -> None:
     assert copied([], [ModelRequest(parts=[UserPromptPart('hi')])]) == ('No response to copy yet.', [])
 
 
+def test_says_so_when_nothing_could_take_the_text() -> None:
+    reply = copy_command(['2'], messages=HISTORY, copy=lambda text: False)
+    assert reply == (
+        "Couldn't copy response 2 from the end: "
+        'Pax found no clipboard command here, and no terminal to ask to copy over OSC 52.'
+    )
+
+
 @pytest.mark.parametrize('args', [['0'], ['-1'], ['two'], ['1', '2']])
 def test_rejects_anything_but_a_positive_count(args: list[str]) -> None:
     with pytest.raises(ValueError, match=r'Usage: /copy \[N\]'):
@@ -87,6 +109,10 @@ async def test_shell_copies_the_last_completed_response_even_mid_turn(
         clipboard.append((text, output))
 
     monkeypatch.setattr(session_runtime, 'copy_text', copy_text)
+    monkeypatch.delenv('SSH_CONNECTION', raising=False)
+    monkeypatch.delenv('SSH_TTY', raising=False)
+    # A local clipboard command copies whatever Pax's output is.
+    monkeypatch.setattr(text_clipboard, 'copy_command', lambda: ClipboardCommand(argv=('/bin/pbcopy',)))
     replies: list[str] = []
 
     async def model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaThinkingCalls]:
@@ -123,6 +149,21 @@ async def test_shell_copies_the_last_completed_response_even_mid_turn(
     # Headless, with no editor, the clipboard escape goes to the console's own output.
     terminal = console.file
     assert clipboard == [('## Answer\n\nIt is *42*.', terminal), ('Second answer', terminal)]
+
+    # Without a clipboard command, only a terminal can copy, over OSC 52; a session the browser opened on a server,
+    # whose output is no terminal, has none to ask.
+    monkeypatch.setattr(text_clipboard, 'copy_command', lambda: None)
+    clipboard.clear()
+    assert await shell.commands.execute_async('/copy') == (
+        "Couldn't copy the last response: "
+        'Pax found no clipboard command here, and no terminal to ask to copy over OSC 52.'
+    )
+    assert clipboard == []
+    console.file = tty = _Terminal()
+    assert await shell.commands.execute_async('/copy') == 'Copied the last response (13 characters).'
+    assert clipboard == [('Second answer', tty)]
+    monkeypatch.setattr(text_clipboard, 'copy_command', lambda: ClipboardCommand(argv=('/bin/pbcopy',)))
+    console.file = terminal
 
     # The open editor takes the console's output into its transcript; the escape still goes to the terminal.
     shell.editor = LivePrompt(
