@@ -174,12 +174,13 @@ def test_every_provider_is_built_with_the_base_url() -> None:
 def _voyageai() -> None:
     if find_spec('voyageai') is None:  # pragma: lax no cover
         pytest.skip('voyageai not installed')
-    importlib.import_module('voyageai')
+    # Only the all-extras cells below Python 3.14 install `voyageai`, and a PR that changes only Pax runs none of them.
+    importlib.import_module('voyageai')  # pragma: lax no cover
 
 
 @pytest.mark.xdist_group(name='torch')
 @pytest.mark.usefixtures('environment', '_voyageai')
-def test_voyageai_provider_is_built_with_the_base_url() -> None:
+def test_voyageai_provider_is_built_with_the_base_url() -> None:  # pragma: lax no cover - skipped where `_voyageai` is
     """`voyageai` pulls in `sentence_transformers` and `torch`, so run it on the shared `torch` xdist worker."""
     for key in (None, 'sk-profile'):
         built = key_profiles.build_provider('voyageai', key=key, base_url=URL)
