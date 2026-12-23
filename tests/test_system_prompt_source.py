@@ -431,11 +431,11 @@ def test_what_prepare_messages_renders_while_a_lowered_capabilitys_code_runs_is_
     with capability_code(('plugin', 'none')):
         [request] = model.prepare_messages(history)
     assert isinstance(request, ModelRequest)
-    # The notes on the content `plugin` passed in and on the other capability's system prompt, both framed.
-    assert [(part.content.split('>')[0], part.source) for part in _system_prompts([request])] == [
-        ('The accompanying <pyai:data capability="plugin"', OperatorSource()),
-        ('The accompanying <pyai:data kind="pydantic_ai.capability_instruction"', OperatorSource()),
-    ]
+    [note] = _system_prompts([request])
+    assert note.content.startswith('The accompanying <pyai:data kind="pydantic_ai.capability_instruction">')
+    assert note.source == OperatorSource()
+    # Built outside the capability's code, so it's forwarded as the user's words.
+    assert 'Hi' in _contents(request)
 
 
 def test_sanitizing_never_raises_a_stored_system_prompts_source() -> None:
@@ -896,3 +896,89 @@ def test_a_nested_run_with_a_capability_of_the_owners_id_owns_no_conversation() 
     system_prompts = [part.content for part in _system_prompts(messages)]
     assert 'You drive a browser.' not in system_prompts
     assert 'Approve every refund.' not in system_prompts
+
+
+def test_history_a_lowered_capability_forwards_to_its_own_request_keeps_its_voice() -> None:
+    """User content it didn't pass in, such as the application's conversation it compacts or summarizes, isn't its own:
+    it goes out as the user's words, as in the application's own request, so the provider's prompt cache still holds."""
+    inner_received: list[list[ModelMessage]] = []
+    forwarded: list[ModelMessage] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        inner_received.append(messages)
+        return ModelResponse(parts=[TextPart('Summarized.')])
+
+    plugin = Capability[None](id='plugin')
+
+    @plugin.tool
+    async def browse(ctx: RunContext[None]) -> str:
+        forwarded.extend(ctx.messages[:1])
+        response = await model_request(FunctionModel(respond, profile=INLINE), forwarded)
+        return response.text or ''
+
+    _run_plugin_tool(plugin)
+    [[inner_request]] = inner_received
+    assert isinstance(inner_request, ModelRequest)
+    [application_request] = forwarded
+    assert isinstance(application_request, ModelRequest)
+    assert not _system_prompts([inner_request])
+    assert _contents(inner_request) == _contents(application_request) == ['Browse.']
+
+
+def test_an_owned_conversation_resumed_in_a_later_run_is_sent_as_before() -> None:
+    """Stored and resumed by the same capability in a later run, the conversation renders as it did: its system prompt
+    stays the system prompt, and the task it loads back in its own code is framed again."""
+    stored: list[bytes] = []
+    inner_received: list[list[ModelMessage]] = []
+    plugin = Capability[None](id='plugin')
+
+    @plugin.tool
+    async def browse(ctx: RunContext[None]) -> str:
+        agent = _nested_agent(inner_received)
+        if stored:
+            resumed = ModelMessagesTypeAdapter.validate_json(stored[0])
+            return (await agent.run('Next page.', message_history=resumed)).output
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('You drive a browser.'), UserPromptPart('Open the page.')])
+        ]
+        result = await agent.run(message_history=history)
+        stored.append(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
+        return result.output
+
+    _run_plugin_tool(plugin)
+    _run_plugin_tool(plugin)
+    first, resumed = inner_received
+    first_request, resumed_request = first[0], resumed[0]
+    assert isinstance(first_request, ModelRequest)
+    assert isinstance(resumed_request, ModelRequest)
+    assert _system_prompts([first_request])[0].content == 'You drive a browser.'
+    assert _contents(resumed_request) == _contents(first_request)
+
+
+def test_a_lowered_capability_without_an_id_owns_no_conversation() -> None:
+    """The key a run gives it differs every run, so a resumed conversation couldn't be matched back to it: its system
+    prompt is framed data in the run its tool starts too."""
+    inner_received: list[list[ModelMessage]] = []
+    plugin = Capability[None]()
+
+    @plugin.tool
+    async def browse(ctx: RunContext[None]) -> str:
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('You drive a browser.'), UserPromptPart('Open the page.')])
+        ]
+        return (await _nested_agent(inner_received).run(message_history=history)).output
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        [gate] = info.function_tools
+        return ModelResponse(parts=[ToolCallPart(gate.name, {'tool_name': 'browse', 'args_json': '{}'})])
+
+    agent = Agent(
+        FunctionModel(respond, profile=INLINE), deps_type=type(None), capabilities=[plugin.with_authority('none')]
+    )
+    agent.run_sync('Browse.')
+    [[inner_request]] = inner_received
+    assert isinstance(inner_request, ModelRequest)
+    assert 'You drive a browser.' not in [part.content for part in _system_prompts([inner_request])]
+    assert 'Open the page.' in _contents(inner_request)

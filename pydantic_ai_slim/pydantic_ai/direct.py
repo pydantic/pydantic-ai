@@ -133,7 +133,7 @@ def _needs_preparation(model: models.Model, msgs: list[messages.ModelMessage]) -
         return True
     # A system prompt a capability below `'operator'` built goes out as framed data, unless the request is part of a
     # conversation that capability holds with a model of its own (see `conversation_owner`). There, the user content
-    # is the capability's, and goes out as framed data when the capability has no authority.
+    # it passed in goes out as framed data when it has no authority; history it only forwards is sent as it is.
     owner = conversation_owner()
     requests = [message for message in msgs if isinstance(message, messages.ModelRequest)]
     if any(is_held_as_data(part, owner) for request in requests for part in request.parts):

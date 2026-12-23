@@ -13,12 +13,20 @@ agent run that code starts, runs in `operator_scope()` instead.
 A conversation a capability holds with a model of its own, through an agent run its code starts or a model request it
 makes, belongs to that capability (`conversation_owner`): there, a system prompt its own code built is the
 conversation's system prompt, and goes out as one. The part keeps its source, so the same part spliced into a
-conversation the capability doesn't own is framed data there. The user content in it is the capability's too, so it's
-held to the capability's authority, as a sub-agent's task is: framed data at `'none'`, the user's words at `'user'`.
+conversation the capability doesn't own is framed data there. The user content the capability passes into it, such as
+the task of the agent run it starts or a `UserPromptPart` its code builds, is held to the capability's authority, as a
+sub-agent's task is: framed data at `'none'`, the user's words at `'user'`. History it only forwards, such as the
+application's conversation it compacts, keeps its own voice. That provenance is kept in memory only
+(`capability_content`), so a stored history resumed later sends such content as it was stored: the user's words.
+
+A capability with no `id` owns no conversation: the key a run gives it differs every run, so a conversation resumed in
+a later run couldn't be recognized as the same capability's, and would be sent differently.
 """
 
 from __future__ import annotations
 
+import re
+import weakref
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -39,6 +47,18 @@ then taken to be the application's conversation, and every system prompt below `
 """
 
 
+_SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
+"""The key a run gives a capability with no `id`, which differs every run (`_synthetic_capability_id`)."""
+
+_CAPABILITY_CONTENT: dict[int, str] = {}
+"""The id of the capability that passed each live user prompt part into its own conversation, by the part's `id()`."""
+
+
+def is_synthetic_capability_id(capability_id: str) -> bool:
+    """Whether `capability_id` is the key a run gave a capability with no `id`, rather than one the user chose."""
+    return _SYNTHETIC_CAPABILITY_ID.fullmatch(capability_id) is not None
+
+
 def running_capability() -> tuple[str, Authority] | None:
     """The id and authority of the capability below `'operator'` whose code is running, or `None` for the operator's."""
     return _RUNNING.get()
@@ -52,7 +72,30 @@ def conversation_owner() -> tuple[str, Authority] | None:
     A request a capability's code makes itself, such as with `pydantic_ai.direct.model_request`, belongs to that
     capability. One the framework makes for an agent run belongs to the capability whose code started the run, if any.
     """
-    return _RUNNING.get() or CONVERSATION_OWNER_VAR.get()
+    if (running := _RUNNING.get()) is not None:
+        return None if is_synthetic_capability_id(running[0]) else running
+    return CONVERSATION_OWNER_VAR.get()
+
+
+def mark_capability_content(part: object, capability_id: str | None = None) -> None:
+    """Record `part`, a user prompt part, as content a capability at `'none'` passes into its own conversation.
+
+    That's the capability whose code is running, or, when the framework builds the part, the `'none'` owner of the
+    conversation, such as the task of an agent run the capability starts. Nothing else is marked.
+    """
+    if capability_id is None:
+        owner = running_capability() or CONVERSATION_OWNER_VAR.get()
+        if owner is None or owner[1] != 'none':
+            return
+        capability_id = owner[0]
+    key = id(part)
+    _CAPABILITY_CONTENT[key] = capability_id
+    weakref.finalize(part, _CAPABILITY_CONTENT.pop, key, None)
+
+
+def capability_content(part: object) -> str | None:
+    """The id of the capability that passed `part` into its own conversation (`mark_capability_content`), if any."""
+    return _CAPABILITY_CONTENT.get(id(part))
 
 
 @contextmanager

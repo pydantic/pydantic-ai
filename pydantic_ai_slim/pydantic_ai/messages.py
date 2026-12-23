@@ -52,7 +52,7 @@ from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
 from . import _otel_messages, _state, _utils
-from ._capability_code import running_capability
+from ._capability_code import mark_capability_content, running_capability
 from ._event_registry import (
     RESERVED_EVENT_TAGS as _RESERVED_EVENT_TAGS,
     EventRegistry as _EventRegistry,
@@ -1854,6 +1854,9 @@ class UserPromptPart:
         # sending them to the model as the prompt. Both are caught here, where the value comes in, rather
         # than once per mapper. `ValueError`, not `UserError`: `__post_init__` also runs when Pydantic
         # deserializes message history, where a `ValueError` becomes a `ValidationError` with location info.
+        # Built by a capability at `'none'`, or for the conversation one holds: what it passes into that conversation
+        # goes out as its data there (see `conversation_owner`).
+        mark_capability_content(self)
         content = self.content
         if isinstance(content, str):
             return

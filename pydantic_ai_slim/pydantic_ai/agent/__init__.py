@@ -86,7 +86,7 @@ from .._cancel import (
     take_run_binding,
 )
 from .._capability_activation import activate_capabilities, deactivate_capabilities
-from .._capability_code import CONVERSATION_OWNER_VAR, running_capability
+from .._capability_code import CONVERSATION_OWNER_VAR, is_synthetic_capability_id, running_capability
 from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
@@ -520,13 +520,15 @@ def _ends_in_suspended_response(messages: Sequence[_messages.ModelMessage]) -> b
 def _conversation_owner(run_ctx: RunContext[Any]) -> tuple[str, _messages.Authority] | None:
     """The capability whose code starts this run, which holds the run's conversation (see `conversation_owner`).
 
-    `None` for a run the application starts, and for one that registers a capability with the owner's id: what that
-    capability builds would carry the owner's stamp, so the run frames every system prompt below `'operator'`, the
-    owner's own included.
+    `None` for a run the application starts, for one a capability with no `id` starts (see `conversation_owner`), and
+    for one that registers a capability with the owner's id: what that capability builds would carry the owner's
+    stamp, so the run frames every system prompt below `'operator'`, the owner's own included.
     """
     running = running_capability()
+    if running is None or is_synthetic_capability_id(running[0]):
+        return None
     # Read via `__dict__`: a durable unit's context doesn't carry the registry and raises on regular attribute access.
-    if running is None or running[0] in (run_ctx.__dict__.get('capabilities') or {}):
+    if running[0] in (run_ctx.__dict__.get('capabilities') or {}):
         return None
     return running
 
@@ -7090,8 +7092,10 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     Every capability in a run needs a key, including the ones with no `id`, or `ctx.capabilities`
     could not list them. Nothing carries such a key out of the run: the paths that persist one --
     the load records progressive disclosure reads back out of message history -- all require
-    `defer_loading=True`, which in turn requires an explicit `id`. So this is a run-local handle,
-    and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
+    `defer_loading=True`, which in turn requires an explicit `id`. A system prompt such a capability builds below
+    `'operator'` does store the key in its `source`, but nothing matches it back to the capability: one with no `id`
+    owns no conversation (`conversation_owner`), so that part is framed data wherever it's sent. So this is a
+    run-local handle, and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
     exactly like an `id` somebody chose.
 
     It looked stable, too, and wasn't: the ordinal counted from attachment order, so listing two

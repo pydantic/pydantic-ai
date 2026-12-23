@@ -17,6 +17,7 @@ from typing import Final, Literal, TypeGuard, assert_never
 
 from typing_extensions import TypedDict
 
+from ._capability_code import capability_content
 from ._file_input import InlinesTextFile, text_file_content
 from ._framing import (
     _NOTE_IDENTIFIER,  # pyright: ignore[reportPrivateUsage]
@@ -116,15 +117,20 @@ def is_lowered_system_prompt_part(
 
 def is_held_as_data(part: ModelRequestPart, owner: tuple[str, Authority] | None = None) -> bool:
     """Whether `system_prompts_below_operator_as_data` makes `part` framed data in the conversation `owner` holds."""
-    if is_lowered_system_prompt_part(part, owner):
-        return True
-    return owner is not None and owner[1] == 'none' and isinstance(part, UserPromptPart)
+    return is_lowered_system_prompt_part(part, owner) or _is_owners_content(part, owner)
+
+
+def _is_owners_content(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> TypeGuard[UserPromptPart]:
+    """Whether `part` is user content the `'none'` capability `owner` passed into its own conversation."""
+    if owner is None or owner[1] != 'none' or not isinstance(part, UserPromptPart):
+        return False
+    return capability_content(part) == owner[0]
 
 
 def _as_data(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> ModelRequestPart:
     if is_lowered_system_prompt_part(part, owner):
         return system_prompt_as_instruction(part, part.source)
-    if owner is not None and owner[1] == 'none' and isinstance(part, UserPromptPart):
+    if _is_owners_content(part, owner):
         # As `ctx.enqueue` holds user content a capability at `'none'` adds, and a sub-agent's task at `'none'` is.
         source = CapabilitySource(owner[0], authority='none')
         return _CapabilityContentPart(content=part.content, source=source, timestamp=part.timestamp)
@@ -145,9 +151,10 @@ def system_prompts_below_operator_as_data(
     what it seeds and sends.
 
     A part the capability `owner` built stays a system prompt: `owner` holds this conversation with a model of its own,
-    so its own system prompt is the conversation's (see `conversation_owner`). The user content in that conversation
-    is the capability's, such as the task it passes in, so it's held to the capability's authority as a sub-agent's
-    task is: at `'none'`, each `UserPromptPart` is framed data naming the capability; at `'user'`, it stays the user's.
+    so its own system prompt is the conversation's (see `conversation_owner`). The user content it passes in, such as
+    a task, is held to its authority as a sub-agent's task is: at `'none'`, each `UserPromptPart` it built, or the
+    framework built for its run, is framed data naming the capability (`capability_content`); at `'user'`, it stays
+    the user's. History it only forwards, such as the application's conversation it compacts, keeps its own voice.
     """
     if not any(isinstance(m, ModelRequest) and any(is_held_as_data(part, owner) for part in m.parts) for m in messages):
         # The same list when nothing changes, so `prepare_messages` still returns the history it was given then.
