@@ -10,7 +10,7 @@ Every sharded test job stores the durations of the tests it ran (`pytest --store
   file is then empty). It reports the number of failed prefixes as the `errors` step output, so a
   `main` run caches only a baseline that no failure emptied.
 - `select` assigns whole test modules to shards by those durations (by source size without them) and
-  prints the `--ignore` options that leave pytest only this shard's modules.
+  writes an ignore file of the other shards' paths for pytest's `--shard-ignore-file` option.
 - `report` compares a shard's measured durations with the baseline and lists, in the job summary, new
   tests that take a while and tests that got much slower.
 """
@@ -280,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     fetch_parser.add_argument('--output', action='append', type=Path, required=True)
 
     select_parser = subparsers.add_parser(
-        'select', help="Print the `--ignore` options that leave pytest only this shard's test modules."
+        'select', help="Write the compacted ignore file read by pytest's `--shard-ignore-file` option."
     )
     select_parser.add_argument('--durations', type=Path, required=True)
     select_parser.add_argument('--shards', type=int, required=True)
@@ -292,7 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     select_parser.add_argument(
         '--ignore-file',
         type=Path,
-        help='Write ignored module paths (one per line) to this file instead of printing `--ignore=` flags.',
+        required=True,
+        help='Write compacted ignored paths (one per line) to this file for pytest `--shard-ignore-file`.',
     )
 
     report_parser = subparsers.add_parser('report', help='Summarize new slow tests and slowdowns against a baseline.')
@@ -339,15 +340,11 @@ def main(argv: list[str] | None = None) -> int:
             marker = '*' if shard == args.shard else ' '
             total = sum(weights[path] for path in paths)
             print(f'{marker} shard {shard}: {len(paths)} modules, estimated {total:.0f}{unit}', file=sys.stderr)
-        shard_index = int(args.shard) - 1
+        shard_index: int = args.shard - 1
         kept_paths = assigned[shard_index]
         ignored_paths = [path for shard, paths in enumerate(assigned) if shard != shard_index for path in paths]
-        if args.ignore_file is not None:
-            compacted = compact_ignored(kept_paths, ignored_paths, args.path)
-            args.ignore_file.write_text('\n'.join(compacted) + ('\n' if compacted else ''), encoding='utf-8')
-        else:
-            for path in ignored_paths:
-                print(f'--ignore={path}')
+        compacted = compact_ignored(kept_paths, ignored_paths, args.path)
+        args.ignore_file.write_text('\n'.join(compacted) + ('\n' if compacted else ''), encoding='utf-8')
         return 0
 
     baseline = _load(args.baseline)

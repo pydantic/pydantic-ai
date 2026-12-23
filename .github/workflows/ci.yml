@@ -1378,9 +1378,10 @@ jobs:
 
       # `-n logical` (see note on the `test` job). Split into `SPLITS` shards so this, the slowest
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
-      # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
-      # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
+      # whole test modules to shards by the `test-durations-baseline` durations and writes the
+      # other shards' paths to an ignore file read via `--shard-ignore-file`, so a shard's workers
+      # never collect them (`pytest-split` would have every worker collect the whole suite, then
+      # deselect most of it). The 3.11 cells use four
       # shards (three on a harness-only change), and the 3.14 cells three (two on a harness-only
       # change): each worker holds every module of its shard, and with two shards the 16 GB 3.14
       # runner ran out of memory late in shard 2 (https://github.com/pydantic/pydantic-ai/issues/19821).

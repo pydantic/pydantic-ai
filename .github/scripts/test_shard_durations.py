@@ -474,12 +474,6 @@ def test_select_ignores_the_other_shards_modules(
         return ['tests/test_fast.py', 'tests/test_slow.py']
 
     monkeypatch.setattr(shard_durations, 'find_test_modules', find_test_modules)
-    args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1']
-    assert shard_durations.main(args) == 0
-    out, err = capsys.readouterr()
-    assert out.split() == ['--ignore=tests/test_fast.py']
-    assert '* shard 1: 1 modules, estimated 10s' in err
-
     ignore_file = tmp_path / 'shard-ignore.txt'
     args = ['select', '--durations', str(durations), '--shards', '2', '--shard', '1', '--ignore-file', str(ignore_file)]
     assert shard_durations.main(args) == 0
