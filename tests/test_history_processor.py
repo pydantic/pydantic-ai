@@ -803,8 +803,8 @@ async def test_history_processor_with_annotated_context(
 ):
     """Test history processor whose context parameter is annotated `Annotated[RunContext[str], ...]`.
 
-    Recognition happens at processor build time, before any model request, so a recorded provider
-    exchange would add no coverage; this is not a VCR test.
+    `RunContext` classification is a local signature check when the processor is built, so a
+    recorded model response adds no coverage; this is not a VCR test.
     """
     mod = create_module("""
 from typing import Annotated
@@ -833,8 +833,8 @@ async def test_history_processor_with_alias_of_annotated_context(
 ):
     """Test history processor whose context parameter uses a PEP 695 alias of `Annotated[RunContext[str], ...]`.
 
-    Recognition happens at processor build time, before any model request, so a recorded provider
-    exchange would add no coverage; this is not a VCR test.
+    `RunContext` classification is a local signature check when the processor is built, so a
+    recorded model response adds no coverage; this is not a VCR test.
     """
     mod = create_module("""
 from typing import Annotated
