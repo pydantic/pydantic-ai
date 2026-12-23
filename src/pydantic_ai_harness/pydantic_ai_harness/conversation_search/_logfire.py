@@ -605,7 +605,7 @@ def _rank(runs: Sequence[_Run], terms: list[str], limit: int, context_lines: int
     SQL selected only for a word in its thinking returns no match rather than an excerpt that does not show it.
     """
     documents = [
-        (run_index, position, Counter(tokenize(format_message(message, terms=None))))
+        (run_index, position, Counter(tokenize(format_message(message))))
         for run_index, run in enumerate(runs)
         for position, message in enumerate(run.messages)
     ]
