@@ -1763,8 +1763,10 @@ these rules works the same in both.
    state is not shared at all. Either way, keep state on `self`, set up in `__init__`
    or `on_session_start`. When sessions
    should share one thing, make the plugin process-scoped (below). A part or event kind a single-file
-   drop-in defines is the same kind in every session and after `/plugins reload`; one a drop-in
-   package defines isn't yet. A reload that adds, removes or renames one of that kind's fields, inherited ones
+   drop-in defines is the same kind in every session and after `/plugins reload`. One defined in a drop-in
+   package, or in a module a single-file drop-in imports, can't be redefined in a running process: reloading the
+   drop-in, or loading it in another session, is refused until you restart Pax. A reload of a single-file
+   drop-in that adds, removes or renames one of its kind's fields, inherited ones
    included, is refused until you restart Pax, because a history may still hold parts made with the earlier
    fields. Only field names are compared: a reload that only changes a field's type goes through, so restart
    Pax yourself after one.
@@ -1895,7 +1897,7 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, or on one whose running turn is being cancelled or whose run reads no more input (it starts the next turn), else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
 | `interrupt(hold=True)` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session. With `hold=False`, as for an agent that drives the session with `send_message`, they don't: its next message starts a turn |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 

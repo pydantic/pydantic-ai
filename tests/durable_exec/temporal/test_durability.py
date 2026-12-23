@@ -175,7 +175,7 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.realtime import RealtimeModel, RealtimeModelProfile, RealtimeModelSettings, WebRTCSession
 from pydantic_ai.realtime.codec import RealtimeCodecEvent, RealtimeConnection, RealtimeInput, ResponseDone
-from pydantic_ai.run import AgentRunResult
+from pydantic_ai.run import AgentRunResult, PendingMessagePriority
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
@@ -6274,6 +6274,143 @@ async def test_durability_continue_as_new_real_workflow_transition(client: Clien
     assert result.messages[3].run_id != result.messages[0].run_id
     # The predecessor's request, then the successor's, which resends the carried-over history.
     assert _continue_as_new_model_requests == [result.messages[:1], result.messages[:3]]
+
+
+_continue_as_new_pending_requests: list[list[ModelMessage]] = []
+
+
+def _continue_as_new_prompts(messages: Sequence[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+
+
+@dataclass
+class ContinueAsNewQueuedMessages:
+    priority: PendingMessagePriority
+    messages: list[ModelMessage]
+
+
+@dataclass
+class ContinueAsNewPendingResult:
+    output: str
+    messages: list[ModelMessage]
+    requests: int
+    continued_run_id: str | None
+
+
+def _continue_as_new_pending_model_fn(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+    _continue_as_new_pending_requests.append(messages)
+    prompts = _continue_as_new_prompts(messages)
+    if 'follow up when idle' in prompts:
+        delivered = ', '.join(prompts)
+        return ModelResponse(
+            parts=[TextPart(f'followed up after: {delivered}')],
+            usage=RequestUsage(input_tokens=11, output_tokens=13),
+        )
+    if any(
+        isinstance(part, ToolReturnPart)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+    ):
+        return ModelResponse(
+            parts=[TextPart('nothing left to do')],
+            usage=RequestUsage(input_tokens=5, output_tokens=7),
+        )
+    return ModelResponse(
+        parts=[ToolCallPart('queue_followups', {}, tool_call_id='queue')],
+        usage=RequestUsage(input_tokens=2, output_tokens=3),
+    )
+
+
+def _continue_as_new_with_pending(ctx: RunContext[None]) -> None:
+    """Carry the messages still queued along with the history, as the documented example does."""
+    queued = [
+        ContinueAsNewQueuedMessages(priority=pending.priority, messages=pending.messages)
+        for pending in ctx.pending_messages or []
+    ]
+    workflow.continue_as_new(args=[None, ctx.messages, ctx.usage, queued])
+
+
+_continue_as_new_pending_agent = Agent(
+    FunctionModel(_continue_as_new_pending_model_fn),
+    name='continue_as_new_pending_agent',
+    deps_type=NoneType,
+    capabilities=[
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            continue_as_new=_continue_as_new_with_pending,
+        )
+    ],
+)
+
+
+@_continue_as_new_pending_agent.tool
+def queue_followups(ctx: RunContext[None]) -> str:
+    ctx.enqueue('nudge now', priority='asap')
+    ctx.enqueue('follow up when idle', priority='when_idle')
+    return 'queued'
+
+
+@workflow.defn
+class ContinueAsNewPendingWorkflow:
+    @workflow.run
+    async def run(
+        self,
+        prompt: str | None,
+        message_history: list[ModelMessage] | None = None,
+        usage: RunUsage | None = None,
+        queued: list[ContinueAsNewQueuedMessages] | None = None,
+    ) -> ContinueAsNewPendingResult:
+        async with _continue_as_new_pending_agent.iter(
+            prompt, message_history=message_history, usage=usage
+        ) as agent_run:
+            for item in queued or []:
+                agent_run.enqueue(*item.messages, priority=item.priority)
+            async for _ in agent_run:
+                pass
+            result = agent_run.result
+            assert result is not None
+            return ContinueAsNewPendingResult(
+                output=result.output,
+                messages=result.all_messages(),
+                requests=result.usage.requests,
+                continued_run_id=workflow.info().continued_run_id,
+            )
+
+
+async def test_durability_continue_as_new_carries_pending_messages(client: Client):
+    """The successor delivers a message that was still queued when the workflow continued as new.
+
+    The documented example used to carry only `ctx.messages`, so a `'when_idle'` message the run
+    hadn't delivered yet was lost with the predecessor execution.
+    """
+    _continue_as_new_pending_requests.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ContinueAsNewPendingWorkflow],
+        plugins=[AgentPlugin(_continue_as_new_pending_agent)],
+    ):
+        result = await client.execute_workflow(
+            ContinueAsNewPendingWorkflow.run,
+            args=['start', None, None, None],
+            id=ContinueAsNewPendingWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+
+    assert result.continued_run_id is not None
+    # The `'when_idle'` message is delivered by the successor, after its first response, and the
+    # `'asap'` one the predecessor had already delivered into the carried history arrives once.
+    assert _continue_as_new_prompts(result.messages) == ['start', 'nudge now', 'follow up when idle']
+    assert result.output == 'followed up after: start, nudge now, follow up when idle'
+    assert result.requests == 3
+    assert len(_continue_as_new_pending_requests) == 3
 
 
 async def test_durability_continue_as_new_outside_workflow_is_passthrough():

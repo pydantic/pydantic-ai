@@ -83,7 +83,7 @@ from pydantic_ai._utils import (
     validate_model_response,
 )
 from pydantic_ai._uuid import uuid7
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
+from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
@@ -156,6 +156,7 @@ from ._deferred_capabilities import (
     _parse_loaded_capabilities,  # pyright: ignore[reportPrivateUsage]
     code_unloaded_capability_ids,
     code_unloaded_prepared_tools,
+    lowered_catalog_block_id,
     parse_loaded_capabilities,
     prepared_tools_record,
     rebuild_prepared_tools,

@@ -184,6 +184,7 @@ from pydantic_ai.durable_exec.dbos._operation_backend import (
     _DBOS_DEFAULT_MAX_ATTEMPTS,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
+from tests.dbos_utils import launch_dbos
 
 try:
     import logfire
@@ -306,8 +307,7 @@ def dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS, Any, None]
         'system_database_url': f'sqlite:///{dbos_sqlite_file}',
         'enable_otlp': True,
     }
-    dbos = DBOS(config=dbos_config)
-    DBOS.launch()
+    dbos = launch_dbos(dbos_config)
     try:
         yield dbos
     finally:
@@ -619,7 +619,9 @@ wrapper_rejection_stream_agent = Agent(
 )
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+@pytest.mark.subprocess(
+    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+)
 async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: DBOS, capfire: CaptureLogfire) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -2848,7 +2850,7 @@ async def test_dbos_agent_run_in_workflow_rejects_runtime_mcp_toolset(dbos: DBOS
     ):
         await simple_dbos_agent.run(
             'Hello',
-            toolsets=[MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='runtime_mcp')],
+            toolsets=[MCPToolset(FastMCPTransport(test_mcp_server), id='runtime_mcp')],
         )
 
 
@@ -3606,7 +3608,7 @@ def return_mcp_instructions(messages: list[ModelMessage], agent_info: AgentInfo)
 
 _uninit_instructions_toolset = dbosify_mcp_toolset(
     MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        FastMCPTransport(test_mcp_server),
         include_instructions=True,
         init_timeout=READINESS_WAIT_TIMEOUT,
     ),
@@ -3615,7 +3617,6 @@ _uninit_instructions_toolset = dbosify_mcp_toolset(
 )
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_toolset_get_instructions_falls_back_to_step(dbos: DBOS):
     """When the MCP server isn't initialized locally, DBOS wrapper fetches instructions via a step."""
     run_context = RunContext(deps=0, model=TestModel(), usage=RunUsage())
@@ -3624,7 +3625,6 @@ async def test_dbos_mcp_toolset_get_instructions_falls_back_to_step(dbos: DBOS):
     assert instructions == InstructionPart(content='Be a helpful assistant.', dynamic=False)
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_toolset_get_instructions_uses_step_when_server_warm(dbos: DBOS):
     """A warm in-process MCP server must not short-circuit the `get_instructions` step (#5884).
 
@@ -3637,7 +3637,7 @@ async def test_dbos_mcp_toolset_get_instructions_uses_step_when_server_warm(dbos
     the same MCP traffic.
     """
     inner = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        FastMCPTransport(test_mcp_server),
         include_instructions=True,
         id='warm_instructions_test',
         init_timeout=READINESS_WAIT_TIMEOUT,
@@ -3672,7 +3672,7 @@ mcptoolset_instructions_agent = Agent(
     name='mcptoolset_instructions_agent',
     toolsets=[
         MCPToolset(
-            StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+            FastMCPTransport(test_mcp_server),
             include_instructions=True,
             id='mcp',
             init_timeout=READINESS_WAIT_TIMEOUT,
@@ -3682,7 +3682,6 @@ mcptoolset_instructions_agent = Agent(
 mcptoolset_instructions_dbos_agent = DBOSAgent(mcptoolset_instructions_agent)  # pyright: ignore[reportDeprecated]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcptoolset_instructions_propagate(dbos: DBOS):
     """`MCPToolset` instructions propagate through the `DBOSMCPToolset` wrapper."""
     result = await mcptoolset_instructions_dbos_agent.run('Use MCP instructions')
@@ -3777,12 +3776,11 @@ def _call_mcp_then_finish(messages: list[ModelMessage], info: AgentInfo) -> Mode
 mcp_replay_agent = Agent(
     FunctionModel(_call_mcp_then_finish),
     name='mcp_replay_agent',
-    toolsets=[MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=20)],
+    toolsets=[MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', init_timeout=20)],
 )
 mcp_replay_dbos_agent = DBOSAgent(mcp_replay_agent)  # pyright: ignore[reportDeprecated]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_get_tools_recorded_independently_per_run(allow_model_requests: None, dbos: DBOS):
     """#5875 regression: DBOS `get_tools` step scheduling must depend only on the workflow's own history.
 
@@ -3822,16 +3820,11 @@ mcp_retry_budget_agent = Agent(
     FunctionModel(_always_call_erroring_mcp_tool),
     name='mcp_retry_budget_agent',
     retries=3,
-    toolsets=[
-        MCPToolset(
-            StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='retry_budget_mcp', init_timeout=20
-        )
-    ],
+    toolsets=[MCPToolset(FastMCPTransport(test_mcp_server), id='retry_budget_mcp', init_timeout=20)],
 )
 mcp_retry_budget_dbos_agent = DBOSAgent(mcp_retry_budget_agent)  # pyright: ignore[reportDeprecated]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_tool_inherits_agent_retries(allow_model_requests: None, dbos: DBOS):
     """#5180 regression: a durably-wrapped MCP tool enforces the agent's tool-retry budget, not a hard-coded 1.
 
@@ -4915,7 +4908,6 @@ async def test_unwrap_recorded_tool_call_result_handles_both_generations() -> No
     assert unwrap_recorded_tool_call_result('raw recorded output') == 'raw recorded output'
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_model_retry_crosses_step_without_engine_retries(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4925,7 +4917,7 @@ async def test_dbos_mcp_model_retry_crosses_step_without_engine_retries(
     MCP call and surfaced `DBOSMaxStepRetriesExceeded` instead of the agent's retry-prompt loop.
     """
     calls = 0
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='retry_mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='retry_mcp')
 
     async def raise_model_retry(
         tool_name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
@@ -5177,7 +5169,6 @@ async def test_dbos_runs_dynamic_tool_whose_schema_or_kind_a_prepare_tools_chang
     assert ran == [{'amount': 5, 'reason': 'unspecified'}]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
     """The `DBOSAgent` wrapper's MCP step path guards enqueue: a `process_tool_call=` hook receives the run context.
 
@@ -5185,7 +5176,7 @@ async def test_dbos_mcp_step_rejects_enqueue_in_workflow(dbos: DBOS, monkeypatch
     call enqueues, so the message would be dropped on recovery.
     """
     mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        FastMCPTransport(test_mcp_server),
         id='enqueue_mcp',
         init_timeout=READINESS_WAIT_TIMEOUT,
     )
@@ -7700,9 +7691,7 @@ async def test_dbos_durability_mcp_toolset_wrapping(dbos: DBOS) -> None:
     """DBOSDurability discovers MCPToolset and creates DBOS wrappers."""
     from pydantic_ai.durable_exec.dbos._mcp_toolset import DBOSMCPToolset
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='my_mcp', init_timeout=20
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='my_mcp', init_timeout=20)
     agent = Agent(
         _durability_fn_model,
         name='durability_mcp',
@@ -7717,7 +7706,6 @@ async def test_dbos_durability_mcp_toolset_wrapping(dbos: DBOS) -> None:
     assert isinstance(bound._toolsets_by_id['my_mcp'], DBOSMCPToolset)  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_durability_mcp_operations_run_in_steps(dbos: DBOS) -> None:
     seen_instructions: list[str] = []
 
@@ -7741,7 +7729,7 @@ async def test_dbos_durability_mcp_operations_run_in_steps(dbos: DBOS) -> None:
         toolsets=[
             FunctionToolset(tools=[local_tool], id='functions'),
             MCPToolset(
-                StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+                FastMCPTransport(test_mcp_server),
                 include_instructions=True,
                 id='mcp',
                 init_timeout=READINESS_WAIT_TIMEOUT,
@@ -7783,7 +7771,7 @@ async def test_dbos_durability_rejects_idless_mcp_toolset(dbos: DBOS) -> None:
     toolset's I/O would silently run un-checkpointed inside the DBOS workflow and
     re-execute on recovery. Temporal raises the equivalent error for id-less leaves.
     """
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=20)
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), init_timeout=20)
     with pytest.raises(UserError, match=r"Toolsets that are 'leaves'.*unique `id`.*DBOS"):
         Agent(
             _durability_fn_model,
@@ -7803,9 +7791,7 @@ async def test_dbos_durability_wraps_capability_contributed_mcp_toolset(dbos: DB
     """
     from pydantic_ai.durable_exec.dbos._mcp_toolset import DBOSMCPToolset
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='cap_mcp', init_timeout=20
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='cap_mcp', init_timeout=20)
     agent = Agent(
         _durability_fn_model,
         name='durability_cap_mcp',
@@ -7822,9 +7808,7 @@ async def test_dbos_durability_get_wrapper_toolset_with_mcp(dbos: DBOS) -> None:
     """DBOSDurability.get_wrapper_toolset replaces MCP toolsets by id."""
     from pydantic_ai.durable_exec.dbos._mcp_toolset import DBOSMCPToolset
 
-    mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='swap_mcp', init_timeout=20
-    )
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='swap_mcp', init_timeout=20)
     agent = Agent(
         _durability_fn_model,
         name='durability_swap',
@@ -8070,11 +8054,10 @@ async def test_dbos_durability_ignores_per_tool_metadata(dbos: DBOS, metadata: d
     assert 'dbos_metadata_ignored__dynamic_toolset__dyn.call_tool' in step_names
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_durability_mcp_tool_metadata_false_is_rejected(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) -> None:
     """MCP tools perform I/O and cannot opt out of their durable DBOS step."""
     mcp_toolset = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+        FastMCPTransport(test_mcp_server),
         id='dbos_mcp_opt_out',
         init_timeout=READINESS_WAIT_TIMEOUT,
     )
@@ -8133,7 +8116,6 @@ def test_dbos_durability_bare_capability_func_requires_explicit_wrapper(dbos: DB
         )
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_dbos_durability_dynamic_capability_mcp_runs_in_steps(dbos: DBOS) -> None:
     def call_then_answer(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
@@ -8144,7 +8126,7 @@ async def test_dbos_durability_dynamic_capability_mcp_runs_in_steps(dbos: DBOS) 
         return Capability(
             toolsets=[
                 MCPToolset(
-                    StdioTransport(command='python', args=['-m', 'tests.mcp_server']),
+                    FastMCPTransport(test_mcp_server),
                     id='dynamic_mcp',
                     init_timeout=READINESS_WAIT_TIMEOUT,
                 )
@@ -8179,7 +8161,7 @@ async def test_dbos_durability_rejects_runtime_mcp_toolset(dbos: DBOS) -> None:
     async def run_agent() -> None:
         await agent.run(
             'Hello',
-            toolsets=[MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='runtime_mcp')],
+            toolsets=[MCPToolset(FastMCPTransport(test_mcp_server), id='runtime_mcp')],
         )
 
     with pytest.raises(UserError, match=r"MCPToolset 'runtime_mcp' cannot be added at runtime with DBOS"):
@@ -8213,7 +8195,7 @@ async def test_dbos_durability_rejects_runtime_mcp_toolset_in_iter(dbos: DBOS) -
     async def run_agent() -> None:
         async with agent.iter(
             'Hello',
-            toolsets=[MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='iter_mcp')],
+            toolsets=[MCPToolset(FastMCPTransport(test_mcp_server), id='iter_mcp')],
         ):
             # Run setup raises before any node runs.
             pass  # pragma: no cover
@@ -8705,7 +8687,7 @@ async def test_dbos_durability_nested_override_built_from_effective_root_capabil
 @pytest.mark.parametrize('kind', ['mcp', 'dynamic'])
 async def test_dbos_durability_rejects_overridden_executing_toolsets(dbos: DBOS, kind: str) -> None:
     toolsets = {
-        'mcp': MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='override_mcp'),
+        'mcp': MCPToolset(FastMCPTransport(test_mcp_server), id='override_mcp'),
         'dynamic': DynamicToolset(_per_run_dynamic_factory, id='override_dynamic'),
     }
     agent = Agent(_durability_fn_model, name=f'durability_override_{kind}', capabilities=[DBOSDurability()])
@@ -8776,8 +8758,8 @@ async def test_dbos_durability_rejects_duplicate_toolset_id(dbos: DBOS) -> None:
             _durability_fn_model,
             name='durability_dup_mcp',
             toolsets=[
-                MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='dup'),
-                MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='dup'),
+                MCPToolset(FastMCPTransport(test_mcp_server), id='dup'),
+                MCPToolset(FastMCPTransport(test_mcp_server), id='dup'),
             ],
             capabilities=[DBOSDurability()],
         )
@@ -8785,7 +8767,7 @@ async def test_dbos_durability_rejects_duplicate_toolset_id(dbos: DBOS) -> None:
 
 async def test_dbos_durability_same_toolset_instance_reused(dbos: DBOS) -> None:
     """The same MCP toolset instance appearing twice maps to one wrapper, not an `id` conflict."""
-    mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='shared_mcp')
+    mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server), id='shared_mcp')
     agent = Agent(
         _durability_fn_model,
         name='durability_shared_mcp',

@@ -8,7 +8,7 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
-from types import ModuleType
+from types import ModuleType, new_class
 from typing import Any, ClassVar
 
 import anyio
@@ -576,6 +576,38 @@ def test_redefined_event_class_replaces_registration():
     assert second.name == 'redefined'
     adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
     assert type(adapter.validate_python({'event_kind': 'custom', 'name': 'redefined', 'value': 1})) is type(second)
+
+
+def _define_report_event(fields: dict[str, type], defaults: dict[str, object]) -> type[CustomEvent]:
+    """Define `ReportEvent` in this module with `fields`, as an edited class defined again would be."""
+
+    def body(namespace: dict[str, Any]) -> None:
+        namespace.update({'__module__': __name__, '__annotations__': dict(fields), **defaults})
+
+    cls = new_class('ReportEvent', (CustomEvent,), {}, body)
+    assert issubclass(cls, CustomEvent)
+    return dataclass(kw_only=True)(cls)
+
+
+def test_an_event_made_before_its_class_was_redefined_with_other_fields_is_saved_as_it_is():
+    """An event whose class was defined again with an added field is saved with its own fields, as parts are (#19736).
+
+    Custom events go through a family schema with no late-registration config, so this covers that path too.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    old = _define_report_event({'note': str}, {})(note='kept')  # pyright: ignore[reportCallIssue]
+    new_cls = _define_report_event({'note': str, 'count': int}, {'count': 0})
+    try:
+        adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+        dumped = adapter.dump_python(old, mode='json')
+        assert dumped['name'] == 'report'
+        assert dumped['note'] == 'kept'
+        assert 'count' not in dumped
+        reloaded = adapter.validate_python(dumped)
+        assert type(reloaded) is new_cls
+        assert (getattr(reloaded, 'note'), getattr(reloaded, 'count')) == ('kept', 0)
+    finally:
+        CUSTOM_EVENT_TYPES.pop('report', None)
 
 
 def test_replay_isolation_keeps_the_canonical_event_class():

@@ -2170,6 +2170,12 @@ def test_model_json_schema_with_capabilities():
                     'title': 'MCPServerTool',
                     'type': 'object',
                 },
+                'MCPSkillsOptions': {
+                    'additionalProperties': False,
+                    'properties': {'allow_dynamic': {'title': 'Allow Dynamic', 'type': 'boolean'}},
+                    'title': 'MCPSkillsOptions',
+                    'type': 'object',
+                },
                 'MemoryTool': {
                     'properties': {
                         'kind': {'default': 'memory', 'title': 'Kind', 'type': 'string'},
@@ -3496,6 +3502,10 @@ def test_model_json_schema_with_capabilities():
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
+                        'include_skills': {
+                            'anyOf': [{'type': 'boolean'}, {'$ref': '#/$defs/MCPSkillsOptions'}],
+                            'title': 'Include Skills',
+                        },
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                     },
                     'required': ['url'],
@@ -4666,7 +4676,8 @@ def test_web_search_duckduckgo_raises_without_extra(monkeypatch: pytest.MonkeyPa
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.duckduckgo':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[duckduckgo\]'):
@@ -4682,7 +4693,8 @@ def test_web_fetch_local_true_raises_without_extra(monkeypatch: pytest.MonkeyPat
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.web_fetch':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[web-fetch\]'):
@@ -4722,7 +4734,8 @@ def test_mcp_default_raises_user_error_when_mcp_extra_missing(monkeypatch: pytes
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4747,7 +4760,8 @@ def test_mcp_local_true_raises_user_error_when_mcp_extra_missing(monkeypatch: py
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4763,7 +4777,8 @@ def test_mcp_local_string_raises_user_error_when_mcp_extra_missing(monkeypatch: 
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4784,7 +4799,8 @@ def test_mcp_native_default_raises_user_error_when_mcp_extra_missing(monkeypatch
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -5011,7 +5027,8 @@ def test_websearch_duckduckgo_missing_install_hint(monkeypatch: pytest.MonkeyPat
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.duckduckgo':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[duckduckgo\]'):
@@ -5033,7 +5050,8 @@ def test_webfetch_local_true_install_hint(monkeypatch: pytest.MonkeyPatch):
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.web_fetch':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[web-fetch\]'):

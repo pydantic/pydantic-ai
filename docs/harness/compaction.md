@@ -58,7 +58,7 @@ A long run accumulates tool outputs, file reads, and reasoning until the history
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their request-only edits, and the same messages in the persisted run history.
+`ClampOversizedMessages` edits the history in the [`process_history`](../capabilities/custom.md#processing-history) hook, which runs once per request step before any capability's `before_model_request`, so a message a `before_model_request` hook adds for one request only is never clamped into the history. What it returns is both what the model is sent and what the run keeps, so `all_messages()` and durable replay see the history the model saw. A [realtime session](../realtime/capabilities.md#processing-seeded-history) runs the same hook over the history it's seeded with, so it clamps that history once, at the start. Compaction is not redaction: a [`ConversationStore`](conversation-store.md) saves `result.conversation`, which can still hold output that clamping trimmed from the history before the run ended, so don't rely on compaction to delete sensitive tool output from stored transcripts.
 
 ## Searching compacted history
 
@@ -644,6 +644,10 @@ agent = Agent(
     capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
 )
 ```
+
+Reach for it when the summary would come from the conversation's own model anyway, and the threshold leaves headroom below the context window, since the record request carries the whole history plus the instruction and the record. In our measurement on a synthetic conversation of about 100,000 tokens, with GPT-6.3 Astra, GPT-6.2 Sol and Claude Opus 5.5, the compaction call cost about a thirteenth of a separate summarizer call with the same model while the cache was warm (almost all of its input was cache reads), and as much as that call with a cold cache. The saving follows the provider's discount on cached input, so it's smaller with a provider that discounts cache reads less, and there's none without prompt caching. The summaries recalled the same planted facts and corrections. That was one conversation per model, and every summary recalled all of them, so it shows no sign of a quality loss rather than proving equivalence.
+
+A [`SummarizingCompaction`](#summarizingcompaction-compress-do-not-discard) is still the better fit when it uses a cheaper model than the conversation's, since a warm cache only helps a call on the conversation's own model, and as the handler after `InContextCompaction` for what it leaves to the next handler, such as a `'context_overflow'`.
 
 The record is a third-person summary and up to `max_quotes` verbatim quotes of at most `max_quote_chars` characters each. The compacted history is the standing system prompt, a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart], any [pinned](#pinning-content-that-survives-compaction) parts and the turn being answered: nothing else of the earlier history, not even the first user message, which the summary carries. The summary is sent as historical context, not new instructions, and the quotes as data in `<compaction_quote>` tags, with the source the model gave, unverified. A quote copied into the summary isn't taken as one.
 
