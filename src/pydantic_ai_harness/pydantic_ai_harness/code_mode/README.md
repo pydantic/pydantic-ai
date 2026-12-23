@@ -192,8 +192,10 @@ If the `tools` selector sandboxes some deferred tools and keeps others native, t
 `search_tools` finds both by keyword matching (or your `strategy` callable) instead of the
 provider's native tool search.
 
-Another toolset with id `code_mode` that contributes instructions clashes with the catalog and makes
-the run raise a `UserError`; rename it.
+The catalog is keyed by the toolset id `code_mode`, or by the capability's `id` when you give
+`CodeMode` a different one, so two `CodeMode`s with their own `id`s keep separate catalogs. Another
+toolset with that id that contributes instructions clashes with the catalog and makes the run raise a
+`UserError`; rename it.
 
 `dynamic_catalog=False`, the default in earlier releases, keeps the catalog in `run_code`'s description:
 
@@ -329,8 +331,6 @@ CodeMode(
 
 Pass `resource_limits='unlimited'` only when another execution boundary supplies equivalent limits:
 it removes the time, sleep, and memory caps, but Monty's default suspension and recursion caps stay.
-`max_duration_secs` is the deprecated name of `max_duration_seconds` and still works, with a
-warning.
 
 In durable workflow code the engine replays, such as a Temporal, DBOS, Hatchet, AWS Lambda, Absurd
 or pgtask workflow, or a workflow of a
@@ -667,9 +667,8 @@ namespace, for UIs and other capabilities to follow live:
 - `SpeculativeCallClaimedEvent`, `SpeculativeCallMissedEvent`, `SpeculativeCallEvictedEvent`: once
   the snippet runs.
 
-`closed_statements` and `sandbox_function` are deprecated names of the `closed_statement_count` and
-`sandbox_function_name` fields; they still read, with a warning, and payloads saved under them still
-load.
+A payload saved under the earlier `closed_statements` and `sandbox_function` keys still loads into
+`closed_statement_count` and `sandbox_function_name`.
 
 ### Why isn't a call speculating?
 
@@ -1061,8 +1060,7 @@ def my_os(*, name, args, kwargs, **_):
 CodeMode(os_access=my_os)
 ```
 
-The callback takes keyword arguments and may be `async`. The deprecated positional form,
-`my_os(name, args, kwargs)`, works until the next breaking release.
+The callback takes keyword arguments and may be `async`.
 
 The return value decides the call's fate:
 

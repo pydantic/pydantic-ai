@@ -5,12 +5,21 @@ from __future__ import annotations as _annotations
 import re
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, get_args
 
 from ._capability_parts import effective_authority
 from ._file_descriptions import file_identity, recorded_file_descriptions
-from ._framing import DataTag, RegisteredTag, neutralize_json_tags, neutralize_tags, refuse_framework_tag, wrap as _wrap
+from ._framing import (
+    DataTag,
+    RegisteredTag,
+    escape_prefix_slack,
+    neutralize_json_tags,
+    neutralize_tags,
+    refuse_framework_tag,
+    wrap as _wrap,
+)
+from ._state_parts import drop_rewritten_state
 from .exceptions import UserError
 from .messages import (
     AudioUrl,
@@ -32,6 +41,7 @@ from .messages import (
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -93,6 +103,12 @@ class PartLabel:
 PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], PartLabel | None]
 """A relabeling of a part, or `None` to keep its default."""
 
+Excerpt = Callable[[str, str], range | None]
+"""Called with an element's `role` and its text before escaping: the range of the text to keep, or `None` for all.
+
+Only the range's `start` and `stop` are used, clamped to the text: a negative bound means the start of the text, not
+a position counted from its end."""
+
 _MARKUP_OPENER = re.compile(r'<(?=\s*\\+/|!--|!\[CDATA\[|\?)')
 """The `<` of markup a reader could take as hiding or ending what follows: a comment, a CDATA section or a processing
 instruction, and a closing tag with backslashes before its slash, as a JSON string writes one (`<\\/tag>`)."""
@@ -131,15 +147,18 @@ def render_history_as_data(
 
     Each element is `tag`, with the part's `role` (`user`, `assistant`, `tool_call`, `tool_return`, `retry`,
     `summary`, `data` or `system`) and the `authority` it reaches a model with as attributes, plus the `tool` and
-    `call_id` of a tool part, a tool return's `outcome`, a retry's `cause` and a capability part's `kind`. The body is
+    `call_id` of a tool part, a tool return's `outcome`, a retry's `cause`, a capability part's `kind`, and a statement
+    of state's `key`, with `change="withdrawn"` on a withdrawal. A statement of an `on_change='rewrite'` key that a
+    later statement in `messages` replaces is left out, as the model is only sent the latest. The body is
     escaped with [`wrap`][pydantic_ai.framing.wrap] as written, so no part's text can end its element, open another or
     speak in the application's voice, and a line in it that looks like another message stays inside its element.
     A file attached to a user prompt is never sent: the description or text of it that
     [`FileUnderstanding`][pydantic_ai.capabilities.FileUnderstanding] recorded in the history follows the prompt as an
     element of its own, at authority `none`, and a file without one is named in the prompt's `omitted` attribute. A
     file a tool returned is named in its result as the model is told of it in a text-only one: `See file <identifier>.`
-    Instructions, system prompts (unless `include_system`) and reasoning aren't included. Give the model that reads
-    it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
+    Instructions, system prompts (unless `include_system`) and reasoning aren't included. Of the system prompts that
+    share a `context_id`, only the latest is included, as it replaces the earlier ones, and none once an empty one
+    withdrew it. Give the model that reads it [`HISTORY_AS_DATA_NOTE`][pydantic_ai.framing.HISTORY_AS_DATA_NOTE].
 
     Args:
         messages: The conversation.
@@ -181,6 +200,7 @@ def render_relabeled_history_as_data(
     include_system: bool = False,
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
     part_max_chars: int | None = None,
+    excerpt: Excerpt | None = None,
 ) -> str:
     """`render_history_as_data`, with `describe` to relabel parts. Private: Pydantic AI Harness uses it.
 
@@ -193,8 +213,17 @@ def render_relabeled_history_as_data(
     `keep='opening_and_tail'` keeps the elements of the request that opened the latest run that was asked something
     whole (`_opening_request`), so one long tool result can't push what was asked out of a judge's view, and fills the
     rest of `max_chars` with the newest elements, as `_clamped_to_opening` describes.
+
+    `excerpt` keeps only part of each element's text, such as a window around a search term, as `_excerpted`
+    describes. It's called after `describe`, with the role the reader is shown. It can't be combined with `max_chars`
+    or `part_max_chars`, which cut the same text again without saying which end the excerpt already left out.
     """
     refuse_framework_tag(tag)
+    if excerpt is not None and (max_chars is not None or part_max_chars is not None):
+        raise UserError(
+            '`excerpt` cannot be combined with `max_chars` or `part_max_chars`: '
+            'a second cut would leave its `truncated` attribute wrong.'
+        )
     owned = list(
         _iter_elements(
             messages,
@@ -203,6 +232,7 @@ def render_relabeled_history_as_data(
             include=include,
             part_max_chars=part_max_chars,
             describe=describe,
+            excerpt=excerpt,
         )
     )
     groups = [group for _, group in owned]
@@ -243,6 +273,7 @@ def _iter_elements(
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None,
     part_max_chars: int | None,
     describe: PartDescriber | None,
+    excerpt: Excerpt | None = None,
 ) -> Iterator[tuple[int, _Group]]:
     """Each part's group as it is rendered: its element and those of the file descriptions that follow it.
 
@@ -250,14 +281,56 @@ def _iter_elements(
     early, such as `rendered_history_exceeds`, renders no more elements than it consumes.
     """
     descriptions = _file_descriptions(messages)
+    # Statements of `on_change='rewrite'` keys the model isn't sent stay out, so the reader isn't shown a value the
+    # application kept from the model. One message for each of `messages`, so the indices still name the originals.
+    shown = drop_rewritten_state(list(messages))
+    replaced: set[int] = _replaced_context_prompts(messages) if include_system else set()
     step = 0
-    for index, message in enumerate(messages):
+    for index, message in enumerate(shown):
         if isinstance(message, ModelResponse):
             step += 1
         for part in message.parts:
-            group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions)
+            if id(part) in replaced:
+                continue
+            group = _group(part, tag, step, include_system, include, part_max_chars, describe, descriptions, excerpt)
             if group is not None:
                 yield index, group
+
+
+def _replaced_context_prompts(messages: Sequence[ModelMessage]) -> set[int]:
+    """The ids of the system prompts with a `context_id` that the reader isn't shown, as no longer in effect.
+
+    The model is told that a later prompt with the same `context_id` replaces an earlier one, and an empty one
+    withdraws it, so only the latest prompt of each id is in effect, and none once it's withdrawn. A request-scoped
+    prompt applied to its own request only, so it replaces nothing for the reader, and it isn't shown either.
+    """
+    prompts = [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart) and part.context_id is not None and part.scope != 'request'
+    ]
+    latest = {part.context_id: part for part in prompts}
+    return {id(part) for part in prompts if part is not latest[part.context_id] or not part.content}
+
+
+def drop_replaced_context_prompts(
+    messages: Sequence[ModelMessage], *, history: Sequence[ModelMessage]
+) -> list[ModelMessage]:
+    """*messages*, a part of *history*, without the `context_id` system prompts no longer in effect in *history*.
+
+    For a reader handed part of a history, such as the older messages a compaction summarizes: rendered alone, a
+    prompt that a later one outside them replaced or withdrew would read as the one in effect. Private: Pydantic AI
+    Harness uses it. One message for each of *messages*, so an index into them names the same message.
+    """
+    replaced = _replaced_context_prompts(history)
+    return [
+        replace(message, parts=[part for part in message.parts if id(part) not in replaced])
+        if isinstance(message, ModelRequest) and any(id(part) in replaced for part in message.parts)
+        else message
+        for message in messages
+    ]
 
 
 def _opening_request(messages: Sequence[ModelMessage], *, asking: set[int]) -> range:
@@ -354,6 +427,7 @@ def _group(
     part_max_chars: int | None,
     describe: PartDescriber | None,
     descriptions: Mapping[str, str],
+    excerpt: Excerpt | None = None,
 ) -> _Group | None:
     """Render both budget choices with the same inclusion decision and label."""
     if include is not None and not include(part):
@@ -361,8 +435,10 @@ def _group(
     if (described := _describe(part, include_system=include_system, descriptions=descriptions)) is None:
         return None
     role, text, attributes = _relabeled(part, described, describe)
+    if excerpt is not None:
+        text, attributes = _excerpted(text, attributes, excerpt(role, text))
     element = _finished(tag, step, role, text, attributes, part_max_chars)
-    files = _file_elements(part, tag, step, part_max_chars, descriptions)
+    files = _file_elements(part, tag, step, part_max_chars, descriptions, excerpt)
     alone = element
     if files:
         assert isinstance(part, UserPromptPart)
@@ -382,12 +458,46 @@ def _finished(
     part_max_chars: int | None,
 ) -> str:
     """The element for a part's `role`, `text` and `attributes`: its text escaped, and capped where `role` is."""
+    cap = (
+        part_max_chars
+        if part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none'
+        else None
+    )
+    if cap is not None:
+        # Escape only a prefix, because escaping never shrinks text: the kept `cap` characters of the escaped text
+        # come from its first `cap` raw characters, and every `<` among them must still see the lookahead its
+        # pattern consults. Past the base slack (the longest tag name and the bounded lookaheads), the slice runs
+        # through the whitespace, backslash and slash runs after the last such `<` and the tag-name window after
+        # them; an earlier `<`'s lookahead stops at that `<` or before it, so its decision is already made inside
+        # the prefix. A long run after that `<` is scanned to its end, because the lookaheads are unbounded too:
+        # in that case the cost falls back to escaping the whole text, never worse than before.
+        slack = escape_prefix_slack()
+        end = min(len(text), cap + slack)
+        last_lt = text.rfind('<', 0, cap)
+        if last_lt != -1 and end < len(text):
+            i = _after_run(_WHITESPACE_RUN, text, last_lt + 1)
+            i = _after_run(_BACKSLASH_RUN, text, i)
+            if i < len(text) and text[i] == '/':
+                i = _after_run(_WHITESPACE_RUN, text, i + 1)
+            end = min(len(text), max(end, i + slack))
+        text = text[:end]
     # Every framing tag, not only `tag`: a JSON spelling of another frame in the reader's prompt is no less one.
     text = neutralize_json_tags(_MARKUP_OPENER.sub('&lt;', text))
-    if part_max_chars is not None and role in _CAPPED_ROLES and attributes.get('authority', 'none') == 'none':
-        # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
-        text = _cut(neutralize_tags(text), part_max_chars)
+    if cap is not None:
+        # Cut after escaping, so the cap bounds what the reader receives.
+        text = _cut(neutralize_tags(text), cap)
     return _wrap(tag, text, role=role, step=str(step), **attributes)
+
+
+_WHITESPACE_RUN = re.compile(r'\s*')
+_BACKSLASH_RUN = re.compile(r'\\*')
+
+
+def _after_run(pattern: re.Pattern[str], text: str, start: int) -> int:
+    """The end of `pattern`'s run in `text` at `start`."""
+    match = pattern.match(text, start)
+    assert match is not None
+    return match.end()
 
 
 def _clamped(groups: Sequence[_Group], elision: str, max_chars: int, *, keep: _PublicKeep) -> str:
@@ -604,22 +714,20 @@ def _file_elements(
     step: int,
     part_max_chars: int | None,
     descriptions: Mapping[str, str],
+    excerpt: Excerpt | None = None,
 ) -> list[str]:
     """An element for each file attached to a user prompt that has a recorded description: data, nobody's words."""
     if not isinstance(part, UserPromptPart):
         return []
-    return [
-        _finished(
-            tag,
-            step,
-            'data',
-            description,
-            {'authority': 'none', 'kind': 'file', 'file': _file_kind(item)},
-            part_max_chars,
-        )
-        for item in _files(part)
-        if (description := _file_description(item, descriptions)) is not None
-    ]
+    elements: list[str] = []
+    for item in _files(part):
+        if (description := _file_description(item, descriptions)) is None:
+            continue
+        attributes: dict[str, str | None] = {'authority': 'none', 'kind': 'file', 'file': _file_kind(item)}
+        if excerpt is not None:
+            description, attributes = _excerpted(description, attributes, excerpt('data', description))
+        elements.append(_finished(tag, step, 'data', description, attributes, part_max_chars))
+    return elements
 
 
 def _text(content: str | TextContent | Sequence[UserContent]) -> str:
@@ -723,11 +831,40 @@ def _describe_capability(
     if part.scope == 'request':
         return None
     text = _text(part.model_content())
+    state = _state_attributes(part)
     if base['authority'] == 'operator':
-        return ('system', text, base) if include_system else None
+        return ('system', text, {**base, **state}) if include_system else None
     # Who wrote it is not the authority the capability's ceiling sends it at: only the user's own source is the user's.
     written = base if isinstance(part.source, UserSource) else {**base, 'authority': 'none'}
-    return 'data', text, {**written, 'kind': part.kind}
+    return 'data', text, {**written, 'kind': part.kind, **state}
+
+
+def _state_attributes(part: CapabilityPart) -> dict[str, str | None]:
+    """A statement of state's `key`, and `change="withdrawn"` on a withdrawal, as the model's frame carries them.
+
+    Without them, statements of different keys read alike, and a withdrawal is an empty element that withdraws nothing.
+    """
+    if not isinstance(part, StatePart):
+        return {}
+    return {'key': part.key, 'change': 'withdrawn' if part.withdrawn else None}
+
+
+def _excerpted(text: str, attributes: dict[str, str | None], kept: range | None) -> tuple[str, dict[str, str | None]]:
+    """`text` cut to `kept`, marked where text was removed, with a `truncated` attribute that says which end.
+
+    `truncated` is `start`, `end` or `both`, so a reader never takes an excerpt for the whole part. The cut is made
+    before escaping, so it can't split an escape. `None`, or a range covering the whole text, keeps it as it is.
+    """
+    if kept is None:
+        return text, attributes
+    start = max(kept.start, 0)
+    stop = max(start, min(kept.stop, len(text)))
+    cut_start, cut_end = start > 0, stop < len(text)
+    if not cut_start and not cut_end:
+        return text, attributes
+    body = f'{_TRUNCATION_AT_START if cut_start else ""}{text[start:stop]}{_TRUNCATION if cut_end else ""}'
+    truncated = 'both' if cut_start and cut_end else 'start' if cut_start else 'end'
+    return body, {**attributes, 'truncated': truncated}
 
 
 def _cut(text: str, max_chars: int) -> str:

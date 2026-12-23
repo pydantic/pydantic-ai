@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 0.x: `IPythonCodeMode` declares the default `id` `'ipython_code_mode'`, so two on one agent that agree become one and two that differ raise when the agent is built, like `CodeMode`. `from_spec` defaults `id` to match, as `CodeMode.from_spec` does, so a spec-loaded `IPythonCodeMode` gets the same default. It refuses every durable engine, so no durable operation name changes; `id=None` still opts out.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19572"
+}

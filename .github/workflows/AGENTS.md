@@ -15,6 +15,12 @@ driven by the repo's `AGENTS.md` and `agent_docs/*.md`:
 It then validates the JSON object that ends the answer, so prose before the object passes, even prose that holds a `{`.
 Text after the object or the closing fence still fails.
 
+The review jobs hand the result to the publisher as an artifact, never a job output: GitHub drops a job output
+whose value contains any secret's value, even by coincidence, and the publisher then got an empty result.
+The publisher fails with a message naming the cause when the artifact is missing or empty.
+Before uploading, both review jobs run the default branch's `douwebot_secret_guard.py` on the result, with each
+secret the job can see passed as a `GUARD_*` variable, because an artifact and a PR review are not scrubbed.
+
 If GitHub rejects inline publication with HTTP 422, retry once with the findings in the review body.
 Recheck the live head before that retry. Preserve the verdict; body findings still prevent a clean approval.
 Cancellation keeps ordinary-label cleanup and comments that the review did not finish, naming no cause and saying per label how to run it again. Report actual review or publisher failures separately.
@@ -339,7 +345,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
     each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
     diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
     `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
-    needs the approval, unread. A renamed file that holds a matching line counts as changed.
+    needs the approval, unread. An added or removed file whose diff GitHub sent is not compared and uses none of
+    that budget: its diff holds every line, so it decides alone. A symbolic link is the exception: its diff holds only
+    its target, so it is compared. A renamed file that holds a matching line counts as changed.
   - **Pushes and renames.** The pusher walk reads each file at the path it had at that push, from the renames that git
     reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git
     does not detect (a heavily edited file) is not followed. A commit that git cannot compare with the head (a force

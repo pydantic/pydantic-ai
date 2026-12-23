@@ -135,7 +135,9 @@ class _Cell:
     call_count: int = 0
     calls: dict[str, ToolCallPart] = field(default_factory=dict[str, ToolCallPart])
     returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
-    user_content: dict[str, NestedCallSegment | None] = field(default_factory=dict[str, NestedCallSegment | None])
+    user_content: dict[str, tuple[NestedCallSegment, ...] | None] = field(
+        default_factory=dict[str, tuple[NestedCallSegment, ...] | None]
+    )
     run_ending_error: RunEndingError | None = None
 
     async def call_function(self, request: str) -> str:
@@ -191,7 +193,9 @@ class _Cell:
             return_value = {'output': output, 'result': result}
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment is not None])
+            content=NestedCallContent(
+                [segment for segments in self.user_content.values() for segment in segments or ()]
+            )
             or None,
             metadata={'code_mode': True, 'tool_calls': self.calls, 'tool_returns': self.returns},
         )

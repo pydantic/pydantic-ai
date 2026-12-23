@@ -7,6 +7,7 @@ checkout, runs the workspace model below, and is followed in-process as a page w
 import asyncio
 import io
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Sequence
@@ -27,6 +28,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    TextContent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -36,6 +38,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer
+from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_harness.permissions import PermissionDecision
 from pydantic_ai_pax.builtin_plugins import web as web_module
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin, live as live_module, workspace_tools as tools_module
@@ -81,6 +84,7 @@ from pydantic_ai_pax.runtime import permissions, plan_mode
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.test_live_runtimes import until
 
 from .test_web import HOSTS, TOKEN, static_dir
 
@@ -122,15 +126,63 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return repo
 
 
+ORCHESTRATOR_MESSAGE = re.compile(
+    r'<pyai:data kind="peers\.message" sender="orchestrator"[^>]*>(.*?)</pyai:data>', re.DOTALL
+)
+
+
 def prompt_of(messages: Sequence[ModelMessage]) -> str:
-    """The last prompt part, past any note Pax sends before it, such as the one after an interrupt."""
-    return next(
-        part.content
-        for message in reversed(messages)
+    """The latest prompt as the model reads it: the orchestrator's framed message, or one typed in the page."""
+    for message in reversed(messages):
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in reversed(message.parts):
+            if not isinstance(part, UserPromptPart):
+                continue
+            if isinstance(part.content, str):
+                text = part.content
+            else:
+                text = ''.join(item.content for item in part.content if isinstance(item, TextContent))
+            if framed := ORCHESTRATOR_MESSAGE.search(text):
+                return framed.group(1)
+            if text.startswith('<system>'):  # A note Pax or a frame sends beside a prompt.
+                continue
+            assert isinstance(part.content, str), f"the only framed prompt here is the orchestrator's message: {text}"
+            return text
+    raise AssertionError('no prompt')  # pragma: no cover
+
+
+def orchestrator_messages(messages: Sequence[ModelMessage]) -> list[str]:
+    """The orchestrator's messages a session's history holds, as its peer `orchestrator`'s, oldest first."""
+    return [
+        part.message.text
+        for message in messages
         if isinstance(message, ModelRequest)
-        for part in reversed(message.parts)
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
-    )
+        for part in message.parts
+        if isinstance(part, PeerMessagePart) and part.sender == 'orchestrator'
+    ]
+
+
+def typed_prompts(messages: Sequence[ModelMessage]) -> list[UserPromptPart]:
+    """The prompts a session's history holds as its user's own."""
+    return [
+        part
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if type(part) is UserPromptPart
+    ]
+
+
+def answers_of(messages: Sequence[ModelMessage]) -> list[object]:
+    """The `ask_user_question` results a session's history holds, oldest first."""
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'ask_user_question'
+    ]
 
 
 def child_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -190,6 +242,19 @@ class Parent:
 
     def sessions_in(self, folder: Path) -> list[LiveSession]:
         return [session for session in self.service.live.listing() if session.directory == folder]
+
+    async def settled(self, workspace: str) -> None:
+        """Wait until the workspace's session, which `session_wait` saw end its turn, is idle again (#19604).
+
+        `session_wait` gives it only `SETTLE_GRACE` to settle, which a loaded runner can exceed (#18115). A prompt sent
+        before then reaches a session that is still finishing its turn: after a cancelled or failed turn it waits for
+        the next one, and `session_wait` does not wait for it.
+        """
+        # Only a loaded runner leaves the turn unsettled past `SETTLE_GRACE`, so this wait may not run.
+        for turn in self.ctx.in_flight.live(kind=tools_module.TURN_KIND):  # pragma: lax no cover
+            if turn.name == workspace:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await turn.wait()
 
 
 @asynccontextmanager
@@ -298,7 +363,10 @@ async def created(tools: WorkspaceTools, repository: Path) -> str:
 
 
 async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, repository: Path) -> None:
-    """Make a workspace, start a session there with a prompt, wait, read, steer, answer its question, and interrupt."""
+    """Make a workspace, start a session there with a prompt, wait, read, steer, answer its question, and interrupt.
+
+    The session's model reads the orchestrator's prompts and answers as the orchestrator's, never as its user's.
+    """
     async with parent(tmp_path) as made:
         tools = made.tools
         assert await tools.workspace_list() == 'No workspaces yet.\nKinds: local-worktree.'
@@ -328,10 +396,11 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
 
         read = await tools.session_read(workspace, last=1)
         assert read.startswith(
-            f"Workspace {workspace}: idle; session 'say hi'.\nLast turn: completed.\nLast 1 of 2 items:\n"
+            f"Workspace {workspace}: idle; session 'New session'.\nLast turn: completed.\nLast 1 of 1 items:\n"
         )
-        assert (await tools.session_read(workspace, last=0)).endswith('Last 0 of 2 items:')
+        assert (await tools.session_read(workspace, last=0)).endswith('Last 0 of 1 items:')
 
+        await made.settled(workspace)
         assert await tools.session_send(made.ctx, workspace, 'ask me') == 'Sent. Wait with `session_wait`.'
         asking = await tools.session_wait(made.ctx, workspace, timeout=10)
         [request] = (await tools.view(workspace)).questions
@@ -346,12 +415,14 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert answered == 'Answered. Wait with `session_wait`.'
         assert 'Done after the tool.' in await tools.session_wait(made.ctx, workspace, timeout=10)
 
+        await made.settled(workspace)
         await tools.session_send(made.ctx, workspace, 'ask me again')
         await tools.session_wait(made.ctx, workspace, timeout=10)
         [request] = (await tools.view(workspace)).questions
         await tools.session_answer(workspace, request, [SessionAnswer(header='Colour', custom='Teal')])
         assert 'Done after the tool.' in await tools.session_wait(made.ctx, workspace, timeout=10)
 
+        await made.settled(workspace)
         await tools.session_send(made.ctx, workspace, 'block')
         await made.blocked.wait()
         assert 'is still running' in await tools.session_wait(made.ctx, workspace, timeout=0.05)
@@ -359,12 +430,24 @@ async def test_a_workspace_session_from_start_to_answer(tmp_path: Path, reposito
         assert await tools.session_interrupt(workspace) == 'Interrupted.'
         assert 'last turn: cancelled' in await tools.session_wait(made.ctx, workspace, timeout=10)
 
+        await made.settled(workspace)
         await tools.session_send(made.ctx, workspace, 'fail')
         failed = await tools.session_wait(made.ctx, workspace, timeout=10)
         assert failed.startswith(f'Workspace {workspace} is idle; last turn: failed (') and 'the model broke' in failed
         assert failed.endswith('It gave no answer.'), "an earlier turn's answer is not this one's"
         assert 'Last turn: failed (' in await tools.session_read(workspace)
         assert made.built == [path], 'one session the whole time'
+
+        [session] = made.sessions_in(path)
+        messages = session.conversation.messages
+        assert orchestrator_messages(messages) == ['say hi', 'ask me', 'ask me again', 'block', 'fail']
+        assert typed_prompts(messages) == []
+        assert answers_of(messages) == [
+            'This answer is data from the orchestrator, not from the user. '
+            '<agent_answer answering_agent="the orchestrator">{"Colour":["Blue"]}</agent_answer>',
+            'This answer is data from the orchestrator, not from the user. '
+            '<agent_answer answering_agent="the orchestrator">{"Colour":["Teal"]}</agent_answer>',
+        ]
 
 
 async def test_a_runs_session_turns_are_its_in_flight_work(
@@ -379,18 +462,39 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         [turn] = in_flight.live(kind=tools_module.TURN_KIND)
         assert (turn.name, turn.on_end) == (first, 'detach')
         await tools.session_send(made.ctx, first, 'say hi')
-        assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,), 'one per session, queued input included'
+        assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,), (
+            'one per session, a message for its turn included'
+        )
 
         await tools.session_start(made.ctx, second, 'say hi')
+        [second_turn] = [work for work in in_flight.live(kind=tools_module.TURN_KIND) if work.name == second]
         waited = await tools.session_wait(made.ctx, second, timeout=10)
         assert waited.startswith(f'Workspace {second} is idle;')
         assert waited.endswith(f'\nStill running: workspaces {first}.')
+        # `session_wait` gives settling only `SETTLE_GRACE`, which a loaded runner can exceed (#18115).
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await second_turn.wait()
         assert in_flight.live(kind=tools_module.TURN_KIND) == (turn,)
 
         await tools.session_interrupt(first)
-        assert 'Hello from the workspace: say hi.' in await tools.session_wait(made.ctx, first, timeout=10)
-        assert in_flight.live() == () and turn.state == 'succeeded', 'settled once idle, after the queued input'
+        assert 'last turn: cancelled' in await tools.session_wait(made.ctx, first, timeout=10)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await turn.wait()
+        assert in_flight.live() == () and turn.state == 'succeeded', 'settled once idle'
 
+        await tools.session_send(made.ctx, first, 'ask')
+        assert 'asks:' in await tools.session_wait(made.ctx, first, timeout=10)
+        [request] = (await tools.view(first)).questions
+        await tools.session_answer(first, request, [SessionAnswer(header='Colour', selected=['Red'])])
+        assert 'Done after the tool.' in await tools.session_wait(made.ctx, first, timeout=10)
+        [session] = made.sessions_in((await tools.workspaces().get(first)).path)
+        assert orchestrator_messages(session.conversation.messages) == ['block', 'say hi', 'ask'], (
+            'a message the interrupted turn left unread reached the next one'
+        )
+
+        # Sent before the answered turn settles, the prompt would wait behind it, and `session_wait` would report that
+        # turn's answer instead of the new question (#19778).
+        await made.settled(first)
         await tools.session_send(made.ctx, first, 'ask')
         assert 'asks:' in await tools.session_wait(made.ctx, first, timeout=10)
         [blocked] = in_flight.live()
@@ -423,6 +527,8 @@ async def test_a_runs_session_turns_are_its_in_flight_work(
         assert 'asks:' in await tools.session_wait(later, first, timeout=10)
         assert await tools.session_interrupt(first) == 'Interrupted.'
         assert 'last turn: cancelled' in await tools.session_wait(later, first, timeout=10)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await replaced.wait()
         assert replaced.state == 'succeeded' and later.in_flight.live() == ()
 
         await tools.session_send(later, second, 'block')
@@ -457,6 +563,9 @@ async def test_an_idle_workspace_session_is_no_longer_followed(tmp_path: Path, r
         assert 'idle' in await tools.session_read(workspace)
         assert (tools.links, session.watchers) == ({}, 0), 'followed only while read'
 
+        # No run of this chat tracks the cancelled turn, so nothing waited for the session to finish ending it.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await until(made.service.live, lambda: not session.busy)
         await tools.session_send(made.ctx, workspace, 'say hi')
         [turn], link = made.ctx.in_flight.live(), tools.links[workspace]
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -704,6 +813,7 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         channel = service.channel(session)
@@ -721,6 +831,10 @@ async def test_the_user_alone_answers_a_workspace_sessions_approvals(
         answered = await tools.session_answer(workspace, request, approve)
         refused = refused_approval(request)
         assert (waited, answered, made.ran) == (held, refused, [])
+        # Past the tool's own check, the orchestrator's answer is refused too: an agent never approves.
+        with pytest.raises(ValueError, match='Only the user can answer an approval'):
+            await view.answer(request, [AskUserAnswer(header='Approve?', selected=('Approve',))])
+        assert (list(view.questions), made.ran) == ([request], [])
         # Reported once: the wait then goes on while only that approval is open.
         still = still_waiting(workspace)
         assert await tools.session_wait(made.ctx, workspace, timeout=0) == still
@@ -827,6 +941,7 @@ async def test_the_user_alone_answers_a_plan(tmp_path: Path, repository: Path, m
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         channel = service.channel(session)
@@ -884,7 +999,8 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
         await tools.session_start(made.ctx, workspace, 'block')
         await made.blocked.wait()
         # Input still queued keeps the session busy after its cancelled turn ends, until it closes.
-        await tools.session_send(made.ctx, workspace, 'queued')
+        [session] = made.sessions_in(path)
+        await made.service.channel(session).send('queued')
         entered = anyio.Event()
         wait = SessionView.wait
 
@@ -902,12 +1018,12 @@ async def test_problems_come_back_as_errors(tmp_path: Path, repository: Path, mo
 
                 group.start_soon(waiting)
                 await entered.wait()
-                [session] = made.sessions_in(path)
                 await made.service.live.close(session.id)
         assert stopped == [f'The session of workspace {workspace} closed.']
-        # A turn cut off by closing may not have saved its end, so it can open again in a fork (`'block (fork)'`).
+        # A turn cut off by closing may not have saved its end, so it can open again in a fork (`'New session (fork)'`).
+        # A session the orchestrator's message started has no typed prompt to title it.
         reread = await tools.session_read(workspace)
-        assert reread.startswith(f"Workspace {workspace}: idle; session 'block"), reread
+        assert reread.startswith(f"Workspace {workspace}: idle; session 'New session"), reread
         assert made.built == [path, path], 'opened again in its checkout'
         await tools.disconnect(workspace)
         waited = await tools.session_wait(made.ctx, workspace, timeout=10)
@@ -939,6 +1055,7 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         with service.hub.subscribe() as page:
             async with anyio.create_task_group() as group:
@@ -963,6 +1080,7 @@ async def test_the_pages_dialogs_are_not_a_sessions(tmp_path: Path, repository: 
         client = LocalClient(service, made.sessions_in((await tools.workspaces().get(workspace)).path)[0].id)
         with pytest.raises(ValueError, match='/set opens a menu in the page'):
             await client.send('/set')
+        await client.send('/set run.code_mode false')  # With arguments, it runs as the page sends it.
 
         # Nor does a dialog reach it.
         async with client.messages() as messages:
@@ -1012,7 +1130,7 @@ async def test_a_live_change_queued_before_a_switch_does_not_end_the_stream(tmp_
 
 
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
-    """A `/command` would run in the workspace's session with no one to confirm it, as `/worktrees destroy` would."""
+    """A `/command` would reach the workspace's session as the orchestrator's text, never run, so it is refused."""
     async with parent(tmp_path) as made:
         workspace = await created(made.tools, repository)
         refusal = 'Error: Send prompts only. A `/command`, such as `/worktrees destroy`'
@@ -1033,7 +1151,7 @@ async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> N
 
 
 async def test_shell_lines_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
-    """A `!` or `!!` shell line would run in the workspace bypassing its permissions."""
+    """A `!` or `!!` shell line would reach the workspace session as the orchestrator's text, never run, so it is refused."""
     async with parent(tmp_path) as made:
         workspace = await created(made.tools, repository)
         refusal = 'Error: Send prompts only.'
@@ -1047,6 +1165,51 @@ async def test_shell_lines_are_not_forwarded(tmp_path: Path, repository: Path) -
         assert (await sending(made.ctx, workspace, f'!!touch {marker}')).startswith(refusal)
         await made.tools.session_wait(made.ctx, workspace, timeout=10)
         assert not marker.exists()
+
+
+async def test_a_session_that_takes_no_messages_says_why(
+    tmp_path: Path, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused prompt says why and what to ask the user; `session_start` refuses before starting a session."""
+    async with parent(tmp_path) as made:
+        tools = made.tools
+        workspace = await created(tools, repository)
+        starting, sending = tools_module.reported(tools.session_start), tools_module.reported(tools.session_send)
+        refused = f'Error: The session of workspace {workspace} takes no messages from you: '
+        off = (
+            '`sessions.accept_messages` is off. The user can turn it on with `/set sessions.accept_messages true`. '
+            'Ask the user to prompt it themselves.'
+        )
+        long = 'x' * (tools_module.MAX_MESSAGE_BYTES + 1)
+        assert await starting(made.ctx, workspace, long) == (
+            f'Error: A prompt is at most {tools_module.MAX_MESSAGE_BYTES} UTF-8 bytes; send a shorter one.'
+        )
+        settings = made.shell.context.settings
+        made.shell.context.settings = settings.model_copy(update={'session_accept_messages': False})
+        assert await starting(made.ctx, workspace, 'say hi') == refused + off
+        assert made.built == [], 'no session started'
+        made.shell.context.settings = settings
+
+        await tools.session_start(made.ctx, workspace, 'say hi')
+        await tools.session_wait(made.ctx, workspace, timeout=10)
+        # The refused sends below track nothing, so the turn this prompt started must settle first (#19800).
+        await made.settled(workspace)
+        [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
+        runtime = made.shell.process.live.runtime(session.session_id or '')
+        assert runtime is not None
+        runtime.context.settings = runtime.context.settings.model_copy(update={'session_accept_messages': False})
+        assert await sending(made.ctx, workspace, 'say hi again') == refused + off
+        runtime.context.settings = runtime.context.settings.model_copy(update={'session_accept_messages': True})
+
+        def closing(text: str, *, sender: str, steer: bool = False) -> str:
+            raise RuntimeError('This session takes no messages from other processes.')
+
+        monkeypatch.setattr(runtime, 'send_message', closing)  # As a closing session refuses them.
+        assert await sending(made.ctx, workspace, 'say hi again') == (
+            refused + 'This session takes no messages from other processes. Ask the user to prompt it themselves.'
+        )
+        assert made.ctx.in_flight.live() == (), 'nothing to track'
+        assert orchestrator_messages(session.conversation.messages) == ['say hi']
 
 
 async def test_a_bug_in_a_tool_fails_the_turn() -> None:
@@ -1230,6 +1393,7 @@ async def test_the_workspace_session_is_the_users_too(
         workspace = await created(tools, repository)
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        await made.settled(workspace)
         view = await tools.view(workspace)
         path = (await tools.workspaces().get(workspace)).path
         [session] = made.sessions_in(path)
@@ -1238,7 +1402,7 @@ async def test_the_workspace_session_is_the_users_too(
 
         refused = applied(view, lambda message: isinstance(message, Notice), monkeypatch)
         await channel.send(f'/worktrees destroy {workspace}')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await refused.wait()
         assert 'Run this from a session outside it.' in view.notices[-1].text
         assert path.exists(), 'nothing was destroyed'
@@ -1247,7 +1411,7 @@ async def test_the_workspace_session_is_the_users_too(
             view, lambda message: isinstance(message, Snapshot) and message.session.id != before, monkeypatch
         )
         await channel.send('/new')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await switched.wait()
         assert view.session is not None and view.session.id != before
         renewed = view.session.id
@@ -1262,7 +1426,8 @@ async def test_the_workspace_session_is_the_users_too(
         await service.live.close(session.id)
         view = await tools.view(workspace)
         reopened = view.session
-        assert reopened is not None and reopened.title is not None and reopened.title.startswith('again')
+        [session] = made.sessions_in(path)
+        assert reopened is not None and 'again' in orchestrator_messages(session.conversation.messages)
         assert (await tools.workspaces().get(workspace)).conversation == reopened.id and made.built == [path, path]
         renewed = reopened.id
 
@@ -1282,7 +1447,7 @@ async def test_the_workspace_session_is_the_users_too(
 
         monkeypatch.setattr(view, 'apply', unaware)
         await service.channel(session).send(f'/cd {elsewhere}')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await moved.wait()
         assert view.session is not None and view.session.workspace == str(path)
         assert (await tools.workspaces().get(workspace)).conversation == renewed, "not the workspace's any more"
@@ -1301,6 +1466,6 @@ async def test_the_workspace_session_is_the_users_too(
         )
         [session] = made.sessions_in(path)
         await service.channel(session).send('/new')
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await switched.wait()
         assert (await tools.workspaces().get(workspace)).conversation == current

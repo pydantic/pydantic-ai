@@ -22,8 +22,9 @@ The verdict follows the merge bar in `SKILL.md`, and this is the one list of wha
   and is not running (its label is off); on a `size: S` PR a missing review is only a note;
 - exactly one size label, no `needs-*` label, no unresolved thread;
 - no reviewer whose latest decision is CHANGES_REQUESTED: a human's blocks until their later approval, a bot's
-  until it is dismissed with `dismiss-addressed-bot-review` or the same reviewer approves later. douwebot,
-  `CI Review` and `PR Review Checks` all post as `github-actions`, so each counts as its own reviewer;
+  until it is dismissed or the same reviewer approves later (who may dismiss a douwebot review:
+  `SKILL.md` step 4). douwebot, `CI Review` and `PR Review Checks` all post as `github-actions`, so
+  each counts as its own reviewer;
 - every review body and top-level comment with content has been read and acknowledged with `ack`, except those
   by the account running it: an agent that posts as a maintainer never sees that maintainer's own comments
   listed, so read the PR's conversation for instructions they wrote by hand.
@@ -444,6 +445,7 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
             for review in snap['reviews']
             if login(review) == DOUWEBOT_ACCOUNT
             and is_bot(review)
+            and review['state'] != 'DISMISSED'
             and (match := DOUWEBOT_RUN.search(review['body'] or ''))
             and match[2] == head
             and match[1] in snap['verified_runs']
@@ -478,7 +480,14 @@ def evaluate(snap: dict[str, Any], acked: dict[int, str]) -> dict[str, Any]:
         if review['state'] != 'CHANGES_REQUESTED':
             continue
         if bot:
-            detail = f'{author} requests changes: once every finding is handled, dismiss it with `{DISMISS_HELPER}`'
+            if author == 'douwebot':
+                detail = (
+                    f'{author} requests changes: once every finding is handled, leave it for a maintainer '
+                    f'to dismiss; an agent dismisses it only with `{DISMISS_HELPER} --decision-url <url>`, '
+                    'linking the public comment that records the maintainer decision'
+                )
+            else:
+                detail = f'{author} requests changes: once every finding is handled, dismiss it with `{DISMISS_HELPER}`'
             block('bot_changes', detail, review['url'])
         else:
             block('human_changes', f'{author} requests changes', review['url'])

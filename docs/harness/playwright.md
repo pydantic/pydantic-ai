@@ -200,6 +200,10 @@ share it are one browser stated twice: they become one when they agree, and the 
 `UserError` when it's built if they differ. Merging them instead could widen the egress one of them was given. To keep two, give each its own `id` and wrap them
 in [PrefixTools](../capabilities/prefix-tools.md), since both register the same browser tools.
 
+With `defer_loading=True`, a browser the model loads mid-run is closed when it's unloaded, or at run end, and loading
+it again starts a new session. One loaded in an earlier run, and so in the history from the start of this one, stays
+open until run end even if it's unloaded, and loading it again resumes the same session.
+
 ## Authenticated sites
 
 Pass `storage_state` to start the browser already logged in. It is a Playwright
@@ -380,6 +384,9 @@ above. A spec cannot carry a function, so `from_spec` takes only an endpoint
 string.
 
 ## Lifecycle
+
+`PlaywrightBrowser` always uses one session per run (it has no `session_scope` parameter); see
+[session scopes](browser-use.md#session-reuse) to compare with `CDPBrowser` and `BrowserUse`.
 
 Each run gets a
 [`PlaywrightBrowserSession`][pydantic_ai_harness.playwright.PlaywrightBrowserSession]
