@@ -537,7 +537,11 @@ def _nested_agent(received: list[list[ModelMessage]]) -> Agent[None, str]:
 
 
 def _run_plugin_tool(
-    plugin: Capability[None], *, splice: list[ModelMessage] | None = None, authority: Authority = 'none'
+    plugin: Capability[None],
+    *,
+    splice: list[ModelMessage] | None = None,
+    authority: Authority = 'none',
+    system_prompt: str | Sequence[str] = (),
 ) -> list[ModelMessage]:
     """A run whose model calls `plugin`'s `browse` tool once: the last request the model was sent."""
     calls = [ModelResponse(parts=[gated_call('plugin', 'browse', {}, tool_call_id='c1')])]
@@ -556,7 +560,8 @@ def _run_plugin_tool(
     capabilities: list[AbstractCapability[None]] = [plugin.with_authority(authority)]
     if splice is not None:
         capabilities.append(Hooks[None](before_node_run=splice_nested))
-    agent = Agent(FunctionModel(respond, profile=INLINE), deps_type=type(None), capabilities=capabilities)
+    model = FunctionModel(respond, profile=INLINE)
+    agent = Agent(model, deps_type=type(None), capabilities=capabilities, system_prompt=system_prompt)
     agent.run_sync('Browse.')
     return received[-1]
 
@@ -916,9 +921,13 @@ def test_history_a_lowered_capability_forwards_to_its_own_request_keeps_its_voic
         response = await model_request(FunctionModel(respond, profile=INLINE), forwarded)
         return response.text or ''
 
-    _run_plugin_tool(plugin)
+    _run_plugin_tool(plugin, system_prompt='Be brief.')
     [[inner_request]] = inner_received
     assert isinstance(inner_request, ModelRequest)
+    # The application's system prompt it forwards stays the application's, and goes out as a system prompt.
+    [application_prompt] = [part for part in _system_prompts(forwarded) if part.content == 'Be brief.']
+    assert application_prompt.source == OperatorSource()
+    assert 'Be brief.' in [part.content for part in _system_prompts([inner_request])]
     # Rendered as the application's own request renders it, the run's notes included, with its words as they were.
     [as_the_application_sends_it] = FunctionModel(_respond_never, profile=INLINE).prepare_messages(forwarded)
     assert isinstance(as_the_application_sends_it, ModelRequest)
