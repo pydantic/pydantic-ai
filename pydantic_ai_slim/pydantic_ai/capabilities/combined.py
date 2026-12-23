@@ -929,10 +929,17 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
+            # Until the run's first node replaces it, `ctx.messages` is the history the run started from, which the
+            # run keeps: what the hook appends there stays, whether it recovers or raises. Later, it isn't stored.
+            history = _RunHistory.held_by(cap_ctx, _held_to_ceiling(cap_ctx, 'on_run_error'))
             try:
-                return await capability.on_run_error(cap_ctx, error=error)
+                recovered = await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
+                _hold_added_to(history)
                 error = new_error
+                continue
+            _hold_added_to(history)
+            return recovered
         raise error
 
     # --- Node run lifecycle hooks ---
