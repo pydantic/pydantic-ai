@@ -438,13 +438,6 @@ def _may_replace(
     return capability_id == earlier_capability_id or _lower_authority(authority, earlier) == earlier
 
 
-def _statement_supersedes(statement: StateStatement, earlier: StateStatement | None) -> bool:
-    """Whether `statement` may take the place of `earlier`, another capability's statement of its key this request."""
-    return earlier is None or _may_replace(
-        statement.capability_id, statement.authority, earlier.capability_id, earlier.authority
-    )
-
-
 def _supersedes(part: StatePart, latest: StatePart | None) -> bool:
     """Whether `part` may be recorded after `latest`, the latest statement of its key: always once that's withdrawn."""
     if latest is None or latest.withdrawn:
@@ -796,13 +789,13 @@ def _wanted(
     taken in its place: that capability's own update isn't lost to one that would be dropped. `stored` are the
     `record_id`s of the statements in history: see `_statement_part`.
     """
-    chosen: dict[StateKey, StateStatement] = {}
     wanted: dict[StateKey, StatePart] = {}
     for statement in statements:
         key = statement.state_key
+        # Compared as the parts recorded, at the authority each is sent with: an operator lookalike's is `'none'`.
         part = _statement_part(statement, stored=stored)
-        if _statement_supersedes(statement, chosen.get(key)) and _supersedes(part, history.parts.get(key)):
-            chosen[key], wanted[key] = statement, part
+        if _supersedes(part, wanted.get(key)) and _supersedes(part, history.parts.get(key)):
+            wanted[key] = part
     for part in enqueued:
         if _supersedes(part, history.parts.get(state_key(part))):
             wanted.setdefault(state_key(part), part)
