@@ -1435,7 +1435,7 @@ class TestHooksCapability:
             ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any
         ) -> ModelResponse:
             response = await handler(request_context)
-            await anyio.sleep(10)
+            await anyio.sleep_forever()
             return response  # pragma: no cover
 
         agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
@@ -1454,7 +1454,7 @@ class TestHooksCapability:
 
         @hooks.on.model_request(timeout=0.01)
         async def inner(ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any) -> ModelResponse:
-            await anyio.sleep(10)
+            await anyio.sleep_forever()
             return await handler(request_context)  # pragma: no cover
 
         agent = Agent(FunctionModel(simple_model_function), capabilities=[hooks])
@@ -1495,7 +1495,7 @@ class TestHooksCapability:
                 tg.start_soon(paused_handler)
                 tg.start_soon(paused_handler)
             assert deadline.scope.deadline != math.inf
-            await anyio.sleep(10)
+            await anyio.sleep_forever()
         assert deadline.scope.cancelled_caught
 
     async def test_hook_deadline_already_passed_cancels_handler(self):
@@ -1504,7 +1504,7 @@ class TestHooksCapability:
         handler_finished: list[bool] = []
 
         async def handler() -> None:
-            await anyio.sleep(10)
+            await anyio.sleep_forever()
             handler_finished.append(True)  # pragma: no cover
 
         with deadline.scope:
