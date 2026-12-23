@@ -59,7 +59,7 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
-    from ..gated_calls import gated_call
+    from ...gated_calls import gated_call
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
 pytestmark = [pytest.mark.xdist_group(name='temporal-capability-voice')]
