@@ -1424,7 +1424,8 @@ class TestHooksCapability:
         async def slow_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             # The model request outlasts the wrap hook's timeout, which would cancel it if it counted.
             clock.advance(2 * LONG_TIMEOUT)
-            # A deadline that has passed fires on the next loop iteration and cancels the following checkpoint.
+            # A deadline that has passed fires on the next loop iteration and cancels the checkpoint after that. One
+            # checkpoint isn't enough: the task resumes before the expired timer fires, so the second is the one cancelled.
             await anyio.lowlevel.checkpoint()
             await anyio.lowlevel.checkpoint()
             return make_text_response('slow response')
