@@ -1015,6 +1015,9 @@ jobs:
           uv sync ${{ matrix.install.sync_command }}
           uv sync --inexact --only-group gh-aw-tracing
 
+      - uses: $/.github/actions/patch-coverage
+        if: matrix.python-version == '3.14' && env.COLLECT_COVERAGE == 'true'
+
       # `-n logical`, not `-n auto`: when `psutil` is importable, xdist's `auto` counts
       # *physical* cores while `logical` counts every vCPU, which is what hyperthreaded
       # runners want. `psutil` is not in `uv.lock` and `UV_FROZEN` pins CI to it, so both
@@ -1365,6 +1368,9 @@ jobs:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
 
+      - uses: $/.github/actions/patch-coverage
+        if: matrix.python-version == '3.14' && env.COLLECT_COVERAGE == 'true'
+
       # `-n logical` (see note on the `test` job). Split into `SPLITS` shards so this, the slowest
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
       # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
@@ -1708,6 +1714,9 @@ jobs:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
 
+      - uses: $/.github/actions/patch-coverage
+        if: matrix.python-version == '3.14' && env.COLLECT_COVERAGE == 'true'
+
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
@@ -1912,6 +1921,9 @@ jobs:
         with:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
+
+      - uses: $/.github/actions/patch-coverage
+        if: matrix.python-version == '3.14' && env.COLLECT_COVERAGE == 'true'
 
       # `-n logical` (see note on the `test` job). Split into 4 shards by test module (see the
       # matching note in `test-all-extras` for why and how). The runner's memory grows through a

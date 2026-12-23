@@ -1,0 +1,36 @@
+name: Patch the installed coverage
+description: >-
+  Apply `sysmon-memory.patch`, which says what it changes and when to delete it, to the coverage installed in
+  `.venv`. Use it in every job that collects coverage on Python 3.14, right before its tests.
+runs:
+  using: composite
+  steps:
+    - name: Patch the installed coverage
+      shell: bash
+      env:
+        PATCH_FILE: ${{ github.action_path }}/sysmon-memory.patch
+      run: |
+        set -euo pipefail
+        version=$(.venv/bin/python -c 'import coverage; print(coverage.__version__)')
+        if [[ "$version" != 7.17.0 ]]; then
+          echo "::error::sysmon-memory.patch is for coverage 7.17.0, but $version is installed. If $version has both changes the patch describes, delete .github/actions/patch-coverage and the steps that use it. Otherwise regenerate the patch against $version."
+          exit 1
+        fi
+        site_packages=$(.venv/bin/python -c 'import coverage, pathlib; print(pathlib.Path(coverage.__file__).parent.parent)')
+        files=("$site_packages"/coverage/{bytecode,sysmon}.py)
+        stat -c '%h links before the patch: %n' "${files[@]}"
+        patch -p1 --fuzz=0 -d "$site_packages" < "$PATCH_FILE"
+        # uv can hard-link installed files to its cache, which other jobs restore. `patch` replaces a file instead of
+        # writing to it, so a patched file has no other link, and the cache keeps the original.
+        stat -c '%h links after the patch: %n' "${files[@]}"
+        [[ "$(stat -c %h "${files[@]}" | sort -u)" == 1 ]]
+        .venv/bin/python - <<'PY'
+        import coverage, coverage.sysmon
+        assert coverage.sysmon.ByteToLine
+        cov = coverage.Coverage(data_file=None, config_file='pyproject.toml')
+        cov.start()
+        cov.stop()
+        core = cov._collector.tracer_name()
+        assert core == 'SysMonitor', core
+        print('patched coverage', coverage.__version__, 'with core', core)
+        PY
