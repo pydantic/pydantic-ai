@@ -25,7 +25,14 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityState, Valida
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import CallToolResult, tool_call_side_effects
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 
@@ -623,6 +630,54 @@ async def test_a_tool_call_made_inside_a_unit_records_its_changes_in_that_unit()
     del journal[outer_key]
     assert await run() == first
     assert inner_runs == ['inner']
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_nested_tool_hooks_can_request_compaction_and_cancel_the_run(cancel: bool):
+    class ControlRun(AbstractCapability[None]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
+            if call.tool_name == 'inner':
+                if cancel:
+                    ctx.cancel()
+                else:
+                    ctx.request_compaction()
+                requested.append(call.tool_name)
+            return result
+
+    requested: list[str] = []
+    agent = Agent(
+        FunctionModel(_sequential_calls('outer')),
+        name='ledger',
+        deps_type=type(None),
+        capabilities=[ControlRun(), JournalDurability({})],
+    )
+
+    @agent.tool
+    async def outer(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested'))
+        return 'outer done'
+
+    @agent.tool_plain
+    async def inner() -> str:
+        return 'inner done'
+
+    if cancel:
+        with pytest.raises(RunCancelled):
+            await agent.run('Go')
+    else:
+        # Without a compactor the run warns when it processes the nested hook's request.
+        with pytest.warns(UserWarning, match='Compaction was requested'):
+            await agent.run('Go')
+    assert requested == ['inner']
 
 
 @dataclass

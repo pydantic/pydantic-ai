@@ -155,6 +155,7 @@ _CAPABILITY_PAGE_META = {
     'code-mode.md': ('code_mode', 'Code Mode'),
     'ipython-code-mode.md': ('ipython_code_mode', 'IPython Code Mode'),
     'coder.md': ('coder', 'Coder'),
+    'freehand.md': ('freehand', 'Freehand'),
     'skills.md': ('skills', 'Skills'),
     'filesystem.md': ('file_system', 'FileSystem'),
     'shell.md': ('shell', 'Shell'),
@@ -164,6 +165,7 @@ _CAPABILITY_PAGE_META = {
     'memory.md': ('memory', 'Memory'),
     'pixeltable.md': ('pixeltable', 'Pixeltable'),
     'modal-sandbox.md': ('modal_sandbox', 'Modal Sandbox'),
+    'agent37-sandbox.md': ('agent37_sandbox', 'Agent37 Sandbox'),
     'docker-container.md': ('docker_container', 'Docker Container'),
     'opensandbox-sandbox.md': ('opensandbox_sandbox', 'OpenSandbox'),
     'e2b-sandbox.md': ('e2b_sandbox', 'E2B Sandbox'),
@@ -445,14 +447,11 @@ _TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
 # PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces: it fails
 # as soon as either document gains the section, so both surfaces are documented in the same change.
 _TELEMETRY_PENDING = {
-    'ask_user': '#13153',
     'code_mode': '#13154',
     'compaction': '#13585',
     'approval_reviewer': '#13585',
     'dynamic_workflow': '#13154',
-    'guardrails': '#14249',
     'playwright': '#13585',
-    'spend_limits': '#14250',
     'tool_call_judge': '#13585',
 }
 
@@ -670,13 +669,25 @@ _VERSION_POLICY_HEADING = '## Version policy'
 
 
 def test_version_policy_matches_across_surfaces() -> None:
-    """The README and the docs index state the same version policy, including what stays stable after 1.0."""
+    """The README and the docs index state the same version policy, including what stays stable within 1.x."""
     docs, readme = (
         _without_link_targets(_section(surface, _VERSION_POLICY_HEADING).splitlines())
         for surface in ('../../docs/harness/index.md', 'README.md')
     )
     assert readme == docs
-    assert '### After 1.0' in docs
+    assert '### Stability within 1.x' in docs
+
+
+def test_version_policy_names_the_minor_offset_the_versions_use() -> None:
+    """The Pydantic AI minor the policy says Harness 1.0.0 shipped with is the offset `format-jinja` subtracts.
+
+    It reads the docs and packaging metadata, with no model request, so it is not a VCR test.
+    """
+    pyproject = (_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+    [offset] = re.findall(r'format-jinja = "1\.\{\{ \[minor - (\d+), 0\] \| max \}\}', pyproject)
+    policy = _section('../../docs/harness/index.md', _VERSION_POLICY_HEADING)
+    assert f'Harness 1.0.0 shipped with Pydantic AI 2.{offset}.0.' in policy
+    assert f'Harness 1.N ships with Pydantic AI 2.({offset}+N)' in policy
 
 
 def test_packaged_skill_routes_problem_index_needs() -> None:

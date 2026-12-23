@@ -615,6 +615,9 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
     content: list[_ContentItem]
     metadata: Any = None
     tools: list[str] | None = None
+    _private_tools: Annotated[list[str], Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: [], repr=False
+    )
 
 
 @dataclass
@@ -646,6 +649,7 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
             content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
             metadata=result.metadata,
             tools=result.tools,
+            _private_tools=result._private_tools,  # pyright: ignore[reportPrivateUsage]
         )
     )
 
@@ -656,6 +660,7 @@ def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> To
         content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
         metadata=result.metadata,
         tools=result.tools,
+        _private_tools=result._private_tools,  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -1022,11 +1027,10 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
         # tool the call dispatches in a unit of its own is still refused that state. Both states work on the same
         # copies of `tool_access='copy'` state: the unit's recording holds them (see `unit_state_copies`), not the state.
         run_values = store.run_values if isinstance(store, UnitCapabilityState) else store
+        # Nested hooks still request compaction and cancellation on the run, not on the guarded tool context.
         unit_ctx = replace(
             tool_manager.ctx,
             pending_messages=guarded.pending_messages,
-            _compaction_requests=guarded._compaction_requests,  # pyright: ignore[reportPrivateUsage]
-            _cancellation=guarded._cancellation,  # pyright: ignore[reportPrivateUsage]
             _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun, run_values=run_values),
         )
         guarded.tool_manager = replace(tool_manager, ctx=unit_ctx)

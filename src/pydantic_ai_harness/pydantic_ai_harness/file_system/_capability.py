@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import copy
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
+from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
 from pydantic_ai_harness.file_system._content import MAX_MEDIA_BYTES, require_pillow
 from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS
 from pydantic_ai_harness.file_system._toolset import (
@@ -180,6 +182,11 @@ class FileSystem(AbstractCapability[AgentDepsT]):
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
+    _loaded_working_directory: LoadedWorkingDirectory = field(
+        default_factory=LoadedWorkingDirectory, init=False, repr=False, compare=False
+    )
+    """A deferred one's working-directory line, worked out once per run."""
+
     def __post_init__(self) -> None:
         root_spelling(None if self.root_dir is None else Path(self.root_dir))
         self._workspace, self.working_dir = working_dir_workspace('FileSystem', self.working_dir)
@@ -219,10 +226,22 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         """Bring `AnnounceWorkingDirectory` along; copies from other capabilities merge into one line.
 
         A deferred one doesn't: naming the directory starts a sandbox the model may never load this capability for.
+        It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
-            return self
-        return CombinedCapability([self, AnnounceWorkingDirectory()])
+            # A shallow copy, not `replace`, which would run `__post_init__` again: the copy keeps the toolset durable
+            # execution registered, and only its working-directory line is the run's own.
+            run = copy.copy(self)
+            run._loaded_working_directory = LoadedWorkingDirectory()
+            return run
+        return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
+
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
+        """Name the working directory in the loaded block, unless an always-on announcer already does.
+
+        Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
+        """
+        return self._loaded_working_directory if self.defer_loading else None
 
     def get_toolset(self) -> FileSystemToolset[AgentDepsT] | FilteredToolset[AgentDepsT]:
         """The filesystem toolset, the same one for every run, so durable execution sees the leaf it registered."""

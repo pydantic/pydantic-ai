@@ -4,7 +4,7 @@ Durable execution integrations are first-class compatibility targets. The built-
 Prefect and Hatchet in this package, and Absurd, AWS Lambda, Azure Durable Task, pgtask and Render Workflows in
 Pydantic AI Harness.
 
-last checked: 2026-12-14 @ 99fd8198e11524e34b3213088a173ed5ffc8f09d
+last checked: 2026-12-18 @ ef56eb867adec3911e8531b0e97a177f462e1520
 
 - Treat these engines, and third-party ones like Restate, as compatibility checks for core agent semantics, not peripheral adapters.
 - Preserve run context, dependencies, message history, retries, model/profile selection, and toolset lifecycle across durable boundaries.
@@ -37,6 +37,12 @@ If user code can open its own durable unit around tool code in the same process 
 DBOS and Prefect capabilities do. `RunContext.submit_output()` refuses inside a unit, because replaying
 the unit's recorded result wouldn't submit the output again; a unit the capability can't see would
 lose the submission on recovery.
+
+`BaseDurabilityCapability.wrap_run` installs the engine's `external_event_waiter()` for the run.
+Every built-in engine except Render Workflows provides a waiter. On Azure Durable Task, use `AskUser`
+or give `HandleDeferredToolCalls` an `id` so the handler runs as a durable operation. The orchestrator
+can't run a plain callable. Render Workflows refuses a mid-run approval wait because retrying the task
+starts it over rather than resuming at the wait.
 
 When durable units can run in another process (Temporal activities, Render child tasks), give the
 backend a `ParameterTransports` subclass that moves the public `*Params` types across the boundary,
@@ -78,7 +84,10 @@ declared patch once, in `apply` order, before the `for_run` gather, so the first
 every execution and never races another durable unit. Declare only patches first asked at the start of a run, or
 new ones: moving an already-released patch that is asked later in a run there changes where recorded runs asked
 it, so it needs its own change, tested against a run recorded before it. Leaves a capability function or a
-`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. Where each
+`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. A patch a capability first asks only when it's loaded mid-run goes in `DurableTraits.deferred_replay_patches`
+instead: the run asks it up front only when the leaf is deferred, by its own `defer_loading`, a wrapper's, or a
+deferred group it's a member of. An engine that answers a patch first asked in a later attempt with the old path,
+as pgtask does, would otherwise send a load after a suspension down the old path. Where each
 engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
@@ -109,8 +118,12 @@ engine stands:
   unit with the same name as the recorded one silently gets that unit's result. Every workspace call is
   recorded as `workspace.call`, so a replay patch on a change that adds or removes workspace calls does not
   protect an in-flight Azure Durable Task orchestration: it can get another workspace call's result.
-- Hatchet replays container code but answers `True` for now: a run it recorded before a gated change
-  replays along the new path.
+- Hatchet records a memo named for the patch at the point it's first asked. Hatchet checks each log entry
+  against the one recorded at its position, so a task recorded past this point without the patch gets a
+  `NonDeterminismError` for the marker: it answers `False`, and the engine writes nothing there, keeping its
+  later entries' positions. The marker or nothing recorded means `True` (`HatchetDurability._patched`). The
+  patch IDs released before it recorded markers keep answering `True` without one
+  (`_PATCHES_TAKEN_BEFORE_VERSIONING`): runs recorded then took them unmarked. A new patch ID is never added there.
 
 [#17467](https://github.com/pydantic/pydantic-ai/issues/17467) tracks answering the hook on the engines that
 answer `True` for now.
@@ -187,6 +200,14 @@ when given. Unwrap a refusal the engine wraps back into `UserError`. Return `Fal
 `can_fork_mid_run` when the engine can't recover from part of its record, and document the limit.
 Start the engine once per class (`scope='class'`, as a `classmethod`), with no real waits.
 
+`expected_units` pins the sequence of non-model units. The suite counts model requests separately:
+`model_request_unit` matches the exact name or that name followed by `:` and a suffix, so fallback
+models can share a prefix. A `limited` case can supply its own model-request count.
+
+The streamed `Coder` shell case shows why the sequence matters. Polling for foreground output in
+workflow code recorded a different number of workspace calls depending on when the command finished.
+Emitting the output after the wait makes DBOS recovery follow the recorded calls.
+
 Each built-in engine already declares its support as plain data in its own package, `_conformance.py`:
 `SUPPORT` (each `Support` with its `reason`, `match`, `check` and `issue` as its level requires) and
 `RECOVERY`, `Recovery('restart', ...)` for an engine that restarts a run instead of replaying it. It
@@ -216,29 +237,28 @@ An entry whose only kind is `annotation_only` is a definition the engines name o
 such as a type in a mirrored signature. It stays in the manifest, and `gates` leaves it out of review
 routing.
 
-CI labels a pull request `needs-durable-exec-review` while its changed lines touch an entry for which
-`gates` holds, and removes the label once a push no longer does. A changed line counts for the
-innermost definition around it, a comment, docstring or blank line for none, and a removed or renamed
-core file for all of its entries; `touched_entries` in the generator has the rules. The label job
-(`durable-exec-label` in `.github/workflows/bots.yml`) runs the generator and the manifest from the
-base branch, never the pull request's copies, so an edit to either takes effect only once merged. To
-list the touched entries yourself, run
+A pull request whose changed lines touch an entry for which `gates` holds is in the durable-exec
+review area and carries the `area-review:durable-exec` label (the `durable-exec` area in
+`.github/scripts/review_areas.py`); add it yourself when the area labeler hasn't. A changed line
+counts for the innermost definition around it, a comment, docstring or blank line for none, and a
+removed or renamed core file for all of its entries; `touched_entries` in the generator has the rules.
+To list the touched entries, run
 `uv run python scripts/durable_exec_contract.py --touched <owner/repo> <pr> <base sha> <head sha>`.
 
-A durable-exec reviewer with write access signs off by commenting the marker line that
+A durable-exec reviewer with write access signs off on the `area-review:durable-exec` review by
+commenting the marker line that
 `uv run python scripts/durable_exec_contract.py --signoff-marker <owner/repo> <pr> <base sha> <head sha>`
-prints, on a line of its own, and removing the label. Run it from a checkout of the current base
-branch, with that branch's tip as `<base sha>`, so it uses the manifest the label job uses, and with
-the head you reviewed as `<head sha>`: it refuses when that is not the pull request's current head.
-The label then stays off until the pull request's own added or removed lines in the core files whose
+prints, on a line of its own. Run it from a checkout of the current base branch, with that branch's
+tip as `<base sha>`, so it uses the base branch's manifest, and with the head you reviewed as
+`<head sha>`: it refuses when that is not the pull request's current head. `--signed-off` then
+accepts the sign-off until the pull request's own added or removed lines in the core files whose
 gating entries it touches change, or a newer marker comment by a user with write access carries
-another fingerprint. Merging the base branch in does not bring it back, unless a manifest change
+another fingerprint. Merging the base branch in keeps it, unless a manifest change
 there gives a core file the pull request changes its first touched gating entry or takes away its
 last, which changes the set of files fingerprinted. The fingerprint covers the
 text and order of those lines, not where they are, so moving a changed line to another definition in
-the same file keeps it. A core file GitHub shows no patch for cannot be signed off. A push that lands
-while the label job checks the previous one can bring the label back: remove it again, and the next
-push's run checks the fingerprint again.
+the same file keeps it. A core file GitHub shows no patch for cannot be signed off. A durable change
+needs Douwe's review only when it adds new public API.
 
 `tests/durable_exec/test_durable_exec_contract_manifest.py` fails when the manifest is stale.
 Regenerate it with `uv run python scripts/durable_exec_contract.py --write` and commit the diff.

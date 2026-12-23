@@ -125,7 +125,7 @@ before writing cleanup.
   Core's `_utils.run_in_executor` copies the caller's context in (reads work)
   and discards writes, and `asyncio.get_running_loop()` raises there. This
   covers `def` tools, output functions and validators, instructions functions,
-  hooks, and history processors.
+  hooks, history processors, and guardrail guards.
 - Harness callbacks take the other lane. `PromptInjectionDefender.on_detection`
   is called inline from the hook and awaited only if it returns an awaitable, so a
   sync callback blocks the loop and its `ContextVar` writes stick. That is

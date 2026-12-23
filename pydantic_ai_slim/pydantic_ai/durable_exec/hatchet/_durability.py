@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakKeyDictionary
 
 import anyio
-from hatchet_sdk import DurableContext, Hatchet, NonRetryableError, Standalone
+from hatchet_sdk import DurableContext, Hatchet, NonDeterminismError, NonRetryableError, Standalone
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_json
 
@@ -87,6 +87,28 @@ _published_event_counts: WeakKeyDictionary[DurableContext, dict[str | None, int]
 
 _run_start_times: WeakKeyDictionary[DurableContext, dict[str | None, datetime]] = WeakKeyDictionary()
 """The start time `get_run_start_time` recorded for each run, which `wrap_run` starts the run's durable clock at."""
+
+_patch_answers: WeakKeyDictionary[DurableContext, dict[str, bool]] = WeakKeyDictionary()
+"""What `_patched` answered for each patch ID in each durable task, so only its first ask records a marker."""
+
+_PATCHES_TAKEN_BEFORE_VERSIONING = frozenset(
+    {
+        'pydantic_ai.in_flight.no_drain_after_durable_wait',
+        'pydantic_ai:compacted_size',
+        'pydantic_ai:model_fallback_judges_streamed_responses',
+        'pydantic_ai_harness.coder.bundled_skills',
+        'pydantic_ai_harness.code_mode.async_sequential_tools',
+    }
+)
+"""Patch IDs that runs recorded before `_patched` recorded markers took without one, which keep answering `True`.
+
+A run recorded then took them with no marker, so a marker check would send its replay down the old path.
+"""
+
+
+async def _take_patch(marker: str) -> dict[str, bool]:
+    # A dict: the SDK reads every recorded memo payload as a JSON object.
+    return {'taken': True}
 
 
 @dataclass(init=False, kw_only=True)
@@ -430,6 +452,30 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_ctx = self._durable_context()
         await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
         advance_durable_clock(await durable_ctx.aio_now())
+
+    async def _patched(self, patch_id: str) -> bool:
+        """Whether this durable task takes the patch, from a marker memo recorded at the point it's first asked.
+
+        Hatchet numbers its event log entries by position and on replay checks each against the one recorded there.
+        A task recorded past this point without the patch has another entry here, so the engine refuses the marker
+        with a `NonDeterminismError`, writes nothing and keeps the position for that entry: the task keeps its old
+        path. A task with the marker here, or nothing recorded yet, takes the patch.
+        """
+        if patch_id in _PATCHES_TAKEN_BEFORE_VERSIONING:
+            return True
+        durable_ctx = self._durable_context()
+        answers = _patch_answers.setdefault(durable_ctx, {})
+        if (answer := answers.get(patch_id)) is None:
+            # Private SDK API, which the public `aio_now` is built on: Hatchet has no public versioning yet.
+            memo = durable_ctx._aio_memo  # pyright: ignore[reportPrivateUsage]
+            try:
+                await memo(_take_patch, dict[str, bool], f'pydantic-ai-patch:{patch_id}')
+            except NonDeterminismError:
+                answer = False
+            else:
+                answer = True
+            answers[patch_id] = answer
+        return answer
 
     def external_event_waiter(self) -> HatchetExternalEventWaiter:
         """Wait for external events durably, with a Hatchet event the durable task waits for."""

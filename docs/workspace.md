@@ -130,6 +130,7 @@ workspace as well fails at its start. A capability you write follows the
 | [E2B Sandbox](harness/e2b-sandbox.md) | An E2B cloud sandbox | Yes | An E2B account |
 | [Daytona Sandbox](harness/daytona-sandbox.md) | A Daytona cloud sandbox | Yes | A Daytona account |
 | [Render Sandboxes](harness/render-sandboxes.md) | A Render sandbox | Yes | A Render workspace |
+| [Agent37 Sandbox](harness/agent37-sandbox.md) | An Agent37 instance | Yes | An Agent37 workspace |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
 | [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
@@ -484,7 +485,7 @@ When no capability supplies the workspace:
 - `workspace=` with a `WorkspaceRef` or `'new'` raises `UserError`.
 - Without a reference, the run has no workspace, and tools that use it raise `WorkspaceUnavailableError`.
 
-In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every run in that directory,
+In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every non-realtime run in that directory,
 whatever the agent's capability, the history or `workspace=` say. `LocalWorkspaceBackend` is the class that
 does `LocalWorkspace`'s work, without the capability around it.
 
@@ -630,5 +631,7 @@ A tool that builds paths or shell commands itself can read
 - `LocalWorkspace` background processes outlive the run. Redirect their output to a file so the command
   doesn't wait for them, and stop them before your program exits.
 - Run spans and [workspace spans](logfire.md#workspace-spans) record the workspace id, a `LocalWorkspace`'s
-  directory path included, even with `include_content=False`.
+  directory path included, even with `include_content=False`. With content on, workspace spans also record
+  file paths and the commands tools run, but not a command's `env`. An error's message is recorded as
+  the backend wrote it, so keep secrets out of backend errors.
 - Realtime sessions don't select a workspace yet.

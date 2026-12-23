@@ -7,8 +7,6 @@ description: "Cap how many times a Pydantic AI agent can call each tool, or any 
 
 Cap how many times the model can call each tool, or any tool, in one run, and refuse a call that repeats an earlier one exactly. An over-budget or repeated call is answered with a tool result that tells the model what it hit, and the run continues. Use it to keep an agent from spending a run on one expensive tool, such as web search.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Tool Budgets: cap tool calls and refuse exact repeats
@@ -72,13 +70,13 @@ The refusal is a [`ToolReturn`][pydantic_ai.messages.ToolReturn] whose `metadata
 
 ## Durable execution
 
-The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](../durable_execution/overview.md). When Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same refusals, so a replay doesn't double-count.
+The checks run in `wrap_tool_execute`, in workflow code, under [durable execution](../durable_execution/overview.md). If only direct model calls use a budget, Temporal, DBOS, and Prefect replay the checks in the same order over the recorded responses and reach the same refusals.
 
-A call that a tool makes itself through `ctx.tool_manager`, as [Tool Bridge](tool-bridge.md) does, is checked in the tool's own durable unit when that unit runs in the run's process, such as a Prefect task, and counts against the run's budgets. A replay that returns that unit's recorded result without running it doesn't count those calls again.
+A call that a tool makes itself through `ctx.tool_manager`, as [Tool Bridge](tool-bridge.md) does, is checked in the tool's own durable unit when that unit runs in the run's process, such as a Prefect task, and counts against the run's budgets. When replay returns the outer unit's recorded result without running it, the nested call is missing from the count. A later direct call that shares the budget may then run instead of being refused. If you need the same refusals on replay, reserve the budget for tools the model calls directly.
 
 ## Telemetry
 
-Each refusal emits a zero-duration `tool call refused` span through `ctx.tracer`, with `tool_budgets.reason` and `tool_budgets.tool_name`. It's a no-op unless the agent is [instrumented](../logfire.md). Calls that run emit nothing beyond core's tool span.
+Each refusal emits a zero-duration `tool call refused` span, with `pydantic_ai.tool_budgets.reason` (`per_tool`, `total` or `repeat`), `gen_ai.tool.name` and `gen_ai.tool.call.id`. It's a no-op unless the agent is [instrumented](../logfire.md). Calls that run emit nothing beyond core's tool span.
 
 ## Composition
 

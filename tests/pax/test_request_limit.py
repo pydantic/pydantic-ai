@@ -37,6 +37,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
 from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
+from tests.pax.function_models import without_working_directory
 
 
 @dataclass
@@ -71,7 +72,7 @@ def _busy_model(sent: list[Sent], tool: str, *, calls: int = 100) -> FunctionMod
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         # Request-scoped prompts are in the request just sent only.
-        sent.append(_sent(messages[-1], info))
+        sent.append(_sent(without_working_directory(messages[-1:])[0], info))
         if sent[-1].tool_choice == 'none' or len(sent) > calls:
             yield 'what I found so far'
         else:

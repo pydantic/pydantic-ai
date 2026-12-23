@@ -11,3 +11,5 @@
             - DataTag
             - RegisteredTag
             - second_model_prompt
+            - render_history_as_data
+            - HISTORY_AS_DATA_NOTE

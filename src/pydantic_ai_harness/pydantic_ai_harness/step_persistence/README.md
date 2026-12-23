@@ -26,8 +26,6 @@ also run the agent on
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/step_persistence/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Step Persistence: save a run so you can continue or fork it later
@@ -137,7 +135,10 @@ snapshots carry deterministic per-run idempotency keys that every built-in store
 applies once; records created with `idempotency_key=None` are always appended.
 Snapshot keys combine a per-run save sequence with `step_index` and `state`, so
 replay reproduces them while distinct snapshots at the same step and state keep
-their order.
+their order. A tool call's event is keyed on `step_index`, its kind and the
+call's ID, not on the order parallel calls start or finish in, so a recovery that
+runs them again in another order, such as a retried Prefect flow, records each
+one once.
 
 > [!WARNING]
 > **Compatibility impact: recorded tool-failure operations.** Recording a tool
@@ -577,6 +578,20 @@ return the same messages. Deleting a snapshot, by pruning or
 `SqliteSessionStore.delete`, also deletes messages no remaining snapshot
 references.
 
+The references would still grow with snapshot count times history length, so
+when `StepPersistence` saves a snapshot that extends the run's previous one,
+`SqliteStepStore` stores the previous one as a delta: it keeps references only
+for the messages the new snapshot doesn't share, and `base_seq` and
+`prefix_len` on its `snapshots` row point at the rest. A run's references then
+grow with its history. Reads follow those links, so every retained snapshot,
+including one from before a compaction, still returns its full history.
+Deleting a snapshot that others take messages from first gives them its
+references, by trigger, so pruning and deleting from another process keep the
+remaining snapshots whole. The newest snapshot and the newest `complete` one
+always keep all their references. An older version of `SqliteStepStore`
+sharing the database still reads them through `latest_snapshot`, but its
+`list_snapshots` skips, and logs, the snapshots stored as deltas.
+
 Every `ModelRequest` also repeats the run's `instructions`, so
 `SqliteStepStore`, `FileStepStore`, `PostgresStepStore`, and `MongoStepStore`
 store each distinct `instructions` string of 1 KiB or more once by SHA-256
@@ -596,8 +611,10 @@ a `{table}_instructions` table: an owner must create it (or run the store once
 as an owner), and the app role needs `SELECT`/`INSERT` on it, or its first
 operation fails. Earlier releases can't read the new rows, so don't downgrade
 a store a newer release wrote to. Old rows keep their history until pruned or
-their conversation is deleted, and SQLite keeps freed space until you run
-`VACUUM`.
+their conversation is deleted; `SqliteStepStore.compact_inline_snapshots()`
+stores that history, and the long instructions of messages stored before 0.81,
+once, as new rows do. Each row is rewritten in its own short transaction, so
+other writers keep going. SQLite keeps freed space until you run `VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
 (`{table}_messages`, `snapshot_messages`) and each distinct long instructions
@@ -799,8 +816,8 @@ activity timestamp alone. `delete(source=...)` atomically removes the
 conversation and its run records, including the delegated runs below them
 (linked by `parent_run_id`) that no other saved conversation owns, from the same SQLite database, keeping shared
 media; it is not secure erasure. `prune_runs(finished_before=...)` deletes the
-step data of every run whose `run_completed` or `run_failed` event is older than
-the cutoff, in small transactions. It keeps conversation heads, the run a
+step data of every run whose latest event is a `run_completed` or `run_failed`
+older than the cutoff, in small transactions. It keeps conversation heads, the run a
 `running`, `failed` or `cancelled` head may still recover from, and any run
 with a kept run below it. A `SnapshotHistorySource` then no longer finds the
 pruned runs' snapshots, such as messages compaction dropped. A live local PID marks an unfinished

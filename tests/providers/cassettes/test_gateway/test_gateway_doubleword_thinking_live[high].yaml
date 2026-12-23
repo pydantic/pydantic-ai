@@ -1,0 +1,90 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://gateway.pydantic.info/proxy/doubleword/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "133"
+      content-type:
+      - application/json
+      host:
+      - gateway.pydantic.info
+    body:
+      type: json
+      content:
+        model: deepseek-ai/DeepSeek-V4.1-Flash
+        stream: false
+        messages:
+        - role: user
+          content: Say hi.
+        reasoning_effort: high
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - location,x-incomplete,x-last-line,x-request-id
+      alt-svc:
+      - h3=":443"; ma=2592000
+      content-type:
+      - application/json
+      logfire-ai-gateway-cost:
+      - 0.00002955USD
+      permissions-policy:
+      - >-
+        accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(),
+        microphone=(), payment=(), usb=()
+      pydantic-ai-gateway-active-provider:
+      - doubleword
+      pydantic-ai-gateway-price-estimate:
+      - 0.0000USD
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=63072000
+      transfer-encoding:
+      - chunked
+      vary:
+      - origin, access-control-request-method, access-control-request-headers
+    body:
+      type: json
+      content:
+        id: resp_bc47caba-765e-43cc-92e2-f05b93b492a3
+        object: chat.completion
+        created: 1797644342
+        model: deepseek-ai/DeepSeek-V4.1-Flash
+        choices:
+        - index: 0
+          message:
+            role: assistant
+            content: Hi! 👋 How can I help you today?
+            reasoning_content: >-
+              The user just said "Say hi." That's a simple request. I should respond with a
+              friendly greeting. Keep it brief and natural.
+            refusal: null
+          finish_reason: stop
+        usage:
+          prompt_tokens: 33
+          completion_tokens: 41
+          total_tokens: 74
+          completion_tokens_details:
+            reasoning_tokens: 30
+          prompt_tokens_details:
+            cached_tokens: 0
+          cache_read_input_tokens: 0
+          cache_creation_input_tokens: 0
+          cache_creation:
+            ephemeral_5m_input_tokens: 0
+            ephemeral_1h_input_tokens: 0
+            ephemeral_24h_input_tokens: 0
+          logfire_ai_gateway:
+            cost: "0.00002955"
+          pydantic_ai_gateway:
+            cost_estimate: "0.00002955"
+  recorded_at: 2026-12-19T01:39:02.956557+00:00

@@ -11,8 +11,6 @@ the result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/computer_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Computer Use: control a workspace desktop through the computer tool
@@ -192,14 +190,14 @@ For the `zoom` and `cursor_position` actions, also implement
 - If the screen changes size, a call that gives positions is refused until the model takes a new screenshot.
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
-- A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+- A drag must finish within one run, approvals included: when a run ends, or `ComputerUse` is unloaded, held mouse buttons are released.
 
 ## Telemetry
 
-`ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
+Core's tool-call spans record each `computer` call. `ComputerUse` adds one span of its own, for starting the display.
 
 - **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
-- **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
+- **`computer_use display start`** (span). The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes, usually while the tool is prepared, outside any tool call. The span covers that start, and a restart after the display was lost, on a sandbox backend's display. `pydantic_ai.computer_use.display_restarted` is `true` when the start replaced a display that ran before, so the windows open on it are gone. A failed start marks the span as an error, with `error.type` set to the exception's class. It records no content. A backend object checks for the display on its first use, so a durable run, whose steps each get their own backend, opens one span per durable step that uses the screen; when the display already runs, that check is quick and `display_restarted` is `false`. A start that a shell command causes is inside that command's span instead, and a display of your own that doesn't build on the harness's display starter records nothing.
 - **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
 ## API reference

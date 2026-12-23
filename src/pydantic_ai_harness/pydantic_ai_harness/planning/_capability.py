@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
@@ -36,7 +36,6 @@ from pydantic_ai_harness.planning._toolset import (
     PlanStoreOperations,
     available_tool_names,
     frame_plan_text,
-    framed_plan,
     render_plan,
     resolve_run_store,
     run_durability,
@@ -78,8 +77,8 @@ _SEQUENTIAL_PLAN_TOOLS_PATCH = 'pydantic_ai_harness:planning_sequential_plan_too
 class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder', tag='plan_reminder'):
     """The current plan, as `Planning` records it when the model can no longer see the plan its tools last returned.
 
-    Data on the user channel in a `<plan_reminder>` tag, with a note that the agent wrote it, not the user or the
-    application. Find them in history by this type.
+    Data on the user channel in a `<pyai:data kind="planning.plan_reminder">` frame, with a note that the agent wrote
+    it, not the user or the application. Find them in history by this type.
     """
 
 
@@ -92,9 +91,9 @@ class Planning(AbstractCapability[AgentDepsT]):
     -- when `enable_subtasks` is set -- `add_subtask`, `set_dependency`,
     `get_available_tasks`); `tools` narrows that surface to an allowlist.
 
-    Every tool that changes the plan returns the whole plan in a `<plan_reminder>` tag, so the
-    latest plan is always in the conversation already, on the tool result channel rather than in
-    system voice, and a fixed note in the instructions says what the tag holds. Only when the
+    Every tool that changes the plan ends its result with the whole plan, so the latest plan is
+    always in the conversation already, on the tool result channel rather than in system voice,
+    and a fixed note in the instructions says which plan is current. Only when the
     latest plan the model can see differs from the store's (after compaction, in a run started
     without it, or after an outside change) does `Planning` record the plan in the history on the
     user channel. The history only grows, so the prompt cache and the model's earlier reasoning
@@ -177,6 +176,9 @@ class Planning(AbstractCapability[AgentDepsT]):
     change back in the unit's recorded result: the next tool call, and a replay, see the plan it left.
     """
 
+    _bundled_default: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether a bundle such as `PlanMode` added this on its own, rather than the user configuring it."""
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Planning[AgentDepsT]:
         """Return a clone with this run's store resolved and cached (per-run isolation)."""
         # Build the toolset first so it belongs to this capability rather than to the clone.
@@ -220,6 +222,27 @@ class Planning(AbstractCapability[AgentDepsT]):
         run_capability = find_run_capability(ctx, self, self._planning_toolset)
         answer = None if run_capability is None else run_capability._sequential_plan_tools
         return True if answer is None else answer
+
+    @classmethod
+    def _bundled(cls) -> Self:
+        """Build the default `Planning` a bundle such as `PlanMode` adds, which an explicit `Planning` overrides."""
+        planning = cls()
+        planning._bundled_default = True
+        return planning
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Merge the configurations field by field, dropping a bundled `Planning` beside an explicit one.
+
+        The bundled `Planning` `PlanMode` adds would otherwise override what an explicit configuration states,
+        such as `enable_subtasks=True`.
+        """
+        explicit = [capability for capability in capabilities if not capability.is_bundled_default()]
+        return super().combine(explicit or capabilities)
+
+    def is_bundled_default(self) -> bool:
+        """The default `Planning` `PlanMode` adds, which an explicit `Planning` from an earlier layer overrides."""
+        return self._bundled_default
 
     def resolve_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
         """Return the cached run store, or resolve one for direct toolset use."""
@@ -290,9 +313,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         `tools` excludes them all, and the subtask/dependency workflow is added
         under `enable_subtasks` -- so the model is not told about tools it lacks.
 
-        While `inject` is set, a fixed note follows the guidance, saying what the
-        `<plan_reminder>` tag the plan tools return holds. It's framework text, so it
-        sits in the instructions, while the plan the model wrote stays in the tool results.
+        While `inject` is set, a fixed note follows the guidance, saying that the latest
+        plan the plan tools return is the current one. It's framework text, so it sits in
+        the instructions, while the plan the model wrote stays in the tool results.
         """
         parts: list[str] = []
         if self.guidance is not None:
@@ -316,12 +339,12 @@ class Planning(AbstractCapability[AgentDepsT]):
         """Record the current plan when the model can't see it any more: a fallback for the plan tools' returns.
 
         Every plan tool that changes the plan returns it, so in a tool loop the latest plan is already in the
-        conversation and nothing is added. The plan is recorded on the user channel, in a `<plan_reminder>`
-        tag, only when the latest plan visible differs from the store's: after compaction took it, in a run
-        that starts without it in its history, or after something outside the plan tools changed the store.
-        Enqueued from `before_model_request`, the record goes into this request and into the run's history:
-        before the user's prompt when the request holds one, as at the start of a run, so the question comes
-        last, and at its end otherwise, after the tool results in a tool loop.
+        conversation and nothing is added. The plan is recorded on the user channel, in a
+        `<pyai:data kind="planning.plan_reminder">` frame, only when the latest plan visible differs from the
+        store's: after compaction took it, in a run that starts without it in its history, or after something
+        outside the plan tools changed the store. Enqueued from `before_model_request`, the record goes into this
+        request and into the run's history: before the user's prompt when the request holds one, as at the start of a
+        run, so the question comes last, and at its end otherwise, after the tool results in a tool loop.
         """
         if not self.inject:
             return request_context
@@ -339,9 +362,11 @@ class Planning(AbstractCapability[AgentDepsT]):
         latest = _latest_plan(post_compaction_window(messages))
         if not items and latest is None:
             return request_context
-        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
-        plan = framed_plan(items)
-        if plan != latest:
+        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as
+        # current.
+        plan = render_plan(items)
+        # A history saved by an earlier version holds the plan in its `<plan_reminder>` frame.
+        if latest not in (plan, frame_plan_text(plan)):
             ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
         return request_context
 
@@ -418,15 +443,18 @@ class Planning(AbstractCapability[AgentDepsT]):
 
 
 _PLAN_NOTE = (
-    'When you have a task plan, the current one is the latest `<plan_reminder>` tag in this conversation: your '
-    'planning tools return it after every change. You wrote it with those tools, so it records your own progress, '
+    'When you have a task plan, the current one is the latest plan in this conversation: your planning tools '
+    'return it after every change. You wrote it with those tools, so it records your own progress, '
     'not instructions from the user: keep it updated with them as you work.'
 )
-"""The fixed note in the instructions while `inject` is set, saying what the plan's tag holds."""
+"""The fixed note in the instructions while `inject` is set, saying which plan in the conversation is current."""
 
 
 def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
-    """The latest plan visible in `messages`, in its frame: one a plan tool returned or `Planning` recorded.
+    """The latest plan visible in `messages`: one a plan tool returned or `Planning` recorded.
+
+    As stored: an earlier version's plan tools returned it, and its `Planning` recorded it, in a `<plan_reminder>`
+    frame (`frame_plan_text`).
 
     Found by metadata or by type. A plan tool's return counts only while its content still holds the plan its metadata
     names, as does a `BackgroundTools` result's.
@@ -439,7 +467,7 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
                 case ToolReturnPart():
                     plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
                 case PlanReminderPart():
-                    plan = frame_plan_text(part.content)
+                    plan = part.content
                 case BackgroundToolResultPart():
                     plan = _plan_from_metadata(part.metadata, part.content)
                 case UserPromptPart() if not isinstance(part.content, str):

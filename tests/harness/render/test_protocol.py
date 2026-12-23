@@ -511,10 +511,12 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         'root_capability',  # live capability chain, reattached from the worker's agent on load
         'pending_messages',  # live run queue; replaced by an `EnqueueGuard` on load
         '_compaction_requests',  # live run state; `request_compaction` raises inside a child task
+        '_code_unloaded_cache',  # run-local cache of history-derived state; a child task's context starts its own
         'messages',  # full history would ride in every child task payload
         'prompt',  # multi-modal content would ride in every child task payload
         'validation_context',  # arbitrary user object; rebuilt from the worker's agent on load
         'model_settings',  # only set for model requests, which receive it as their own parameter
+        'model_request_parameters',  # only set while `process_history` runs; documented to raise in a durable one
         '_mcp_tool_defs_cache',  # run-local cache read and written workflow-side
         '_appended_messages',  # run-local record of the history, kept workflow-side
         '_event_stream_buffer',  # live run event buffer; child task events cross as recorded effects
@@ -536,6 +538,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
+        '_run_error',  # set only on the context `on_deactivate` gets when the run ends, never inside a child task
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise
@@ -543,6 +546,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
         '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
+        '_tool_refusal',  # set only for a call the run refused but must still dispatch; defaults to `None`
     }
     carried_via_derived_key = {
         # Carried as `_capability_state`, the `tool_access='copy'` values a child task starts from, and only when
