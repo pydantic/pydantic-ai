@@ -320,12 +320,13 @@ class PostgresStepStore:
         sql = f'SELECT {_RUN_COLUMNS} FROM {self._runs_table}'
         if clauses:
             sql += ' WHERE ' + ' AND '.join(clauses)
+        # Ordered by the instant, not the stored ISO string: a lexicographic order would misorder mixed-offset
+        # timestamps, and the `StepStore` contract (matching the in-memory/sqlite/file stores) is instant order.
+        # The column stays `TEXT`, so databases created by earlier releases need no migration.
+        sql += ' ORDER BY started_at::timestamptz'
         async with self._pool.acquire() as connection:
             rows = await connection.fetch(sql, *params)
-        # Sort by the parsed instant, not the stored ISO string: a lexicographic
-        # sort would misorder mixed-offset timestamps, and the `StepStore`
-        # contract (matching the in-memory/sqlite/file stores) is instant order.
-        return sorted((_run_from_row(tuple(row)) for row in rows), key=lambda r: r.started_at)
+        return [_run_from_row(tuple(row)) for row in rows]
 
     async def append_event(self, event: StepEvent) -> None:
         await self._ensure_schema()
