@@ -639,11 +639,10 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             )
 
     async def _resolve_summarizer(self) -> None:
-        """Resolve a plain `claude-agent:` summarization model through the host's resolver.
+        """Resolve a plain `claude-agent:NAME` summarization model through the host's resolver.
 
-        Only that name reaches the Claude Agent SDK through the raw string: `infer_model` rejects
-        profile (`provider@profile:model`), pool (`provider@*:model`) and `chain:` names with
-        `Unknown model`, so those stay raw strings.
+        Profile (`provider@profile:model`), pool (`provider@*:model`) and `chain:` names stay raw
+        strings: core's `infer_model` rejects them with `Unknown model`.
         """
         if self.settings.strategy != 'summarization' or (name := self.settings.summarization_model) is None:
             return
