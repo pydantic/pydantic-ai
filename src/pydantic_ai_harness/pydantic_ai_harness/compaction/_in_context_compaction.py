@@ -14,15 +14,16 @@ from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
+from pydantic_ai._utils import has_yaml_structured_suffix, is_text_like_media_type
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
+    BinaryContent,
     CachePoint,
     CapabilityPart,
     CompactionPart,
-    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestAttempt,
@@ -529,9 +530,17 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
 
     The record's `<summary>` and `<quote>` elements are parsed from the model's reply, so a tool that returned text
     spelling them could get the model to copy a forged quote into it. That's any tool return or retry feedback,
-    whatever its content (text, or a value sent as JSON, which leaves `<` as it is), and data a capability carries at
-    `'none'` authority, such as a background tool's result or a sub-agent's report. Only a message holding such text
-    changes: the rest keeps the conversation's bytes, so the record request still reads the prompt cache up to it.
+    whatever its content (text, a value sent as JSON, which leaves `<` as it is, or a text file the model reads as
+    text), and a capability part at `'none'` authority, such as a background tool's result or a sub-agent's report.
+    Only a message holding such text changes: the rest keeps the conversation's bytes, so the record request still
+    reads the prompt cache up to it.
+
+    Left as they are: images, audio and video; a document given by URL, whose text only the model adapter or the
+    provider downloads; and a capability part whose kind renders something other than its `content`, such as core's
+    `StatePart`, which the application sets, since only the kind's own code knows how to rewrite what it renders.
+    Not `neutralize_tags` on these tags registered with `register_tag`: registration is process-wide, so every
+    frame `wrap` renders would escape them and every capability part spelling them, such as HTML with a `<summary>`,
+    would get a lookalike note, changing the conversation's own requests too.
     """
     if not any(_holds_record_tags(message) for message in messages):
         return messages
@@ -548,24 +557,18 @@ def _holds_record_tags(message: ModelMessage) -> TypeGuard[ModelRequest]:
 
 
 def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
-    if isinstance(part, DataCapabilityPart):
-        data_part: DataCapabilityPart[Any] = part  # pyright: ignore[reportUnknownVariableType]
-        return replace(data_part, content=_escaped(data_part.content)) if _spells_record_tags(data_part) else data_part
-    if isinstance(part, ToolReturnPart | RetryFeedbackPart) and _spells_record_tags(part):
-        return replace(part, content=_escaped(part.content))
-    return part
+    if not _spells_record_tags(part):
+        return part
+    content: Any = cast('Any', part).content  # every part `_spells_record_tags` accepts has one
+    return replace(part, content=_escaped(content))
 
 
 def _spells_record_tags(part: ModelRequestPart) -> bool:
     """Whether *part* carries text from outside the conversation that spells a tag the record is written in."""
-    if isinstance(part, DataCapabilityPart):
-        data_part: DataCapabilityPart[Any] = part  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(part, CapabilityPart):
+        content: object = getattr(part, 'content', None)
         # Only where `content` is what the model reads, as it is unless a kind renders something else.
-        return (
-            data_part.source.authority == 'none'
-            and data_part.model_content() is data_part.content
-            and _spells(data_part.content)
-        )
+        return part.source.authority == 'none' and part.model_content() is content and _spells(content)
     return isinstance(part, ToolReturnPart | RetryFeedbackPart) and _spells(part.content)
 
 
@@ -576,6 +579,8 @@ def _spells(value: object) -> bool:
             return _RECORD_TAG_OPENERS.search(value) is not None
         case TextContent():
             return _spells(value.content)
+        case BinaryContent() if (text := _file_text(value)) is not None:
+            return _spells(text)
         case dict():
             return any(_spells(key) or _spells(item) for key, item in cast('dict[object, object]', value).items())
         case list() | tuple():
@@ -595,6 +600,15 @@ def _escaped(value: Any) -> Any:
             return _RECORD_TAG_OPENERS.sub('&lt;', value)
         case TextContent():
             return replace(value, content=_escaped(value.content))
+        case BinaryContent():
+            # A text file, since it spells a tag. Rebuilt with its identifier, which is derived from the data otherwise.
+            text = _RECORD_TAG_OPENERS.sub('&lt;', value.data.decode())
+            return BinaryContent(
+                data=text.encode(),
+                media_type=value.media_type,
+                identifier=value.identifier,
+                vendor_metadata=value.vendor_metadata,
+            )
         case dict():
             return {_escaped(key): _escaped(item) for key, item in cast('dict[object, object]', value).items()}
         case list():
@@ -603,6 +617,17 @@ def _escaped(value: Any) -> Any:
             return tuple(_escaped(item) for item in cast('tuple[object, ...]', value))
         case _:
             return _escaped(tool_return_ta.dump_python(value, mode='json', by_alias=True))
+
+
+def _file_text(file: BinaryContent) -> str | None:
+    """The text of *file* when the model reads it as text, else `None`."""
+    media_type = file.media_type
+    if not (is_text_like_media_type(media_type) or has_yaml_structured_suffix(media_type)):
+        return None
+    try:
+        return file.data.decode()
+    except UnicodeDecodeError:
+        return None
 
 
 def _is_atom(value: object) -> bool:
