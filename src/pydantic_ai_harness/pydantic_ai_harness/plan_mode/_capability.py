@@ -201,7 +201,8 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
                 'Use `PlanMode` to start plan mode as `active` says, or pass `PlanModeGuard(active=False)` if your '
                 'code loads it. This will raise an error in the next major version of Pydantic AI Harness.',
                 category=HarnessDeprecationWarning,
-                stacklevel=2,
+                # `for_run` is called from the run's setup, so no caller frame is the user's binding.
+                stacklevel=1,
             )
         return self
 

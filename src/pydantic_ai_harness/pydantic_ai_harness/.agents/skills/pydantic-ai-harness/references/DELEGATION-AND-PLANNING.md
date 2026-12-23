@@ -148,7 +148,8 @@ it's deferred with `model_loadable=False`, so only code loads or unloads it. `Pl
 (unless history records it unloaded, or an earlier version's `plan_mode_approved` marker) and approval unloads it,
 both recorded in history, so approval holds for the conversation, across compaction. Switch it on or off mid-run with
 `AgentRun.load_capability('plan_mode')` / `unload_capability('plan_mode')`; an `active` function is followed as each
-run starts and before each model request (not after an approval in the same run). Read whether it's on with
+run starts and before each model request. After an approval, plan mode stays off for the rest of that run unless
+`on_approve` made the function return `False`. Read whether it's on with
 `guard.id in ctx.active_capability_ids`; `PlanModeGuard.is_active(ctx)` is deprecated. Without `HandleDeferredToolCalls`, include
 `DeferredToolRequests` in `output_type` so the run pauses and returns the held `exit_plan_mode` call instead of
 raising. On durable engines without external events (DBOS, Prefect), pass
