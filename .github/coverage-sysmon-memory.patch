@@ -1,0 +1,166 @@
+diff --git a/coverage/bytecode.py b/coverage/bytecode.py
+index f7952576..ec202359 100644
+--- a/coverage/bytecode.py
++++ b/coverage/bytecode.py
+@@ -7,0 +8 @@ from __future__ import annotations
++import array
+@@ -76,8 +77,29 @@ class ByteParser:
+-def bytes_to_lines(code: CodeType) -> dict[TOffset, TLineNo]:
+-    """Make a dict mapping byte code offsets to line numbers."""
+-    b2l = {}
+-    for bstart, bend, lineno in code.co_lines():
+-        if lineno is not None:
+-            for boffset in range(bstart, bend, 2):
+-                b2l[boffset] = lineno
+-    return b2l
++class ByteToLine:
++    """Map the byte code offsets of a code object to their line numbers.
++
++    The sysmon core keeps one of these for every code object it measures for
++    branches, for the whole run.  An array of one int per two-byte code unit is
++    much smaller than a dict, which needs an entry and often an int object for
++    each unit.
++
++    """
++
++    __slots__ = ("lines",)
++
++    def __init__(self, code: CodeType) -> None:
++        # co_lines() ranges start at 0 and follow each other with no gaps, so
++        # the code unit at offset N is at index N // 2.
++        self.lines = array.array("i")
++        for start, end, lineno in code.co_lines():
++            # -1 marks a code unit with no line number.
++            self.lines.extend([-1 if lineno is None else lineno] * ((end - start) // 2))
++
++    def get(self, offset: TOffset) -> TLineNo | None:
++        """The line number of the code unit at `offset`, or None if it has none."""
++        if offset < 0:
++            return None
++        try:
++            line = self.lines[offset // 2]
++        except IndexError:
++            return None
++        return line if line >= 0 else None
+@@ -148 +170 @@ class BranchArcResolver:
+-        byte_to_line: Mapping[TOffset, TLineNo],
++        byte_to_line: ByteToLine,
+diff --git a/coverage/sysmon.py b/coverage/sysmon.py
+index 56e8c4d8..6194379f 100644
+--- a/coverage/sysmon.py
++++ b/coverage/sysmon.py
+@@ -23 +23 @@ from coverage import env
+-from coverage.bytecode import BranchArcResolver, bytes_to_lines
++from coverage.bytecode import BranchArcResolver, ByteToLine
+@@ -176,3 +176,2 @@ class CodeInfo:
+-    tracing: bool
+-    file_data: TTraceFileData | None
+-    byte_to_line: dict[TOffset, TLineNo] | None
++    file_data: TTraceFileData
++    byte_to_line: ByteToLine | None
+@@ -213,2 +212 @@ class SysMonitor(Tracer):
+-        # A list of code_objects, just to keep them alive so that id's are
+-        # useful as identity.
++        # Keep traced code objects alive so that their id's are useful as identity.
+@@ -328,8 +326 @@ class SysMonitor(Tracer):
+-        code_info = self.code_infos.get(id(code))
+-        tracing_code: bool | None = None
+-        file_data: TTraceFileData | None = None
+-        if code_info is not None:
+-            tracing_code = code_info.tracing
+-            file_data = code_info.file_data
+-
+-        if tracing_code is None:
++        if id(code) not in self.code_infos:
+@@ -348,19 +339,16 @@ class SysMonitor(Tracer):
+-            tracing_code = disp.trace
+-            if tracing_code:
+-                tracename = disp.source_filename
+-                assert tracename is not None
+-                self.lock_data()
+-                try:
+-                    if tracename not in self.data:
+-                        self.data[tracename] = set()
+-                finally:
+-                    self.unlock_data()
+-                file_data = self.data[tracename]
+-                # byte_to_line is only read by the arc callbacks
+-                b2l = bytes_to_lines(code) if self.trace_arcs else None
+-            else:
+-                file_data = None
+-                b2l = None
+-
+-            code_info = CodeInfo(
+-                tracing=tracing_code,
++            if not disp.trace:
++                return DISABLE
++
++            tracename = disp.source_filename
++            assert tracename is not None
++            self.lock_data()
++            try:
++                if tracename not in self.data:
++                    self.data[tracename] = set()
++            finally:
++                self.unlock_data()
++            file_data = self.data[tracename]
++            # byte_to_line is only read by the arc callbacks
++            b2l = ByteToLine(code) if self.trace_arcs else None
++
++            self.code_infos[id(code)] = CodeInfo(
+@@ -371 +358,0 @@ class SysMonitor(Tracer):
+-            self.code_infos[id(code)] = code_info
+@@ -374,14 +361,11 @@ class SysMonitor(Tracer):
+-            if tracing_code:
+-                if self.stats is not None:
+-                    self.stats["start_tracing"] += 1
+-                events = sys.monitoring.events
+-                with self.lock:
+-                    if self.sysmon_on:
+-                        assert sys_monitoring is not None
+-                        local_events = events.LINE
+-                        if self.trace_arcs:
+-                            assert env.PYBEHAVIOR.branch_right_left
+-                            local_events |= (
+-                                events.PY_RETURN | events.BRANCH_RIGHT | events.BRANCH_LEFT
+-                            )
+-                        sys_monitoring.set_local_events(self.myid, code, local_events)
++            if self.stats is not None:
++                self.stats["start_tracing"] += 1
++            events = sys.monitoring.events
++            with self.lock:
++                if self.sysmon_on:
++                    assert sys_monitoring is not None
++                    local_events = events.LINE
++                    if self.trace_arcs:
++                        assert env.PYBEHAVIOR.branch_right_left
++                        local_events |= events.PY_RETURN | events.BRANCH_RIGHT | events.BRANCH_LEFT
++                    sys_monitoring.set_local_events(self.myid, code, local_events)
+@@ -389,5 +373,5 @@ class SysMonitor(Tracer):
+-                        if LOG:  # pragma: debugging
+-                            if code.co_filename not in {"<string>"}:
+-                                self.filename_code_ids[f"{code.co_filename}:{code.co_name}"].add(
+-                                    id(code)
+-                                )
++                    if LOG:  # pragma: debugging
++                        if code.co_filename not in {"<string>"}:
++                            self.filename_code_ids[f"{code.co_filename}:{code.co_name}"].add(
++                                id(code)
++                            )
+@@ -408,2 +392 @@ class SysMonitor(Tracer):
+-        # code_info is not None and code_info.file_data is not None, since we
+-        # wouldn't have enabled this event if they were.
++        # We only enable this event for code we've started tracing.
+@@ -423,4 +406,2 @@ class SysMonitor(Tracer):
+-        # It should be true that code_info is not None and code_info.file_data
+-        # is not None, since we wouldn't have enabled this event if they were.
+-        # But somehow code_info can be None here, so we have to check.
+-        if code_info is not None and code_info.file_data is not None:
++        # Somehow code_info can be None here, so we have to check.
++        if code_info is not None:
+@@ -437,2 +417,0 @@ class SysMonitor(Tracer):
+-        # code_info is not None and code_info.file_data is not None, since we
+-        # wouldn't have enabled this event if they were.
+@@ -452,2 +430,0 @@ class SysMonitor(Tracer):
+-        # code_info is not None and code_info.file_data is not None, since we
+-        # wouldn't have enabled this event if they were.
