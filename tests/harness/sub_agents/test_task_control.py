@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -2191,20 +2192,41 @@ class TestSubAgentWorker:
         remote = Agent(FunctionModel(endless))
 
         @remote.tool
-        def noop(ctx: RunContext[None]) -> str:
+        def noop(ctx: RunContext[object]) -> str:
             deadlines.append(ctx.deadline)
             return 'ok'
 
         transport = InMemoryTransport()
         worker = SubAgentWorker(agents={'remote': remote}, transport=transport, deps=None)
-        parent, _ = remote_parent(transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return)
+        parent, recorder = remote_parent(
+            transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return
+        )
+        limits = UsageLimits(
+            request_limit=4,
+            tool_calls_limit=10,
+            total_tokens_limit=1_000,
+            cost_limit=Decimal(1),
+            per_request_input_tokens_limit=500,
+        )
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with serving(worker):
                 before = datetime.now(UTC)
                 # The worker's three requests use the rest, so the delegating run can't make its next one.
-                with pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
-                    await parent.run('Go.', usage_limits=UsageLimits(request_limit=4), timeout=600)
+                with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
+                    await parent.run('Go.', usage_limits=limits, timeout=600)
                 after = datetime.now(UTC)
+        # The delegating run's request and tokens come off, and so does the `delegate_task` call, reserved while it runs.
+        # It reported no cost, so the cost limit is sent whole. The per-request cap applies to each request on its own, so
+        # it's sent as is.
+        delegating = next(message for message in messages if isinstance(message, ModelResponse))
+        [assigned] = recorder.of(TaskAssignedEvent)
+        assert assigned.usage_limits == UsageLimits(
+            request_limit=3,
+            tool_calls_limit=9,
+            total_tokens_limit=1_000 - delegating.usage.total_tokens,
+            cost_limit=Decimal(1),
+            per_request_input_tokens_limit=500,
+        )
         assert len(sent) == 3
         # The delegating run's deadline reaches the worker's run, as a local task inherits it: the worker turns it into
         # a timeout, so it's the delegating run's 600s, give or take the time the task took to reach the worker.

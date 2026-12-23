@@ -1493,6 +1493,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return exhausted
         task_id = resume or _new_task_id(ctx, owner)
         start_type = TaskAssignedEvent if previous is None else TaskResumedEvent
+        # A worker counts from zero, so it's sent what's left of the limits its usage is added to.
+        sent_limits = ctx.usage_limits
+        if self._forward_usage and sent_limits is not None:
+            sent_limits = _remaining_limits(ctx.usage, sent_limits)
         # The task counts as running while listeners see it, so concurrent delegations can't overrun the limit.
         with owner.starting(conversation_id):
             # The observer gets the start once the task runs, so a vetoed start reaches only listeners.
@@ -1511,10 +1515,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task_authority=task_authority,
                     steering_authority=task_authority,
                     forward_events=self._forward_events,
-                    # A worker counts from zero, so it's sent what's left of the limits its usage is added to.
-                    usage_limits=_remaining_limits(ctx.usage, ctx.usage_limits)
-                    if self._forward_usage and ctx.usage_limits is not None
-                    else ctx.usage_limits,
+                    usage_limits=sent_limits,
                     deadline=ctx.deadline,
                 ),
             )
