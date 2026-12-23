@@ -1308,7 +1308,7 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ReportStaleFiles': CapabilityCase(
         Combines(
-            'one stale-files notice per request; two would each send their own',
+            'one stale-files statement per run; two would each state the same key',
             lambda: (
                 ReportStaleFiles[None](max_tracked_files=50).with_authority('none'),
                 ReportStaleFiles[None](max_reported_files=5),
