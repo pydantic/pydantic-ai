@@ -758,7 +758,7 @@ async def test_a_settings_menu_that_returns_none_is_no_menu(tmp_path: Path) -> N
     (harness.store.plugins_dir / 'maybe.py').write_text(MAYBE_DECLARED)
     await harness.loader.load('maybe', reason='enabled')
     [info] = harness.loader.listing()
-    assert (info.has_menu, info.settings_menu, harness.loader.configurable('maybe')) == (False, False, False)
+    assert (info.settings_menu, harness.loader.configurable('maybe')) == (False, False)
     with pytest.raises(ValueError, match='Plugin maybe has no settings menu'):
         await harness.loader.configure('maybe')
 
