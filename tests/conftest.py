@@ -1430,7 +1430,8 @@ def _started_prefect_harness() -> Generator[None]:
     instances = SubprocessASGIServer._instances  # pyright: ignore[reportPrivateUsage]
     default_server = instances.get(None)
     with ExitStack() as stack:
-        for attempt in range(1, _PREFECT_HARNESS_ATTEMPTS + 1):
+        # The last attempt either breaks or raises, so the loop never runs out.
+        for attempt in range(1, _PREFECT_HARNESS_ATTEMPTS + 1):  # pragma: no branch
             try:
                 stack.enter_context(prefect_test_harness(server_startup_timeout=120))
             except Exception:
