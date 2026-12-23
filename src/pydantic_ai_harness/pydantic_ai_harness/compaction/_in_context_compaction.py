@@ -8,7 +8,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, cast
 
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
@@ -19,16 +19,22 @@ from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import (
+    CachePoint,
     CapabilityPart,
     CompactionPart,
+    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestAttempt,
+    ModelRequestPart,
     ModelResponse,
     RetryFeedbackPart,
     SystemPromptPart,
+    TextContent,
     ToolReturnPart,
     UserPromptPart,
+    is_multi_modal_content,
+    tool_return_ta,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
@@ -519,38 +525,89 @@ _RECORD_TAG_OPENERS = re.compile(r'<(?=\s*/?\s*(?:quote|summary|compaction)\b)',
 
 
 def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """*messages* with the `<` of each tag the record is written in escaped in a tool's text output.
+    """*messages* with the `<` of each tag the record is written in escaped in text from outside the conversation.
 
     The record's `<summary>` and `<quote>` elements are parsed from the model's reply, so a tool that returned text
-    spelling them could get the model to copy a forged quote into it. Only a message holding such text changes: the
-    rest keeps the conversation's bytes, so the record request still reads the prompt cache up to it.
+    spelling them could get the model to copy a forged quote into it. That's any tool return or retry feedback,
+    whatever its content (text, or a value sent as JSON, which leaves `<` as it is), and data a capability carries at
+    `'none'` authority, such as a background tool's result or a sub-agent's report. Only a message holding such text
+    changes: the rest keeps the conversation's bytes, so the record request still reads the prompt cache up to it.
     """
-    if not any(
-        isinstance(message, ModelRequest) and any(map(_spells_record_tags, message.parts)) for message in messages
-    ):
+    if not any(_holds_record_tags(message) for message in messages):
         return messages
     return [
-        replace(
-            message,
-            parts=[
-                replace(part, content=_RECORD_TAG_OPENERS.sub('&lt;', part.content))
-                if _spells_record_tags(part)
-                else part
-                for part in message.parts
-            ],
-        )
-        if isinstance(message, ModelRequest)
+        replace(message, parts=[_without_part_lookalikes(part) for part in message.parts])
+        if _holds_record_tags(message)
         else message
         for message in messages
     ]
 
 
-def _spells_record_tags(part: object) -> TypeGuard[ToolReturnPart]:
-    return (
-        isinstance(part, ToolReturnPart)
-        and isinstance(part.content, str)
-        and _RECORD_TAG_OPENERS.search(part.content) is not None
-    )
+def _holds_record_tags(message: ModelMessage) -> TypeGuard[ModelRequest]:
+    return isinstance(message, ModelRequest) and any(map(_spells_record_tags, message.parts))
+
+
+def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
+    if isinstance(part, DataCapabilityPart):
+        data_part: DataCapabilityPart[Any] = part  # pyright: ignore[reportUnknownVariableType]
+        return replace(data_part, content=_escaped(data_part.content)) if _spells_record_tags(data_part) else data_part
+    if isinstance(part, ToolReturnPart | RetryFeedbackPart) and _spells_record_tags(part):
+        return replace(part, content=_escaped(part.content))
+    return part
+
+
+def _spells_record_tags(part: ModelRequestPart) -> bool:
+    """Whether *part* carries text from outside the conversation that spells a tag the record is written in."""
+    if isinstance(part, DataCapabilityPart):
+        data_part: DataCapabilityPart[Any] = part  # pyright: ignore[reportUnknownVariableType]
+        # Only where `content` is what the model reads, as it is unless a kind renders something else.
+        return (
+            data_part.source.authority == 'none'
+            and data_part.model_content() is data_part.content
+            and _spells(data_part.content)
+        )
+    return isinstance(part, ToolReturnPart | RetryFeedbackPart) and _spells(part.content)
+
+
+def _spells(value: object) -> bool:
+    """Whether *value*, as the model reads it, spells a tag the record is written in."""
+    match value:
+        case str():
+            return _RECORD_TAG_OPENERS.search(value) is not None
+        case TextContent():
+            return _spells(value.content)
+        case dict():
+            return any(_spells(key) or _spells(item) for key, item in cast('dict[object, object]', value).items())
+        case list() | tuple():
+            return any(map(_spells, cast('Sequence[object]', value)))
+        case _ if _is_atom(value):
+            return False
+        case _:
+            return _spells(tool_return_ta.dump_python(value, mode='json', by_alias=True))
+
+
+def _escaped(value: Any) -> Any:
+    """*value* with the `<` of each tag the record is written in escaped, a value sent as JSON as its JSON data."""
+    if not _spells(value):
+        return value
+    match value:
+        case str():
+            return _RECORD_TAG_OPENERS.sub('&lt;', value)
+        case TextContent():
+            return replace(value, content=_escaped(value.content))
+        case dict():
+            return {_escaped(key): _escaped(item) for key, item in cast('dict[object, object]', value).items()}
+        case list():
+            return [_escaped(item) for item in cast('list[object]', value)]
+        case tuple():
+            return tuple(_escaped(item) for item in cast('tuple[object, ...]', value))
+        case _:
+            return _escaped(tool_return_ta.dump_python(value, mode='json', by_alias=True))
+
+
+def _is_atom(value: object) -> bool:
+    """Whether *value* can't hold text the model reads as such: a file, a cache point, a number or `None`."""
+    return value is None or isinstance(value, int | float | CachePoint) or is_multi_modal_content(value)
 
 
 def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation_id: str | None) -> list[ModelMessage]:
