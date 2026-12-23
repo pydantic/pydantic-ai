@@ -85,12 +85,12 @@ Both built-in networks keep deduplication history (`max_pending * 4` recent ackn
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
 
-For send-only or deferred peer tools, use `OutboundPeers` over any `PeerOutboxNetwork` (both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement it alongside `PeerNetwork`). `OutboundPeers` keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, and defaults to `id='outbound_peers'` so it pairs cleanly with an always-on receiving `Peers(network, tools=())`:
+For send-only or deferred peer tools, use `OutboundPeers` over any `PeerOutboxNetwork` or `PeerNetwork` (both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement `PeerOutboxNetwork`, and custom `PeerNetwork` implementations are adapted automatically via `endpoint(address)`). `OutboundPeers` keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, and defaults to `id='outbound_peers'` so it pairs cleanly with an always-on receiving `Peers(network, tools=())`:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai_harness import Peers
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, OutboundPeers
+from pydantic_ai_harness import OutboundPeers, Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork
 
 network = InMemoryPeerNetwork()
 assistant = Agent(
@@ -103,7 +103,7 @@ assistant = Agent(
 )
 ```
 
-On scalable multi-tenant servers or hosts that drain incoming peer messages through their own unified inbox, implement only `PeerOutboxNetwork` and `PeerOutbox` for `OutboundPeers`, and deliver agent-authored peer messages into the inbox with `PeerMessagePart.from_message(message)` (use a distinct capability part for non-agent sources such as Slack or webhooks). Pass `deduplicate_in_run=False` on `Peers` or `OutboundPeers` if a multi-turn run may legitimately send identical text to the same peer twice (retries are still deduplicated by `idempotency_key`).
+On scalable multi-tenant servers or hosts that drain incoming peer messages through their own unified inbox, implement only `PeerOutboxNetwork` and `PeerOutbox` for `OutboundPeers`. When the host drains its inbox, pass each agent-authored peer message into the run as a `PeerMessagePart.from_message(message)` part (for example via `ctx.enqueue(PeerMessagePart.from_message(message))` in a capability hook or as its own part in the run's `ModelRequest`; use a distinct capability part for non-agent sources such as Slack or webhooks). Pass `deduplicate_in_run=False` on `Peers` or `OutboundPeers` if a multi-turn run may legitimately send identical text to the same peer twice (retries are still deduplicated by `idempotency_key`).
 
 ## Multi-process and custom networks
 
@@ -172,7 +172,7 @@ Find peer messages in history by type or with `read_peer_message(part)`, which r
 
 ## Limits and scope
 
-`MAX_MESSAGE_BYTES` (16384 UTF-8 bytes) and `MAX_PENDING` (50) are public transport contract defaults. A host network can use them to reject oversized messages and bound incoming queues. `Peers` also defaults to `max_messages_per_run=10` (outbound sends) and `max_listed=30`. Only delivered or queued messages count toward `max_messages_per_run`. Sending the same text to the same peer twice in one run, or exceeding the limit, tells the model without sending the message. All limits must be positive. See the [peer API reference](https://pydantic.dev/docs/ai/harness/peers/#api-reference) for the host-facing transport types and helpers.
+`MAX_MESSAGE_BYTES` (16384 UTF-8 bytes) and `MAX_PENDING` (50) are public transport contract defaults. A host network can use them to reject oversized messages and bound incoming queues. `Peers` and `OutboundPeers` also default to `max_messages_per_run=10` (outbound sends), `max_listed=30`, and `deduplicate_in_run=True`. Only delivered or queued messages count toward `max_messages_per_run`. Sending the same text to the same peer twice in one run (when `deduplicate_in_run=True`), or exceeding the limit, tells the model without sending the message. All limits must be positive. See the [peer API reference](https://pydantic.dev/docs/ai/harness/peers/#api-reference) for the host-facing transport types and helpers.
 
 Unlike [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/), `Peers` does not create a child run, forward dependencies or usage, or wait for another agent's result. Delivery is observable through `EnqueuedMessagesEvent`; the host can inspect `await network.list_pending(address)` for outstanding messages.
 

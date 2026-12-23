@@ -448,11 +448,11 @@ Always pass both `allow_discover` and `allow_send` whenever one built-in network
 
 Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions.
 
-**4. Send-only / deferred peer tools & unified-inbox hosts:**
+### OutboundPeers
 
-Use `OutboundPeers` (`from pydantic_ai_harness.peers import OutboundPeers`, defaults to `id='outbound_peers'`) to keep `list_peers` and `send_message` out of cold prompts without touching the inbox:
-- On `InMemoryPeerNetwork` or `SqlitePeerNetwork` (both implement `PeerOutboxNetwork` alongside `PeerNetwork`), pair `OutboundPeers(network, defer_loading=True, description=...)` with an always-on receiving `Peers(network, tools=())`.
-- On a scalable multi-tenant server or unified-inbox host, implement `PeerOutboxNetwork` (`outbox(address) -> PeerOutbox`) with bounded `search(query, *, limit)`, `resolve(to, *, limit)`, and `send(request: PeerSendRequest)`, wire `OutboundPeers(outbox_network, address=..., defer_loading=True)`, and construct agent-authored incoming peer parts via `PeerMessagePart.from_message(message)`.
+Use `OutboundPeers` (`from pydantic_ai_harness import OutboundPeers`, defaults to `id='outbound_peers'`) to keep `list_peers` and `send_message` out of cold prompts without touching the inbox:
+- On any `PeerOutboxNetwork` or `PeerNetwork` (including `InMemoryPeerNetwork`, `SqlitePeerNetwork`, or a custom `PeerNetwork`), pair `OutboundPeers(network, defer_loading=True, description=...)` with an always-on receiving `Peers(network, tools=())`.
+- On a scalable multi-tenant server or unified-inbox host, implement `PeerOutboxNetwork` (`outbox(address) -> PeerOutbox`) with bounded `search(query, *, limit)`, `resolve(to, *, limit)`, and `send(request: PeerSendRequest)`, wire `OutboundPeers(outbox_network, address=..., defer_loading=True)`, and when draining the host inbox pass each agent-authored peer message into the run as `PeerMessagePart.from_message(message)`.
 
 ### Implementing a custom `PeerNetwork` or `PeerOutboxNetwork` (e.g. Postgres)
 

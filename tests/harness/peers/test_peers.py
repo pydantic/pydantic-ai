@@ -1717,7 +1717,7 @@ class TestOutboundPeers:
         outbox = _FakeOutbox([], [])
         net = _FakeOutboxNetwork(outbox)
 
-        with pytest.raises(UserError, match='limits must be positive'):
+        with pytest.raises(UserError, match='OutboundPeers limits must be positive'):
             OutboundPeers(net, max_listed=0)
         with pytest.raises(UserError, match='at least one tool'):
             OutboundPeers(net, tools=())
@@ -1725,7 +1725,7 @@ class TestOutboundPeers:
             OutboundPeers(object())  # type: ignore[arg-type]
         with pytest.raises(UserError, match='PeerNetwork'):
             Peers(net)  # type: ignore[arg-type]
-        with pytest.raises(UserError, match='needs a static `address`'):
+        with pytest.raises(UserError, match='`OutboundPeers` needs a static `address`'):
             Agent(TestModel(call_tools=[]), capabilities=[OutboundPeers(net)])
 
         cap = OutboundPeers(net, address='me')
@@ -1736,7 +1736,7 @@ class TestOutboundPeers:
         assert OutboundPeers(net, address='me', tools=['send_message']).get_instructions() is not None
 
         empty_addr = Agent(TestModel(call_tools=[]), capabilities=[OutboundPeers(net, address=lambda _ctx: '')])
-        with pytest.raises(UserError, match='empty address'):
+        with pytest.raises(UserError, match=r'`OutboundPeers\(address=\.\.\.\)` resolver returned an empty address'):
             await empty_addr.run('go')
 
         named = Agent(
@@ -1804,6 +1804,44 @@ class TestOutboundPeers:
         delivery = await outbox.send(PeerSendRequest(recipient='bob-id', text='from sqlite', idempotency_key='sk1'))
         assert delivery.status == 'queued'
         assert [m.text for m in await sqlite_net.list_pending('bob-id')] == ['from sqlite']
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_works_on_minimal_custom_peer_network_without_outbox_method(self) -> None:
+        inner = InMemoryPeerNetwork()
+        await inner.register('alice')
+        await inner.register('bob', title='Worker')
+        await inner.deliver(
+            sender=PeerSender(id='bob', handle='bob'), recipient='alice', text='from custom net', idempotency_key='k0'
+        )
+
+        class _EndpointOnlyNetwork:
+            def endpoint(self, address: str) -> PeerEndpoint:
+                return inner.endpoint(address)
+
+        custom_net = _EndpointOnlyNetwork()
+        assert not isinstance(custom_net, PeerOutboxNetwork)
+        calls = [
+            ToolCallPart('load_capability', {'id': 'outbound_peers'}, tool_call_id='c0'),
+            ToolCallPart('list_peers', {'query': 'work'}, tool_call_id='c1'),
+            ToolCallPart('send_message', {'to': 'bob', 'text': 'hello via endpoint'}, tool_call_id='c2'),
+        ]
+        alice = Agent(
+            _script_model(calls),
+            name='alice',
+            capabilities=[
+                Peers(custom_net, tools=()),
+                OutboundPeers(custom_net, defer_loading=True, description='Find and message peers.'),
+            ],
+        )
+        res = await alice.run('go')
+        assert [
+            pm.text
+            for m in res.all_messages()
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if (pm := read_peer_message(p)) is not None
+        ] == ['from custom net']
+        assert [m.text for m in await inner.list_pending('bob')] == ['hello via endpoint']
 
     async def test_deduplicate_in_run_false_on_peer_network(self) -> None:
         net = InMemoryPeerNetwork()

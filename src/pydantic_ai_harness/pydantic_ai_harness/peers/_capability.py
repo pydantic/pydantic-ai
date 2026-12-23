@@ -31,7 +31,7 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset, ToolsetTool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.peers._message import PeerMessagePart, read_peer_message
-from pydantic_ai_harness.peers._network import InMemoryPeerNetwork
+from pydantic_ai_harness.peers._network import InMemoryPeerNetwork, _EndpointOutbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     PeerDelivery,
@@ -181,7 +181,7 @@ class _PeersCommon(AbstractCapability[AgentDepsT], ABC):
 
     def _validate_base(self) -> None:
         if min(self.max_messages_per_run, self.max_message_bytes, self.max_listed) < 1:
-            raise UserError('Peers limits must be positive.')
+            raise UserError(f'{type(self).__name__} limits must be positive.')
         self._enabled_tools = _resolve_tools(self.tools)
 
     @classmethod
@@ -201,7 +201,9 @@ class _PeersCommon(AbstractCapability[AgentDepsT], ABC):
             return copied, None
         static_addr = self.address or agent.name
         if not static_addr:
-            raise UserError('`Peers` needs a static `address`, a per-run `address=` resolver, or an agent `name`.')
+            raise UserError(
+                f'`{type(self).__name__}` needs a static `address`, a per-run `address=` resolver, or an agent `name`.'
+            )
         copied._bound_static_address = static_addr
         return copied, static_addr
 
@@ -212,7 +214,7 @@ class _PeersCommon(AbstractCapability[AgentDepsT], ABC):
         if callable(self.address):
             resolved = self.address(ctx)
             if not resolved:
-                raise UserError('`Peers(address=...)` resolver returned an empty address.')
+                raise UserError(f'`{type(self).__name__}(address=...)` resolver returned an empty address.')
             state.address = resolved
             return resolved
         addr = self._bound_static_address or self.address or self._agent_name
@@ -259,20 +261,21 @@ class _PeersCommon(AbstractCapability[AgentDepsT], ABC):
 
 @dataclass
 class OutboundPeers(_PeersCommon[AgentDepsT]):
-    """Send-only peer discovery and messaging over a `PeerOutboxNetwork`, without claiming or reading an inbox.
+    """Send-only peer discovery and messaging over a `PeerOutboxNetwork` or `PeerNetwork`, without claiming or reading an inbox.
 
     Use `OutboundPeers` when outbound tools should be deferred (`defer_loading=True`) independently
     of an always-on receiving `Peers(network, tools=())`, or on scalable multi-tenant servers whose
-    host drains incoming peer messages through its own unified inbox (constructing parts with
-    `PeerMessagePart.from_message`). Both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement
-    `PeerOutboxNetwork` alongside `PeerNetwork`.
+    host drains incoming peer messages through its own unified inbox (passing each message into the
+    run as `PeerMessagePart.from_message(message)`). Accepts any `PeerOutboxNetwork` (including
+    `InMemoryPeerNetwork` and `SqlitePeerNetwork`) or any `PeerNetwork` (wrapping `endpoint(address)`
+    inside durable operations when the network does not implement `outbox(address)`).
 
     Defaults to `id='outbound_peers'` so it pairs cleanly with `Peers(network, tools=())` (whose
     default `id` is `'peers'`) on the same agent without an id conflict.
     """
 
-    network: PeerOutboxNetwork
-    """Shared `PeerOutboxNetwork` providing one bound `PeerOutbox` per authenticated address."""
+    network: PeerOutboxNetwork | PeerNetwork
+    """Shared `PeerOutboxNetwork` or `PeerNetwork` providing outbound peer lookup and sending per address."""
     _: KW_ONLY
     id: str | None = 'outbound_peers'
 
@@ -282,18 +285,23 @@ class OutboundPeers(_PeersCommon[AgentDepsT]):
         self._validate_base()
         if not self._enabled_tools:
             raise UserError('`OutboundPeers` requires at least one tool in `tools`.')
-        if not isinstance(self.network, PeerOutboxNetwork):
-            raise UserError('`OutboundPeers` requires a `PeerOutboxNetwork`, which implements `outbox(address)`.')
+        if not isinstance(self.network, (PeerOutboxNetwork, PeerNetwork)):
+            raise UserError(
+                '`OutboundPeers` requires a `PeerOutboxNetwork` or `PeerNetwork`, '
+                'which implements `outbox(address)` or `endpoint(address)`.'
+            )
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
         copied, _ = self._bind_agent_copy(agent)
         return copied
 
     def _get_outbox(self, address: str) -> PeerOutbox:
-        outbox = self.network.outbox(address)
-        if not isinstance(outbox, PeerOutbox):
-            raise UserError('`OutboundPeers` requires `network.outbox(address)` to return a `PeerOutbox`.')
-        return outbox
+        if isinstance(self.network, PeerOutboxNetwork):
+            outbox = self.network.outbox(address)
+            if not isinstance(outbox, PeerOutbox):
+                raise UserError('`OutboundPeers` requires `network.outbox(address)` to return a `PeerOutbox`.')
+            return outbox
+        return _EndpointOutbox(endpoint=self.network.endpoint(address))
 
     @durable_operation(name='search_peers')
     async def _search_peers(self, ctx: RunContext[AgentDepsT], address: str, query: str, limit: int) -> list[PeerInfo]:

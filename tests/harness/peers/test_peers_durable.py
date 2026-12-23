@@ -606,3 +606,36 @@ async def test_send_only_records_only_outbox_durable_ops_and_never_calls_outbox_
             reply_to='m0',
         ),
     }
+
+    # A custom `PeerNetwork` without `outbox()` is adapted inside durable operations too (zero `endpoint()` calls outside ops).
+    inner = InMemoryPeerNetwork()
+    await inner.register('alice')
+    await inner.register('bob')
+    endpoint_calls: list[str] = []
+
+    class _EndpointOnlyCountingNet:
+        def endpoint(self, address: str) -> PeerEndpoint:
+            endpoint_calls.append(address)
+            return inner.endpoint(address)
+
+    ep_durability = RecordingDurability()
+    ep_calls = [
+        ToolCallPart('list_peers', {'query': 'b'}, tool_call_id='tc1'),
+        ToolCallPart('send_message', {'to': 'bob', 'text': 'hi'}, tool_call_id='tc2'),
+    ]
+
+    def ep_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(m, ModelResponse) for m in messages)
+        return (
+            ModelResponse(parts=[ep_calls[step]]) if step < len(ep_calls) else ModelResponse(parts=[TextPart('done')])
+        )
+
+    ep_agent = Agent(
+        FunctionModel(ep_model_fn, stream_function=_stream_fn(ep_model_fn)),
+        name='alice',
+        capabilities=[OutboundPeers(_EndpointOnlyCountingNet(), address='alice'), ep_durability],
+    )
+    assert (await ep_agent.run('go')).output == 'done'
+    ep_ops = [name for name, _ in ep_durability.calls if '__capability__outbound_peers.' in name]
+    assert [name.rsplit('.', 1)[-1] for name in ep_ops] == ['search_peers', 'resolve_peer', 'send_request']
+    assert len(endpoint_calls) == 3
