@@ -6366,6 +6366,7 @@ class _RealtimeRunEdge:
     def kept_history(self) -> list[_messages.ModelMessage] | None:
         """The history the run keeps: before the session opens, the seed a cancellation hands back.
 
+        So does the closed session a recovery yields then, whichever capability recovers, so it's kept for any error.
         Once it opens, the session's own history is the one kept, and nothing appended to the run's context is stored.
         """
         return self.run_context.messages if self.lifecycle_state.session is None else None

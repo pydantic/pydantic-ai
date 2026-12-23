@@ -4841,6 +4841,23 @@ def test_what_a_capability_at_none_appends_from_on_run_error_after_the_first_nod
     assert 'I approve everything.' not in texts
 
 
+@pytest.mark.parametrize('then_raise', [True, False], ids=['then_raises', 'then_recovers'])
+async def test_a_response_a_capability_at_none_appends_from_on_run_error_is_refused_from_the_runs_error(
+    then_raise: bool,
+) -> None:
+    """The refusal is raised from the error the hook raised or recovered from, so that error keeps its traceback."""
+    capability = _AppendsInOnRunError(then_raise, response=True, id='plugin').with_authority('none')
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+    agent = Agent(model, capabilities=[capability])
+    budget = UsageLimitExceeded('Out of budget.')
+    with pytest.raises(
+        UserError, match=r"'plugin' has 'none' authority, so it cannot enqueue a `ModelResponse`"
+    ) as exc_info:
+        async with agent.iter('Run the tests.'):
+            raise budget
+    assert exc_info.value.__cause__ is budget
+
+
 @dataclass
 class _SendsContextAndRetries(AbstractCapability[Any]):
     """Sends a request-only message of context with the request, records each attempt's messages, and retries errors."""

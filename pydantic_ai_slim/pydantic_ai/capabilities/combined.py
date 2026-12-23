@@ -937,10 +937,10 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             try:
                 recovered = await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
-                _hold_added_to(history)
+                _hold_added_on_run_error(history, new_error)
                 error = new_error
                 continue
-            _hold_added_to(history)
+            _hold_added_on_run_error(history, error)
             return recovered
         raise error
 
@@ -2384,6 +2384,17 @@ def _hold_added_to(history: _RunHistory | _AttemptEdits | None) -> None:
     """
     if history is not None:
         history.hold_added()
+
+
+def _hold_added_on_run_error(history: _RunHistory | None, error: BaseException) -> None:
+    """Hold what an `on_run_error` hook added to the run's history, when it's held.
+
+    A refusal is raised from `error`, the one the hook raised or recovered from, so the run's error keeps its traceback.
+    """
+    try:
+        _hold_added_to(history)
+    except UserError as refused:
+        raise refused from error
 
 
 async def _request_hook_held(
