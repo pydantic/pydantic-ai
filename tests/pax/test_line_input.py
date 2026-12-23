@@ -3,7 +3,8 @@
 import asyncio
 import io
 import re
-from collections.abc import Generator
+import time
+from collections.abc import Callable, Generator
 
 import pytest
 from prompt_toolkit.application import create_app_session
@@ -14,7 +15,7 @@ from rich.text import Text
 
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output, without_terminal
 from pydantic_ai_pax.ui.prompt.line_input import LineInput, read_line
-from pydantic_ai_pax.ui.prompt.prompt_surface import INLINE_OFF, LEAVE, PromptSurface
+from pydantic_ai_pax.ui.prompt.prompt_surface import FRAME_INTERVAL, INLINE_OFF, LEAVE, PromptSurface
 from pydantic_ai_pax.ui.prompt.question_input import Paste, TranscriptKey
 from tests.pax.surface_terminal import SurfaceTerminal
 
@@ -29,26 +30,44 @@ def key_pipe(monkeypatch: pytest.MonkeyPatch) -> Generator[PipeInput]:
         yield pipe
 
 
-def live_console(terminal: SurfaceTerminal) -> tuple[PromptSurface, Console]:
+def live_console(
+    terminal: SurfaceTerminal, *, clock: Callable[[], float] = time.monotonic
+) -> tuple[PromptSurface, Console]:
     """The live editor's surface as a slash command finds it: painted once, then released."""
-    surface = PromptSurface(output=terminal, size=lambda: (terminal.width, terminal.height))
+    surface = PromptSurface(output=terminal, size=lambda: (terminal.width, terminal.height), clock=clock)
     surface.paint(('> /login',))
     surface.release()
     return surface, Console(file=surface, width=terminal.width, height=terminal.height, color_system=None)
 
 
-async def test_output_printed_before_the_prompt_stays_on_screen(key_pipe: PipeInput) -> None:
-    """A plugin's sign-in URL was invisible: its prompt drew on the main screen, away from the transcript."""
+@pytest.mark.parametrize(
+    'past_frame_interval', [False, True], ids=['within the frame interval', 'past the frame interval']
+)
+async def test_output_printed_before_the_prompt_stays_on_screen(key_pipe: PipeInput, past_frame_interval: bool) -> None:
+    """A plugin's sign-in URL was invisible: its prompt drew on the main screen, away from the transcript.
+
+    Within the frame interval the URL is held until the prompt releases it into scrollback; past it,
+    the print itself reaches scrollback, and releasing the prompt only restores the cursor and wrap.
+    """
     terminal = SurfaceTerminal(width=80, height=24)
-    surface, console = live_console(terminal)
+    now = [1000.0]
+    surface, console = live_console(terminal, clock=lambda: now[0])
     key_pipe.send_text('the-code\r')
+    if past_frame_interval:
+        now[0] += FRAME_INTERVAL + 1
     with holding_output(surface.held):
         console.print(URL)
         assert await read_line(PROMPT, console=console) == 'the-code'
     assert not terminal.alternate, 'a compact panel stays compact'
     assert LEAVE not in terminal.getvalue(), 'the panel stays on screen'
     assert [line for line in terminal.lines() if line] == [URL], 'the answered prompt is erased'
-    assert terminal.getvalue().endswith(INLINE_OFF + URL + '\r\n'), 'the cursor shows and lines wrap again'
+    if past_frame_interval:
+        assert terminal.getvalue().endswith(INLINE_OFF), 'the cursor shows and lines wrap again'
+        assert terminal.getvalue().index(URL) < terminal.getvalue().index('Or paste the address'), (
+            'the URL reached scrollback at print time, before the prompt painted'
+        )
+    else:
+        assert terminal.getvalue().endswith(INLINE_OFF + URL + '\r\n'), 'the cursor shows and lines wrap again'
 
 
 async def test_hidden_answer_is_counted_and_pastes_join_into_one_line(key_pipe: PipeInput) -> None:
