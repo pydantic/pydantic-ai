@@ -82,7 +82,9 @@ DEFAULT_EDIT_COMMANDS: tuple[str, ...] = (
     r'(?<![\w-])(?:python3?\s+(?:-c|-)(?=\s|$)|(?:node|ruby|perl)\s+-e\b)',
     r'(?<![\d&>-])>>?(?!&|\s*/dev/null)',
 )
-"""Regular expressions for the commands that count as edits, searched for anywhere outside quoted strings."""
+"""Regular expressions for the commands that count as edits, searched for anywhere outside quoted strings, and
+again in the command with the options `git` takes before its subcommand removed, quoted values read first, so
+`git -C "sub dir" reset --hard` counts like `git reset --hard`."""
 
 _ASSIGNMENTS = re.compile(r'^(?:env\s+)?(?:\w+=\S*\s+)*')
 _MASKING = re.compile(r'[|&]')
@@ -295,10 +297,11 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         return isinstance(command, str) and self._is_edit_command(command)
 
     def _is_edit_command(self, command: str) -> bool:
-        unquoted = _QUOTED.sub('', command)
-        # `git -C sub reset --hard` runs `git reset`, so the edit patterns also see the command without git's options.
-        readings = _command_readings(unquoted, (('git', _GIT_GLOBAL_OPTIONS),))
-        return any(pattern.search(reading) for reading in readings for pattern in self._edit)
+        # `git -C sub reset --hard` runs `git reset`, so the edit patterns also see the command without git's
+        # options. Readings come first, quoted strings removed after, so a quoted option value keeps the
+        # subcommand from being read as that value, as in `git -C "sub dir" reset --hard`.
+        readings = _command_readings(command, (('git', _GIT_GLOBAL_OPTIONS),))
+        return any(pattern.search(_QUOTED.sub('', reading)) for reading in readings for pattern in self._edit)
 
     def _record_command(
         self, ledger: _Ledger, command: str, edits_before: int | None, result: object, *, background: bool

@@ -129,146 +129,89 @@ _SHELL_WORDS = (
 """One shell word under two readings of a backslash: escaping the next character, as POSIX shells do, and part of a
 value, as in the Windows path `C:\\repo\\`. Every repeat in a word is possessive, so a word has one reading."""
 
-_GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
-"""The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
-_GIT_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`git` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
 
-Any other option counts as taking no value, and `.git` is a folder, not the program. Every repeat is possessive,
-so each word has one reading and a command is read once, in linear time.
-"""
+def _options_before_subcommand(
+    program: str, value_options: str | None, *, toolchain: bool = False
+) -> tuple[re.Pattern[str], ...]:
+    """`program` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
+
+    `value_options` lists the options whose value is the next word; any other option counts as taking no value.
+    With `toolchain`, a bare `+word` such as cargo's `+nightly` is read out too. A dotted program name is a
+    folder, not the program. Every repeat is possessive, so each word has one reading and a command is read once,
+    in linear time. Short options in `value_options` are scoped `(?-i:...)`, so an option's other case, which
+    is a different option or none, never takes a value.
+    """
+    return tuple(
+        re.compile(
+            rf'((?<!\.)\b{program}{_PROGRAM_END})(?:\s++(?:'
+            + (rf'\+(?:{part})++|' if toolchain else '')
+            + (rf'(?:{value_options})\s++(?:{part})++|' if value_options is not None else '')
+            + rf'-(?:{part})++))++\s*+',
+            re.IGNORECASE,
+        )
+        for part in _SHELL_WORDS
+    )
+
+
+_GIT_VALUE_OPTIONS = r'(?-i:-[Cc])|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
+"""The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
+_GIT_GLOBAL_OPTIONS = _options_before_subcommand('git', _GIT_VALUE_OPTIONS)
 
 _PIP_VALUE_OPTIONS = (
     r'--(?:python|log|keyring-provider|proxy|retries|timeout|exists-action|trusted-host|cert|client-cert|'
     r'cache-dir|use-feature|use-deprecated|resume-retries)'
 )
 """`pip`'s general options before its subcommand whose value is the next word, as in `--python /path/to/python`."""
-_PIP_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bpip3?{_PROGRAM_END})(?:\s++(?:(?:{_PIP_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`pip` (and `pip3`) and one or more options before `install`, each with its value when it takes one."""
+_PIP_GLOBAL_OPTIONS = _options_before_subcommand('pip3?', _PIP_VALUE_OPTIONS)
 
 _NPM_VALUE_OPTIONS = (
-    r'-C|-L|--(?:prefix|location|cache|registry|userconfig|globalconfig|proxy|https-proxy|noproxy|cafile|cert|'
-    r'key|ca|loglevel|workspace|include|omit|only|tag|before|tmp|save-prefix|fetch-retries|fetch-retry-factor|'
-    r'fetch-retry-mintimeout|fetch-retry-maxtimeout|fetch-timeout|maxsockets|otp|editor|shell|script-shell)'
+    r'(?-i:-[CcLmw])|--(?:prefix|location|call|cache|registry|userconfig|globalconfig|proxy|https-proxy|noproxy|'
+    r'cafile|cert|key|ca|loglevel|workspace|include|omit|only|tag|before|tmp|save-prefix|fetch-retries|'
+    r'fetch-retry-factor|fetch-retry-mintimeout|fetch-retry-maxtimeout|fetch-timeout|maxsockets|otp|editor|'
+    r'shell|script-shell|message)'
 )
 """`npm`'s config options before its subcommand whose value is the next word, as in `--prefix /tmp` or `-C /tmp`."""
-_NPM_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bnpm{_PROGRAM_END})(?:\s++(?:(?:{_NPM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`npm` and one or more options before `install` or `add`, each with its value when it takes one."""
+_NPM_GLOBAL_OPTIONS = _options_before_subcommand('npm', _NPM_VALUE_OPTIONS)
 
 _PNPM_VALUE_OPTIONS = (
-    r'-C|-F|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
+    r'(?-i:-[CF])|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
     r'https-proxy|http-proxy|no-proxy|reporter|loglevel|filter-prod|test-pattern|changed-files-ignore-pattern|'
     r'workspace-concurrency|env-file)'
 )
 """`pnpm`'s rc-options before its subcommand whose value is the next word, as in `--dir /tmp` or `-F pkg`."""
-_PNPM_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bpnpm{_PROGRAM_END})(?:\s++(?:(?:{_PNPM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`pnpm` and one or more options before `install` or `add`, each with its value when it takes one."""
+_PNPM_GLOBAL_OPTIONS = _options_before_subcommand('pnpm', _PNPM_VALUE_OPTIONS)
 
 _YARN_VALUE_OPTIONS = (
     r'--(?:cache-folder|cwd|global-folder|https-proxy|link-folder|modules-folder|mutex|network-concurrency|'
     r'network-timeout|otp|preferred-cache-folder|proxy|registry|use-yarnrc)'
 )
 """`yarn`'s options before its subcommand whose value is the next word, as in `--cwd /tmp`."""
-_YARN_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\byarn{_PROGRAM_END})(?:\s++(?:(?:{_YARN_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`yarn` and one or more options before `install` or `add`, each with its value when it takes one."""
+_YARN_GLOBAL_OPTIONS = _options_before_subcommand('yarn', _YARN_VALUE_OPTIONS)
 
-_GEM_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bgem{_PROGRAM_END})(?:\s++(?:(?:--config-file)\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`gem` and one or more options before `install`, each with its value when it takes one.
+_GEM_VALUE_OPTIONS = r'(?-i:-C)|--config-file'
+"""`gem -C PATH`, which changes directory before the command, and `--config-file`, its common option taking a
+separate value. `--install-dir`, `--user-install` and `-v VERSION` come after `install`."""
+_GEM_GLOBAL_OPTIONS = _options_before_subcommand('gem', _GEM_VALUE_OPTIONS)
 
-`--config-file` is `gem`'s only common option taking a separate value; `--install-dir`, `--user-install` and
-`-v VERSION` come after `install`.
-"""
-
-_CARGO_VALUE_OPTIONS = r'-[ZC]|--(?:color|config|explain)'
+_CARGO_VALUE_OPTIONS = r'(?-i:-[ZC])|--(?:color|config|explain)'
 """`cargo`'s options before its subcommand whose value is the next word, as in `--color always` or `-Z flag`."""
-_CARGO_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bcargo{_PROGRAM_END})(?:\s++(?:\+(?:{part})++|(?:{_CARGO_VALUE_OPTIONS})\s++(?:{part})++|'
-        rf'-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`cargo`, its `+toolchain` word and options before `install`, each option with its value when it takes one."""
+_CARGO_GLOBAL_OPTIONS = _options_before_subcommand('cargo', _CARGO_VALUE_OPTIONS, toolchain=True)
 
-_BREW_GLOBAL_OPTIONS = tuple(
-    re.compile(rf'((?<!\.)\bbrew{_PROGRAM_END})(?:\s++-(?:{part})++)++\s*+', re.IGNORECASE) for part in _SHELL_WORDS
-)
-"""`brew` and one or more dash options before `install`; `brew` takes no option value before its subcommand.
-
-Its `--prefix`, `--cellar` and `--cache` words are info commands taking no value, and its other options follow
-the subcommand.
-"""
+_BREW_GLOBAL_OPTIONS = _options_before_subcommand('brew', None)
+"""`brew` takes no option value before its subcommand: its `--prefix`, `--cellar` and `--cache` words are info
+commands taking no value, and its other options follow the subcommand."""
 
 _APT_VALUE_OPTIONS = (
-    r'-[octaPS]|--(?:option|config-file|target-release|default-release|host-architecture|build-profiles|'
-    r'snapshot|comment|cli-version)'
+    r'(?-i:-[octaPSe])|--(?:option|config-file|target-release|default-release|host-architecture|build-profiles|'
+    r'snapshot|comment|cli-version|error-on|with-source)'
 )
 """`apt`'s and `apt-get`'s options before their subcommand whose value is the next word, as in `-o k=v`."""
-_APT_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bapt{_PROGRAM_END})(?:\s++(?:(?:{_APT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`apt` and one or more options before `install`, each with its value when it takes one."""
-_APT_GET_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\bapt-get{_PROGRAM_END})(?:\s++(?:(?:{_APT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`apt-get` and one or more options before `install`, each with its value when it takes one."""
+_APT_GLOBAL_OPTIONS = _options_before_subcommand('apt', _APT_VALUE_OPTIONS)
+_APT_GET_GLOBAL_OPTIONS = _options_before_subcommand('apt-get', _APT_VALUE_OPTIONS)
 
-_UV_VALUE_OPTIONS = r'--(?:cache-dir|color|allow-insecure-host|directory|project|config-file)'
+_UV_VALUE_OPTIONS = r'--(?:cache-dir|color|allow-insecure-host|trusted-host|tls-ca-store|directory|project|config-file)'
 """`uv`'s global options before its subcommand whose value is the next word, as in `--directory pkg`."""
-_UV_GLOBAL_OPTIONS = tuple(
-    re.compile(
-        rf'((?<!\.)\buv{_PROGRAM_END})(?:\s++(?:(?:{_UV_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
-        re.IGNORECASE,
-    )
-    for part in _SHELL_WORDS
-)
-"""`uv` and one or more options before `add`, `pip install` or `tool install`, each with its value when it takes
-one."""
+_UV_GLOBAL_OPTIONS = _options_before_subcommand('uv', _UV_VALUE_OPTIONS)
 
 _GLOBAL_OPTIONS_BY_PROGRAM: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     ('git', _GIT_GLOBAL_OPTIONS),
@@ -558,8 +501,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
 
     Each is also searched for in the command with the options `git` and the install programs (`pip`, `npm`,
     `pnpm`, `yarn`, `gem`, `cargo`, `brew`, `apt`, `apt-get`, `uv`) take before their subcommands removed, so
-    `git -C repo push` asks like `git push` and `npm --prefix /tmp install left-pad` asks like `npm install`. An
-    option outside the listed value-taking options for its program counts as taking no value. A command in a form
+    `git -C repo push` asks like `git push` and `npm --prefix /tmp install left-pad` asks like `npm install`.
+    Removal knows the options each program documents as taking a value. Any other option counts as taking none,
+    so a value it does take, as in `npm --scope @x install left-pad`, can still hide the subcommand. A command
     that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can still hide the
     subcommand. A pattern that exempts a spelling with a negative lookahead, such as `^(?!git -C repo status$).+`,
     does not exempt the command without the options, so that command asks.

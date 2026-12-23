@@ -26,6 +26,7 @@ import pytest
 import pydantic_ai_harness
 from pydantic_ai_harness.artifact_scanning import DEFAULT_ARTIFACT_PATTERNS
 from pydantic_ai_harness.guardrails.detectors import DEFAULT_PII_PATTERNS, DEFAULT_SECRET_PATTERNS
+from pydantic_ai_harness.permissions._capability import _GLOBAL_OPTIONS_BY_PROGRAM  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.require_verification import DEFAULT_EDIT_COMMANDS, DEFAULT_VERIFICATION_COMMANDS
 from tests._regex_call_sites import PackageScan
 from tests._regex_steps import GROWTH_LIMIT, Method, StepCounter, linearity_failure
@@ -40,9 +41,15 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
         str(index): (pattern, 0) for index, pattern in enumerate(DEFAULT_VERIFICATION_COMMANDS)
     },
     'DEFAULT_EDIT_COMMANDS': {str(index): (pattern, 0) for index, pattern in enumerate(DEFAULT_EDIT_COMMANDS)},
+    'GLOBAL_OPTIONS': {
+        f'{program}#{index}': (pattern.pattern, pattern.flags)
+        for program, patterns in _GLOBAL_OPTIONS_BY_PROGRAM
+        for index, pattern in enumerate(patterns)
+    },
 }
 """Every `DEFAULT_*_PATTERNS` table the package defines, and the default command patterns `RequireVerification`
-compiles, with the flags the package compiles them with."""
+compiles, with the flags the package compiles them with. `GLOBAL_OPTIONS` holds the built pre-subcommand patterns
+`_options_before_subcommand` compiles for `Permissions` readings, which the scan cannot resolve from source."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
@@ -61,6 +68,9 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
         'an escaped `blocked_keywords` keyword or its fold, with optional word-boundary lookarounds',
     ),
     'permissions/_capability.py::Permissions.__post_init__': ("the user's `ask_commands`",),
+    'permissions/_capability.py::_options_before_subcommand': (
+        'a program name and its pre-subcommand value-taking options',
+    ),
     'playwright/_toolset.py::_without_endpoint_credentials': (
         'an alternation of the escaped `cdp_url` credential values',
     ),

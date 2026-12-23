@@ -186,6 +186,8 @@ class TestRequireVerification:
             'git -C sub reset --hard',
             'git --no-pager reset --hard',
             'git -C sub checkout -- src/',
+            'git -C "sub dir" reset --hard',
+            "git -C '$repo' checkout -- src/",
             'git stash pop',
             'mv app.py main.py',
             'rm app.py',
