@@ -1959,7 +1959,8 @@ async def test_a_registered_frame_a_background_tool_returns_is_not_disowned_by_a
     await agent.run('turn 1')
 
     texts = json.dumps([[str(part) for message in messages for part in message.parts] for messages in seen])
-    assert 'Step A' in texts
+    assert '<plan_reminder>' in texts and 'Step A' in texts and '</plan_reminder>' in texts
+    assert '&lt;plan_reminder' not in texts
     assert 'opens or closes no element the application sent' not in texts
 
 

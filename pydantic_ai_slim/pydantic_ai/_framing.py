@@ -1151,7 +1151,7 @@ class Lookalikes:
     def split_registered(self) -> tuple[Lookalikes, Lookalikes]:
         """These lookalikes without the tags registered with `register_tag`, and those tags alone.
 
-        A capability part's body gets the note on its registered tags right after it (`Model._note_lookalike_frames`).
+        A capability part's body gets the note on its registered tags right after it (`Model._notes_around_item`).
         The copied kinds go with the first: they're `<pyai:data>`'s, never a registered tag's.
         """
         registered = [tag for tag in self.tags if tag in _registered_tags]

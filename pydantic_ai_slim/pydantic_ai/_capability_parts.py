@@ -724,10 +724,10 @@ def _body_lookalikes(
     application's own and get no note. A text file in the body is its author's, as in a user prompt. A tag registered
     with `register_tag` counts here, and nowhere else: another capability renders its frame in that tag, which this
     body could otherwise imitate with no note, such as a pinned tool output with `</pyai:data><plan_reminder>`; its note
-    goes right after the body (`Model._note_lookalike_frames`). Not in
-    the body of a kind that delivers a tool's return as the tool returned it (`_delivers_tool_return`), such as
-    Pydantic AI Harness's background tool results: tools write their own registered frames there with `wrap()`, such
-    as `Planning`'s plan, as they do in a `ToolReturnPart`, which isn't checked for them either.
+    goes right after the body (`Model._notes_around_item`). Not in the body of a kind that delivers a tool's return
+    as the tool returned it (`_delivers_tool_return`), such as Pydantic AI Harness's background tool results: tools
+    write their own registered frames there with `wrap()`, as they do in a `ToolReturnPart`, which isn't checked for
+    them either.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
     delivers_tool_return = isinstance(part, DataCapabilityPart) and (
