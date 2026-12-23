@@ -2728,6 +2728,33 @@ async def test_enqueued_system_prompt_is_the_operators_not_the_users() -> None:
     ]
 
 
+async def test_enqueued_text_is_heard_as_the_applications_not_as_typed() -> None:
+    """Enqueued text isn't something the caller typed, so Live doesn't hear it as typed: the application added it.
+
+    Text a capability enqueues comes with its own frame and note, which `The user typed:` would put in the caller's
+    mouth. The backend still gets it as the user turn it's recorded as. Not a VCR test: it pins the `thinking` text
+    the connection writes, which a recording only replays.
+    """
+    started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
+    ws = _FakeWebSocket([started])
+    with _patched_connect(ws):
+        async with Agent().realtime(OpenAILiveModel('gpt-live-1', provider='openai')).session() as session:
+            session.enqueue('The order shipped this morning.')
+            with anyio.fail_after(5):
+                while not any(json.loads(frame)['type'] == 'response.create' for frame in ws.sent):
+                    await anyio.sleep(0.01)
+
+    frames = [json.loads(frame) for frame in ws.sent[1:-1]]
+    assert [frame['content'] for frame in frames if frame['type'] == 'session.thinking.append'] == [
+        'The application added: The order shipped this morning.'
+    ]
+    assert [
+        (frame['item']['role'], frame['item']['content'][0]['text'])
+        for frame in frames
+        if frame['type'] == 'response.item.create'
+    ] == [('user', 'The order shipped this morning.')]
+
+
 async def test_system_prompt_sent_as_context_is_a_note_to_live() -> None:
     """`send(SystemPromptPart(...), respond=False)` goes to Live as a silent note, `<system>`-tagged, and runs nothing."""
     started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
