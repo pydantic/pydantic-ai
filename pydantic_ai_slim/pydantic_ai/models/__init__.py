@@ -1811,7 +1811,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return converted
         # The converted response's own timestamp, so a stored response's `history_digest` of this history matches.
         note = _FrameworkNote(
-            content=NATIVE_TOOL_HISTORY_ANNOUNCEMENT, timestamp=converted[first].timestamp or _utils.now_utc()
+            content=OperatorText(NATIVE_TOOL_HISTORY_ANNOUNCEMENT),
+            timestamp=converted[first].timestamp or _utils.now_utc(),
         )
         return _with_native_tool_history_note(converted, first, note)
 
