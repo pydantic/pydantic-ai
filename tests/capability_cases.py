@@ -326,9 +326,6 @@ class CapabilityCase:
     streams are undeclared, which `DECLARES_STREAMS` exempts until they are."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
-    foreground_under: tuple[Engine, ...] = ()
-    """The durable engines that run the calls in the foreground, with a `UserWarning` saying so: their results
-    arrive inline, so the calls cause no follow-up there, whatever `calls.follow_ups` says."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
@@ -341,11 +338,6 @@ class CapabilityCase:
     def reason(self) -> str:
         """Why two of it mean what `combine` says, which is what classifies the capability."""
         return self.combine.reason
-
-    def follow_ups_under(self, engine: Engine) -> int:
-        """How many follow-up requests the calls cause under `engine`."""
-        assert self.calls is not None, 'only a case with calls causes follow-ups'
-        return 0 if engine in self.foreground_under else self.calls.follow_ups
 
     @property
     def fixture(self) -> Fixture | None:

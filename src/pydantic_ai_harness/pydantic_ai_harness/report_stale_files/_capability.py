@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
+
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from pydantic_ai._framing import resembles_frame
 from pydantic_ai.capabilities import AbstractCapability, on_event
@@ -12,8 +16,10 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
     InstructionCapabilityPart,
-    ModelRequest,
-    OperatorText,
+    ModelMessage,
+    ModelResponse,
+    StatePart,
+    StructuredContent,
     WorkspaceSource,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -21,25 +27,53 @@ from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, Wo
 from pydantic_ai_harness.file_system import FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._content import bytes_hash
 
-if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
-
-_CHANGED = (
-    'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of date. '
-    'Read them again before relying on them or editing them:'
-)
-_DELETED = 'These files you read or wrote were deleted from the workspace:'
+_CHANGED = 'Changed:'
+_DELETED = 'Deleted:'
 
 _CONVERSATIONS_KEPT = 1024
 """How many conversations' observations an instance keeps, most recently used first."""
 
+_KEY = 'stale_files'
+"""The key `ReportStaleFiles` states its `StaleFilesState` under."""
+
+
+class _Stated(TypedDict):
+    """The `value` of a `StaleFilesState`'s content."""
+
+    changed: list[str]
+    deleted: list[str]
+
+
+_STATED = TypeAdapter(_Stated)
+
+
+class StaleFilesState(
+    StatePart,
+    namespace='report_stale_files',
+    name='state',
+    description=(
+        'Files you read or wrote that changed or were deleted in the workspace since, so what you saw of them is out '
+        'of date. Read a changed file again before relying on it or editing it.'
+    ),
+):
+    """The files `ReportStaleFiles` currently reports as changed or deleted, as a statement of state.
+
+    Its `content` is a [`StructuredContent`][pydantic_ai.messages.StructuredContent] whose `value` holds every
+    changed and deleted file found, named as the file tools take them, as `{'changed': [...], 'deleted': [...]}`; its
+    text lists them under `Changed:` and `Deleted:`, naming at most `max_reported_files`. The kind's `description`,
+    which the model is told in the application's voice with each full statement, says what the files are and what to
+    do about them. Its source is the workspace the files are in, so a workspace with less than `'operator'` authority
+    gets the files as data rather than in the application's voice. Read the current one with
+    `StaleFilesState.current(messages, 'stale_files')`.
+    """
+
 
 @dataclass(kw_only=True)
 class StaleFilesPart(InstructionCapabilityPart, namespace='report_stale_files', name='stale_files'):
-    """The request-scoped notice `ReportStaleFiles` enqueues, naming files that changed or were deleted.
+    """The request-scoped notice `ReportStaleFiles` enqueued before it stated a `StaleFilesState` instead.
 
-    Its source is the workspace the files are in, so a workspace with less than `'operator'` authority gets the
-    notice as data rather than in the application's voice. Find notices in history by this type.
+    Deprecated: no longer sent, and kept registered so histories that hold one still load. Importing it from
+    `pydantic_ai_harness.report_stale_files` warns; read the current stale files with `StaleFilesState` instead.
     """
 
     changed: tuple[str, ...] = ()
@@ -56,6 +90,8 @@ class _Observation:
     """Where the path led when the file was read; a check doesn't follow it anywhere else."""
     workspace: WorkspaceRef | None
     """The workspace the file was read in; a run in another workspace of the conversation doesn't check it."""
+    reported: Literal['changed', 'deleted'] | None = None
+    """How the file was last found stale, kept while a check can't tell, so the stated value doesn't flicker."""
 
 
 _Observations = OrderedDict[str, _Observation]
@@ -68,13 +104,16 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
 
     It records the content hash of every file a `FileSystem` tool reads or writes, from `FileReadEvent` and
     `FileWrittenEvent`. Before each model request it reads the recorded files through the run's workspace,
-    and when one no longer matches, it enqueues a request-scoped `StaleFilesPart` naming it. A changed file is
-    named on every request until the model reads it again; a deleted file is named once. A file that can't
-    be read for another reason, such as a permission error or a workspace failure, or that doesn't fit in
-    `max_checked_bytes`, is skipped and checked again on the next request.
+    and states the ones that no longer match as a `StaleFilesState`: the model is told when the set of stale files
+    changes, not on every request, and the statement is withdrawn once none is stale. A changed or deleted file stays
+    stale until the model reads or writes it again, or it's back to the content the model saw. A file that can't be
+    read for another reason, such as a permission error or a workspace failure, or that doesn't fit in
+    `max_checked_bytes`, keeps how it was last found and is checked again on the next request.
 
     Observations are kept per conversation, in memory on the instance the agent was built with, so a run
-    continued from an earlier run's `message_history` hears about changes made between the runs.
+    continued from an earlier run's `message_history` hears about changes made between the runs. A run without
+    records of the files its history states as stale, such as one in a new process, keeps them stated until the
+    model reads or writes them again.
 
     ```python
     from pydantic_ai import Agent
@@ -89,10 +128,13 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     """
 
     max_tracked_files: int = 100
-    """How many files to record per conversation; past it, the least recently read or written is dropped."""
+    """How many files to record per conversation; past it, the least recently read or written is dropped.
+
+    Also how many one statement keeps: files the history states that aren't recorded fill only what is left.
+    """
 
     max_reported_files: int = 20
-    """How many paths one notice names; the rest are counted."""
+    """How many paths one statement names; the rest are counted."""
 
     max_checked_bytes: int = 8 << 20
     """How many bytes of recorded files to read before each request, most recently read or written first.
@@ -101,7 +143,7 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = field(default='report_stale_files', kw_only=True)
-    """Fixed, so two `ReportStaleFiles` on one agent combine into one instead of each sending its own notice.
+    """Fixed, so two `ReportStaleFiles` on one agent combine into one instead of each stating the same key.
 
     A run-level instance replaces the agent's. Pass a distinct `id` to keep them apart.
     """
@@ -152,36 +194,82 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
         while len(self._observations) > self.max_tracked_files:
             self._observations.popitem(last=False)
 
-    async def before_model_request(
-        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        """Send a request-scoped notice naming the recorded files that changed or were deleted."""
-        messages = request_context.messages
-        # A provider-resume turn ends in a suspended `ModelResponse` that is echoed to the provider verbatim.
-        if not messages or not isinstance(messages[-1], ModelRequest) or not self._observations:
-            return request_context
+    async def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, StaleFilesState | None]:
+        """State the recorded files that changed or were deleted, or withdraw the statement when none is stale.
+
+        The framework records the statement only when it differs from what the model last received. A run with no
+        workspace attached can't check anything, so it keeps the history's statement as it is.
+        """
+        if not ctx.workspace.attached:
+            previous = StaleFilesState.current(ctx.messages, _KEY)
+            kept = None if previous is None else StaleFilesState(content=previous.content, source=previous.source)
+            return {_KEY: kept}
         changed: list[str] = []
         deleted: list[str] = []
         budget = self.max_checked_bytes
+        # Taken before checking, so a file a check drops is still one this instance has a record of.
+        workspace = ctx.workspace
+        recorded = {path for path, observation in self._observations.items() if observation.workspace == workspace.ref}
         for path, observation in reversed(list(self._observations.items())):
-            if budget <= 0:
-                break
             if observation.workspace != ctx.workspace.ref:
                 continue
-            state, read = await _state(ctx.workspace, path, observation, budget)
-            budget -= read
-            if state in ('deleted', 'dropped'):
-                self._observations.pop(path, None)
-            if state == 'deleted':
-                deleted.append(path)
-            elif state == 'changed':
+            reported, budget = await self._check(ctx.workspace, path, observation, budget)
+            if reported == 'changed':
                 changed.append(path)
-        if changed or deleted:
-            ctx.enqueue(await self._notice(ctx.workspace, changed, deleted))
-        return request_context
+            elif reported == 'deleted':
+                deleted.append(path)
+        carried_changed, carried_deleted = await self._unrecorded_stated(ctx, recorded)
+        # Bounded like the records, so names carried from one statement to the next can't pile up past it.
+        room = max(self.max_tracked_files - len(changed) - len(deleted), 0)
+        changed += carried_changed[:room]
+        deleted += carried_deleted[: max(room - len(carried_changed), 0)]
+        if not (changed or deleted):
+            return {_KEY: None}
+        return {_KEY: await self._statement(ctx.workspace, changed, deleted)}
 
-    async def _notice(self, workspace: Workspace, changed: list[str], deleted: list[str]) -> StaleFilesPart:
-        """A notice naming the files, whose source is the least trusted of their workspace sources."""
+    async def _unrecorded_stated(self, ctx: RunContext[AgentDepsT], recorded: set[str]) -> tuple[list[str], list[str]]:
+        """The changed and deleted files the history states as stale that this instance has no record of.
+
+        A run in a new process or instance, or one whose records were evicted, keeps them stated rather than telling
+        the model they're fresh: only a file this instance checked or saw read or written again is withdrawn. The
+        history's statement is about the workspace the conversation last ran in, so a run in another one doesn't keep
+        it: its names would lead to other files there.
+        """
+        previous = StaleFilesState.current(ctx.messages, _KEY)
+        if previous is None or _last_workspace(ctx.messages) != ctx.workspace.ref:
+            return [], []
+        content = previous.content
+        # A history processor may have rewritten it, as a redaction step replacing the value with text: withdraw it.
+        if not isinstance(content, StructuredContent):
+            return [], []
+        try:
+            stated = _STATED.validate_python(content.value)
+        except ValidationError:
+            return [], []
+        changed = await _unrecorded(ctx.workspace, stated['changed'], recorded)
+        return changed, await _unrecorded(ctx.workspace, stated['deleted'], recorded)
+
+    async def _check(
+        self, workspace: Workspace, path: str, observation: _Observation, budget: int
+    ) -> tuple[Literal['changed', 'deleted'] | None, int]:
+        """How the file at `path` is stale now, recorded on its observation, and the budget left after checking it.
+
+        Past the budget, or when a check can't tell, a file keeps how it was last found.
+        """
+        if budget <= 0:
+            return observation.reported, budget
+        state, read = await _state(workspace, path, observation, budget)
+        if state == 'dropped':
+            self._observations.pop(path, None)
+            return None, budget - read
+        if state == 'unknown':
+            return observation.reported, budget - read
+        reported = None if state == 'fresh' else state
+        self._observations[path] = replace(observation, reported=reported)
+        return reported, budget - read
+
+    async def _statement(self, workspace: Workspace, changed: list[str], deleted: list[str]) -> StaleFilesState:
+        """A statement naming the files, whose source is the least trusted of their workspace sources."""
         working_dir = await workspace.working_dir()
         shown_changed = tuple(_shown(path, working_dir, workspace.paths) for path in changed)
         shown_deleted = tuple(_shown(path, working_dir, workspace.paths) for path in deleted)
@@ -189,13 +277,25 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
             await WorkspaceSource.from_workspace(workspace, path, label=shown)
             for path, shown in zip((*changed, *deleted), (*shown_changed, *shown_deleted), strict=True)
         ]
-        return StaleFilesPart(
-            content=OperatorText(_render(shown_changed, shown_deleted, self.max_reported_files)),
+        return StaleFilesState(
+            key=_KEY,
+            content=StructuredContent(
+                value={'changed': list(shown_changed), 'deleted': list(shown_deleted)},
+                content=_render(shown_changed, shown_deleted, self.max_reported_files),
+            ),
             source=min(sources, key=lambda source: _AUTHORITY_RANK[source.authority]),
-            scope='request',
-            changed=shown_changed,
-            deleted=shown_deleted,
         )
+
+
+def _last_workspace(messages: list[ModelMessage]) -> WorkspaceRef | None:
+    """The workspace the conversation's latest response was made in, or `None` when that isn't known."""
+    return next((message.workspace_ref for message in reversed(messages) if isinstance(message, ModelResponse)), None)
+
+
+async def _unrecorded(workspace: Workspace, names: list[str], recorded: set[str]) -> list[str]:
+    """The paths named by `names`, as the file tools take them in `workspace`, that aren't in `recorded`."""
+    paths = [await workspace.resolve(name) for name in names]
+    return [path for path in paths if path not in recorded]
 
 
 async def _state(

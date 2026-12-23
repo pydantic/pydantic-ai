@@ -240,8 +240,9 @@ class PGTaskEngine:
 class TestPGTask(BuiltInEngineSuite):
     support = engine_table('pgtask').support
     recovery = engine_table('pgtask').recovery
-    cases = suite_cases(DURABLE_PGTASK, 'pgtask')
+    cases = suite_cases(DURABLE_PGTASK)
     durable_steps = 'pgtask'
+    background_in_foreground = True
     model_request_units = ('model.request', 'model.request_stream')
 
     @pytest.fixture(scope='class')

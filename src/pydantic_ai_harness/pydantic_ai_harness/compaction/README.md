@@ -61,8 +61,15 @@ flowchart TB
 | `WarnNearLimits` | zero-LLM | Injects an URGENT/CRITICAL warning as limits approach | The agent should wrap up rather than have its history rewritten |
 | `ReportContextUsage` | zero-LLM | Reports context usage to your application; never edits history | You want a live context gauge in a UI |
 
-`ClampOversizedMessages` clamps the current request as earlier hooks left it, keeping their
-request-only edits, and the same messages in the persisted run history.
+`ClampOversizedMessages` edits the history in the `process_history` hook, which runs once per request
+step before any capability's `before_model_request`, so a message a `before_model_request` hook adds
+for one request only is never clamped into the history. What it returns is both what the model is
+sent and what the run keeps, so `all_messages()` and durable replay see the history the model saw.
+A realtime session runs the same hook over the history it's seeded with, so it clamps that history
+once, at the start.
+Compaction is not redaction: a `ConversationStore` saves `result.conversation`, which can still hold
+output that clamping trimmed from the history before the run ended, so don't rely on compaction to
+delete sensitive tool output from stored transcripts.
 
 ## Searching compacted history
 

@@ -347,7 +347,8 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+  `async with BrowserUse(...) as browser:`. Any durability capability refuses `'agent'` scope with
+  `UserError` at `Agent(...)`: use the default `'call'` scope.
 - Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
   Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
   Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
