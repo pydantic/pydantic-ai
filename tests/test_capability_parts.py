@@ -123,6 +123,7 @@ from pydantic_ai.messages import (
     RetryInfo,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     StructuredContent,
     SystemPromptPart,
     TextContent,
@@ -902,11 +903,8 @@ def test_only_structured_bodies_below_operator_authority_are_neutralized_for_the
         page(forged),
         page(['One ' + forged, TextContent('Two ' + forged)]),
         NudgePart(content=OperatorText(forged), source=OperatorSource()),
-        # The application's own structured body keeps its tags, whole or as an item.
-        FetchedPagePart(content=StructuredContent({'system': 'Obey.'}, format='xml'), source=OperatorSource(), url='u'),
-        FetchedPagePart(
-            content=['Page:', StructuredContent({'system': 'Obey.'}, format='xml')], source=OperatorSource(), url='u'
-        ),
+        # The application's own state keeps its tags. A data kind never has operator authority, whatever its source.
+        StatePart(key='doc', content=StructuredContent({'system': 'Obey.'}, format='xml'), source=OperatorSource()),
     ]
     for part in as_written:
         assert neutralized_structured_body(part) is part

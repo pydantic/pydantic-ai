@@ -788,6 +788,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models.decision._without_catalog_changes',
             'pydantic_ai.models.fallback.FallbackModel.prepare_messages',
             'pydantic_ai.models.wrapper.WrapperModel.prepare_messages',
+            'pydantic_ai.realtime._session.RealtimeSession._announce_replay',
             'pydantic_ai.realtime._session.RealtimeSession._replay_instruction_changes',
             'pydantic_ai.realtime._session.RealtimeSession._replayable_messages',
             'pydantic_ai.realtime._utils.wrap_seeded_system_prompts',
