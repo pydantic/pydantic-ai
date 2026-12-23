@@ -1213,6 +1213,8 @@ jobs:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
       # The 3.11 legacy tracer needs more shards than the other versions; see the comment above the job.
+      # Experiment: compare coverage's `ctrace` core with `sysmon`, its default from 3.14 on. Empty means the default.
+      COVERAGE_CORE: ${{ matrix.python-version == '3.14' && 'ctrace' || '' }}
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
