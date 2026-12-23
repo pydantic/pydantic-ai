@@ -59,6 +59,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskControl,
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
+
 # The run-ID binding of the resume exemption is a second defense behind clearing it in each sub-agent's run, so no
 # public surface isolates it: only these tests reach into it (see `TestResumingUntrustedTasks`).
 from pydantic_ai_harness.sub_agents._toolset import (
