@@ -343,6 +343,9 @@ def owned_instruction_sources(
     keys its server's instructions `toolset:<id>` by an `id` it may derive from its server's URL.
     """
     sources: dict[str, set[ToolsetInstructionSource]] = {capability_id: set() for capability_id in capability_ids}
+    if not sources:
+        # Called for every request: with no lowered capability, there's no toolset tree to walk.
+        return sources
 
     def collect(ts: AbstractToolset[AgentDepsT]) -> None:
         if not isinstance(ts, CapabilityOwnedToolset) or (owner := sources.get(ts.capability.id or '')) is None:
