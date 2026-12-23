@@ -55,7 +55,7 @@ from pydantic_ai_harness.detect_loops import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import StreamCountingModel, no_leaked_tasks
-from tests.harness.conftest import agent_run_names
+from tests.harness.conftest import CountingModel, agent_run_names
 
 Chunk = str | DeltaToolCalls | DeltaThinkingCalls
 
@@ -877,6 +877,20 @@ class TestLoopJudge:
 
         # The run's request is reserved, so the judge gets one request before the limit stops the run.
         assert 20 - len(verdicts) == 1
+
+    async def test_a_judge_that_cant_count_tokens_is_still_asked(self):
+        """Under `count_tokens_before_request`, a judge model that can't count tokens is asked uncounted."""
+        verdicts = [True]
+        judge = LoopJudge[object](model=_judge(verdicts))
+        agent = Agent(CountingModel(_script([LOOP] * 60).model()), capabilities=[DetectLoops(stream_detector=judge)])
+
+        result = await agent.run(
+            'Explain', event_stream_handler=_drain, usage_limits=UsageLimits(count_tokens_before_request=True)
+        )
+
+        assert result.output == 'done'
+        assert verdicts == []
+        assert [nudge.pattern for nudge in _nudges(result.all_messages())] == ['repeated_stream_text']
 
     async def test_a_failing_judge_falls_back_to_the_heuristic(self):
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

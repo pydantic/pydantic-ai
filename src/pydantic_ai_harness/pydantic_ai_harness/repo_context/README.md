@@ -50,7 +50,7 @@ print(result.output)
 
 ### 1. Instruction autoload (on by default)
 
-Loads the working directory's instruction file at run start. Each directory contributes one file: the first of `filenames` that exists there, `AGENTS.md` and then `CLAUDE.md` by default, as Codex picks one per directory. Pass `filenames=('CLAUDE.md', 'AGENTS.md')` to prefer `CLAUDE.md`. Where the workspace can resolve symlinks, a same-directory symlink is labeled with its target's name, so `CLAUDE.md -> AGENTS.md` reaches the model as `AGENTS.md`. A `filenames` entry with a directory part, such as `.github/copilot-instructions.md`, loads only when that directory resolves inside the scanned one.
+Loads the working directory's instruction file at run start. Each directory contributes one file: the first of `filenames` that exists there, `AGENTS.md` and then `CLAUDE.md` by default, as Codex picks one per directory. Pass `filenames=('CLAUDE.md', 'AGENTS.md')` to prefer `CLAUDE.md`. Where the workspace can resolve symlinks, a same-directory symlink is labeled with its target's name, so `CLAUDE.md -> AGENTS.md` reaches the model as `AGENTS.md`. A `filenames` entry with a directory part, such as `.github/copilot-instructions.md`, loads only when that directory resolves inside the scanned one. A copy with `defer_loading=True` reads them when it's loaded instead, and they reach the model in the instructions the load reveals.
 
 A same-directory link loads only when it points to another instruction file,
 one named in `filenames` or `AGENTS.md`/`CLAUDE.md`: `CLAUDE.md -> AGENTS.md`
@@ -286,7 +286,9 @@ escaped, so a file stays inside its own block.
 
 A `ContextFilePart` sends the file in a `<pyai:data kind="repo_context.context_file" path="...">` frame, with
 the path HTML-escaped. The file goes out as written: an opening or closing
-`<pyai:data>` tag in it, or text that looks like one of Pydantic AI's frames,
+`<pyai:data>` tag in it, a tag another capability registered with
+[`register_tag`](https://pydantic.dev/docs/ai/api/pydantic-ai/framing/#pydantic_ai.framing.register_tag),
+such as `<plan_reminder>`, or text that looks like one of Pydantic AI's frames,
 such as a `<system>` tag, gets a note saying the file's author wrote it, so a
 file stays inside its own block. Find a note in history by its type.
 
@@ -387,9 +389,11 @@ Nested traversal now also skips a directory the working directory's `.gitmodules
 
 Nested traversal now states a nested file as keyed state, a `ContextFileState` keyed by its directory, rather than enqueueing a `ContextFileInstructionPart` at `'operator'` or a `ContextFilePart` below it. The model reads a `<pyai:context>` element or a `<pyai:data kind="repo_context.context_file_state">` frame in their place, with the file as written: no `<context-file>` block. A change to a stated file is sent as a change, a deleted file is withdrawn, and Pydantic AI states every file again after a compaction, so a compaction no longer frees room under `nested_max_chars`, which now counts the files' text alone. A file whose path no state key can hold is pointed at. A history saved earlier still loads: a directory its notes inlined is stated once more on its first traversal, and its pointers still count. The instructions' sentence on how instruction files relate now says it doesn't apply to repository files sent in a `<pyai:data>` frame, so the cached prefix changes once. A run whose history states nested files asks the workspace for each one's authority at its start. A durable run recorded before the upgrade replays with the workspace calls it recorded on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch. On Prefect and Azure Durable Task, finish in-flight runs whose history holds a nested note for a directory the model writes to, or whose configured instruction file links into a nested clone, before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467).
 
+A `RepoContext` with `defer_loading=True` now reads its instruction files when it's loaded, as one that's always on does at run start, so a copy loaded mid-run makes the walk-up's workspace calls (and the `.gitmodules` read and authority lookups of nested traversal) at the load, and a deferred copy asks the prepare replay patch as each run starts, plus the three nested-traversal patches when `nested_traversal` is on, whether or not it's loaded. A durable run recorded before the upgrade replays a load without those calls on Temporal, DBOS, AWS Lambda, Absurd and pgtask, through a replay patch, and so loads no files at it. Prefect and Azure Durable Task can't gate the change, so finish their in-flight runs that use a deferred `RepoContext` before upgrading; other engines are tracked in [#17467](https://github.com/pydantic/pydantic-ai/issues/17467). A `RepoContext` inside a deferred group, or wrapped by a capability that defers, isn't deferred itself, so it asks those patches at the load rather than as the run starts: on pgtask, one loaded after the run resumed from a suspension takes the old path and loads no files.
+
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans).
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run (or, for a copy with `defer_loading=True`, when it's loaded) it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans).
 
 ## Further reading
 

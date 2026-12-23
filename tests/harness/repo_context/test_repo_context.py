@@ -21,6 +21,7 @@ from inline_snapshot import snapshot
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CombinedCapability,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
@@ -30,10 +31,12 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     CompactionPart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     OperatorText,
+    OperatorSource,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -939,6 +942,372 @@ class TestToolset:
         )
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert offered == [{'load_capability'}]
+
+
+class TestDeferredLoad:
+    """A `RepoContext` with `defer_loading=True` that the model loads mid-run prepares the run in `on_activate`."""
+
+    async def test_a_copy_loaded_mid_run_loads_its_files_when_it_is_loaded(self, tmp_path: Path) -> None:
+        """A deferred `RepoContext` misses `before_run`, so it loads the autoloaded files in `on_activate`."""
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        # Not before the load, and in the instructions the load reveals after it.
+        assert ['Always answer in haiku.' in text for text in seen] == [False, True]
+
+    @staticmethod
+    async def _load_mid_run(
+        workspace: Workspace, message_history: list[ModelMessage] | None = None, *, home_dir: Path | None = None
+    ) -> AgentRunResult[str]:
+        """Run an agent whose deferred `RepoContext` the model loads with its first call, unless the history did."""
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            loaded = any(
+                isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+                for message in messages
+                for part in message.parts
+            )
+            if loaded:
+                yield 'done'
+            else:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+
+        repo = RepoContext[object](id='repo', description='Repository context.', defer_loading=True, home_dir=home_dir)
+        agent = Agent(FunctionModel(stream_function=respond), capabilities=[repo])
+        return await agent.run('go', workspace=workspace, message_history=message_history)
+
+    @staticmethod
+    def _repo_deltas(messages: list[ModelMessage]) -> list[InstructionDeltaPart]:
+        """The changes to the `repo` capability's instructions the run recorded, in order."""
+        return [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:repo'
+        ]
+
+    async def test_a_copy_loaded_mid_run_records_its_files_as_an_instruction_change(self, tmp_path: Path) -> None:
+        """The operator file lands as one change to the capability's instructions, after the load's tool return."""
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        result = await self._load_mid_run(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)))
+        messages = result.all_messages()
+
+        [delta] = self._repo_deltas(messages)
+        assert delta.content is not None and 'Always answer in haiku.' in delta.content
+        assert (delta.base_hash, delta.source) == (None, OperatorSource())
+        # In the request that carries the load's tool return, not before it.
+        [request] = [
+            message
+            for message in messages
+            if isinstance(message, ModelRequest) and any(part is delta for part in message.parts)
+        ]
+        assert any(isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability' for part in request.parts)
+
+    async def test_a_rerun_after_a_mid_run_load_appends_only_a_change_to_the_files(self, tmp_path: Path) -> None:
+        """Rerunning from the history keeps the recorded text, and appends a change only when a file changed."""
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        workspace = Workspace(LocalWorkspaceBackend(working_dir=tmp_path))
+        first = await self._load_mid_run(workspace)
+        [recorded] = self._repo_deltas(first.all_messages())
+
+        # Unchanged: no new change, and the recorded one is kept as it was.
+        unchanged = await self._load_mid_run(workspace, message_history=first.all_messages())
+        assert self._repo_deltas(unchanged.new_messages()) == []
+        assert self._repo_deltas(unchanged.all_messages()) == [recorded]
+
+        # Changed: exactly one new change, after the recorded one, which isn't rewritten.
+        _write(tmp_path / 'AGENTS.md', 'Always answer in limericks.')
+        changed = await self._load_mid_run(workspace, message_history=unchanged.all_messages())
+        [change] = self._repo_deltas(changed.new_messages())
+        assert change.content is not None and 'Always answer in limericks.' in change.content
+        assert 'haiku' not in change.content
+        assert self._repo_deltas(changed.all_messages()) == [recorded, change]
+        assert recorded.content is not None and 'Always answer in haiku.' in recorded.content
+
+    async def test_a_copy_loaded_mid_run_sends_a_file_below_operator_as_a_context_file(self, tmp_path: Path) -> None:
+        """An ancestor file below `'operator'` lands as a `ContextFilePart` after the load, as on the always-on path."""
+        _write(tmp_path / 'AGENTS.md', 'repo rules')
+        working_dir = tmp_path / 'packages' / 'foo'
+        working_dir.mkdir(parents=True)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
+        result = await self._load_mid_run(workspace, home_dir=tmp_path)
+
+        parts = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        ]
+        assert [(part.path, part.content, part.source.authority) for part in parts] == [
+            ('../../AGENTS.md', 'repo rules', 'none')
+        ]
+
+    async def test_a_copy_loaded_mid_run_in_a_run_recorded_before_the_patch_loads_no_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A replayed run keeps the earlier path, which made no workspace calls at the load."""
+        asked: list[str] = []
+
+        async def _unpatched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return False
+
+        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        root = tmp_path.resolve()
+        _write(root / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        workspace = _CallLog(Workspace(LocalWorkspaceBackend(working_dir=root)), root)
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=workspace)
+
+        # Asked as the run starts, and the prepare one again at the load, which reads the same answer.
+        assert asked == [
+            'pydantic_ai_harness:repo_context_prepare_on_activate',
+            'pydantic_ai_harness:repo_context_nested_file_authority',
+            'pydantic_ai_harness:repo_context_gitmodules_submodules',
+            'pydantic_ai_harness:repo_context_nested_file_state',
+            'pydantic_ai_harness:repo_context_prepare_on_activate',
+        ]
+        assert workspace.calls == []
+        assert ['Always answer in haiku.' in text for text in seen] == [False, False]
+
+    @pytest.mark.parametrize(
+        ('defer_loading', 'nested_traversal'),
+        [(True, True), (False, True), (True, False)],
+        ids=['deferred', 'always-on', 'deferred-without-nested-traversal'],
+    )
+    async def test_only_a_deferred_copy_asks_its_patch_as_the_run_starts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_loading: bool, nested_traversal: bool
+    ) -> None:
+        """Asked before the first step, so on pgtask a load after the run suspended finds the first attempt's answer."""
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        seen_asked: list[list[str]] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen_asked.append(list(asked))
+            yield 'done'
+
+        repo = RepoContext[object](
+            id='repo',
+            description='Repository context.',
+            defer_loading=defer_loading,
+            nested_traversal=nested_traversal,
+        )
+        agent = Agent(FunctionModel(stream_function=respond), capabilities=[repo])
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        prepare = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+        nested = {
+            'pydantic_ai_harness:repo_context_nested_file_authority',
+            'pydantic_ai_harness:repo_context_gitmodules_submodules',
+            'pydantic_ai_harness:repo_context_nested_file_state',
+        }
+        if not defer_loading:
+            # An always-on copy asks the nested patches in `before_run`, and never the prepare one.
+            assert nested <= set(seen_asked[0]) and prepare not in asked
+        elif nested_traversal:
+            assert {prepare, *nested} <= set(seen_asked[0]) and asked.count(prepare) == 1
+        else:
+            # Without nested traversal, the load asks only the prepare patch, so that's all the run asks.
+            assert seen_asked[0] == asked == [prepare]
+
+    async def test_a_copy_in_a_deferred_group_loads_its_files_but_asks_its_patches_at_the_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A group member's own `defer_loading` is `False`, so it can't declare its patches for the run's start.
+
+        Off durable execution it loads its files as a directly deferred copy does. On pgtask, a load after a suspension
+        asks them first in a later attempt and takes the old path: see the `## Upgrading` note in the docs.
+        """
+        asked_before_start: list[str] = []
+        asked: list[str] = []
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            asked.append(patch_id)
+            return True
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            if not seen:
+                asked_before_start.extend(asked)
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "ctx"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        group = CombinedCapability[object](
+            [RepoContext[object]()], id='ctx', description='Repository context.', defer_loading=True
+        )
+        agent = Agent(FunctionModel(stream_function=respond), capabilities=[group])
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        prepare = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+        assert prepare not in asked_before_start and prepare in asked
+        assert ['Always answer in haiku.' in text for text in seen] == [False, True]
+
+    async def test_a_copy_loaded_mid_run_finds_every_patch_answer_recorded_as_the_run_started(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As on pgtask after a suspension: a patch first asked once the run is under way would answer the old path."""
+        started = False
+        before_start: set[str] = set()
+        after_start: set[str] = set()
+
+        async def _patched(self: RunDurability, patch_id: str) -> bool:
+            (after_start if started else before_start).add(patch_id)
+            return patch_id in before_start
+
+        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            nonlocal started
+            started = True
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) == 1:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+        assert after_start <= before_start
+        assert ['Always answer in haiku.' in text for text in seen] == [False, True]
+
+    async def test_a_copy_whose_load_fails_prepares_again_when_the_model_retries(self, tmp_path: Path) -> None:
+        """A failed load leaves the run unprepared, so the retried load reads the files."""
+        root = tmp_path.resolve()
+        _write(root / 'AGENTS.md', 'Always answer in haiku.')
+        seen: list[str] = []
+
+        class _FailsOnce(_CallLog):
+            failed = False
+
+            async def read_bytes(self, path: str) -> bytes:
+                if path.endswith('AGENTS.md') and not _FailsOnce.failed:
+                    _FailsOnce.failed = True
+                    raise RuntimeError('the read failed')
+                return await super().read_bytes(path)
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) <= 2:
+                call = DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id=f'c{len(seen)}')
+                yield {0: call}
+            else:
+                yield 'done'
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        await agent.run('go', workspace=_FailsOnce(Workspace(LocalWorkspaceBackend(working_dir=root)), root))
+
+        assert ["Couldn't load capability 'repo'" in text for text in seen] == [False, True, True]
+        assert ['Always answer in haiku.' in text for text in seen] == [False, False, True]
+
+    async def test_a_load_that_fails_after_queuing_a_file_sends_it_once_when_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A load that failed partway starts again from scratch, so a file it queued as data isn't sent twice."""
+        root = tmp_path.resolve()
+        _write(root / 'AGENTS.md', 'repo rules')
+        _write(root / 'packages' / 'AGENTS.md', 'package rules')
+        working_dir = root / 'packages' / 'foo'
+        working_dir.mkdir(parents=True)
+
+        # Each file below `'operator'` gets its source as it's queued as data: the second one fails, once.
+        from_workspace = WorkspaceSource.from_workspace
+        sources: list[str] = []
+
+        async def _fails_on_the_second(
+            cls: type[WorkspaceSource], workspace: Workspace, path: str, *, label: str | None = None
+        ) -> WorkspaceSource:
+            sources.append(path)
+            if len(sources) == 2:
+                raise RuntimeError('the lookup failed')
+            return await from_workspace(workspace, path, label=label)
+
+        monkeypatch.setattr(WorkspaceSource, 'from_workspace', classmethod(_fails_on_the_second))
+        seen: list[str] = []
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            seen.append(' '.join(str(getattr(part, 'content', '')) for message in messages for part in message.parts))
+            if len(seen) <= 2:
+                call = DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id=f'c{len(seen)}')
+                yield {0: call}
+            else:
+                yield 'done'
+
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=working_dir)), authority='none')
+        repo = RepoContext[object](
+            id='repo', description='Repository context.', defer_loading=True, home_dir=root, nested_traversal=False
+        )
+        result = await Agent(FunctionModel(stream_function=respond), capabilities=[repo]).run('go', workspace=workspace)
+
+        # The first load queued one file before failing on the second; the retry queued both.
+        assert len(sources) == 4
+        assert ["Couldn't load capability 'repo'" in text for text in seen] == [False, True, True]
+        paths = [
+            part.path
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        ]
+        assert sorted(paths) == ['../../AGENTS.md', '../AGENTS.md']
+
+    async def test_a_copy_loaded_mid_run_without_a_workspace_fails_the_run(self) -> None:
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[RepoContext[object](id='repo', description='Repository context.', defer_loading=True)],
+        )
+        with pytest.raises(UserError, match='`RepoContext` needs a workspace'):
+            await agent.run('go')
 
 
 class TestScanAssets:
