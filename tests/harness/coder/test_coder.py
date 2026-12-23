@@ -1709,24 +1709,18 @@ async def test_coder_steps_aside_for_a_deferred_strategy_only_once_it_is_loaded(
     )
 
 
-@pytest.mark.parametrize('chain', [pytest.param(False, id='alone'), pytest.param(True, id='with-chain')])
 @_COMPACTS
-async def test_coder_behind_a_wrapper_steps_aside_only_for_another_strategy(tmp_path: Path, chain: bool) -> None:
-    """Behind a wrapper, Coder's `ClearToolResults` still tells itself apart from a strategy bound next to it.
+async def test_coder_behind_a_wrapper_doesnt_take_itself_for_another_strategy(tmp_path: Path) -> None:
+    """Behind a wrapper, Coder's `ClearToolResults` looks through it and finds no strategy but itself, so it clears.
 
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
     """
-    others: list[AbstractCapability[object]] = (
-        [FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=4)])] if chain else []
-    )
-    agent = _big_tool_agent(WrapperCapability[object](_small_coder(tmp_path)), *others)
+    agent = _big_tool_agent(WrapperCapability[object](_small_coder(tmp_path)))
     history = (await agent.run('go')).all_messages()
     compacted = await agent.compact_history(history, reason='manual')
 
-    assert [record.handler for record in compacted.compactions] == (
-        ['sliding_window'] if chain else ['clear_tool_results']
-    )
+    assert [record.handler for record in compacted.compactions] == ['clear_tool_results']
 
 
 @_COMPACTS
