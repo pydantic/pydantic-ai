@@ -15,7 +15,7 @@ import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -2200,12 +2200,18 @@ class TestSubAgentWorker:
         parent, _ = remote_parent(transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with serving(worker):
+                before = datetime.now(UTC)
                 # The worker's three requests use the rest, so the delegating run can't make its next one.
                 with pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
                     await parent.run('Go.', usage_limits=UsageLimits(request_limit=4), timeout=600)
+                after = datetime.now(UTC)
         assert len(sent) == 3
-        # The delegating run's deadline reaches the worker's run, which a local task would inherit.
-        assert deadlines and all(deadline is not None for deadline in deadlines)
+        # The delegating run's deadline reaches the worker's run, as a local task inherits it: the worker turns it into
+        # a timeout, so it's the delegating run's 600s, give or take the time the task took to reach the worker.
+        assert deadlines
+        for deadline in deadlines:
+            assert deadline is not None
+            assert before + timedelta(seconds=599) <= deadline <= after + timedelta(seconds=600)
 
     async def test_a_task_left_waiting_on_its_provider_fails_and_cancels_the_request(self) -> None:
         # The delegating run can't check on the request later, so the worker cancels it.
