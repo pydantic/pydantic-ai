@@ -426,8 +426,8 @@ def _held_inside(cap_ctx: RunContext[Any]) -> frozenset[str]:
     is the one the child's own context names it by, as `_calling_capability_id` finds it.
     """
     capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
-    if capability is None:
-        return frozenset()
+    # Only read for a held hook, which `_held_to_ceiling` finds only on a context attributed to its capability.
+    assert capability is not None
     run_ids = {id(registered): run_id for run_id, registered in cap_ctx.capabilities.items()}
     return frozenset(
         run_id
