@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 import anyio
@@ -339,12 +339,16 @@ class TestSubAgentsTaskControl:
         [backgrounded] = recorder.of(TaskBackgroundedEvent)
         assert backgrounded.reason == 'requested'
 
-    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(self) -> None:
+    @pytest.mark.parametrize('settle', ['continuing_run', 'held_in_history'])
+    async def test_a_report_a_failed_run_saved_in_its_request_is_not_delivered_again(
+        self, settle: Literal['continuing_run', 'held_in_history']
+    ) -> None:
         """A report a failed run took into its request reaches a run continuing from it once (#19163).
 
         The run takes the settled task's report into its first request, then fails in `before_model_request`, before
         acknowledging it, so the owner still holds the report undelivered. Continuing from the failed run's messages
-        would otherwise deliver it again next to the copy the history holds.
+        would otherwise deliver it again next to the copy the history holds. Code can also settle it through the owner
+        with `held_in_history`, which runs no longer call.
         """
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
@@ -397,6 +401,10 @@ class TestSubAgentsTaskControl:
                     await owner.held_in_history([ModelRequest(parts=[stale, replace(held, task_id='unknown')])])
                     assert not record.delivered
 
+                    if settle == 'held_in_history':
+                        await owner.held_in_history(messages)
+                        assert record.delivered
+                        return
                     result = await agent().run(None, message_history=list(messages), conversation_id='session')
         assert len(reports(result.all_messages())) == 1
         assert record.delivered
@@ -3631,8 +3639,72 @@ class TestTaskControlEdges:
     async def test_a_question_a_failed_run_saved_in_its_request_is_not_asked_again(self) -> None:
         """A question a run took into its request, then ended without acknowledging, isn't asked again (#19163).
 
-        A run that continues from the failed run's messages holds the question already, so it doesn't get it twice.
+        The run takes the task's question into its first request, then fails in `before_model_request`, before
+        acknowledging it, so the owner queues the question again on the next run. A run that continues from the failed
+        run's messages holds the question already: core skips the copy and acknowledges it, so the model sees it once.
         """
+        gate = Gate()
+        asker = Agent(
+            scripted(call('pause'), call('ask_parent', question='Which?'), echo_last_return), tools=[gate.pause]
+        )
+        owner = SavingTasks()
+
+        class FailRequest(AbstractCapability[object]):
+            async def before_model_request(
+                self, ctx: RunContext[object], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                raise RuntimeError('request preparation failed')
+
+        def questions(messages: Sequence[ModelMessage]) -> list[str]:
+            return [
+                text_
+                for text_ in task_texts(messages)
+                if text_.startswith('<pyai:data kind="subagents.task_question" ')
+            ]
+
+        def agent(
+            *steps: ModelResponse | Step, capabilities: Sequence[AbstractCapability[object]] = ()
+        ) -> Agent[None, str]:
+            return Agent(
+                scripted(*steps),
+                capabilities=[
+                    controlled(researcher(asker)),
+                    DelegationReports(owner, conversation_id='session', priority='asap'),
+                    *capabilities,
+                ],
+            )
+
+        def answer(messages: list[ModelMessage]) -> ModelResponse:
+            assert len(questions(messages)) == 1
+            (record,) = owner.records.values()
+            return call('answer_task', task_id=record.id, answer='this')
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with owner.opened():
+                with owner.bind():
+                    await agent(
+                        call('delegate_task', agent_name='researcher', task='Ask.', background=True), text('Started.')
+                    ).run('Go.', conversation_id='session')
+                    (record,) = owner.records.values()
+                    gate.opened.set()
+                    await owner.asking.wait()
+
+                    with capture_run_messages() as messages:
+                        with pytest.raises(RuntimeError, match='request preparation failed'):
+                            await agent(text('never'), capabilities=[FailRequest()]).run(
+                                'Next.', conversation_id='session'
+                            )
+                    assert len(questions(messages)) == 1
+
+                    result = await agent(answer, text('Answered.'), text('Reported.')).run(
+                        None, message_history=list(messages), conversation_id='session'
+                    )
+                    await owner.settled.wait()
+        assert len(questions(result.all_messages())) == 1
+        assert (record.outcome, record.output) == ('ok', 'this')
+
+    async def test_held_in_history_counts_a_question_the_messages_hold_as_queued(self) -> None:
+        """`held_in_history` counts a question the messages hold as queued, so the owner doesn't queue it again."""
         owner = SavingTasks()
         async with owner.opened():
 

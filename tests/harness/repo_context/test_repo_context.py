@@ -1088,13 +1088,12 @@ class TestDeferredLoad:
             # Without nested traversal, the load asks only the prepare patch, so that's all the run asks.
             assert seen_asked[0] == asked == [prepare]
 
-    async def test_a_copy_in_a_deferred_group_loads_its_files_but_asks_its_patches_at_the_load(
+    async def test_a_copy_in_a_deferred_group_loads_its_files_and_asks_its_patches_as_the_run_starts(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A group member's own `defer_loading` is `False`, so it can't declare its patches for the run's start.
+        """A group member's own `defer_loading` is `False`, but the run asks its patches up front all the same.
 
-        Off durable execution it loads its files as a directly deferred copy does. On pgtask, a load after a suspension
-        asks them first in a later attempt and takes the old path: see the `## Upgrading` note in the docs.
+        So on pgtask, a load after a suspension finds the answers the first attempt recorded.
         """
         asked_before_start: list[str] = []
         asked: list[str] = []
@@ -1123,7 +1122,7 @@ class TestDeferredLoad:
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
 
         prepare = 'pydantic_ai_harness:repo_context_prepare_on_activate'
-        assert prepare not in asked_before_start and prepare in asked
+        assert prepare in asked_before_start
         assert ['Always answer in haiku.' in text for text in seen] == [False, True]
 
     async def test_a_copy_loaded_mid_run_finds_every_patch_answer_recorded_as_the_run_started(

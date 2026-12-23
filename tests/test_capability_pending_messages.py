@@ -4210,6 +4210,52 @@ async def test_content_a_failed_run_took_into_its_request_is_not_delivered_again
     assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
 
 
+async def test_content_held_is_settled_when_the_run_fails_before_its_model_request():
+    """The event settling held content reaches listeners and the handler even when the run fails before its request.
+
+    No model request streams it then, so without this a host retrying a failing run would see its owner hand the content
+    back on every retry.
+    """
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(fail=True)
+    handled: list[AgentStreamEvent] = []
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        handled.extend([event async for event in stream])
+
+    with pytest.raises(RuntimeError, match='a later hook failed'):
+        await Agent(TestModel(), capabilities=[owner]).run(message_history=history, event_stream_handler=handler)
+
+    settled = EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)
+    assert owner.events == [settled]
+    assert [event for event in handled if isinstance(event, EnqueuedMessagesEvent)] == [settled]
+
+
+async def test_content_held_is_settled_when_a_streamed_run_fails_before_its_model_request():
+    """`run_stream` delivers the event settling held content as the run fails, as `run` does."""
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(fail=True)
+
+    with pytest.raises(RuntimeError, match='a later hook failed'):
+        async with Agent(TestModel(), capabilities=[owner]).run_stream(message_history=history):
+            pass  # pragma: no cover
+
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
+async def test_content_a_failed_run_took_in_is_not_settled_with_the_held_content():
+    """As the run fails, only held content is settled: content its failed request took in stays unacknowledged."""
+    history = await _failed_run_history()
+    owner = _WakeUpOwner(copies=2, fail=True)
+
+    with capture_run_messages() as saved:
+        with pytest.raises(RuntimeError, match='a later hook failed'):
+            await Agent(TestModel(), capabilities=[owner]).run(message_history=history)
+
+    assert len(_wake_ups(saved)) == 2
+    assert owner.events == [EnqueuedMessagesEvent(enqueue_id=IsStr(), messages=(), already_in_history=True)]
+
+
 async def test_content_from_a_capability_without_authority_matches_from_a_new_instance():
     """The `CapabilitySource` naming a capability without an `id` matches whatever its per-instance suffix."""
     history = await _failed_run_history(owner_type=_UntrustedWakeUpOwner)
