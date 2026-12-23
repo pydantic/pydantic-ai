@@ -568,12 +568,19 @@ def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
     elif not isinstance(part, ToolReturnPart | RetryFeedbackPart):
         return part
     content = cast('Any', part).content
-    escaped = _escaped(content)
+    try:
+        escaped = _escaped(content)
+    except _TooDeep:
+        escaped = _escaped_json_text(content)
     return part if escaped is content else replace(part, content=escaped)
 
 
 _MAX_DEPTH = 64
 """How deep `_escaped` walks a value; a deeper one is escaped as its JSON text, so a scan can't recurse without end."""
+
+
+class _TooDeep(Exception):
+    """A value nests deeper than `_MAX_DEPTH`."""
 
 
 def _escaped(value: Any, depth: int = 0) -> Any:
@@ -587,7 +594,7 @@ def _escaped(value: Any, depth: int = 0) -> Any:
         case _ if _is_atom(value) and not isinstance(value, BinaryContent):
             return value
         case _ if depth > _MAX_DEPTH:
-            return _escaped_json_text(value)
+            raise _TooDeep
         case TextContent():
             text = _escaped(value.content)
             return value if text is value.content else replace(value, content=text)

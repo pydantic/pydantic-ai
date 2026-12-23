@@ -456,12 +456,22 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         messages = history()
         response = messages[1]
         assert isinstance(response, ModelResponse)
-        response.parts = [*response.parts, ToolCallPart('search', {'query': 'more'}, tool_call_id='c2')]
+        response.parts = [
+            *response.parts,
+            *(ToolCallPart('search', {'query': 'more'}, tool_call_id=call_id) for call_id in ('c2', 'c3', 'c4')),
+        ]
         colliding = {'<quote>': 1, '&lt;quote>': 2}
+        # Deeper than the escaping walks: sent as its escaped JSON text when it spells a tag, else as it is.
+        deep_tagged: object = '<quote>deep</quote>'
+        deep_plain: object = 'deep'
+        for _ in range(80):
+            deep_tagged, deep_plain = [deep_tagged], [deep_plain]
         messages[2] = ModelRequest(
             parts=[
                 ToolReturnPart('search', spaces, tool_call_id='c1'),
                 ToolReturnPart('search', colliding, tool_call_id='c2'),
+                ToolReturnPart('search', deep_tagged, tool_call_id='c3'),
+                ToolReturnPart('search', deep_plain, tool_call_id='c4'),
                 user_note,
                 rendered_note,
                 user_text,
@@ -476,6 +486,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         returns = {part.tool_call_id: part for part in sent_parts(sent) if isinstance(part, ToolReturnPart)}
         assert returns['c1'].content == spaces
         assert returns['c2'].content == '{"&lt;quote>":1,"&lt;quote>":2}'
+        assert returns['c3'].content == '[' * 80 + '"&lt;quote>deep&lt;/quote>"' + ']' * 80
+        assert returns['c4'].content == deep_plain
         rendered = _sent_text(sent)
         assert '<quote source="user">Typed by the user.</quote>' in rendered
         assert '<quote source="user">Saved by the user.' not in rendered
