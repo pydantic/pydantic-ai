@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import inspect
 import warnings
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
@@ -578,7 +578,7 @@ async def _follow_up(stored: Sequence[ModelMessage], point: ProbePoint, action: 
 
 
 @contextmanager
-def _warnings_the_probe_sets_off() -> Iterator[None]:
+def _warnings_the_probe_sets_off() -> Generator[None]:
     """Leave out the warnings a probe sets off on purpose, which their own tests check."""
     with warnings.catch_warnings():
         # A session leaves out a lowered capability's instructions, and says so
