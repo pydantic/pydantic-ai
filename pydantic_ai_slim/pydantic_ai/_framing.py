@@ -1015,9 +1015,11 @@ _CONFUSABLES: Final = str.maketrans(
     {
         # Cyrillic and Greek letters that look like the Latin letters of `system`, `pyai:context` and
         # `pyai:context_diff`, then those that look like other Latin letters, for names registered with
-        # `register_tag`, such as the `l` and `k` of `plan_reminder` or `feedback`. These are the Cyrillic and
-        # Greek-block entries of Unicode's `confusables.txt` that map to one Latin letter and that NFKC doesn't
-        # fold, plus a few close look-alikes it doesn't list, such as `Ѡ` for `W`.
+        # `register_tag`, such as the `l` and `k` of `plan_reminder` or `feedback`. They cover every Cyrillic and
+        # Greek-block entry of Unicode's `confusables.txt` that maps to one Latin letter and that NFKC doesn't
+        # fold. A few follow the letter's shape instead of the file: `ε`, `τ`, `т`, `κ`, `к` and `м`, which it maps
+        # to non-Latin letters, the iotas `Ι`, `І` and `Ӏ`, which it maps to `l` but fold to `I` here for the `i`
+        # of `pyai`, and `Ѡ`, which it doesn't list.
         'р': 'p', 'Р': 'P', 'ρ': 'p', 'Ρ': 'P',
         'а': 'a', 'А': 'A', 'α': 'a', 'Α': 'A',
         'е': 'e', 'Е': 'E', 'ε': 'e', 'Ε': 'E',
