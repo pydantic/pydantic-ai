@@ -10196,11 +10196,11 @@ async def test_executed_call_still_consumes_the_tool_call_limit() -> None:
 async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None:
     """Calls a handler approves inline count toward `tool_calls_limit`, as they do in a standard run.
 
-    The first approved call runs; the ones approved past the limit never reach the tool body, get an interrupted
+    The first approved call runs; the ones approved once it has settled never reach the tool body, get an interrupted
     return, and the limit is raised once.
 
     Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
-    own, and the handler has to hold its approvals until every call is announced, which a recording can't arrange.
+    own, and the handler has to hold its approvals until the first call settled, which a recording can't arrange.
     """
     executed: list[str] = []
     agent: Agent[None, str] = Agent()
@@ -10210,10 +10210,12 @@ async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None
         executed.append('ran')
         return 'transferred'
 
-    approval: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    first_settled = anyio.Event()
 
-    async def approve_once_all_announced(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
-        return DeferredToolResults(approvals={call.tool_call_id: await approval for call in requests.approvals})
+    async def approve_after_the_first(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        if any(call.tool_call_id != 'tc1' for call in requests.approvals):
+            await first_settled.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
     conn = FakeRealtimeConnection(
         [
@@ -10223,21 +10225,18 @@ async def test_inline_approved_calls_count_against_the_tool_call_limit() -> None
             ResponseDone(),
         ]
     )
-    announced = 0
-    with anyio.fail_after(5):
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         # Exits cleanly: the limit is raised once, from iteration, not again as the session closes.
         async with agent.realtime(
             FakeRealtimeModel(conn),
             usage_limits=UsageLimits(tool_calls_limit=1),
-            capabilities=[HandleDeferredToolCalls(handler=approve_once_all_announced)],
+            capabilities=[HandleDeferredToolCalls(handler=approve_after_the_first)],
         ).session() as session:
             with pytest.raises(UsageLimitExceeded, match='tool_calls_limit'):
                 async for event in session:
-                    if isinstance(event, DeferredToolRequestsEvent):
-                        announced += 1
-                        if announced == 3:
-                            # Each call is approved while the others are pending, as with a burst of parallel calls.
-                            approval.set_result(True)
+                    if isinstance(event, FunctionToolResultEvent) and event.part.tool_call_id == 'tc1':
+                        # The first call ran and counts, so the calls approved from here are past the limit.
+                        first_settled.set()
 
     assert executed == ['ran']
     assert session.usage.tool_calls == 1
@@ -10258,7 +10257,7 @@ async def test_denied_calls_leave_the_tool_call_limit_to_approved_ones() -> None
     """
     agent, executed = _approval_agent()
 
-    def approve_only_the_last(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+    def approve_only_the_last(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         return DeferredToolResults(
             approvals={call.tool_call_id: call.tool_call_id == 'tc3' for call in requests.approvals}
         )
@@ -10289,6 +10288,50 @@ async def test_denied_calls_leave_the_tool_call_limit_to_approved_ones() -> None
     assert returns == {'tc1': 'denied', 'tc2': 'denied', 'tc3': 'success'}
 
 
+async def test_an_approved_call_releases_its_budget_when_it_settles() -> None:
+    """The `tool_calls_limit` budget an inline-approved call reserves is released once it settles.
+
+    So a later approved call still fits under the limit, rather than being charged for one that already ran.
+
+    Not a VCR test: the limit is enforced session-side before an approved call runs, with no provider exchange of its
+    own, and the handler has to hold the second approval until the first call settled, which a recording can't arrange.
+    """
+    executed: list[str] = []
+    agent: Agent[None, str] = Agent()
+
+    @agent.tool_plain(requires_approval=True)
+    async def transfer_funds() -> str:
+        executed.append('ran')
+        return 'transferred'
+
+    first_settled = anyio.Event()
+
+    async def approve_after_the_first(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        if any(call.tool_call_id != 'tc1' for call in requests.approvals):
+            await first_settled.wait()
+        return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    conn = FakeRealtimeConnection(
+        [
+            ToolCall(tool_call_id='tc1', tool_name='transfer_funds', args='{}'),
+            ToolCall(tool_call_id='tc2', tool_name='transfer_funds', args='{}'),
+            ResponseDone(),
+        ]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.realtime(
+            FakeRealtimeModel(conn),
+            usage_limits=UsageLimits(tool_calls_limit=2),
+            capabilities=[HandleDeferredToolCalls(handler=approve_after_the_first)],
+        ).session() as session:
+            async for event in session:
+                if isinstance(event, FunctionToolResultEvent) and event.part.tool_call_id == 'tc1':
+                    first_settled.set()
+
+    assert executed == ['ran', 'ran']
+    assert session.usage.tool_calls == 2
+
+
 async def test_approved_call_that_raised_for_approval_is_counted_once() -> None:
     """Approving a call that raised `ApprovalRequired` doesn't charge it against `tool_calls_limit` a second time.
 
@@ -10307,7 +10350,7 @@ async def test_approved_call_that_raised_for_approval_is_counted_once() -> None:
         executed.append('ran')
         return 'transferred'
 
-    def approve(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
+    def approve(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
         return DeferredToolResults(approvals={call.tool_call_id: True for call in requests.approvals})
 
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='transfer_funds', args='{}'), ResponseDone()])

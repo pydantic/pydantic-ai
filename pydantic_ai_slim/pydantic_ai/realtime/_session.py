@@ -3060,16 +3060,8 @@ class RealtimeSession:
             nonlocal reserved
             answered_by.update(results.answered_by)
             self._queue_put(DeferredToolResultsEvent(results))
-            if not reserved and isinstance(results.to_tool_call_results().get(call_part.tool_call_id), ToolApproved):
-                # A declaratively deferred call the handler approved runs now, so it counts toward `tool_calls_limit`
-                # from here, as a standard run counts the calls a handler approves before running them. (A call that
-                # deferred by raising holds budget from dispatch already.)
-                try:
-                    self._check_tool_call_limit()
-                except UsageLimitExceeded as e:
-                    raise _ApprovedCallOverLimit(e) from e
-                self._tool_calls_in_flight += 1
-                reserved = True
+            # A call that deferred by raising holds budget from dispatch already.
+            reserved = reserved or self._reserve_for_approval(call_part, results)
             await slot.take_back_if_approved(tool_manager, results)
 
         # Replaced by the step-synchronized manager below, before the call runs.
@@ -3630,6 +3622,22 @@ class RealtimeSession:
                 await self._dispatch_tool_call(event)
             return False
         return await self._handle_non_tool_pump_event(event)
+
+    def _reserve_for_approval(self, call_part: ToolCallPart, results: DeferredToolResults) -> bool:
+        """Reserve `tool_calls_limit` budget for a call if the handler approved it, and return whether it did.
+
+        A declaratively deferred call the handler approved runs now, so it counts toward `tool_calls_limit` from here,
+        as a standard run counts the calls a handler approves before running them. Raises `_ApprovedCallOverLimit`
+        when running it would pass the limit, before it runs.
+        """
+        if not isinstance(results.to_tool_call_results().get(call_part.tool_call_id), ToolApproved):
+            return False
+        try:
+            self._check_tool_call_limit()
+        except UsageLimitExceeded as e:
+            raise _ApprovedCallOverLimit(e) from e
+        self._tool_calls_in_flight += 1
+        return True
 
     def _reserves_budget(self, tool_name: str) -> bool:
         """Whether a call counts toward `tool_calls_limit` from dispatch.
