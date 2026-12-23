@@ -129,6 +129,16 @@ def test_redefined_event_class_replaces_registration():
     assert type(adapter.validate_python(wire)) is type(second)
 
 
+def test_an_unknown_event_dumps_the_bytes_its_class_wrote():
+    """An event of a kind this process hasn't imported dumps its fields in the order its class wrote them."""
+    adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    wire = adapter.dump_json(FileReadEvent(path='a.txt')).replace(b'test_file_system.file_read', b'elsewhere.file_read')
+    with pytest.warns(UserWarning, match="Unknown event kind 'elsewhere.file_read'"):
+        unknown = adapter.validate_json(wire)
+    assert isinstance(unknown, UnknownCapabilityEvent)
+    assert adapter.dump_json(unknown) == wire
+
+
 def test_base_instantiation_rejected():
     with pytest.raises(UserError, match='`CapabilityEvent` is a base class'):
         CapabilityEvent()
