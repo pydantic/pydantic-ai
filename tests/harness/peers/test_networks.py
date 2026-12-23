@@ -864,7 +864,9 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='Refusing symlink'):
         await SqlitePeerNetwork(parent_link / 'peers.sqlite').register('alice')
 
-    # A symlink further up than the parent directory is allowed: only the database path and its parent are checked
+    # A symlink further up than the parent directory is allowed: only the database path and its parent are checked.
+    # Ancestors are not walked because macOS resolves `/var` and `/tmp` through symlinks, so refusing a symlinked
+    # ancestor would refuse common paths such as `tempfile` paths there.
     ancestor_target = tmp_path / 'real_ancestor'
     ancestor_target.mkdir(mode=0o700)
     ancestor_link = tmp_path / 'ancestor_link'
@@ -930,6 +932,18 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     replaced_path.symlink_to(target)
     with pytest.raises(UserError, match='Refusing symlink'):
         await replaced_net.list_pending('alice')
+
+    # Reopening also refuses if the parent directory was replaced with a symlink after init
+    priv_dir = db_path.parent
+    priv_moved = tmp_path / 'priv_moved'
+    priv_dir.rename(priv_moved)
+    priv_dir.symlink_to(priv_moved)
+    try:
+        with pytest.raises(UserError, match='Refusing symlink'):
+            await net.list_pending('alice')
+    finally:
+        priv_dir.unlink()
+        priv_moved.rename(priv_dir)
 
     # Verify acknowledged message bodies are scrubbed across BOTH peer_messages AND peer_take_batches BEFORE release
     await net.deliver(
