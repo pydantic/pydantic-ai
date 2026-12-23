@@ -48,7 +48,6 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationReports,
     DelegationTasks,
     isolated,
-    open_for_run,
     run_owned,
     task_handle,
     tasks_of_run,
@@ -805,7 +804,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
     ) -> None:
         """Give the run an owner of its own, which stops every task still running when `stack` closes."""
-        owner = await open_for_run(stack, max_depth=self.max_depth)
+        owner = await DelegationTasks._open_for_run(stack, max_depth=self.max_depth)  # pyright: ignore[reportPrivateUsage]
         conversation_id = ctx.conversation_id or ctx.run_id or ''
         # A question waits for an answer, so the model sees it at its next request. Durable tasks ask none, and their
         # reports wait for the run to go idle, a point that replay reaches again however fast a recorded task returns.

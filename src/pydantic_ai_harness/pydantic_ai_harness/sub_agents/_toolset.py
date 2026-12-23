@@ -1296,7 +1296,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner.delegate(
+            return await owner._delegate(  # pyright: ignore[reportPrivateUsage]
                 agent_name=agent_name,
                 prompt=task,
                 conversation_id=ctx.conversation_id or ctx.run_id or '',
@@ -1581,7 +1581,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if after is not None and not background and backgroundable:
                 group.start_soon(self._background_after, ctx, owner, task_id, after)
             try:
-                output = await owner.delegate(
+                output = await owner._delegate(  # pyright: ignore[reportPrivateUsage]
                     agent_name=agent_name,
                     prompt=start.prompt,
                     conversation_id=conversation_id,
@@ -1897,7 +1897,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         )
         if event.vetoed:
             return _vetoed_reply('The answer was not sent', event)
-        answered = owner.answer(
+        answered = owner._answer(  # pyright: ignore[reportPrivateUsage]
             task_id, question_id=question[0], answer=event.answer, in_flight=_in_flight(ctx)[1], parent_id=parent_id
         )
         if not answered:
