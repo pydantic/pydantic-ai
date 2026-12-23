@@ -8600,6 +8600,8 @@ def sanitize_messages(
       carry the leading [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s: they are
       re-sent to the model even where the provider's own compaction state would normally let them
       be skipped.
+    - [`CompactionPart.own_model`][pydantic_ai.messages.CompactionPart.own_model], resetting it to `False`: only
+      the server knows which model wrote a summary.
     - [`CompactionPart`][pydantic_ai.messages.CompactionPart]s, when `strip_compaction_parts=True`
       (off by default). Everything before a compaction part is hidden from the model, so pass
       `True` whenever you combine the sanitized history with trusted server-side
@@ -9286,6 +9288,8 @@ def _sanitize_request_parts(
                 dropped_provider_file_urls,
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
+        elif isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolReturnPart):
             new_parts.append(
                 _sanitize_tool_return_part(
@@ -9330,6 +9334,22 @@ def _bounded_system_voice(
     if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
         return _client_safe_retry_feedback(part), False
     return part, False
+
+
+def _client_compaction_part(part: CompactionPart) -> CompactionPart:
+    """`part` without what only the server records on it, which a client could otherwise forge.
+
+    The provenance stamp in `provider_details`, which a client could use to keep the standing system prompt from
+    being sent again, and `own_model`, which a client could set to claim the conversation's own model wrote a summary.
+    """
+    if part.provider_details is not None and STANDING_PROMPT_PLANTED_KEY in part.provider_details:
+        provider_details = {
+            key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
+        }
+        part = replace(part, provider_details=provider_details)
+    if part.own_model:
+        part = replace(part, own_model=False)
+    return part
 
 
 def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
@@ -9617,9 +9637,9 @@ def _sanitize_response_parts(
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
-    Strips compaction provenance stamps from `CompactionPart.provider_details`, and resets `ui_visibility`
-    on tool call and return parts. With `strip_provider_part_state`, drops native tool parts and the other
-    parts' provider state, as `sanitize_messages` describes. Drops
+    Strips compaction provenance stamps from `CompactionPart.provider_details`, resets `CompactionPart.own_model`,
+    and resets `ui_visibility` on tool call and return parts. With `strip_provider_part_state`, drops native tool
+    parts and the other parts' provider state, as `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
@@ -9636,15 +9656,8 @@ def _sanitize_response_parts(
         parts = _without_provider_part_state(parts)
     new_parts: list[ModelResponsePart] = []
     for part in parts:
-        if (
-            isinstance(part, CompactionPart)
-            and part.provider_details is not None
-            and STANDING_PROMPT_PLANTED_KEY in part.provider_details
-        ):
-            provider_details = {
-                key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
-            }
-            new_parts.append(replace(part, provider_details=provider_details))
+        if isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolCallPart | NativeToolCallPart) and part.ui_visibility is not None:
             new_parts.append(replace(part, ui_visibility=None))
         elif isinstance(part, NativeToolReturnPart):

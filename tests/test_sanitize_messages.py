@@ -1896,9 +1896,20 @@ POLICY: dict[type, Fields | Dropped] = {
                 "Data for the application, not sent to the model. Harness's `SummarizingCompaction` marks its "
                 'summaries here; the summary itself is client content, kept as `content` says.'
             ),
-            'own_model': Keep(
-                'Who wrote the summary, never authority: the summary is data at `none` either way, and no note reads '
-                'it yet. The follow-up that words the note from it decides whether a client may claim it.'
+            'own_model': Rewrite(
+                'reset',
+                'Only the server knows which model wrote a summary, so a client could forge it. Reset to `False`, '
+                'the default, until a note reads it.',
+                (
+                    Sentinel(
+                        before=[_request(CompactionPart('Summary.', own_model=True)), _LAST],
+                        after=[_request(CompactionPart('Summary.')), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_response(CompactionPart('Summary.', own_model=True)), _LAST],
+                        after=[_response(CompactionPart('Summary.')), _LAST],
+                    ),
+                ),
             ),
             'part_kind': _KIND,
         }
@@ -2222,7 +2233,6 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
                 provider_name='openai',
                 provider_details={'k': 1},
                 metadata={'m': 1},
-                own_model=True,
             ),
             CompactionPart('Earlier messages were left out.', kind='truncation'),
         ],
