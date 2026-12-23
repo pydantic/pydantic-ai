@@ -15,6 +15,7 @@ from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
+from pydantic_ai._capability_state import refusing_state_in_for_run
 from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
@@ -1109,7 +1110,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority. With
         `attribute=False` it gets `ctx` as given, for a capability whose code runs as the wrapper the run knows it by.
         """
-        resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
+        with refusing_state_in_for_run(ctx._run_state):  # pyright: ignore[reportPrivateUsage]
+            resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
         kept = self._keep_authority(resolved)
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.
@@ -1122,7 +1124,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Called once per run, before `get_*()` re-extraction and before any hooks fire.
         Keep state the run changes in a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], which needs no
-        copy; override this for per-run configuration, such as a value resolved from `ctx`.
+        copy; override this for per-run configuration, such as a value resolved from `ctx`, kept as fields on the
+        instance it returns.
+        Don't read or change a `CapabilityState` here, which emits a `PydanticAIDeprecationWarning` and will raise a
+        [`UserError`][pydantic_ai.exceptions.UserError] in the next major version: the run holds a value for each
+        capability instance and can copy the one this returns, so the copy the hooks run on wouldn't see it. Set state
+        up in `before_run` or `on_activate` instead.
         Under durable execution, worker processes call this again on the deserialized run context, so the per-run
         configuration it returns must be derivable from `ctx`.
         Default: return `self` (shared across runs).
