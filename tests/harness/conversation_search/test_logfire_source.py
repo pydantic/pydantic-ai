@@ -30,13 +30,16 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
 )
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
@@ -114,6 +117,14 @@ class LogfireLikeClient(FakeClient):
             for _, c in ranked[:limit]
         ]
         return {'rows': rows}
+
+
+class _Remembered(StatePart, namespace='test_logfire_source', name='remembered', description='What was remembered.'):
+    """A `StatePart` kind of its own, which a trace records under its own `capability_kind`."""
+
+
+def _secret(content: str) -> StatePart:
+    return StatePart(key='secret', content=content, on_change='rewrite', source=UserSource())
 
 
 def _user(text: str) -> dict[str, object]:
@@ -324,6 +335,35 @@ class TestTraceMessages:
         change = {'type': 'text', 'content': 'Tool availability changed: +lookup', 'kind': 'tool-availability-delta'}
         raw: list[object] = [{'role': 'user', 'parts': [change, {'type': 'text', 'content': 'ship it'}]}]
         assert await _history(raw) == [ModelRequest(parts=[UserPromptPart(content='ship it', timestamp=IsDatetime())])]
+
+    async def test_leaves_out_statements_of_state(self) -> None:
+        """No `StatePart` statement is recalled, of any kind: the trace records neither its key nor its `on_change`.
+
+        So a value a later `on_change='rewrite'` statement replaced can't be found, as over the other sources
+        (#19867), and no statement comes back as the user's words.
+        """
+        recorded = InstrumentationSettings().messages_to_otel_messages(
+            [
+                ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
+                ModelResponse(parts=[TextPart('noted')]),
+                ModelRequest(
+                    parts=[
+                        UserPromptPart('go'),
+                        _secret('NEWSECRET token'),
+                        _Remembered(key='prefs', content='TEAPREF token', source=UserSource()),
+                    ]
+                ),
+            ]
+        )
+        history = await _history(recorded)
+        assert [[getattr(part, 'content') for part in message.parts] for message in history] == [
+            ['start'],
+            ['noted'],
+            ['go'],
+        ]
+        source = LogfireHistorySource(FakeClient([_run(RUN, 'c1', recorded)]), service_name='svc')
+        for word in ('oldsecret', 'newsecret', 'teapref'):
+            assert await source.search(word, conversation_id=None, run_id=None, limit=3, context_lines=1) == []
 
     async def test_ignores_what_is_not_a_message_list(self) -> None:
         assert await _history('not json') == []

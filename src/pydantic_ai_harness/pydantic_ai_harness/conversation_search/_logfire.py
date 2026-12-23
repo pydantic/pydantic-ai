@@ -249,6 +249,11 @@ def _request_part(part: dict[str, object], role: object, left_out: bool) -> Mode
         # A record of a change between requests (tool availability, loaded capabilities, model settings), not
         # something said in the conversation.
         return None
+    if 'state_statement' in part:
+        # A statement of keyed state, of any `StatePart` kind. The trace records neither its key nor its `on_change`, so
+        # a value a later statement replaced can't be told from a current one, and it would read as the user's words.
+        # The run's live context states the current value again anyway.
+        return None
     if kind == 'tool_call_response':
         return ToolReturnPart(
             tool_name=str(part.get('name', '')),
@@ -268,7 +273,8 @@ def otel_to_messages(otel_messages: object, *, start: int = 0) -> list[ModelMess
     The format keeps the text, tool calls, tool results and thinking of each message, not every field of the original
     parts, so the result is for reading and searching, not for continuing a run. Parts the format holds by reference
     (images, files) become a short text placeholder, as does content a run recorded with `include_content=False` left
-    out, and records of state changes between requests are left out. Every stored entry from `start` on yields one
+    out. Records of state changes between requests are left out, and so are statements of keyed state (`StatePart`),
+    since the trace doesn't record which ones a later statement replaced. Every stored entry from `start` on yields one
     message, an empty one if it holds no parts, so a message's position matches its position in the stored history.
     Whether the run left content out is judged from all of its entries, not only those from `start`.
     """
