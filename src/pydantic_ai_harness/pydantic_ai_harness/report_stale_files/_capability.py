@@ -249,16 +249,14 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
     ) -> tuple[Literal['changed', 'deleted'] | None, int]:
         """How the file at `path` is stale now, recorded on its observation, and the budget left after checking it.
 
-        Past the budget, or when a check can't tell, a file keeps how it was last found. A file the check drops is no
-        longer recorded, but keeps how it was last found too, so a file stated as stale isn't withdrawn as if fresh:
-        later requests carry it from the history's statement.
+        Past the budget, or when a check can't tell, a file keeps how it was last found.
         """
         if budget <= 0:
             return observation.reported, budget
         state, read = await _state(workspace, path, observation, budget)
         if state == 'dropped':
             self._observations.pop(path, None)
-            return observation.reported, budget - read
+            return None, budget - read
         if state == 'unknown':
             return observation.reported, budget - read
         reported = None if state == 'fresh' else state

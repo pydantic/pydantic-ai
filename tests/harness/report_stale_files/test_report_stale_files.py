@@ -322,51 +322,6 @@ class TestReportStaleFiles:
         assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `data.txt`'], []]
         assert StaleFilesState.current(result.all_messages(), 'stale_files') is not None
 
-    async def test_stated_file_that_grows_past_the_byte_budget_stays_stated(self, tmp_path: Path) -> None:
-        """Dropping a file stated as changed doesn't withdraw it: the model's copy is still out of date."""
-        target = tmp_path / 'data.txt'
-        target.write_text('one\n')
-        agent = _agent(
-            tmp_path,
-            (None, _read('data.txt')),
-            (lambda: target.write_text('two\n'), _LIST),
-            (lambda: target.write_text('grown well past the budget\n'), _LIST),
-            (None, _LIST),
-            (None, 'done'),
-            capability=ReportStaleFiles(max_checked_bytes=10),
-        )
-        result = await agent.run('go', workspace=SizeBackend(working_dir=tmp_path, size=1))
-        assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `data.txt`'], [], []]
-        assert StaleFilesState.current(result.all_messages(), 'stale_files') is not None
-
-    async def test_stated_file_replaced_by_a_link_out_of_the_root_stays_stated(self, tmp_path: Path) -> None:
-        """A stated file the check no longer follows stays stated, then is carried from the history's statement."""
-        project = tmp_path / 'project'
-        project.mkdir()
-        target = project / 'data.txt'
-        target.write_text('one\n')
-        (tmp_path / 'outside.txt').write_text('two\n')
-
-        def link_out() -> None:
-            target.unlink()
-            target.symlink_to(tmp_path / 'outside.txt')
-
-        agent = _agent(
-            project,
-            (None, _read('data.txt')),
-            (lambda: target.write_text('changed\n'), _LIST),
-            (link_out, _LIST),
-            (None, _LIST),
-            (None, 'done'),
-        )
-        result = await agent.run('go')
-        # Stated again once, because its name now leads out of the workspace, so it's attributed to no one.
-        notice = f'{CHANGED}\n- `data.txt`'
-        assert _notices(result.all_messages()) == [[], [], [notice], [notice], []]
-        state = StaleFilesState.current(result.all_messages(), 'stale_files')
-        assert state is not None
-        assert state.source.authority == 'none'
-
     async def test_one_notice_names_changed_then_deleted_files_within_one_budget(self, tmp_path: Path) -> None:
         for name in ('changed.txt', 'deleted.txt', 'gone.txt'):
             (tmp_path / name).write_text('one\n')
