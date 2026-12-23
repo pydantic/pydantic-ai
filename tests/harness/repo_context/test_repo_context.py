@@ -4465,14 +4465,14 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             nested_traversal=False,
         )
         result = await Agent(FunctionModel(stream_function=_done), capabilities=[cap]).run('go', workspace=workspace)
-        parts = [
-            part
+        stated = [
+            (part.key, part.source.path, part.content)
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
-            if isinstance(part, ContextFileState)
+            if isinstance(part, ContextFileState) and isinstance(part.source, WorkspaceSource)
         ]
-        assert [(part.key, part.source.path, part.content) for part in parts] == snapshot(
+        assert stated == snapshot(
             [
                 ('repo_context:file_sha256:ac3fa5182cbbf242', 'Team rules', 'TEAM RULES'),
                 ('repo_context:file_sha256:8fa14aceb83040ac', '~/AGENTS.md', 'HOME RULES'),
