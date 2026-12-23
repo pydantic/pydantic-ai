@@ -339,8 +339,9 @@ def main(argv: list[str] | None = None) -> int:
             marker = '*' if shard == args.shard else ' '
             total = sum(weights[path] for path in paths)
             print(f'{marker} shard {shard}: {len(paths)} modules, estimated {total:.0f}{unit}', file=sys.stderr)
-        kept_paths = assigned[args.shard - 1]
-        ignored_paths = [path for shard, paths in enumerate(assigned, start=1) if shard != args.shard for path in paths]
+        shard_index = int(args.shard) - 1
+        kept_paths = assigned[shard_index]
+        ignored_paths = [path for shard, paths in enumerate(assigned) if shard != shard_index for path in paths]
         if args.ignore_file is not None:
             compacted = compact_ignored(kept_paths, ignored_paths, args.path)
             args.ignore_file.write_text('\n'.join(compacted) + ('\n' if compacted else ''), encoding='utf-8')
