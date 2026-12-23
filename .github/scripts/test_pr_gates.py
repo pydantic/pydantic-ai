@@ -4374,8 +4374,27 @@ def test_added_and_removed_files_past_the_compare_budget_are_judged_by_their_pat
         ChangedFile(filename=f'.github/waivers/w{n}.json', status=status, patch=patch)
         for n in range(review_gates.MAX_TEXT_COMPARES + 1)
     ]
+    regular = {file.filename: '100644 blob' for file in github.files}
+    github.trees |= {HEAD: regular, OLD_HEAD: regular}
     verdict = verdicts(github)['cooldown']
     assert bool(verdict.failures) is triggers
+
+
+@pytest.mark.parametrize(
+    ('status', 'patch'),
+    [('added', '@@ -0,0 +1 @@\n+{}'), ('removed', '@@ -1 +0,0 @@\n-{}')],
+    ids=['added', 'removed'],
+)
+def test_more_added_or_removed_files_than_the_read_budget_pass_without_the_approval(status: str, patch: str) -> None:
+    """Whether each file is a link comes from one read of the tree at each end, not one read a file."""
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [
+        ChangedFile(filename=f'.github/waivers/w{n}.json', status=status, patch=patch)
+        for n in range(review_gates.MAX_COOLDOWN_READS + 1)
+    ]
+    regular = {file.filename: '100644 blob' for file in github.files}
+    github.trees |= {HEAD: regular, OLD_HEAD: regular}
+    assert not verdicts(github)['cooldown'].failures
 
 
 @pytest.mark.parametrize(
@@ -4392,7 +4411,7 @@ def test_an_added_or_removed_symlink_is_compared_instead_of_judged_by_its_patch(
     path = '.github/actions/setup/action.yml'
     github = cooldown_github(None, None, reviews=[])
     github.files = [ChangedFile(filename=path, status=status, patch=patch)]
-    github.symlinks.add((path, commit))
+    github.trees |= {HEAD: {}, OLD_HEAD: {}, commit: {path: '120000 link'}}
     github.texts[path, commit] = 'runs:\n  env:\n    UV_EXCLUDE_NEWER: 2026-01-01\n'
     assert verdicts(github)['cooldown'].failures
 

@@ -822,6 +822,7 @@ class _CooldownReads(Protocol):
     def renames(self, base: str, head: str) -> dict[str, str] | None: ...
     def merge_base(self, base: str, head: str) -> str: ...
     def is_symlink(self, path: str, ref: str) -> bool: ...
+    def regular_files(self, ref: str) -> frozenset[str]: ...
 
 
 @dataclass
@@ -839,10 +840,11 @@ class _CachedReads:
         default_factory=dict[tuple[str, str], dict[str, str] | None]
     )
     links: dict[tuple[str, str], bool] = field(default_factory=dict[tuple[str, str], bool])
+    regular: dict[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
     size: int = 0
 
     def _spend(self) -> None:
-        if len(self.texts) + len(self.moves) + len(self.links) >= MAX_COOLDOWN_READS:
+        if len(self.texts) + len(self.moves) + len(self.links) + len(self.regular) >= MAX_COOLDOWN_READS:
             raise GateError(f'The cooldown gate reads more than {MAX_COOLDOWN_READS} files of this branch.')
 
     def is_symlink(self, path: str, ref: str) -> bool:
@@ -850,6 +852,15 @@ class _CachedReads:
             self._spend()
             self.links[path, ref] = self.github.is_symlink(path, ref)
         return self.links[path, ref]
+
+    def regular_files(self, ref: str) -> frozenset[str]:
+        """The `.github/` files that are regular files at `ref`, not symbolic links, from one read of its tree."""
+        if ref not in self.regular:
+            self._spend()
+            self.regular[ref] = frozenset(
+                path for path, mode in self.github.protected_files(ref).items() if mode.startswith('100')
+            )
+        return self.regular[ref]
 
     def file_text(self, path: str, ref: str) -> str | None:
         if (path, ref) not in self.texts:
@@ -1019,12 +1030,14 @@ def _patch_holds_every_line(github: _CooldownReads, pull: ReviewPullRequest, fil
     """Whether the patch GitHub sent holds every line of the file at both ends, none as context.
 
     It does for an added or removed file, except a symbolic link: its patch holds only its target, while the runner
-    reads the file it points to.
+    reads the file it points to. Whether it is a regular file at the end it exists at comes from one read of the
+    `.github/` tree there, not one read a file, so a pull request that adds many files spends no more of the read
+    budget. The `Makefile`, outside that tree, is compared.
     """
     if file.patch is None or file.status not in {'added', 'removed'}:
         return False
     end = pull.head.sha if file.status == 'added' else github.merge_base(pull.base.sha, pull.head.sha)
-    return not github.is_symlink(file.filename, end)
+    return file.filename in github.regular_files(end)
 
 
 def _mentioning_paths(
