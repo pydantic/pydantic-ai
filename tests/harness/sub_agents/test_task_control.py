@@ -2201,10 +2201,14 @@ class TestSubAgentWorker:
         parent, recorder = remote_parent(
             transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return
         )
+        # Usage the delegating run carries in counts against its limits, as its own does.
+        carried = RunUsage(input_tokens=100, output_tokens=20, cost=Decimal('0.25'))
         limits = UsageLimits(
             request_limit=4,
             tool_calls_limit=10,
-            total_tokens_limit=1_000,
+            input_tokens_limit=1_000,
+            output_tokens_limit=200,
+            total_tokens_limit=2_000,
             cost_limit=Decimal(1),
             per_request_input_tokens_limit=500,
         )
@@ -2213,18 +2217,19 @@ class TestSubAgentWorker:
                 before = datetime.now(UTC)
                 # The worker's three requests use the rest, so the delegating run can't make its next one.
                 with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
-                    await parent.run('Go.', usage_limits=limits, timeout=600)
+                    await parent.run('Go.', usage=carried, usage_limits=limits, timeout=600)
                 after = datetime.now(UTC)
-        # The delegating run's request and tokens come off, and so does the `delegate_task` call, reserved while it runs.
-        # It reported no cost, so the cost limit is sent whole. The per-request cap applies to each request on its own, so
-        # it's sent as is.
-        delegating = next(message for message in messages if isinstance(message, ModelResponse))
+        # What the delegating run had spent comes off: the carried-in usage and its own request, and the `delegate_task`
+        # call, reserved while it runs. The per-request cap applies to each request on its own, so it's sent as is.
+        own = next(message for message in messages if isinstance(message, ModelResponse)).usage
         [assigned] = recorder.of(TaskAssignedEvent)
         assert assigned.usage_limits == UsageLimits(
             request_limit=3,
             tool_calls_limit=9,
-            total_tokens_limit=1_000 - delegating.usage.total_tokens,
-            cost_limit=Decimal(1),
+            input_tokens_limit=1_000 - 100 - own.input_tokens,
+            output_tokens_limit=200 - 20 - own.output_tokens,
+            total_tokens_limit=2_000 - 120 - own.total_tokens,
+            cost_limit=Decimal('0.75'),
             per_request_input_tokens_limit=500,
         )
         assert len(sent) == 3

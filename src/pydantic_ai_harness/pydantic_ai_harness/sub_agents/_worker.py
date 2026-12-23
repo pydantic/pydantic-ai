@@ -155,6 +155,7 @@ def _seconds_until(deadline: datetime | None) -> float | None:
     """The seconds left until the delegating run's `deadline`, as the sub-agent run's `timeout`, or `None` without one."""
     return None if deadline is None else (deadline - datetime.now(UTC)).total_seconds()
 
+
 @dataclass(kw_only=True)
 class SubAgentWorker(Generic[AgentDepsT]):
     """Serves sub-agents to delegating agents in other processes, over a transport.
