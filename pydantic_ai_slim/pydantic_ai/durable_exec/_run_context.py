@@ -237,7 +237,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
             raise UserError(
                 'Enqueuing here is not supported: this durable unit was dispatched without the capability or tool '
                 "it runs for, so what it enqueues can't be attributed. Enqueue from a capability hook, a capability "
-                "durable operation or a tool instead."
+                'durable operation or a tool instead.'
             )
         return super()._enqueue_attribution()
 
