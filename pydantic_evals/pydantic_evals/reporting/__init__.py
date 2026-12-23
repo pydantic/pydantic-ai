@@ -1822,12 +1822,12 @@ def _render_analysis(
 
 
 def _render_confusion_matrix(analysis: ConfusionMatrix) -> RenderableType:
-    table = Table(title=analysis.title, show_lines=True)
-    table.add_column('Expected \\ Predicted', style='bold')
+    table = Table(title=Text(analysis.title), show_lines=True)
+    table.add_column(Text('Expected \\ Predicted'), style='bold')
     for label in analysis.class_labels:
-        table.add_column(label, justify='right')
+        table.add_column(Text(label), justify='right')
     for i, row_label in enumerate(analysis.class_labels):
-        row = [row_label] + [str(v) for v in analysis.matrix[i]]
+        row = [Text(row_label)] + [Text(str(v)) for v in analysis.matrix[i]]
         table.add_row(*row)
     return table
 
@@ -1855,11 +1855,11 @@ def _render_line_plot(analysis: LinePlot) -> RenderableType:
 
 
 def _render_table_result(analysis: TableResult) -> RenderableType:
-    table = Table(title=analysis.title, show_lines=True)
+    table = Table(title=Text(analysis.title), show_lines=True)
     for col in analysis.columns:
-        table.add_column(col)
+        table.add_column(Text(col))
     for row in analysis.rows:
-        table.add_row(*[str(v) if v is not None else '' for v in row])
+        table.add_row(*[Text(str(v) if v is not None else '') for v in row])
     return table
 
 

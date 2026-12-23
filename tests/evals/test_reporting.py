@@ -15,11 +15,13 @@ with try_import() as imports_successful:
     from pydantic_evals.evaluators import EvaluationResult, Evaluator, EvaluatorContext
     from pydantic_evals.evaluators.evaluator import EvaluatorFailure
     from pydantic_evals.reporting import (
+        ConfusionMatrix,
         EvaluationRenderer,
         EvaluationReport,
         ReportCase,
         ReportCaseAggregate,
         ReportCaseFailure,
+        TableResult,
     )
 
 pytestmark = [pytest.mark.skipif(not imports_successful(), reason='pydantic-evals not installed')]
@@ -1453,6 +1455,61 @@ async def test_render_shows_bracketed_text_verbatim(mock_evaluator: Evaluator[Ta
 │                 │                            │           │                 │                                                                                                   │ ValueError: model emitted [/INST]  │
 └─────────────────┴────────────────────────────┴───────────┴─────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────┴────────────────────────────────────┘
 """)
+
+
+async def test_render_table_result_shows_bracketed_text_verbatim():
+    """A `TableResult` title, columns and cells containing square brackets are shown as written.
+
+    An unmatched closing tag like `[‍/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
+    like `[bold]...[/bold]` or `list[int]`, was parsed as markup and dropped.
+    """
+    report = EvaluationReport(
+        cases=[],
+        analyses=[
+            TableResult(
+                title='Summary[/b]',
+                columns=['list[int]', '[bold]Column[/bold]'],
+                rows=[['accuracy', '[/b]'], ['[/b]', None]],
+            )
+        ],
+        name='table_report',
+    )
+
+    output = report.render(width=120)
+
+    assert output.count('[/b]') == 3, output
+    assert 'Summary[/b]' in output
+    assert 'list[int]' in output
+    assert '[bold]Column[/bold]' in output
+    assert 'accuracy' in output
+
+
+async def test_render_confusion_matrix_shows_bracketed_text_verbatim():
+    """A `ConfusionMatrix` title, class labels and cells containing square brackets are shown as written.
+
+    An unmatched closing tag like `[‍/b]` used to make rendering raise `MarkupError`, and text that looks like a tag,
+    like `[bold]...[/bold]` or `list[int]`, was parsed as markup and dropped.
+    """
+    report = EvaluationReport(
+        cases=[],
+        analyses=[
+            ConfusionMatrix(
+                title='[bold]Matrix[/bold][/b]',
+                class_labels=['list[int]', '[/b]'],
+                matrix=[[2, 1], [0, 3]],
+            )
+        ],
+        name='confusion_matrix_report',
+    )
+
+    output = report.render(width=120)
+
+    assert output.count('[/b]') == 3, output
+    assert '[bold]Matrix[/bold][/b]' in output
+    assert output.count('list[int]') == 2
+    assert 'Expected \\ Predicted' in output
+    assert '2' in output
+    assert '3' in output
 
 
 async def test_render_diff_shows_bracketed_text_verbatim(sample_report_case: ReportCase):
