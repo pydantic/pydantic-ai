@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.capabilities import CombinedCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -18,10 +19,12 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
     PeerDelivery,
+    PeerEndpoint,
     PeerInfo,
     PeerOutbox,
     Peers,
     PeerSender,
+    PeerSendRequest,
     SqlitePeerNetwork,
     read_peer_message,
 )
@@ -476,38 +479,21 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
     assert await net.list_pending('beta:c1') == []
 
 
-async def test_send_only_lookup_records_search_resolve_send_and_no_inbox_ops() -> None:
-    class _LookupOutbox:
-        async def list_peers(self) -> list[PeerInfo]:  # pragma: no cover
-            raise AssertionError('not reached')
+async def test_default_peers_calls_endpoint_only_inside_durable_ops_with_v1_payload() -> None:
+    inner = InMemoryPeerNetwork()
+    await inner.register('alice')
+    await inner.register('bob')
 
-        async def search(self, query: str, *, limit: int) -> list[PeerInfo]:
-            return [PeerInfo(id='bob', handle='bob')]
+    endpoint_calls: list[str] = []
 
-        async def resolve(self, to: str, *, limit: int) -> list[PeerInfo]:
-            return [PeerInfo(id='bob', handle='bob')][:limit]
-
-        async def send(
-            self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-        ) -> PeerDelivery:
-            return PeerDelivery(message_id='m1', status='queued', pending=1)
-
-        async def send_expecting_reply(
-            self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-        ) -> PeerDelivery:
-            if text == 'gone':
-                raise LookupError(recipient)
-            return PeerDelivery(message_id='m2', status='queued', pending=2)
-
-    class _LookupNet:
-        def endpoint(self, address: str) -> PeerOutbox:
-            return _LookupOutbox()
+    class _CountingNetwork:
+        def endpoint(self, address: str) -> PeerEndpoint:
+            endpoint_calls.append(address)
+            return inner.endpoint(address)
 
     calls = [
-        ToolCallPart('list_peers', {'query': 'b'}, tool_call_id='tc1'),
+        ToolCallPart('list_peers', {}, tool_call_id='tc1'),
         ToolCallPart('send_message', {'to': 'bob', 'text': 'hi'}, tool_call_id='tc2'),
-        ToolCallPart('send_message', {'to': 'bob', 'text': 'answer me', 'expect_reply': True}, tool_call_id='tc3'),
-        ToolCallPart('send_message', {'to': 'bob', 'text': 'gone', 'expect_reply': True}, tool_call_id='tc4'),
     ]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -518,59 +504,80 @@ async def test_send_only_lookup_records_search_resolve_send_and_no_inbox_ops() -
     agent = Agent(
         FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
         name='alice',
-        retries=2,
-        capabilities=[Peers(_LookupNet(), address='alice', receive=False, expect_reply=True), durability],
+        capabilities=[Peers(_CountingNetwork(), address='alice'), durability],
     )
     res = await agent.run('go')
     assert res.output == 'done'
-    op_names = [name for name, _ in durability.calls]
-    assert any('peers.search_peers' in name for name in op_names)
-    resolve_args = [args[1] for name, args in durability.calls if name.endswith('.resolve_peer')]
-    assert resolve_args == [
-        {'address': 'alice', 'to': 'bob', 'limit': 31},
-        {'address': 'alice', 'to': 'bob', 'limit': 31},
-        {'address': 'alice', 'to': 'bob', 'limit': 31},
-    ]
-    send_calls = [
-        (name.rsplit('.', 1)[-1], args[1])
-        for name, args in durability.calls
-        if name.endswith(('.send', '.send_expecting_reply'))
-    ]
-    # Pin both durable ops: default `expect_reply=False` records `peers.send` with its exact v1.0.0 5-key payload,
-    # while `expect_reply=True` records a separate `peers.send_expecting_reply` operation.
+    peer_ops = [(name, args) for name, args in durability.calls if '__capability__peers.' in name]
+    # Every `network.endpoint(address)` call happened strictly inside a `@durable_operation` (zero in workflow hooks).
+    assert len(endpoint_calls) == len(peer_ops)
+    send_calls = [args[1] for name, args in peer_ops if name.endswith('.send')]
     assert send_calls == [
-        (
-            'send',
-            {
-                'address': 'alice',
-                'recipient': 'bob',
-                'text': 'hi',
-                'key': f'{res.run_id}:2:tc2',
-                'reply_to': None,
-            },
-        ),
-        (
-            'send_expecting_reply',
-            {
-                'address': 'alice',
-                'recipient': 'bob',
-                'text': 'answer me',
-                'key': f'{res.run_id}:3:tc3',
-                'reply_to': None,
-            },
-        ),
-        (
-            'send_expecting_reply',
-            {
-                'address': 'alice',
-                'recipient': 'bob',
-                'text': 'gone',
-                'key': f'{res.run_id}:4:tc4',
-                'reply_to': None,
-            },
-        ),
+        {
+            'address': 'alice',
+            'recipient': 'bob',
+            'text': 'hi',
+            'key': f'{res.run_id}:2:tc2',
+            'reply_to': None,
+        }
     ]
-    assert not any(
-        any(op in name for op in ('peers.list_peers', 'peers.take', 'peers.acknowledge', 'peers.release'))
-        for name in op_names
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_send_only_records_only_outbox_durable_ops_and_never_calls_outbox_outside_ops() -> None:
+    outbox_calls: list[str] = []
+
+    class _CountingOutbox:
+        async def search(self, query: str, *, limit: int) -> list[PeerInfo]:
+            return [PeerInfo(id='bob', handle='bob')][:limit]
+
+        async def resolve(self, to: str, *, limit: int) -> list[PeerInfo]:
+            return [PeerInfo(id='bob', handle='bob')][:limit]
+
+        async def send(self, request: PeerSendRequest) -> PeerDelivery:
+            return PeerDelivery(message_id='m1', status='queued', pending=1)
+
+    class _CountingOutboxNet:
+        def outbox(self, address: str) -> PeerOutbox:
+            outbox_calls.append(address)
+            return _CountingOutbox()
+
+    calls = [
+        ToolCallPart('load_capability', {'id': 'paxies'}, tool_call_id='tc0'),
+        ToolCallPart('list_peers', {'query': 'b'}, tool_call_id='tc1'),
+        ToolCallPart('send_message', {'to': 'bob', 'text': 'hi', 'reply_to': 'm0'}, tool_call_id='tc2'),
+    ]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(m, ModelResponse) for m in messages)
+        return ModelResponse(parts=[calls[step]]) if step < len(calls) else ModelResponse(parts=[TextPart('done')])
+
+    durability = RecordingDurability()
+    group = CombinedCapability(
+        [Peers.send_only(_CountingOutboxNet(), address='alice')],
+        id='paxies',
+        description='Peer tools.',
+        defer_loading=True,
     )
+    agent = Agent(
+        FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+        name='alice',
+        capabilities=[group, durability],
+    )
+    res = await agent.run('go')
+    assert res.output == 'done'
+    peer_ops = [(name, args) for name, args in durability.calls if '__capability__peers.' in name]
+    assert [name.rsplit('.', 1)[-1] for name, _ in peer_ops] == ['search_peers', 'resolve_peer', 'send_request']
+    # Every `network.outbox(address)` call happened strictly inside those 3 durable operations.
+    assert len(outbox_calls) == 3
+    assert peer_ops[0][1][1] == {'address': 'alice', 'query': 'b', 'limit': 31}
+    assert peer_ops[1][1][1] == {'address': 'alice', 'to': 'bob', 'limit': 31}
+    assert peer_ops[2][1][1] == {
+        'address': 'alice',
+        'request': PeerSendRequest(
+            recipient='bob',
+            text='hi',
+            idempotency_key=f'{res.run_id}:3:tc2',
+            reply_to='m0',
+        ),
+    }

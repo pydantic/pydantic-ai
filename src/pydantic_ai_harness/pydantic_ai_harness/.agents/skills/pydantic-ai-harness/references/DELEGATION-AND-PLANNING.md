@@ -404,7 +404,7 @@ Use `Peers` when independently run sessions need to exchange messages without co
 | --- | --- | --- |
 | Multiple agents in one Python process | `InMemoryPeerNetwork()` | Static `Peers(network)` auto-registers by `address` or `agent.name` |
 | Multiple local processes on one machine (e.g. CLI tabs) | `SqlitePeerNetwork(path)` | Host calls `await network.register(addr)` on startup and `await network.unregister(addr)` on exit |
-| Multi-worker server across machines (e.g. Postgres) | Custom `PeerNetwork` + `PeerEndpoint` (or send-only `PeerOutboxNetwork` + `PeerOutbox` with `receive=False`) | Managed by the host database |
+| Multi-worker server across machines (e.g. Postgres) | Custom `PeerNetwork` + `PeerEndpoint` (or `Peers.send_only` with `PeerOutboxNetwork` + `PeerOutbox`) | Managed by the host database |
 
 ### Setup patterns
 
@@ -450,29 +450,29 @@ Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_messag
 
 **4. Send-only / deferred peer tools & unified-inbox hosts:**
 
-Pass `receive=False` to keep `list_peers` and `send_message` out of cold prompts without touching the inbox:
-- Pair a deferred `Peers(network, receive=False, defer_loading=True, id='peers-sender')` (or place it inside a deferred `CombinedCapability`) with an always-on receiving `Peers(network, tools=(), id='peers-inbox')`.
-- Or, if the host drains incoming peer messages through its own unified inbox, implement only `PeerOutboxNetwork` + `PeerOutbox` with `Peers(network, receive=False)` and construct parts via `PeerMessagePart.from_message(message)`.
+Keep `list_peers` and `send_message` out of cold prompts without touching the inbox:
+- On an existing `PeerNetwork`, pair `Peers(network, receive=False, defer_loading=True, id='peers-sender')` (or place it inside a deferred `CombinedCapability`) with an always-on receiving `Peers(network, tools=(), id='peers-inbox')`.
+- On a scalable multi-tenant server or unified-inbox host, implement `PeerOutboxNetwork` (`outbox(address) -> PeerOutbox`) with bounded `search(query, *, limit)`, `resolve(to, *, limit)`, and `send(request: PeerSendRequest)`, wire `Peers.send_only(outbox_network, address=..., defer_loading=True)`, and construct agent-authored incoming peer parts via `PeerMessagePart.from_message(message)`.
 
-### Implementing a custom `PeerNetwork` (e.g. Postgres)
+### Implementing a custom `PeerNetwork` or `PeerOutboxNetwork` (e.g. Postgres)
 
 Implement the protocols from `pydantic_ai_harness.peers`:
-- `PeerNetwork.endpoint(address: str) -> PeerEndpoint` (or send-only `PeerOutboxNetwork.endpoint(address: str) -> PeerOutbox` with `receive=False`): pure, non-blocking factory binding one authenticated `address` to sending (and inbox reading when full).
-- `PeerOutbox` (2 async methods, extended by `PeerEndpoint` with 3 inbox methods):
+- Full `PeerNetwork.endpoint(address: str) -> PeerEndpoint` (5 async methods):
   - `list_peers() -> Sequence[PeerInfo]`: return other peers visible to this address (enforce tenant policy here).
   - `send(recipient, text, *, idempotency_key, reply_to=None) -> PeerDelivery`: check authorization **before** looking up `recipient` (no existence or queue-depth oracle), derive `PeerSender` from this endpoint's authenticated address (never tool args), deduplicate retries by `idempotency_key`, and raise `LookupError` if an authorized recipient does not exist.
-  - `take(run_id, *, read_key, limit=None) -> PeerMessageBatch`: atomically claim this address for `run_id`, return up to `limit` untaken messages oldest-first with an optional fencing `claim_token` (`f'{run_id}:{epoch}'`), and replay the **exact same batch** when `(run_id, read_key)` repeats after a crash. Return an empty batch when another run holds an unexpired claim.
+  - `take(run_id, *, read_key, limit=None) -> PeerMessageBatch`: atomically claim this address for `run_id`, return up to `limit` untaken messages oldest-first with an optional fencing `claim_token` (`f'{run_id}:{epoch}'`), and replay the **exact same batch** when `(run_id, read_key)` repeats while the claim and batch remain live and unacknowledged. Return an empty batch when another run holds an unexpired claim.
   - `acknowledge(run_id, message_ids, *, claim_token=None)`: mark handled only if `(run_id, claim_token)` still owns the claim.
   - `release(run_id, *, claim_token=None)`: release the claim and return unacknowledged messages to pending only if `(run_id, claim_token)` still owns it.
-- Optional standalone protocols implemented alongside `PeerOutbox` or `PeerEndpoint`:
-  - `PeerLookup` (`search(query, *, limit)` and `resolve(to, *, limit)`): avoids loading all reachable peers on every `list_peers` and `send_message` call.
-  - `PeerReplyOutbox` (`send_expecting_reply(recipient, text, *, idempotency_key, reply_to=None)`): required when enabling `Peers(..., expect_reply=True)` to expose non-blocking `expect_reply=True` on `send_message` (rendered as `expect_reply="true"` on the recipient's `PeerMessagePart`).
+- Scalable outbound-only `PeerOutboxNetwork.outbox(address: str) -> PeerOutbox` (3 async methods, used via `Peers.send_only`):
+  - `search(query, *, limit) -> Sequence[PeerInfo]`: return up to `limit` other reachable peers matching `query` (authorize before limiting).
+  - `resolve(to, *, limit) -> Sequence[PeerInfo]`: resolve `to` to up to `limit` other reachable peers (prioritize exact `PeerInfo.id` match alone).
+  - `send(request: PeerSendRequest) -> PeerDelivery`: authorize before existence lookup, derive sender from authenticated `address`, deduplicate by `request.idempotency_key`, raise `LookupError` if recipient disappeared.
 
 ### Key behaviors and gotchas
 
-- **Tools & limits:** `list_peers(query='')` and `send_message(to, text, reply_to=None)` (adding `expect_reply: bool = False` when `Peers(..., expect_reply=True)`; `sequential=True` for deterministic per-run limits). Defaults: `receive=True`, `expect_reply=False`, `deduplicate_in_run=True`, `max_messages_per_run=10`, `max_message_bytes=16384`, `max_listed=30`, `max_received_per_request=10` (`None` for unlimited), network `max_pending=50`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
+- **Tools & limits:** `list_peers(query='')` and `send_message(to, text, reply_to=None)` (`sequential=True` for deterministic per-run limits). Defaults: `receive=True`, `deduplicate_in_run=True`, `max_messages_per_run=10`, `max_message_bytes=16384`, `max_listed=30`, `max_received_per_request=10` (`None` for unlimited), network `max_pending=50`, `SqlitePeerNetwork(claim_ttl_seconds=300.0)`.
 - **No lost messages:** `Peers` acknowledges only in `after_node_run` after the model request and all response hooks succeed, so 500s, `RetryModelRequest`, crashes, and `DeferredToolRequests` pauses leave unread messages pending. Built-in networks never start an idle peer's run; idle wake-up is host policy.
-- **Durable execution:** Outbound (`list_peers`, `search_peers`, `resolve_peer`, `send`, `send_expecting_reply`) and inbound (`take`, `acknowledge`, `release`) endpoint calls run through `@durable_operation` (`search_peers` and `resolve_peer` replace `list_peers` when the endpoint implements `PeerLookup`; `receive=False` skips the three inbox operations). Suspensions preserve the mailbox claim until resume; terminal errors release it. On engines that suspend/evict by cancelling (`keeps_tasks_across_waits=False`: Hatchet, AWS Lambda, Absurd, pgtask), `CancelledError` keeps the claim until `claim_ttl_seconds` reaps it, so pass a finite `claim_ttl_seconds` if using `InMemoryPeerNetwork` under those engines.
+- **Durable execution:** On `Peers(network)`, `list_peers`, `send`, `take`, `acknowledge`, and `release` run through `@durable_operation` (`receive=False` skips the three inbox operations). On `Peers.send_only(outbox_network)`, `search_peers`, `resolve_peer`, and `send_request` run through `@durable_operation` with no inbox operations. Suspensions preserve the mailbox claim until resume; terminal errors release it. On engines that suspend/evict by cancelling (`keeps_tasks_across_waits=False`: Hatchet, AWS Lambda, Absurd, pgtask), `CancelledError` keeps the claim until `claim_ttl_seconds` reaps it, so pass a finite `claim_ttl_seconds` if using `InMemoryPeerNetwork` under those engines.
 - **Bounded storage:** Both built-in networks retain dedup history (`max_pending * 4` IDs per recipient) while an address is registered, claimed, or has pending messages, and reclaim idle unregistered mailboxes automatically.
 - **Security:** Peer messages arrive as untrusted `PeerMessagePart` data (read with `read_peer_message(part)`), never user approval. Require approval on side-effecting tools if peers can reach the agent.
 - **Migrating from 0.x (removed in 1.0):** Replace `PeerConnection` / `PeerInbox` with `PeerNetwork` / `PeerEndpoint`; replace `LocalPeerInbox(path)` with `SqlitePeerNetwork(path)` (or `InMemoryPeerNetwork()`); replace `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)` with `Peers(network, address=...)`.

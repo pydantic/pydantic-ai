@@ -91,9 +91,9 @@ Both built-in networks keep deduplication history (`max_pending * 4` recent ackn
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted [PeerMessagePart][pydantic_ai_harness.peers.PeerMessagePart] items without adding peer tools or extra instructions. You can also expose a subset of [PEER_TOOL_NAMES][pydantic_ai_harness.peers.PEER_TOOL_NAMES], such as `tools=['list_peers']` or `tools=['send_message']`.
 
-For send-only or deferred peer tools, pass `receive=False`. A `Peers(network, receive=False, defer_loading=True)` (or placed inside a deferred `CombinedCapability`) keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, so you can either pair it with an always-on `Peers(network, tools=(), id='peers-inbox')` or drain incoming messages through your own unified inbox using [PeerMessagePart.from_message(message)][pydantic_ai_harness.peers.PeerMessagePart.from_message]. Deferring a receiving `Peers` (`receive=True`) delays inbox reads until the model loads the capability.
+For send-only or deferred peer tools on a `PeerNetwork`, pass `receive=False`. A `Peers(network, receive=False, defer_loading=True)` (or placed inside a deferred `CombinedCapability`) keeps `list_peers` and `send_message` out of cold prompts without touching the inbox, so you can pair it with an always-on `Peers(network, tools=(), id='peers-inbox')`. Deferring a receiving `Peers` (`receive=True`) delays inbox reads until the model loads the capability. Pass `deduplicate_in_run=False` if a multi-turn run may legitimately send identical text to the same peer twice (retries are still deduplicated by `idempotency_key`).
 
-To let a sender request an asynchronous reply without blocking, pass `expect_reply=True` on `Peers` (requires `'send_message'` in `tools` and an endpoint implementing [PeerReplyOutbox][pydantic_ai_harness.peers.PeerReplyOutbox]). That exposes `expect_reply: bool = False` on `send_message`, renders `expect_reply="true"` on the recipient's `<pyai:data kind="peers.message">` frame, and adds instructions explaining how to request and answer replies with `send_message(..., reply_to=<id>)` (enable `expect_reply=True` on recipients with `'send_message'` enabled too; hosts with deferred `Peers` or unified inboxes should also mention `expect_reply="true"` in their cold prompt if unloaded turns must load `Peers` to reply). Pass `deduplicate_in_run=False` if a multi-turn run may legitimately send identical text to the same peer twice.
+For scalable multi-tenant servers or hosts that drain incoming peer messages through their own unified inbox, use [Peers.send_only][pydantic_ai_harness.peers.Peers.send_only] with a [PeerOutboxNetwork][pydantic_ai_harness.peers.PeerOutboxNetwork] (`outbox(address) -> PeerOutbox`). The host delivers agent-authored peer messages into its unified inbox via [PeerMessagePart.from_message(message)][pydantic_ai_harness.peers.PeerMessagePart.from_message] (use a distinct capability part for non-agent sources such as Slack or webhooks).
 
 ## Multi-process and custom networks
 
@@ -113,12 +113,12 @@ bob = Agent('{{ anthropic:large }}', name='bob', capabilities=[Peers(network)])
 
 Both [InMemoryPeerNetwork][pydantic_ai_harness.peers.InMemoryPeerNetwork] and [SqlitePeerNetwork][pydantic_ai_harness.peers.SqlitePeerNetwork] share the same async lifecycle methods: `register(...)`, `update(...)` (partial metadata, status, and `accepts_messages` updates), `unregister(...)`, `deliver(...)`, `list_pending(...)`, and `clear_pending(...)`. Both also accept `allow_discover` and `allow_send` callbacks and `claim_ttl_seconds`.
 
-For multi-worker servers across machines (such as a Postgres-backed service) or other local transports (such as Unix sockets), implement [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] and [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] (or the send-only base protocols [PeerOutboxNetwork][pydantic_ai_harness.peers.PeerOutboxNetwork] and [PeerOutbox][pydantic_ai_harness.peers.PeerOutbox] with `receive=False`) and pass the network to `Peers(network, address=...)`. Custom `PeerNetwork` implementations manage their own peer registration (only `InMemoryPeerNetwork` auto-registers static `Peers(network)` addresses):
+For multi-worker servers across machines (such as a Postgres-backed service) or other local transports (such as Unix sockets), implement [PeerNetwork][pydantic_ai_harness.peers.PeerNetwork] and [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] and pass the network to `Peers(network, address=...)` (or implement [PeerOutboxNetwork][pydantic_ai_harness.peers.PeerOutboxNetwork] and [PeerOutbox][pydantic_ai_harness.peers.PeerOutbox] for bounded `search(query, *, limit)`, `resolve(to, *, limit)`, and request-based `send(PeerSendRequest)` with `Peers.send_only(outbox_network, address=...)`). Custom networks manage their own peer registration (only `InMemoryPeerNetwork` auto-registers static `Peers(network)` addresses):
 
 - [`PeerNetwork.endpoint(address)`][pydantic_ai_harness.peers.PeerNetwork.endpoint] returns the [PeerEndpoint][pydantic_ai_harness.peers.PeerEndpoint] bound to `address`. One endpoint handles both sending and receiving for that address, so sender identity and inbox cannot be mismatched.
-- [`list_peers()`][pydantic_ai_harness.peers.PeerOutbox.list_peers] returns other peers visible to this address as [PeerInfo][pydantic_ai_harness.peers.PeerInfo] objects. For large multi-tenant servers, also implement the optional standalone [PeerLookup][pydantic_ai_harness.peers.PeerLookup] protocol (`search(query, *, limit)` and `resolve(to, *, limit)`) alongside `PeerOutbox` or `PeerEndpoint` so `Peers` queries only matching rows instead of loading every peer on every call.
-- [`send(recipient, text, *, idempotency_key, reply_to=None)`][pydantic_ai_harness.peers.PeerOutbox.send] builds a [PeerMessage][pydantic_ai_harness.peers.PeerMessage] whose `sender` is a [PeerSender][pydantic_ai_harness.peers.PeerSender] taken from the host's authenticated identity, never from tool arguments. Check authorization before looking up the recipient so unauthorized callers cannot probe existence or queue depth. Deduplicate retries with `idempotency_key`, return a [PeerDelivery][pydantic_ai_harness.peers.PeerDelivery] (`delivered`, `queued`, or `refused`; any non-empty `reason` is shown to the model), and raise `LookupError` if an authorized recipient no longer exists. Hosts that enable `Peers(..., expect_reply=True)` also implement [PeerReplyOutbox][pydantic_ai_harness.peers.PeerReplyOutbox] (`send_expecting_reply`).
-- [`take(run_id, *, read_key, limit=None)`][pydantic_ai_harness.peers.PeerEndpoint.take] claims the mailbox for `run_id` and returns a [PeerMessageBatch][pydantic_ai_harness.peers.PeerMessageBatch] containing up to `limit` untaken messages and an optional `claim_token` for fencing stale workers. Repeating `take` with the same `(run_id, read_key)` must return the exact same batch of messages so retries replay cleanly.
+- [`list_peers()`][pydantic_ai_harness.peers.PeerEndpoint.list_peers] returns other peers visible to this address as [PeerInfo][pydantic_ai_harness.peers.PeerInfo] objects. For large multi-tenant servers where loading all peers is too expensive, implement [PeerOutboxNetwork][pydantic_ai_harness.peers.PeerOutboxNetwork] and [PeerOutbox][pydantic_ai_harness.peers.PeerOutbox] (`search(query, *, limit)`, `resolve(to, *, limit)`, `send(request: PeerSendRequest)`) with `Peers.send_only(...)` instead; enforce discovery authorization before applying `limit`.
+- [`send(recipient, text, *, idempotency_key, reply_to=None)`][pydantic_ai_harness.peers.PeerEndpoint.send] (or [`PeerOutbox.send(request)`][pydantic_ai_harness.peers.PeerOutbox.send]) builds a [PeerMessage][pydantic_ai_harness.peers.PeerMessage] whose `sender` is a [PeerSender][pydantic_ai_harness.peers.PeerSender] taken from the host's authenticated identity, never from tool arguments. Check authorization before looking up the recipient so unauthorized callers cannot probe existence or queue depth. Deduplicate retries with `idempotency_key`, return a [PeerDelivery][pydantic_ai_harness.peers.PeerDelivery] (`delivered`, `queued`, or `refused`), and raise `LookupError` if an authorized recipient no longer exists.
+- [`take(run_id, *, read_key, limit=None)`][pydantic_ai_harness.peers.PeerEndpoint.take] claims the mailbox for `run_id` and returns a [PeerMessageBatch][pydantic_ai_harness.peers.PeerMessageBatch] containing up to `limit` untaken messages and an optional `claim_token` for fencing stale workers. Repeating `take` with the same `(run_id, read_key)` while the claim and batch remain live and unacknowledged must return the exact same batch of messages so retries replay cleanly.
 - [`acknowledge(run_id, message_ids, *, claim_token=None)`][pydantic_ai_harness.peers.PeerEndpoint.acknowledge] marks those messages handled when `run_id` and `claim_token` still own the mailbox.
 - [`release(run_id, *, claim_token=None)`][pydantic_ai_harness.peers.PeerEndpoint.release] releases the claim and returns any unacknowledged messages to pending when `run_id` and `claim_token` still own the mailbox.
 
@@ -137,8 +137,7 @@ Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimite
   "recipient": "peer-bob",
   "text": "The migration is done.",
   "sent_at": "2026-11-13T12:00:00Z",
-  "reply_to": null,
-  "expect_reply": false
+  "reply_to": null
 }
 ```
 
@@ -154,7 +153,7 @@ Find peer messages in history by type or with [read_peer_message(part)][pydantic
 
 ## Durable execution
 
-`Peers` supports [durable execution](../durable_execution/overview.md). Inbox reads (`take`), acknowledgements (`acknowledge`), releases (`release`), peer discovery (`list_peers`, or `search_peers`/`resolve_peer` with `PeerLookup`), and sends (`send`, or `send_expecting_reply` when `expect_reply=True`) run through `@durable_operation`, so durable engines record and replay them deterministically:
+`Peers` supports [durable execution](../durable_execution/overview.md). On `Peers(network)`, inbox reads (`take`), acknowledgements (`acknowledge`), releases (`release`), peer discovery (`list_peers`), and sends (`send`) run through `@durable_operation`. On `Peers.send_only(outbox_network)`, bounded discovery (`search_peers`, `resolve_peer`) and sends (`send_request`) run through `@durable_operation` with no inbox operations. Every network `endpoint()` / `outbox()` call stays inside those durable operations so engines replay them deterministically:
 
 - Each `take` passes a deterministic per-step `read_key`, so a crash after the backend commits a batch replays the exact same batch on retry.
 - Each `send` passes an `idempotency_key` (`run_id:run_step:tool_call_id`), so a retried send does not deliver a duplicate message.
@@ -187,9 +186,7 @@ Unlike [Sub-agents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does
 
 ::: pydantic_ai_harness.peers.PeerOutbox
 
-::: pydantic_ai_harness.peers.PeerReplyOutbox
-
-::: pydantic_ai_harness.peers.PeerLookup
+::: pydantic_ai_harness.peers.PeerSendRequest
 
 ::: pydantic_ai_harness.peers.PeerMessageBatch
 

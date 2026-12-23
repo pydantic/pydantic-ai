@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import re
 import weakref
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -48,14 +48,14 @@ from pydantic_ai_harness.peers import (
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
-    PeerLookup,
     PeerMessage,
     PeerMessageBatch,
     PeerMessagePart,
+    PeerNetwork,
     PeerOutbox,
     PeerOutboxNetwork,
-    PeerReplyOutbox,
     PeerSender,
+    PeerSendRequest,
     SqlitePeerNetwork,
     read_peer_message,
 )
@@ -107,14 +107,12 @@ def text_model(
     return FunctionModel(respond, stream_function=stream)
 
 
-def tool_model(
-    name: str, args: Mapping[str, object], *, requests: list[list[ModelMessage]] | None = None
-) -> FunctionModel:
+def tool_model(name: str, args: dict[str, str], *, requests: list[list[ModelMessage]] | None = None) -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if requests is not None:
             requests.append(deepcopy(messages))
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart(name, dict(args), tool_call_id='call')])
+            return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id='call')])
         return ModelResponse(parts=[TextPart('done')])
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
@@ -793,8 +791,7 @@ class TestPeers:
           "recipient": "<id>",
           "text": "while tool runs",
           "sent_at": "<datetime>",
-          "reply_to": null,
-          "expect_reply": false
+          "reply_to": null
         },
         "sender_id": "<id>",
         "reply_to": null
@@ -1197,10 +1194,7 @@ class TestPeers:
             Agent(text_model(), name='bob', capabilities=[Peers(network)])
 
     def test_network_must_be_a_peer_network(self) -> None:
-        with pytest.raises(
-            UserError,
-            match=re.escape('`Peers` requires a `PeerNetwork` or `PeerOutboxNetwork`, which implements `endpoint'),
-        ):
+        with pytest.raises(UserError, match=re.escape('`Peers` requires a `PeerNetwork`, which implements `endpoint')):
             Peers(object())  # pyright: ignore[reportArgumentType]
 
     async def test_a_session_that_does_not_accept_messages_is_send_only(self) -> None:
@@ -1572,26 +1566,21 @@ def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: boo
     return calls
 
 
-class _SendOnlyLookupOutbox:
-    """Send-only `PeerOutbox` + `PeerLookup` supporting `expect_reply`, with no inbox methods."""
+class _FakeOutbox:
+    """Minimal scalable `PeerOutbox` with bounded search/resolve and request-based send (no `list_peers` or inbox)."""
 
     def __init__(
         self,
-        peers: list[PeerInfo],
-        sent: list[tuple[str, str, str, str | None, bool]],
+        peers: Sequence[PeerInfo],
+        sent: list[PeerSendRequest],
         *,
-        reason: str = '',
         status: Literal['delivered', 'queued'] = 'queued',
     ) -> None:
         self._peers = peers
         self._sent = sent
-        self._reason = reason
         self._status: Literal['delivered', 'queued'] = status
         self.search_calls: list[tuple[str, int]] = []
         self.resolve_calls: list[tuple[str, int]] = []
-
-    async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
-        raise AssertionError('`PeerLookup` should bypass `list_peers`')
 
     async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
         self.search_calls.append((query, limit))
@@ -1605,219 +1594,188 @@ class _SendOnlyLookupOutbox:
             return exact[:limit]
         return [p for p in self._peers if p.id.startswith(to) or to.casefold() in p.title.casefold()][:limit]
 
-    async def send(
-        self,
-        recipient: str,
-        text: str,
-        *,
-        idempotency_key: str,
-        reply_to: str | None = None,
-    ) -> PeerDelivery:
-        self._sent.append((recipient, text, idempotency_key, reply_to, False))
-        return PeerDelivery(message_id=f'msg-{len(self._sent)}', status=self._status, reason=self._reason, pending=1)
-
-    async def send_expecting_reply(
-        self,
-        recipient: str,
-        text: str,
-        *,
-        idempotency_key: str,
-        reply_to: str | None = None,
-    ) -> PeerDelivery:
-        self._sent.append((recipient, text, idempotency_key, reply_to, True))
-        return PeerDelivery(message_id=f'msg-{len(self._sent)}', status=self._status, reason=self._reason, pending=1)
+    async def send(self, request: PeerSendRequest) -> PeerDelivery:
+        if request.text == 'gone':
+            raise LookupError(request.recipient)
+        self._sent.append(request)
+        return PeerDelivery(message_id=f'msg-{len(self._sent)}', status=self._status, pending=1)
 
 
-class _SendOnlyLookupNetwork:
-    def __init__(self, outbox: _SendOnlyLookupOutbox) -> None:
-        self.outbox = outbox
+class _FakeOutboxNetwork:
+    def __init__(self, outbox: _FakeOutbox) -> None:
+        self._outbox = outbox
         self.addresses: list[str] = []
 
-    def endpoint(self, address: str) -> PeerOutbox:
+    def outbox(self, address: str) -> PeerOutbox:
         self.addresses.append(address)
-        return self.outbox
+        return self._outbox
+
+
+def _script_model(calls: Sequence[ToolCallPart]) -> FunctionModel:
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(m, ModelResponse) for m in messages)
+        if step < len(calls):
+            return ModelResponse(parts=[calls[step]])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        step = sum(isinstance(m, ModelResponse) for m in messages)
+        if step < len(calls):
+            call = calls[step]
+            yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+        else:
+            yield 'done'
+
+    return FunctionModel(fn, stream_function=stream)
 
 
 class TestPeersServerSeams:
-    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-    async def test_send_only_outbox_with_lookup_expect_reply_and_deferred_group(self) -> None:
+    async def test_send_only_bounded_search_resolve_and_request_send(self) -> None:
         peers = [
-            PeerInfo(id='thread-111', handle='travel', title='Trip planning'),
-            PeerInfo(id='thread-222', handle='billing', title='Invoices'),
-            PeerInfo(id='thread-333', handle='ops', title='Deployments'),
+            PeerInfo(id='team  7', handle='ops', title='Two spaces'),
+            PeerInfo(id='team 7', handle='ops', title='One space'),
+            PeerInfo(id='team-9', handle='team  7', title='Handle collides with id'),
         ]
-        sent: list[tuple[str, str, str, str | None, bool]] = []
-        outbox = _SendOnlyLookupOutbox(peers, sent, reason='waking peer', status='queued')
-        net = _SendOnlyLookupNetwork(outbox)
-        assert (
-            isinstance(outbox, PeerOutbox)
-            and isinstance(outbox, PeerLookup)
-            and isinstance(outbox, PeerReplyOutbox)
-            and not isinstance(outbox, PeerEndpoint)
-        )
-        assert isinstance(net, PeerOutboxNetwork)
+        sent: list[PeerSendRequest] = []
+        outbox = _FakeOutbox(peers, sent, status='delivered')
+        net = _FakeOutboxNetwork(outbox)
+        assert isinstance(outbox, PeerOutbox) and not isinstance(outbox, PeerEndpoint)
+        assert isinstance(net, PeerOutboxNetwork) and not isinstance(net, PeerNetwork)
 
-        peers_cap = Peers[str](
-            net,
-            address=lambda ctx: f'{ctx.deps}:run',
-            receive=False,
-            expect_reply=True,
-            deduplicate_in_run=False,
-            max_listed=2,
-        )
-        assert peers_cap.durable_traits().deferred_replay_patches == ()
-        group = CombinedCapability[str](
-            [peers_cap],
-            id='paxies',
-            description='Reach other threads.',
-            defer_loading=True,
-        )
-        script = [
-            ToolCallPart('load_capability', {'id': 'paxies'}, tool_call_id='c0'),
-            ToolCallPart('list_peers', {'query': ''}, tool_call_id='c1'),
-            ToolCallPart(
-                'send_message', {'to': 'thread-11', 'text': 'continue', 'expect_reply': False}, tool_call_id='c2'
-            ),
-            ToolCallPart(
-                'send_message', {'to': 'thread-11', 'text': 'continue', 'expect_reply': False}, tool_call_id='c3'
-            ),
-            ToolCallPart(
-                'send_message', {'to': 'thread-11', 'text': 'continue', 'expect_reply': True}, tool_call_id='c4'
-            ),
-        ]
-
-        async def stream(
-            messages: list[ModelMessage], info: AgentInfo
-        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-            step = sum(isinstance(m, ModelResponse) for m in messages)
-            if step < len(script):
-                call = script[step]
-                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
-            else:
-                yield 'done'
-
-        agent = Agent(FunctionModel(stream_function=stream), deps_type=str, capabilities=[group])
-        result = await agent.run('go', deps='user-7')
-        assert result.output == 'done'
-        # Both `search` and `resolve` pass `max_listed + 1` so truncation is detected without unbounded reads.
-        assert outbox.search_calls == [('', 3)]
-        assert outbox.resolve_calls == [('thread-11', 3), ('thread-11', 3), ('thread-11', 3)]
-        assert set(net.addresses) == {'user-7:run'}
-        assert [(r, t, er) for r, t, _k, _rt, er in sent] == [
-            ('thread-111', 'continue', False),
-            ('thread-111', 'continue', False),
-            ('thread-111', 'continue', True),
-        ]
-        results = tool_results(result.all_messages())
-        assert 'More peers match; narrow the query.' in results[1]
-        assert '(waking peer)' in results[2]
-
-    async def test_lookup_resolve_empty_and_ambiguous_and_delivered_reason(self) -> None:
-        peers = [
-            PeerInfo(id='p1', handle='worker', title='Alpha\nforged [evil] idle'),
-            PeerInfo(id='p2', handle='worker', title=''),
-            PeerInfo(id='p3', handle='p1', title='Collision handle'),
-        ]
-        sent: list[tuple[str, str, str, str | None, bool]] = []
-        outbox = _SendOnlyLookupOutbox(peers, sent, reason='steered active run', status='delivered')
-        net = _SendOnlyLookupNetwork(outbox)
         calls = [
             ToolCallPart('list_peers', {'query': ''}, tool_call_id='c0'),
             ToolCallPart('list_peers', {'query': 'nomatch'}, tool_call_id='c1'),
             ToolCallPart('send_message', {'to': 'missing', 'text': 'hi'}, tool_call_id='c2'),
-            ToolCallPart('send_message', {'to': 'worker', 'text': 'hi'}, tool_call_id='c3'),
-            ToolCallPart('send_message', {'to': 'p', 'text': 'hi'}, tool_call_id='c4'),
-            ToolCallPart('send_message', {'to': 'p1', 'text': 'hi'}, tool_call_id='c5'),
+            ToolCallPart('send_message', {'to': 'ops', 'text': 'hi'}, tool_call_id='c3'),
+            ToolCallPart('send_message', {'to': 'team', 'text': 'hi'}, tool_call_id='c4'),
+            ToolCallPart('send_message', {'to': 'team  7', 'text': 'exact id', 'reply_to': 'm0'}, tool_call_id='c5'),
+            ToolCallPart('send_message', {'to': 'team 7', 'text': 'gone'}, tool_call_id='c6'),
+            ToolCallPart('send_message', {'to': 'team-9', 'text': 'alias match'}, tool_call_id='c7'),
         ]
-
-        async def stream(
-            messages: list[ModelMessage], info: AgentInfo
-        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-            step = sum(isinstance(m, ModelResponse) for m in messages)
-            if step < len(calls):
-                call = calls[step]
-                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
-            else:
-                yield 'done'
-
         agent = Agent(
-            FunctionModel(stream_function=stream),
-            retries=4,
-            capabilities=[Peers(net, address='me', receive=False, max_listed=2)],
+            _script_model(calls),
+            retries=5,
+            capabilities=[Peers.send_only(net, address='me', max_listed=2)],
         )
         res = await agent.run('go')
         outputs = tool_results(res.all_messages())
-        # Newlines inside untrusted PeerInfo titles are collapsed so they cannot forge extra peer rows.
+        # Opaque addresses with repeated spaces are preserved verbatim so sending routes to the exact peer.
         assert outputs[0].splitlines() == [
-            'worker [p1] idle (0 pending; accepts messages) Alpha forged [evil] idle',
-            'worker [p2] idle (0 pending; accepts messages)',
+            'ops [team  7] idle (0 pending; accepts messages) Two spaces',
+            'ops [team 7] idle (0 pending; accepts messages) One space',
             'More peers match; narrow the query.',
         ]
         assert outputs[1] == 'No peers found.'
         assert 'No peer' in outputs[2]
-        assert (
-            'Multiple peers match' in outputs[3]
-            and 'worker [p1] (Alpha forged [evil] idle)' in outputs[3]
-            and 'worker [p2]' in outputs[3]
-        )
+        assert 'Multiple peers match' in outputs[3] and 'ops [team  7]' in outputs[3] and 'ops [team 7]' in outputs[3]
         assert '(more match)' in outputs[4]
-        # Exact `PeerInfo.id` match (`p1`) wins even when another peer shares handle `'p1'`.
-        assert '(steered active run)' in outputs[5]
-        assert [r for r, *_ in sent] == ['p1']
+        assert 'Delivered to ops: its model reads it at its next request. id msg-1' == outputs[5]
+        assert 'no longer available' in outputs[6]
+        assert 'Delivered to team  7: its model reads it at its next request. id msg-2' == outputs[7]
+        assert outbox.search_calls == [('', 3), ('nomatch', 3)]
+        assert outbox.resolve_calls[0] == ('missing', 3)
+        assert [(r.recipient, r.text, r.reply_to) for r in sent] == [
+            ('team  7', 'exact id', 'm0'),
+            ('team-9', 'alias match', None),
+        ]
 
-    async def test_receive_true_rejects_send_only_outbox_and_expect_reply_requires_reply_protocol(self) -> None:
-        from tests.harness._recording_durability import RecordingDurability
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_send_only_deferred_group_with_dynamic_address_and_dedup_disabled(self) -> None:
+        peers = [PeerInfo(id='thread-111', handle='travel', title='Trip planning')]
+        sent: list[PeerSendRequest] = []
+        outbox = _FakeOutbox(peers, sent, status='queued')
+        net = _FakeOutboxNetwork(outbox)
 
-        outbox = _SendOnlyLookupOutbox([], [])
-        net = _SendOnlyLookupNetwork(outbox)
-        with pytest.raises(UserError, match="requires `'send_message'` in `tools`"):
-            Peers(net, address='me', tools=['list_peers'], expect_reply=True)
+        group = CombinedCapability[str](
+            [
+                Peers[str].send_only(
+                    net,
+                    address=lambda ctx: f'{ctx.deps}:run',
+                    deduplicate_in_run=False,
+                    max_listed=5,
+                )
+            ],
+            id='paxies',
+            description='Reach other threads.',
+            defer_loading=True,
+        )
+        calls = [
+            ToolCallPart('load_capability', {'id': 'paxies'}, tool_call_id='c0'),
+            ToolCallPart('send_message', {'to': 'thread-11', 'text': 'continue'}, tool_call_id='c1'),
+            ToolCallPart('send_message', {'to': 'thread-11', 'text': 'continue'}, tool_call_id='c2'),
+        ]
+        agent = Agent(_script_model(calls), deps_type=str, capabilities=[group])
+        res = await agent.run('go', deps='user-7')
+        assert res.output == 'done'
+        assert [(r.recipient, r.text) for r in sent] == [('thread-111', 'continue'), ('thread-111', 'continue')]
+        assert sent[0].idempotency_key != sent[1].idempotency_key
+        assert set(net.addresses) == {'user-7:run'}
 
-        class _BadNet:
-            def endpoint(self, address: str) -> PeerOutbox:
+    async def test_send_only_validation_static_name_and_combine(self) -> None:
+        outbox = _FakeOutbox([], [])
+        net = _FakeOutboxNetwork(outbox)
+        in_mem = InMemoryPeerNetwork()
+
+        with pytest.raises(UserError, match='limits must be positive'):
+            Peers.send_only(net, max_listed=0)
+        with pytest.raises(UserError, match='at least one tool'):
+            Peers.send_only(net, tools=())
+        with pytest.raises(UserError, match='PeerOutboxNetwork'):
+            Peers.send_only(in_mem)  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='PeerNetwork'):
+            Peers(net)  # type: ignore[arg-type]
+        with pytest.raises(UserError, match='at least one tool'):
+            Peers(in_mem, receive=False, tools=())
+        with pytest.raises(UserError, match='needs a static `address`'):
+            Agent(TestModel(call_tools=[]), capabilities=[Peers.send_only(net)])
+
+        cap = Peers.send_only(net, address='me')
+        assert cap.get_serialization_name() is None
+        assert cap.get_instructions() is not None
+        assert type(cap).combine([cap, cap]) is cap
+        assert Peers.send_only(net, address='me', tools=['list_peers']).get_instructions() is not None
+        assert Peers.send_only(net, address='me', tools=['send_message']).get_instructions() is not None
+
+        empty_addr = Agent(TestModel(call_tools=[]), capabilities=[Peers.send_only(net, address=lambda _ctx: '')])
+        with pytest.raises(UserError, match='empty address'):
+            await empty_addr.run('go')
+
+        named = Agent(
+            _script_model([ToolCallPart('list_peers', {}, tool_call_id='c1')]),
+            name='static-me',
+            capabilities=[Peers.send_only(net)],
+        )
+        await named.run('go')
+        assert net.addresses == ['static-me']
+
+        class _BadOutboxNet:
+            def outbox(self, address: str) -> PeerOutbox:
                 return object()  # type: ignore[return-value]
 
+        bad_agent = Agent(
+            _script_model([ToolCallPart('list_peers', {}, tool_call_id='c1')]),
+            name='bad',
+            capabilities=[Peers.send_only(_BadOutboxNet())],
+        )
         with pytest.raises(UserError, match='return a `PeerOutbox`'):
-            await Agent(TestModel(call_tools=[]), capabilities=[Peers(_BadNet(), address='me', receive=False)]).run(
-                'go'
-            )
+            await bad_agent.run('go')
 
-        durability = RecordingDurability()
-        agent = Agent(
-            TestModel(call_tools=[]),
-            name='me',
-            capabilities=[Peers(net, address='me', receive=True, tools=()), durability],
+    async def test_deduplicate_in_run_false_on_peer_network(self) -> None:
+        net = InMemoryPeerNetwork()
+        await net.register('bob')
+        calls = [
+            ToolCallPart('send_message', {'to': 'bob', 'text': 'continue'}, tool_call_id='c1'),
+            ToolCallPart('send_message', {'to': 'bob', 'text': 'continue'}, tool_call_id='c2'),
+        ]
+        alice = Agent(
+            _script_model(calls),
+            name='alice',
+            capabilities=[Peers(net, deduplicate_in_run=False)],
         )
-        with pytest.raises(UserError, match='requires a `PeerEndpoint`'):
-            await agent.run('go')
-        # Configuration errors fail upfront at run start, before any durable `take` step is recorded.
-        assert durability.calls == []
+        await alice.run('go')
+        assert [m.text for m in await net.list_pending('bob')] == ['continue', 'continue']
 
-        class _V1Endpoint:
-            async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
-                return [PeerInfo(id='b', handle='b')]
-
-            async def send(
-                self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-            ) -> PeerDelivery:  # pragma: no cover
-                return PeerDelivery(message_id='m1', status='queued', pending=1)
-
-        class _V1Net:
-            def endpoint(self, address: str) -> PeerOutbox:
-                return _V1Endpoint()
-
-        # `Peers(expect_reply=True)` validates `PeerReplyOutbox` upfront at run start, before any model call or send step.
-        durability_v1 = RecordingDurability()
-        agent_v1 = Agent(
-            TestModel(call_tools=[]),
-            name='a',
-            capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True), durability_v1],
-        )
-        with pytest.raises(UserError, match='implementing `PeerReplyOutbox`'):
-            await agent_v1.run('go')
-        assert durability_v1.calls == []
-
-    async def test_receive_false_skips_inbox_even_when_sibling_receives(self) -> None:
+    async def test_receive_false_skips_inbox_and_replay_patches_even_when_sibling_receives(self) -> None:
         taken: list[str] = []
 
         class _SpyEndpoint:
@@ -1848,128 +1806,37 @@ class TestPeersServerSeams:
                 return _SpyEndpoint()
 
         net = _SpyNet()
+        sender_cap = Peers(net, address='a', receive=False, id='peers-sender')
+        assert sender_cap.durable_traits().deferred_replay_patches == ()
+        # Static type check: `Peers.network` stays `PeerNetwork`, so `.endpoint(...).take(...)` stays valid.
+        endpoint: PeerEndpoint = sender_cap.network.endpoint('a')
+        assert isinstance(endpoint, PeerEndpoint)
+
         agent = Agent(
             TestModel(call_tools=[]),
             capabilities=[
                 Peers(net, address='a', tools=(), id='peers-inbox'),
-                Peers(net, address='a', receive=False, id='peers-sender'),
+                sender_cap,
             ],
         )
         await agent.run('hi')
-        # Only `peers-inbox` called `take` (before request + after response), never `peers-sender`.
         assert len(taken) == 2
 
-    async def test_peer_message_part_from_message_and_expect_reply_rendering(self) -> None:
-        plain = PeerMessage(
-            id='m1',
-            sender=PeerSender(id='alice', handle='alice'),
-            recipient='bob',
-            text='fyi',
-            sent_at=datetime(2026, 12, 23, tzinfo=UTC),
-        )
-        asking = replace(plain, id='m2', text='please answer', expect_reply=True)
-        part_plain = PeerMessagePart.from_message(plain)
-        part_asking = PeerMessagePart.from_message(asking)
-        assert part_plain.message.expect_reply is False
-        assert part_asking.message.expect_reply is True
-        assert read_peer_message(part_asking) == asking
-
-        # Check both `expect_reply=False` (omitted) and `expect_reply=True` (`expect_reply="true"`) via rendered prompts.
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_deferred_receive_false_on_deactivate_skips_release(self) -> None:
         net = InMemoryPeerNetwork()
-        sender_peers = Peers(net, address='alice', expect_reply=True)
-        assert 'expect_reply=True' in str(sender_peers.get_instructions())
-        assert 'expect_reply=True' in str(
-            Peers(net, address='alice', tools=['send_message'], expect_reply=True).get_instructions()
-        )
-        calls = [
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'fyi', 'expect_reply': False}, tool_call_id='c1'),
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ping', 'expect_reply': True}, tool_call_id='c2'),
-        ]
+        sender = Peers(net, address='alice', receive=False, defer_loading=True, description='Send messages.')
+        calls = [ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='c0')]
+        agent = Agent(_script_model(calls), name='alice', capabilities=[sender])
+        res = await agent.run('go')
+        assert res.output == 'done'
 
-        async def alice_stream(
-            messages: list[ModelMessage], info: AgentInfo
-        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-            step = sum(isinstance(m, ModelResponse) for m in messages)
-            if step < len(calls):
-                call = calls[step]
-                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
-            else:
-                yield 'done'
-
-        alice = Agent(FunctionModel(stream_function=alice_stream), name='alice', capabilities=[sender_peers])
-        bob_requests: list[list[ModelMessage]] = []
-
-        async def bob_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            bob_requests.append(list(messages))
-            yield 'ok'
-
-        bob = Agent(FunctionModel(stream_function=bob_stream), name='bob', capabilities=[Peers(net)])
-        await alice.run('ask bob')
-        bob_res = await bob.run('check')
-        peer_parts = [
-            p
-            for m in bob_res.all_messages()
-            if isinstance(m, ModelRequest)
-            for p in m.parts
-            if isinstance(p, PeerMessagePart)
-        ]
-        assert [(p.content, p.message.expect_reply) for p in peer_parts] == [
-            ('fyi', False),
-            ('ping', True),
-        ]
-        rendered = [
-            p.content
-            if isinstance(p.content, str)
-            else ''.join(item.content if isinstance(item, TextContent) else str(item) for item in p.content)
-            for m in bob_requests[0]
-            if isinstance(m, ModelRequest)
-            for p in m.parts
-            if isinstance(p, UserPromptPart)
-        ]
-        fyi_frame = next(text for text in rendered if 'fyi' in text)
-        ping_frame = next(text for text in rendered if 'ping' in text)
-        assert 'expect_reply' not in fyi_frame
-        assert 'expect_reply="true"' in ping_frame
-
-    async def test_deduplicate_in_run_distinguishes_expect_reply(self) -> None:
-        net = InMemoryPeerNetwork()
-        await net.register('bob')
-        calls = [
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ping', 'expect_reply': False}, tool_call_id='c1'),
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ping', 'expect_reply': True}, tool_call_id='c2'),
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ping', 'expect_reply': True}, tool_call_id='c3'),
-        ]
-
-        async def stream(
-            messages: list[ModelMessage], info: AgentInfo
-        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-            step = sum(isinstance(m, ModelResponse) for m in messages)
-            if step < len(calls):
-                call = calls[step]
-                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
-            else:
-                yield 'done'
-
-        alice = Agent(
-            FunctionModel(stream_function=stream),
-            name='alice',
-            capabilities=[Peers(net, expect_reply=True)],
-        )
-        res = await alice.run('go')
-        outputs = tool_results(res.all_messages())
-        assert 'message queued' in outputs[0]
-        assert 'message queued' in outputs[1]
-        assert 'already sent' in outputs[2]
-        pending = await net.list_pending('bob')
-        assert [(m.text, m.expect_reply) for m in pending] == [('ping', False), ('ping', True)]
-
-    async def test_in_memory_static_receive_false_refuses_unless_paired_with_receiving_peers(self) -> None:
+    async def test_in_memory_static_receive_false_refuses_unless_paired_and_preserves_host_disable(self) -> None:
         net = InMemoryPeerNetwork()
         await net.register('alice')
         # A lone static `Peers(..., receive=False)` registers with `accepts_messages=False` instead of a black hole.
         Agent(TestModel(call_tools=[]), name='sender', capabilities=[Peers(net, receive=False)])
-        refused = await net.endpoint('alice').send('sender', 'hello', idempotency_key='k1')
-        assert refused.status == 'refused'
+        assert (await net.endpoint('alice').send('sender', 'hello', idempotency_key='k1')).status == 'refused'
 
         # Even if a host pre-delivered before binding, a lone send-only `Peers` refuses further sends.
         await net.deliver(
@@ -1987,8 +1854,7 @@ class TestPeersServerSeams:
                 Peers(net, tools=(), id='peers-inbox'),
             ],
         )
-        queued = await net.endpoint('alice').send('dual', 'welcome', idempotency_key='k3')
-        assert queued.status == 'queued'
+        assert (await net.endpoint('alice').send('dual', 'welcome', idempotency_key='k3')).status == 'queued'
         dual_res = await dual.run('check')
         assert [
             pm.text
@@ -2015,3 +1881,20 @@ class TestPeersServerSeams:
         await net.register('send-unreg', accepts_messages=False)
         await unreg.run('rebind', capabilities=[Peers(net, tools=(), id='r2')])
         assert (await net.endpoint('alice').send('send-unreg', 'blocked', idempotency_key='k6')).status == 'refused'
+
+    async def test_peer_message_part_from_message_and_round_trip(self) -> None:
+        msg = PeerMessage(
+            id='m1',
+            sender=PeerSender(id='alice-id', handle='alice'),
+            recipient='bob',
+            text='hello from unified inbox',
+            sent_at=datetime(2026, 12, 23, tzinfo=UTC),
+            reply_to='m0',
+        )
+        part = PeerMessagePart.from_message(msg)
+        assert part.sender == 'alice' and part.sender_id == 'alice-id' and part.reply_to == 'm0'
+        assert read_peer_message(part) == msg
+        raw = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+        reloaded = ModelMessagesTypeAdapter.validate_json(raw)
+        assert isinstance(reloaded[0], ModelRequest)
+        assert read_peer_message(reloaded[0].parts[0]) == msg

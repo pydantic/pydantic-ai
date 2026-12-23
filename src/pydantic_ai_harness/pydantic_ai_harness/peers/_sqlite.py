@@ -72,7 +72,6 @@ CREATE TABLE IF NOT EXISTS peer_messages (
     text TEXT NOT NULL,
     sent_at TEXT NOT NULL,
     reply_to TEXT,
-    expect_reply INTEGER NOT NULL DEFAULT 0,
     taken_by TEXT,
     taken_key TEXT,
     acked_at TEXT,
@@ -190,7 +189,6 @@ def _row_to_message(row: sqlite3.Row) -> PeerMessage:
         text=str(row['text']),
         sent_at=datetime.fromisoformat(str(row['sent_at'])),
         reply_to=None if row['reply_to'] is None else str(row['reply_to']),
-        expect_reply=bool(row['expect_reply']),
     )
 
 
@@ -210,35 +208,9 @@ class _SqliteEndpoint:
         return await run_sync(self.network._list_peers_sync, self.address)  # pyright: ignore[reportPrivateUsage]
 
     async def send(
-        self,
-        recipient: str,
-        text: str,
-        *,
-        idempotency_key: str,
-        reply_to: str | None = None,
-    ) -> PeerDelivery:
-        return await run_sync(
-            self.network._send_sync,  # pyright: ignore[reportPrivateUsage]
-            self.address,
-            recipient,
-            text,
-            idempotency_key,
-            reply_to,
-            False,
-        )
-
-    async def send_expecting_reply(
         self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
     ) -> PeerDelivery:
-        return await run_sync(
-            self.network._send_sync,  # pyright: ignore[reportPrivateUsage]
-            self.address,
-            recipient,
-            text,
-            idempotency_key,
-            reply_to,
-            True,
-        )
+        return await run_sync(self.network._send_sync, self.address, recipient, text, idempotency_key, reply_to)  # pyright: ignore[reportPrivateUsage]
 
     async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
         return await run_sync(self.network._take_sync, self.address, run_id, read_key, limit)  # pyright: ignore[reportPrivateUsage]
@@ -308,14 +280,6 @@ class SqlitePeerNetwork:
                         f'Unsupported SqlitePeerNetwork schema version {version}; upgrade pydantic-ai-harness.'
                     )
                 conn.executescript(_SCHEMA)
-                cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(peer_messages)').fetchall()}
-                if 'expect_reply' not in cols:
-                    try:
-                        conn.execute('ALTER TABLE peer_messages ADD COLUMN expect_reply INTEGER NOT NULL DEFAULT 0')
-                    except sqlite3.OperationalError:  # pragma: no cover
-                        cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(peer_messages)').fetchall()}
-                        if 'expect_reply' not in cols:
-                            raise
                 if version == 0:
                     conn.execute('PRAGMA user_version=1')
                 _chmod_sidecars(self._path)
@@ -619,7 +583,6 @@ class SqlitePeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
-        expect_reply: bool = False,
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 
@@ -627,7 +590,7 @@ class SqlitePeerNetwork:
         can queue messages before the recipient's first run without exposing unregistered addresses
         in `list_peers`.
         """
-        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to, expect_reply)
+        return await run_sync(self._deliver_sync, sender, recipient, text, idempotency_key, reply_to)
 
     def _deliver_sync(
         self,
@@ -636,7 +599,6 @@ class SqlitePeerNetwork:
         text: str,
         key: str,
         reply_to: str | None,
-        expect_reply: bool,
     ) -> PeerDelivery:
         msg_id = _message_id(sender.id, key)
         sent_at = datetime.now(UTC).isoformat()
@@ -653,7 +615,6 @@ class SqlitePeerNetwork:
                 text=text,
                 sent_at=sent_at,
                 reply_to=reply_to,
-                expect_reply=expect_reply,
             )
             if delivery.status == 'refused':
                 self._prune_idle_unregistered_locked(conn, recipient)
@@ -669,7 +630,6 @@ class SqlitePeerNetwork:
         text: str,
         sent_at: str,
         reply_to: str | None,
-        expect_reply: bool = False,
     ) -> PeerDelivery:
         state = conn.execute(
             'SELECT accepting, owner_run_id FROM peer_addresses WHERE address = ?',
@@ -706,10 +666,10 @@ class SqlitePeerNetwork:
         conn.execute(
             """
             INSERT INTO peer_messages
-                (recipient, message_id, sender_id, sender_handle, sender_workspace, text, sent_at, reply_to, expect_reply)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (recipient, message_id, sender_id, sender_handle, sender_workspace, text, sent_at, reply_to)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (recipient, msg_id, sender.id, sender.handle, sender.workspace, text, sent_at, reply_to, int(expect_reply)),
+            (recipient, msg_id, sender.id, sender.handle, sender.workspace, text, sent_at, reply_to),
         )
         status = 'delivered' if state['owner_run_id'] is not None else 'queued'
         return PeerDelivery(message_id=msg_id, status=status, pending=pending_count + 1)
@@ -758,13 +718,7 @@ class SqlitePeerNetwork:
             return peers
 
     def _send_sync(
-        self,
-        sender_address: str,
-        recipient: str,
-        text: str,
-        key: str,
-        reply_to: str | None,
-        expect_reply: bool = False,
+        self, sender_address: str, recipient: str, text: str, key: str, reply_to: str | None
     ) -> PeerDelivery:
         # Check authorization BEFORE querying the DB so unauthorized senders cannot probe existence or queue depth.
         if self._allow_send is not None and not self._allow_send(sender_address, recipient):
@@ -799,7 +753,6 @@ class SqlitePeerNetwork:
                 text=text,
                 sent_at=datetime.now(UTC).isoformat(),
                 reply_to=reply_to,
-                expect_reply=expect_reply,
             )
 
     def _acquire_claim_locked(self, conn: sqlite3.Connection, address: str, run_id: str, now: float) -> str | None:

@@ -72,32 +72,10 @@ class _InMemoryEndpoint:
         return await self.network._list_peers_for(self.address)  # pyright: ignore[reportPrivateUsage]
 
     async def send(
-        self,
-        recipient: str,
-        text: str,
-        *,
-        idempotency_key: str,
-        reply_to: str | None = None,
-    ) -> PeerDelivery:
-        return await self.network._send_from(  # pyright: ignore[reportPrivateUsage]
-            self.address,
-            recipient,
-            text,
-            idempotency_key=idempotency_key,
-            reply_to=reply_to,
-            expect_reply=False,
-        )
-
-    async def send_expecting_reply(
         self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
     ) -> PeerDelivery:
         return await self.network._send_from(  # pyright: ignore[reportPrivateUsage]
-            self.address,
-            recipient,
-            text,
-            idempotency_key=idempotency_key,
-            reply_to=reply_to,
-            expect_reply=True,
+            self.address, recipient, text, idempotency_key=idempotency_key, reply_to=reply_to
         )
 
     async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
@@ -351,7 +329,6 @@ class InMemoryPeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
-        expect_reply: bool = False,
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 
@@ -366,7 +343,6 @@ class InMemoryPeerNetwork:
             text=text,
             sent_at=datetime.now(UTC),
             reply_to=reply_to,
-            expect_reply=expect_reply,
         )
         return await self._receive(recipient, message, create=True)
 
@@ -412,14 +388,7 @@ class InMemoryPeerNetwork:
         return peers
 
     async def _send_from(
-        self,
-        sender_address: str,
-        recipient: str,
-        text: str,
-        *,
-        idempotency_key: str,
-        reply_to: str | None = None,
-        expect_reply: bool = False,
+        self, sender_address: str, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
     ) -> PeerDelivery:
         # Check authorization BEFORE looking up the target so unauthorized senders cannot probe existence or queue depth.
         if self._allow_send is not None and not self._allow_send(sender_address, recipient):
@@ -439,7 +408,6 @@ class InMemoryPeerNetwork:
             text=text,
             sent_at=datetime.now(UTC),
             reply_to=reply_to,
-            expect_reply=expect_reply,
         )
         return await self._receive(recipient, message, create=False)
 
