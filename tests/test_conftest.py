@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import os
@@ -16,6 +17,8 @@ import httpx2
 import pytest
 from cassetter import Body, Cassette, RecordMode, WsFrame
 from coverage.python import get_python_source
+
+import pydantic_ai.models
 
 from . import conftest, main_module_guard
 from .conftest import (
@@ -518,10 +521,6 @@ def test_close_httpx_clients_skips_plain_sync_tests_and_closes_tracked_clients(
     request: pytest.FixtureRequest,
 ) -> None:
     """Plain sync tests do not attach `close_httpx_clients`, and `track_httpx_clients` closes their clients."""
-    import asyncio
-
-    import pydantic_ai.models
-
     assert 'close_httpx_clients' not in request.node.fixturenames
     assert 'anyio_backend' not in request.node.fixturenames
 
