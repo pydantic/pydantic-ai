@@ -32,6 +32,7 @@ from pydantic_ai import (
     SystemPromptPart,
     TextContent,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolReturn,
     ToolReturnPart,
     UploadedFile,
@@ -192,6 +193,30 @@ async def test_create_then_continue(allow_model_requests: None, stream: bool):
     assert 'system' not in cont and 'tools' not in cont
     assert _user_texts(cont) == ['Again']
     assert all(_BETA in betas for betas in api.betas)
+
+
+async def test_thread_continues_after_a_tool_withdrawal(allow_model_requests: None):
+    """A tool withdrawal renders the same on every request, so both follow-ups continue the thread with only
+    their new message instead of recreating it with the whole history."""
+    api = _Api()
+    async with _model(api) as model:
+        agent = Agent(model, instructions='Support policies.', model_settings=_SETTINGS)
+        history: list[ModelMessage] = [
+            ModelRequest(
+                timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                parts=[UserPromptPart('First.'), ToolAvailabilityDeltaPart(tools_removed=['lookup'])],
+            ),
+            ModelResponse(parts=[TextPart('Hello.')]),
+        ]
+        for question in ('Has it shipped?', 'When?', 'Which carrier?'):
+            history = (await agent.run(question, message_history=history)).all_messages()
+
+    create, first_follow_up, second_follow_up = api.bodies
+    assert create['thread'] == {'type': 'create'}
+    assert first_follow_up['thread'] == {'type': 'continue', 'previous_message_id': 'msg_1'}
+    assert _user_texts(first_follow_up) == ['When?']
+    assert second_follow_up['thread'] == {'type': 'continue', 'previous_message_id': 'msg_2'}
+    assert _user_texts(second_follow_up) == ['Which carrier?']
 
 
 async def _check_create_then_continue(model: AnthropicModel, request_capture: RequestCapture, stream: bool) -> None:

@@ -5455,8 +5455,8 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
-_UNDATED_SUMMARY_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
-"""The time a local summary renders with when its request has none, such as one a caller built: fixed, like the request's."""
+_UNDATED_REQUEST_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time a part rendered for a request with no `timestamp` takes, such as one a caller built: fixed, so the part renders the same on every request."""
 
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
@@ -5486,7 +5486,7 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                     source=_SUMMARIZER,
                     # The summary's own time, so the part renders the same on every request: a model that continues
                     # server-side state compares a digest of the history it was sent.
-                    timestamp=message.timestamp or _UNDATED_SUMMARY_TIME,
+                    timestamp=message.timestamp or _UNDATED_REQUEST_TIME,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,
@@ -7453,14 +7453,14 @@ def _tool_removal_announcements(
     # compares a digest of the history it was sent, timestamps included.
     return [
         *_tool_change_announcement(
-            TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed, timestamp=timestamp or _UNDATED_SUMMARY_TIME
+            TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed, timestamp=timestamp or _UNDATED_REQUEST_TIME
         ),
         *reveal,
     ]
 
 
 def _tool_reveal_announcements(
-    part: ToolAvailabilityDeltaPart, _timestamp: datetime | None = None, *, deferred_tool_names: set[str] | None
+    part: ToolAvailabilityDeltaPart, *, deferred_tool_names: set[str] | None
 ) -> list[ModelRequestPart]:
     """What `part` says to a model whose API can't express a reveal itself: the tools it reveals that are served deferred."""
     announcement = _tool_availability_announcement(part, deferred_tool_names)
@@ -7529,7 +7529,7 @@ def _announce_tool_availability_delta_messages(
     tool itself still goes on the wire; it just isn't announced.
     """
     return _project_tool_availability_deltas(
-        messages, partial(_tool_reveal_announcements, deferred_tool_names=deferred_tool_names)
+        messages, lambda part, _timestamp: _tool_reveal_announcements(part, deferred_tool_names=deferred_tool_names)
     )
 
 
@@ -7539,7 +7539,8 @@ def _project_tool_availability_deltas(
 ) -> list[ModelMessage]:
     """Replace each `ToolAvailabilityDeltaPart` with the parts `project` returns for it, after the request's tool results.
 
-    `project` returns `None` to keep a part as it is, and a request it keeps every part of is kept as it is.
+    `project` is called with each delta and its request's `timestamp`. It returns `None` to keep a part as it is,
+    and a request it keeps every part of is kept as it is.
     """
     transformed: list[ModelMessage] = []
     changed = False

@@ -2221,9 +2221,11 @@ async def test_openai_responses_auto_chain_continues_after_a_local_summary(
     assert second_request['input'] == [{'role': 'user', 'content': 'And order 5678?'}]
 
 
-@pytest.mark.parametrize('withdrawn', [True, False], ids=['withdrawal', 'control'])
+@pytest.mark.parametrize(
+    'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
+)
 async def test_openai_responses_auto_chain_continues_after_a_tool_withdrawal(
-    allow_model_requests: None, withdrawn: bool
+    allow_model_requests: None, timestamp: datetime | None
 ):
     """A tool withdrawal renders the same on every request, so both follow-ups continue the `'auto'` chain with one
     new input item instead of resending the history; the first request still carries the withdrawal notice."""
@@ -2236,11 +2238,13 @@ async def test_openai_responses_auto_chain_continues_after_a_tool_withdrawal(
         instructions='Support policies.',
         model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
     )
-    first_request = ModelRequest(
-        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
-        parts=[UserPromptPart('First.'), *([ToolAvailabilityDeltaPart(tools_removed=['lookup'])] if withdrawn else [])],
-    )
-    history: list[ModelMessage] = [first_request, ModelResponse(parts=[TextPart('Hello.')])]
+    history: list[ModelMessage] = [
+        ModelRequest(
+            timestamp=timestamp,
+            parts=[UserPromptPart('First.'), ToolAvailabilityDeltaPart(tools_removed=['lookup'])],
+        ),
+        ModelResponse(parts=[TextPart('Hello.')]),
+    ]
 
     results: list[AgentRunResult[str]] = []
     for question in ('Has it shipped?', 'When?', 'Which carrier?'):
@@ -2249,14 +2253,24 @@ async def test_openai_responses_auto_chain_continues_after_a_tool_withdrawal(
         history = result.all_messages()
 
     requests = get_mock_responses_kwargs(mock_client)
+    assert requests[0]['input'] == snapshot(
+        [
+            {'role': 'system', 'content': 'Support policies.'},
+            {'role': 'user', 'content': 'First.'},
+            {'role': 'system', 'content': 'The following tool(s) are no longer available: `lookup`'},
+            {'role': 'assistant', 'content': 'Hello.'},
+            {'role': 'user', 'content': 'Has it shipped?'},
+        ]
+    )
     follow_ups = requests[1:]
     assert [
         request.get('previous_response_id') == result.response.provider_response_id
         for request, result in zip(follow_ups, results[:-1], strict=True)
     ] == [True, True]
-    assert [len(request['input']) for request in follow_ups] == [1, 1]
-    if withdrawn:
-        assert any('no longer available: `lookup`' in str(item) for item in requests[0]['input'])
+    assert [request['input'] for request in follow_ups] == [
+        [{'role': 'user', 'content': 'When?'}],
+        [{'role': 'user', 'content': 'Which carrier?'}],
+    ]
 
 
 async def test_openai_responses_auto_chain_with_cache_instructions(allow_model_requests: None):
