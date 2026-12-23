@@ -591,8 +591,7 @@ def _literal_characters(nodes: list[Node], flags: int, characters: set[str]) -> 
 def _body_representatives(node: Node, flags: int, literals: set[str]) -> list[str]:
     """Characters for `node` in a body sample: its first named representative, then the sampled and literal ones it matches."""
     test = character_test(node, flags)
-    if test is None:
-        return []
+    assert test is not None
     representatives = [
         *_representatives(node, test)[:1],
         *(character for character in _SAMPLE if test(character)),
