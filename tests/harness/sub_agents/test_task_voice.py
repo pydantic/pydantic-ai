@@ -1496,6 +1496,38 @@ class TestCreatedAgentInstructionsAcrossCompaction:
         assert any(isinstance(part, CompactionPart) for message in result.all_messages() for part in message.parts)
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_a_created_agents_instructions_survive_a_compaction_in_a_later_run(self) -> None:
+        """A resumed conversation gets no new instructions part, so the stored one is kept in later runs too."""
+        calls = iter([None, 'compact_now', None])
+        seen: list[bool] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(CREATED_INSTRUCTIONS in str(messages))
+            if (name := next(calls)) is not None:
+                return ModelResponse(parts=[ToolCallPart(tool_name=name, args={})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(FunctionModel(model_fn), capabilities=[_KeepLastExchange()])
+
+        @agent.tool
+        def compact_now(ctx: RunContext[object]) -> str:
+            ctx.request_compaction()
+            return 'compacting'
+
+        first = await agent.run(
+            TASK, capabilities=[DelegatedTask(TASK, task_authority='user', instructions=CREATED_INSTRUCTIONS)]
+        )
+        stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
+        # As `SubAgents` resumes a created agent's conversation: with its history, and no instructions to deliver.
+        await agent.run(
+            'Now the next batch.',
+            message_history=stored,
+            capabilities=[DelegatedTask('Now the next batch.', task_authority='user')],
+        )
+
+        assert seen == [True, True, True]
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_task_without_instructions_is_compacted_like_a_prompt(self) -> None:
         """Only a created agent's instructions are kept: a task on its own is summarized, as a user's prompt is."""
         calls = iter(['compact_now', None])
