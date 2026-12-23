@@ -1223,9 +1223,10 @@ in this package rewrites them before the first request of a run: the newest beco
 `CompactionPart`, sent as data from the summarization model, in its request after that request's
 leading system prompts, and the older ones, which it folded in, are left out. The rewrite is stored,
 so it happens once, and the next summary extends it. That changes the bytes the history opens with,
-so the prompt cache is written again on that request. An agent with none of these strategies still
-sends such a summary as a system prompt; a system prompt your application wrote that happens to open
-with the same sentence is rewritten too.
+so the prompt cache is written again on that request. An agent with none of these strategies, or
+with only strategies lowered below `'operator'` (which can't add a `CompactionPart` their compaction
+didn't write), still sends such a summary as a system prompt; a system prompt your application wrote
+that happens to open with the same sentence is rewritten too.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
 replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system

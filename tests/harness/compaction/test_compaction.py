@@ -7599,6 +7599,21 @@ ends with &lt;/pyai:tool_result</summary_part>
         shapes = _request_shapes(result.all_messages())
         assert not any(SUMMARY_PREFIX in shape for request in shapes for shape in request)
 
+    async def test_a_lowered_strategy_leaves_a_legacy_summary_as_it_is(self):
+        """A strategy below `'operator'` can't add a `CompactionPart` its compaction didn't write, so it doesn't migrate.
+
+        The run goes on as before, with the summary still a system prompt.
+        """
+        seen: list[list[ModelMessage]] = []
+        lowered = SlidingWindowCompaction[None](keep_messages=100).with_authority('user')
+        agent = Agent(_recording_model(seen), capabilities=[lowered])
+        legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}Newest.'), *_user('a').parts])
+
+        result = await agent.run('go', message_history=[legacy, _assistant('b')])
+
+        assert result.output == 'done'
+        assert _request_shapes(seen[0])[0][0] == f'system-prompt: {SUMMARY_PREFIX}Newest.'
+
     def test_migrating_legacy_summaries_keeps_the_newest_as_data(self):
         """The first legacy summary is the newest; a request holding only older ones goes, and a reminder stays."""
         reminder = SystemPromptPart(content=f'{SUMMARY_PREFIX}a reminder', scope='request')

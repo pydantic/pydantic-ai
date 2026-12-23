@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 from typing_extensions import TypeIs
 
@@ -19,6 +19,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._provenance import harness_origin
+
+if TYPE_CHECKING:
+    from pydantic_ai.capabilities import AbstractCapability
 
 SUMMARY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.v1'
 """`CompactionPart.metadata` key marking a summary `SummarizingCompaction` wrote.
@@ -151,8 +154,17 @@ class MigratesLegacySummaries:
     """Rewrites the summaries earlier releases stored as system prompts, in the run's history, before each request.
 
     Mixed into every compaction strategy, so an agent compacting with any of them stops sending a model-written summary
-    as the application's own words. See `migrate_legacy_summaries`.
+    as the application's own words. See `migrate_legacy_summaries`. A strategy lowered below `'operator'` leaves the
+    history as it is: what its `process_history` returns is held to its authority, which refuses a `CompactionPart`
+    that isn't a compaction's result, so it can't rewrite the summary.
     """
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        running = ctx._capability  # pyright: ignore[reportPrivateUsage]
+        capabilities = [cast('AbstractCapability[Any]', self), *([running] if running is not None else [])]
+        if any(
+            capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+            for capability in capabilities
+        ):
+            return messages
         return migrate_legacy_summaries(messages)
