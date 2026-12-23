@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import io
+import json
 import struct
 import wave
+from decimal import Decimal
 
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 
-from pydantic_ai import SpeechGenerator
+from pydantic_ai import RequestUsage, SpeechGenerator
 from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 
 from .conftest import RequestCapture, try_import
@@ -35,9 +38,8 @@ async def test_openai_gpt4o_mini_tts_sse_default(openai_api_key: str, request_ca
 
     assert result.output_format == 'wav'
     assert result.audio.media_type == 'audio/wav'
-    assert result.usage.input_tokens > 0
-    assert result.usage.output_tokens > 0
-    assert result.cost().total_price > 0
+    assert result.usage == snapshot(RequestUsage(input_tokens=2, output_tokens=27, output_audio_tokens=27))
+    assert result.cost().total_price == snapshot(Decimal('0.0003252'))
     assert result.duration_seconds is not None and result.duration_seconds > 0
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
@@ -276,7 +278,10 @@ async def test_openai_edge_cases_and_errors():
         ),
     )
 
+    captured_no_done: list[dict[str, object]] = []
+
     def sse_no_done(request: httpx2.Request) -> httpx2.Response:
+        captured_no_done.append(json.loads(request.content))
         return httpx2.Response(
             200,
             content=b'data: {"type":"speech.audio.delta","audio":"AQID"}\n\ndata: [DONE]\n\n',
@@ -295,6 +300,7 @@ async def test_openai_edge_cases_and_errors():
         'openai_instructions': 'calm',
     }
     assert (await no_done_model.generate('Hi.', settings=no_done_settings)).usage.unmeasured_requests == 1
+    assert captured_no_done[0]['instructions'] == 'calm'
     no_sse_mini = OpenAISpeechModel(
         'gpt-4o-mini-tts',
         provider=OpenAIProvider(

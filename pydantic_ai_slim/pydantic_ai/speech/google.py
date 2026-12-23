@@ -7,6 +7,7 @@ from typing import Literal, cast
 
 import httpx2
 
+from pydantic_ai._adapter_helpers import validate_extra_body, warn_unsupported_setting
 from pydantic_ai._audio_utils import pcm_from_wav
 from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
@@ -16,7 +17,6 @@ from pydantic_ai.models._decode_errors import map_decode_errors
 from pydantic_ai.models._google_common import caller_api_version
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.providers import Provider, infer_provider
-from pydantic_ai.transcription._helpers import warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import (
@@ -28,7 +28,6 @@ from ._audio import (
     repair_wav_header,
     wav_metadata,
 )
-from ._helpers import validate_speech_extra_body
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
 from .result import SpeechAudioChunk, SpeechFinishEvent, SpeechResult, SpeechStreamEvent, StreamedSpeechResponse
@@ -346,11 +345,7 @@ def _build_google_http_options(
         _move_caller_user_agent(headers, client_headers)
         http_options['headers'] = headers
     if (extra_body := settings.get('extra_body')) is not None:
-        http_options['extra_body'] = validate_speech_extra_body(
-            extra_body,
-            forbidden=(),
-            forbidden_error='Invalid `extra_body`.',
-        )
+        http_options['extra_body'] = validate_extra_body(extra_body)
     if (timeout := settings.get('timeout')) is not None:
         # `google-genai` treats `timeout=0` as no timeout; match `models/google.py`.
         http_options['timeout'] = int(timeout * 1000) or 1

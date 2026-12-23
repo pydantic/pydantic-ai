@@ -6,17 +6,16 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
+from pydantic_ai._adapter_helpers import merge_headers, validate_extra_body, warn_unsupported_setting
 from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
-from pydantic_ai.transcription._helpers import merge_headers, warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
-from ._helpers import validate_speech_extra_body
 from ._http import SpeechHttpStreamResponse, iter_speech_events, parse_json_object, post_speech, stream_speech
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
@@ -260,7 +259,7 @@ def _build_fish_body(
     if (pron_dict := settings.get('fishaudio_pronunciation_dictionary')) is not None:
         body['pronunciation_dictionary'] = dict(pron_dict)
 
-    extra_dict = validate_speech_extra_body(
+    extra_dict = validate_extra_body(
         settings.get('extra_body'),
         forbidden={'text', 'format'},
         forbidden_error='Cannot set `text` or `format` via `extra_body`; pass them through `generate()` and `settings`.',

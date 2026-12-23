@@ -8,17 +8,16 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from urllib.parse import quote
 
+from pydantic_ai._adapter_helpers import merge_headers, validate_extra_body, warn_unsupported_setting
 from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-from pydantic_ai.transcription._helpers import merge_headers, warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
-from ._helpers import validate_speech_extra_body
 from ._http import SpeechHttpStreamResponse, iter_speech_events, parse_json_object, post_speech, stream_speech
 from .base import SpeechModel
 from .profiles import SpeechModelProfile, SpeechModelProfileSpec
@@ -279,7 +278,7 @@ def _build_elevenlabs_body(model_name: str, text: str, settings: ElevenLabsSpeec
     if (next_ids := settings.get('elevenlabs_next_request_ids')) is not None:
         body['next_request_ids'] = list(next_ids)
 
-    extra_dict = validate_speech_extra_body(
+    extra_dict = validate_extra_body(
         settings.get('extra_body'),
         forbidden={'text', 'model_id'},
         forbidden_error='Cannot set `text` or `model_id` via `extra_body`; pass them through `generate()` and model construction.',

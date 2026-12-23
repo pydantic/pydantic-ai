@@ -823,7 +823,7 @@ async def test_instrumented_speech_model_edge_cases():
     assert 'gen_ai.response.id' not in mp3_spans[1].attributes
 
     # Verify error paths never echo extra_headers, extra_body, or audio payloads into span status/events.
-    from pydantic_ai.speech._helpers import validate_speech_extra_body
+    from pydantic_ai._adapter_helpers import validate_extra_body
     from pydantic_ai.speech._http import parse_json_object
 
     redaction_exporter = InMemorySpanExporter()
@@ -841,11 +841,11 @@ async def test_instrumented_speech_model_edge_cases():
     assert 'sk-HDR' not in str(hdr_ctrl_err.value)
     assert redaction_exporter.get_finished_spans() == ()
     with pytest.raises(UserError, match='string keys') as body_err:
-        validate_speech_extra_body('{"api_secret": "SECRET_VAL"}', forbidden=(), forbidden_error='err')
+        validate_extra_body('{"api_secret": "SECRET_VAL"}', forbidden=(), forbidden_error='err')
     assert 'SECRET_VAL' not in str(body_err.value)
     with pytest.raises(UserError, match='forbidden'):
-        validate_speech_extra_body({'text': 'x'}, forbidden={'text'}, forbidden_error='forbidden')
-    assert validate_speech_extra_body(None, forbidden=(), forbidden_error='err') is None
+        validate_extra_body({'text': 'x'}, forbidden={'text'}, forbidden_error='forbidden')
+    assert validate_extra_body(None, forbidden=(), forbidden_error='err') is None
 
     class _AudioDecodeErrorModel(TestSpeechModel):
         async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:

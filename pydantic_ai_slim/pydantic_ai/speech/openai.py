@@ -11,11 +11,11 @@ import httpx2
 from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
+from pydantic_ai._adapter_helpers import warn_unsupported_setting
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import Provider, infer_provider
-from pydantic_ai.transcription._helpers import warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
@@ -396,9 +396,12 @@ def _parse_sse_line(model_name: str, line: str) -> tuple[bytes | None, RequestUs
             usage_dict = cast(dict[str, object], raw_usage)
             input_tokens = usage_dict.get('input_tokens')
             output_tokens = usage_dict.get('output_tokens')
+            out_tokens = output_tokens if isinstance(output_tokens, int) else 0
             return None, RequestUsage(
                 input_tokens=input_tokens if isinstance(input_tokens, int) else 0,
-                output_tokens=output_tokens if isinstance(output_tokens, int) else 0,
+                output_tokens=out_tokens,
+                # OpenAI `gpt-4o-mini-tts` pricing lists text input and audio output; all output tokens are audio.
+                output_audio_tokens=out_tokens,
             )
         return None, RequestUsage(unmeasured_requests=1)
     return None, None

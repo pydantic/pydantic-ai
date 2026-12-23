@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from typing import cast
 
 from pydantic_ai.exceptions import UserError
 
 from .settings import SpeechSettings
 
-__all__ = ('reject_header_control_chars', 'validate_speech_extra_body', 'validate_speech_settings')
+__all__ = ('reject_header_control_chars', 'validate_speech_settings')
 
 
 def reject_header_control_chars(headers: Mapping[str, str]) -> None:
@@ -18,23 +18,6 @@ def reject_header_control_chars(headers: Mapping[str, str]) -> None:
     for key, value in headers.items():
         if any(c in '\r\n\x00' for c in key) or any(c in '\r\n\x00' for c in value):
             raise UserError('HTTP header names and values must not contain control characters.')
-
-
-def validate_speech_extra_body(
-    extra_body: object,
-    *,
-    forbidden: Collection[str],
-    forbidden_error: str,
-) -> dict[str, object] | None:
-    """Validate `extra_body` is a string-keyed dict without echoing raw values into errors."""
-    if extra_body is None:
-        return None
-    if not isinstance(extra_body, dict) or not all(isinstance(k, str) for k in cast(dict[object, object], extra_body)):
-        raise UserError('`extra_body` must be a dict with string keys.')
-    extra_dict = cast(dict[str, object], extra_body)
-    if set(forbidden) & extra_dict.keys():
-        raise UserError(forbidden_error)
-    return extra_dict
 
 
 def validate_speech_settings(settings: SpeechSettings) -> None:
