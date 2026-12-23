@@ -167,7 +167,7 @@ def test_function_model_prefix_check_disabled_when_explicitly_configured(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
-    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, monkeypatch)  # pyright: ignore[reportPrivateUsage]
+    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, None)  # pyright: ignore[reportPrivateUsage]
 
     assert next(fixture) is None
     with pytest.raises(StopIteration):
@@ -610,13 +610,13 @@ def test_configure_deprecated_model_warning_filters_skips_when_recording() -> No
     lines: list[tuple[str, str]] = []
 
     def make_config(record_mode: str | None) -> pytest.Config:
-        return cast(
-            pytest.Config,
-            SimpleNamespace(
-                getoption=lambda name, default=None: record_mode if name == 'record_mode' else default,
-                addinivalue_line=lambda name, line: lines.append((name, line)),
-            ),
-        )
+        def getoption(name: str, default: str | None = None) -> str | None:
+            return record_mode if name == 'record_mode' else default  # pragma: no branch
+
+        def addinivalue_line(name: str, line: str) -> None:
+            lines.append((name, line))
+
+        return cast(pytest.Config, SimpleNamespace(getoption=getoption, addinivalue_line=addinivalue_line))
 
     conftest._configure_deprecated_model_warning_filters(make_config('rewrite'))  # pyright: ignore[reportPrivateUsage]
     assert lines == []
