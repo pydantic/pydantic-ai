@@ -4399,6 +4399,4 @@ class TestDurableReplayPatch:
         # `generated` is left out: `build` doesn't match `Build`. The reads run in parallel, so their notes are sorted.
         assert sorted(
             (_key(note), _voice(note), note.content) for note in _note_parts(result.all_messages())
-        ) == snapshot(
-            [('repo_context/Build', 'data', 'Build'), ('repo_context/node_modules', 'data', 'node_modules')]
-        )
+        ) == snapshot([('repo_context/Build', 'data', 'Build'), ('repo_context/node_modules', 'data', 'node_modules')])
