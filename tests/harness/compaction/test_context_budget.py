@@ -589,6 +589,9 @@ class TestLimitWarnerFraction:
         """The window the history recorded for the request's model is read first, as `CompactionThreshold` reads it.
 
         A durable replay then warns as the recorded run did, even when the model now reports another window.
+
+        Not a VCR test: the window is chosen from metadata on the recorded history before any provider exchange, and a
+        recorded request can't give a model a registry window that differs from the one its history recorded.
         """
         _fixed_window(monkeypatch, 10_000_000)
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
@@ -605,6 +608,10 @@ class TestLimitWarnerFraction:
         assert 'Context window:' in ctx.enqueued[-1].content, 'the resolved 10M window would have stayed quiet'
 
     async def test_a_window_recorded_for_another_model_is_ignored(self, monkeypatch: pytest.MonkeyPatch):
+        """Only a window recorded for the request's model counts; one recorded for another model is skipped.
+
+        Not a VCR test: the window is chosen from metadata on the recorded history before any provider exchange.
+        """
         _fixed_window(monkeypatch, 10_000_000)
         capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
         history = _history(6)
