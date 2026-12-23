@@ -40,12 +40,12 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, object, object
     result = yield
     main, spec = item.stash[_FOUND]
     after = sys.modules.get('__main__')
-    if after is not main or getattr(after, '__spec__', None) is not spec:  # pragma: no branch
+    if after is not main or getattr(after, '__spec__', None) is not spec:
         _restore_and_fail(main, spec, after)
     return result
 
 
-def _restore_and_fail(  # pragma: no cover
+def _restore_and_fail(
     main: ModuleType | None, spec: ModuleSpec | None, after: ModuleType | None
 ) -> NoReturn:
     """Put back the `__main__` module and spec the test found, then fail it, naming what it left behind."""

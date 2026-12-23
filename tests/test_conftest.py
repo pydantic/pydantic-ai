@@ -5,14 +5,17 @@ import logging
 import os
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from importlib.machinery import ModuleSpec
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import httpx2
 import pytest
 from cassetter import Body, Cassette, RecordMode, WsFrame
 from coverage.python import get_python_source
 
-from . import conftest
+from . import conftest, main_module_guard
 from .conftest import (
     BLOCKBUSTER_EXEMPTIONS,
     RequestCapture,
@@ -237,3 +240,65 @@ def test_drop_root_log_handlers_on_closed_streams() -> None:
     finally:
         for handler in (on_closed, on_open, streamless):
             logging.root.removeHandler(handler)
+
+
+def _teardown_after(item: pytest.Item, change: Callable[[], None]) -> None:
+    """Run `main_module_guard`'s teardown wrapper for `item` around `change`, as pytest would after a test."""
+    teardown = main_module_guard.pytest_runtest_teardown(item)
+    next(teardown)
+    change()
+    with pytest.raises(StopIteration):
+        teardown.send(None)
+
+
+def _set_up() -> pytest.Item:
+    """An item `main_module_guard`'s setup wrapper ran for, so it found the current `__main__` and its spec."""
+    item = cast(pytest.Item, SimpleNamespace(stash=pytest.Stash()))
+    setup = main_module_guard.pytest_runtest_setup(item)
+    next(setup)
+    with pytest.raises(StopIteration):
+        setup.send(None)
+    return item
+
+
+def test_main_module_guard_passes_a_test_that_leaves_main_as_it_found_it() -> None:
+    _teardown_after(_set_up(), lambda: None)
+
+
+def test_main_module_guard_fails_a_test_that_replaces_main_and_puts_it_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    main = sys.modules['__main__']
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    item = _set_up()
+
+    def replace_main() -> None:
+        sys.modules['__main__'] = ModuleType('__main__')
+
+    with pytest.raises(pytest.fail.Exception, match=r'left `sys.modules\["__main__"\]` changed'):
+        _teardown_after(item, replace_main)
+    assert sys.modules['__main__'] is main
+
+
+def test_main_module_guard_fails_a_test_that_changes_main_spec_and_puts_it_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main = sys.modules['__main__']
+    spec = main.__spec__
+    monkeypatch.setattr(main, '__spec__', spec)
+    item = _set_up()
+
+    def name_main_spec() -> None:
+        main.__spec__ = ModuleSpec('__main__', None)
+
+    with pytest.raises(pytest.fail.Exception, match=r"ModuleSpec\(name='__main__'"):
+        _teardown_after(item, name_main_spec)
+    assert main.__spec__ is spec
+
+
+def test_main_module_guard_removes_a_main_the_test_added(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    item = cast(pytest.Item, SimpleNamespace(stash=pytest.Stash()))
+    item.stash[main_module_guard._FOUND] = (None, None)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(pytest.fail.Exception, match='where it found None'):
+        _teardown_after(item, lambda: None)
+    assert '__main__' not in sys.modules
