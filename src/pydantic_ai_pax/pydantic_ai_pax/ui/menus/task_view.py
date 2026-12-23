@@ -43,7 +43,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai_harness.sub_agents import DelegationTask, ParentMessagePart
+from pydantic_ai_harness.sub_agents import DelegationTask, ParentMessagePart, SavedTaskProblem
 from pydantic_ai_harness.sub_agents._errors import error_summary_line
 from pydantic_ai_pax.config.input_bindings import key_label
 from pydantic_ai_pax.plugins import TaskInfo
@@ -270,10 +270,12 @@ class TaskView:
         act: Callable[[Action, str, str], str],
         size: Callable[[], tuple[int, int]] | None = None,
         history: Callable[[str], Sequence[ModelMessage]] | None = None,
+        problems: Sequence[SavedTaskProblem] = (),
     ) -> None:
         """`snapshot` reads the tasks, `act` does an action on one, and `history` reads a settled one's history.
 
         All three are called from the view's thread. Without `history`, a settled task shows the history it holds.
+        `problems` are the saved tasks the owner skipped as damaged, which the activity log lists as the view opens.
         """
         self.snapshot = snapshot
         self.act = act
@@ -303,6 +305,8 @@ class TaskView:
         )
         self.app.focus(self.input)
         self.refresh()
+        for problem in problems:
+            self.say(f'Skipped damaged saved task {problem.path.name} ({problem.reason}); its file is kept.')
 
     @property
     def current(self) -> InspectorRow | None:
@@ -670,8 +674,11 @@ async def open_tasks(tasks: Tasks, *, run: Callable[[LiveApp], object] = _run) -
     def rows() -> list[InspectorRow]:
         return asyncio.run_coroutine_threadsafe(snapshot(), loop).result()
 
+    # Read on the loop: the owner found them as it opened, and they don't change after.
+    problems = list(tasks.owner.problems)
+
     def view() -> None:
-        run(TaskView(snapshot=rows, act=act, history=history).app)
+        run(TaskView(snapshot=rows, act=act, history=history, problems=problems).app)
 
     await run_worker(view)
     return ''

@@ -31,7 +31,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness.background_tools import RunningCalls
-from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, ParentMessagePart
+from pydantic_ai_harness.sub_agents import DelegationOutcome, DelegationTask, ParentMessagePart, SavedTaskProblem
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -297,6 +297,39 @@ def test_a_settled_task_s_history_is_read_again_once_it_settles_again() -> None:
     screen = driver.screen(refresh=True)
     assert 'answer 2' in screen and 'answer 1' not in screen
     assert reads == [1, 2]
+
+
+async def test_the_view_lists_the_saved_tasks_its_owner_skipped_as_damaged(tmp_path: Path) -> None:
+    """A saved task file the owner couldn't read is listed in the activity log, so it isn't skipped silently.
+
+    Not a VCR test: the owner reads local files and the view renders them; no model request is made.
+    """
+    ui = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', directory=tmp_path)
+    (tmp_path / 'broken.json').write_text('{')
+    seen: list[str] = []
+
+    def render(app: LiveApp) -> None:
+        app.running = True
+        seen.append(frame(app))
+
+    async with ui.router.opened(view=ui):
+        assert [problem.path.name for problem in ui.owner.problems] == ['broken.json']
+        await open_tasks(ui, run=render)
+    [screen] = seen
+    # The activity log wraps it to the sidebar's width.
+    assert 'Skipped damaged' in screen and 'broken.json' in screen
+    assert (tmp_path / 'broken.json').read_text() == '{', 'the file is left for inspection'
+
+
+def test_each_skipped_task_is_said_with_its_reason() -> None:
+    """Not a VCR test: builds the view over no tasks; no model request is made."""
+    problems = [
+        SavedTaskProblem(path=Path('/tasks') / f'{letter * 32}.json', reason='Cyclic saved task ancestry')
+        for letter in 'ab'
+    ]
+    view = TaskView(snapshot=lambda: [], act=lambda action, task_id, text: '', size=lambda: SIZE, problems=problems)
+    assert view.notice == f'Skipped damaged saved task {"b" * 32}.json (Cyclic saved task ancestry); its file is kept.'
+    assert 'Skipped damaged' not in Driver(task()).screen(), 'a view with none says nothing about them'
 
 
 def test_transcript_blocks_escape_terminal_control_and_show_the_directory() -> None:
