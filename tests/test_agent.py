@@ -3406,14 +3406,14 @@ def union_any_to_str(value: Any) -> str:
         pytest.param(union_any_to_str, {'value': {'x': 1}}, "any {'x': 1}", id='any-arg'),
     ],
 )
-async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
+async def test_output_type_union_function_member_optional_or_alias_or_any_arg_streamed(
     output_type_factory: Callable[[Any], Any],
     output_function: Callable[..., str],
     data: dict[str, object],
     expected: str,
 ):
-    """When streaming, a union output function whose argument is optional or a type alias runs on every partial
-    output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
+    """When streaming, a union output function whose argument is optional, a type alias, or `Any` runs on every
+    partial output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
     """
     text = json.dumps({'result': {'kind': output_function.__name__, 'data': data}})
 
