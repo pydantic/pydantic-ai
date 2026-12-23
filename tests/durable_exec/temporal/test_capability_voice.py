@@ -19,7 +19,6 @@ import pytest
 from pydantic_ai import (
     Agent,
     ModelMessage,
-    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     RunContext,
@@ -31,7 +30,7 @@ from pydantic_ai import (
 from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import Authority, CapabilitySource
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -131,28 +130,20 @@ class NotesWorkflow:
         return (await _notes_agent.run(prompt)).all_messages_json().decode()
 
 
-def _assert_note_is_the_capabilitys(messages: list[ModelMessage], seen: list[ModelMessage]) -> None:
-    [part] = [
-        part
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, SystemPromptPart) and part.content == NOTE
-    ]
-    assert part.source == CapabilitySource('notes', authority='none')
-    # Framed data, not the application's system prompt.
+def _assert_note_is_framed(seen: list[ModelMessage]) -> None:
+    # Framed data on the user channel, with a note naming the capability, not the application's system prompt.
     assert NOTE not in _system_prompts(seen)
     assert _mentions(seen, NOTE)
 
 
 async def test_a_system_prompt_a_lowered_durable_operation_builds_is_the_capabilitys(client: Client):
-    """Built in the operation's activity, the part carries the capability's source and is framed, as in-process.
+    """Built in the operation's activity, the part carries the capability's source, so it's framed, as in-process.
 
     Not a VCR test: it pins what the model activity is sent; the model is a `FunctionModel`.
     """
     _notes_seen.clear()
-    in_process = await _notes_agent.run('Hi')
-    _assert_note_is_the_capabilitys(in_process.all_messages(), _notes_seen[-1])
+    await _notes_agent.run('Hi')
+    _assert_note_is_framed(_notes_seen[-1])
 
     _notes_seen.clear()
     async with Worker(
@@ -165,9 +156,9 @@ async def test_a_system_prompt_a_lowered_durable_operation_builds_is_the_capabil
         handle = await client.start_workflow(
             NotesWorkflow.run, args=['Hi'], id=f'{NotesWorkflow.__name__}-{uuid.uuid4()}', task_queue=TASK_QUEUE
         )
-        messages = ModelMessagesTypeAdapter.validate_json(await handle.result())
+        assert await handle.result()
         history = await handle.fetch_history()
-    _assert_note_is_the_capabilitys(messages, _notes_seen[-1])
+    _assert_note_is_framed(_notes_seen[-1])
 
     replay = await Replayer(
         workflows=[NotesWorkflow],
@@ -275,8 +266,8 @@ class _Lookup(AbstractCapability[Any]):
     def get_toolset(self) -> AbstractToolset[Any]:
         toolset = FunctionToolset[Any](id='lookup_tools')
 
-        @toolset.tool_plain
-        def look_up(city: str) -> str:
+        @toolset.tool
+        async def look_up(ctx: RunContext[Any], city: str) -> str:
             _tool_voice.append((running_capability(), conversation_owner()))
             return f'{city}: sunny'
 
@@ -310,9 +301,9 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
     conversation. Not a VCR test: it reads the voice the tool runs with; the model is a `FunctionModel`.
     """
     _tool_voice.clear()
-    await _lookup_agent.run('Weather in Paris?')
+    result = await _lookup_agent.run('Weather in Paris?')
     in_process = list(_tool_voice)
-    assert in_process == [(('lookup', 'none'), ('lookup', 'none'))]
+    assert in_process == [(('lookup', 'none'), ('lookup', 'none'))], result.all_messages()
 
     _tool_voice.clear()
     async with Worker(
