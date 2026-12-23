@@ -483,12 +483,19 @@ def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
 
 
 def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`--shard-ignore-file` wires through `pytest_addoption`/`pytest_configure`/`pytest_ignore_collect` in O(1)."""
-    # Disable third-party plugins and inner budget warming so in-process collection stays well under CI's 8s budget.
+    """`--shard-ignore-file` wires through `pytest_addoption`/`_configure_shard_ignore`/`pytest_ignore_collect` in O(1)."""
+    # Disable third-party plugins and only load the shard-ignore hooks (not the full suite plugin set in
+    # `tests.conftest.pytest_configure`) so the nested session cannot write to `GITHUB_STEP_SUMMARY` or unfreeze
+    # the outer session's GC heap.
     monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
-    monkeypatch.delenv('PYTEST_COLLECT_BUDGET_SECONDS', raising=False)
-    monkeypatch.delenv('PYTEST_TEST_BUDGET_SECONDS', raising=False)
-    pytester.makeconftest('from tests.conftest import pytest_addoption, pytest_configure, pytest_ignore_collect\n')
+    monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
+    pytester.makeconftest(
+        'from tests.conftest import (\n'
+        '    _configure_shard_ignore as pytest_configure,\n'
+        '    pytest_addoption,\n'
+        '    pytest_ignore_collect,\n'
+        ')\n'
+    )
     pytester.makepyfile(
         test_kept='def test_ok(): pass\n',
         test_skipped='raise RuntimeError("must not be imported")\n',
@@ -498,7 +505,9 @@ def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeyp
     ignore_file = pytester.path / 'shard-ignore.txt'
     ignore_file.write_text('test_skipped.py\n\n  sub_skipped  \n', encoding='utf-8')
 
-    result = pytester.runpytest_inprocess('--collect-only', f'--shard-ignore-file={ignore_file}')
+    result = pytester.runpytest_inprocess(
+        '--collect-only', '-p', 'no:cacheprovider', f'--shard-ignore-file={ignore_file}'
+    )
     assert result.ret == pytest.ExitCode.OK
     result.stdout.fnmatch_lines(['*<Function test_ok>*'])
     assert 'test_skipped' not in result.stdout.str()

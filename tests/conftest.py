@@ -193,10 +193,14 @@ def _load_shard_ignored_paths(rootpath: Path, ignore_file: str | None) -> frozen
     return frozenset(Path(os.path.abspath(rootpath / stripped)) for line in lines if (stripped := line.strip()))
 
 
-def pytest_configure(config: pytest.Config) -> None:
+def _configure_shard_ignore(config: pytest.Config) -> None:
     config.stash[_SHARD_IGNORED_KEY] = _load_shard_ignored_paths(
         config.rootpath, config.getoption('--shard-ignore-file')
     )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    _configure_shard_ignore(config)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
