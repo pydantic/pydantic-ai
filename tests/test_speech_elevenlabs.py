@@ -227,6 +227,9 @@ async def test_elevenlabs_edge_cases_and_errors():
         'optimize_streaming_latency': 1,
     }
 
+    await model.generate('Hi.', settings={'voice': _VOICE_ID, 'output_format': 'pcm', 'sample_rate': 48000})
+    assert captured_requests[-1].url.params['output_format'] == 'pcm_48000'
+
     async with model.generate_stream('Hi.', settings={'voice': _VOICE_ID, 'timeout': 5.0}) as stream:
         assert [e async for e in stream.stream_events()]
 

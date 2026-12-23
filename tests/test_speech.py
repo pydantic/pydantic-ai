@@ -1,4 +1,4 @@
-"""Tests for the core `pydantic_ai.speech` package, `usage.input_characters`, and MIME parameter handling."""
+"""Tests for the core `pydantic_ai.speech` package."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import pytest
 
 from pydantic_ai import (
     BinaryAudio,
-    BinaryContent,
     SpeechGenerator,
     SpeechModel,
     SpeechResult,
@@ -290,7 +289,7 @@ def test_profile_and_settings_merge():
 
 
 # ---------------------------------------------------------------------------
-# SpeechResult, WAV repair, PCM helpers, MIME handling, usage.input_characters
+# SpeechResult, WAV repair, and PCM helpers
 # ---------------------------------------------------------------------------
 
 
@@ -412,31 +411,6 @@ def test_pcm_speech_result_to_speech_part_round_trip():
     with wave.open(io.BytesIO(reloaded_part.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
         assert wav.getnframes() == 120
-
-
-def test_binary_content_narrow_type_unchanged_for_audio():
-    """Not a VCR test: verifies `BinaryContent.narrow_type` leaves audio content unchanged in process."""
-    item = BinaryContent(data=b'bytes', media_type='audio/wav')
-    narrowed = BinaryContent.narrow_type(item)
-    assert type(narrowed) is BinaryContent
-
-
-def test_usage_input_characters_serialization_and_arithmetic():
-    """Not a VCR test: verifies `RequestUsage.input_characters` Pydantic serialization and arithmetic."""
-    from pydantic import TypeAdapter
-
-    adapter = TypeAdapter(RequestUsage)
-    empty = RequestUsage()
-    assert 'input_characters' not in adapter.dump_python(empty)
-    assert 'gen_ai.usage.details.input_characters' not in empty.opentelemetry_attributes()
-
-    a = RequestUsage(input_characters=10)
-    b = RequestUsage(input_characters=5)
-    assert adapter.dump_python(a)['input_characters'] == 10
-    assert (a + b).input_characters == 15
-    a.incr(b)
-    assert a.input_characters == 15
-    assert a.opentelemetry_attributes() == {'gen_ai.usage.details.input_characters': 15}
 
 
 # ---------------------------------------------------------------------------

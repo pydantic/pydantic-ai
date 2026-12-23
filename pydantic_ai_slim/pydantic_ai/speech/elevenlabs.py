@@ -43,6 +43,9 @@ ElevenLabsSpeechModelName = str | LatestElevenLabsSpeechModelNames
 
 _SUPPORTED_FORMATS: frozenset[SpeechOutputFormat] = frozenset({'mp3', 'wav', 'pcm', 'opus'})
 
+# Source: ElevenLabs `POST /v1/text-to-speech/{voice_id}` API reference `output_format` enum.
+# Default specs match ElevenLabs' defaults where a format has multiple bitrates/rates:
+# `mp3_44100_128` (default MP3), `opus_48000_64` (48 kHz Opus), `pcm_24000`, and `wav_24000`.
 _DEFAULT_FORMAT_SPECS: dict[SpeechOutputFormat, str] = {
     'mp3': 'mp3_44100_128',
     'pcm': 'pcm_24000',
@@ -52,9 +55,25 @@ _DEFAULT_FORMAT_SPECS: dict[SpeechOutputFormat, str] = {
 
 _FORMAT_BY_RATE: dict[SpeechOutputFormat, dict[int, str]] = {
     'mp3': {22050: 'mp3_22050_32', 24000: 'mp3_24000_48', 44100: 'mp3_44100_128'},
-    'pcm': {8000: 'pcm_8000', 16000: 'pcm_16000', 22050: 'pcm_22050', 24000: 'pcm_24000', 44100: 'pcm_44100'},
+    'pcm': {
+        8000: 'pcm_8000',
+        16000: 'pcm_16000',
+        22050: 'pcm_22050',
+        24000: 'pcm_24000',
+        32000: 'pcm_32000',
+        44100: 'pcm_44100',
+        48000: 'pcm_48000',
+    },
     'opus': {48000: 'opus_48000_64'},
-    'wav': {8000: 'wav_8000', 16000: 'wav_16000', 22050: 'wav_22050', 24000: 'wav_24000', 44100: 'wav_44100'},
+    'wav': {
+        8000: 'wav_8000',
+        16000: 'wav_16000',
+        22050: 'wav_22050',
+        24000: 'wav_24000',
+        32000: 'wav_32000',
+        44100: 'wav_44100',
+        48000: 'wav_48000',
+    },
 }
 
 _SPEC_RATE_RE = re.compile(r'^[a-z]+_(\d+)(?:_\d+)?$')
