@@ -80,6 +80,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
+from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._standalone_toolset import recording_ctx
@@ -332,7 +333,10 @@ def _read_only(
     workspace keeps its own, read-only. One that supplies none runs in the read-only wrapper around no workspace,
     which a capability that would act on this machine instead, like `IPythonCodeMode`, refuses.
     """
-    if workspace.attached or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+    # The parent's own "no workspace", as core tells it apart from an explicit one like an `UnavailableWorkspace`,
+    # which is handed on, read-only, like any other.
+    has_none = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
+    if not has_none or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
         return ReadOnlyWorkspace(workspace), capabilities
     return workspace, [*capabilities, _ReadOnlyOwnWorkspace()]
 

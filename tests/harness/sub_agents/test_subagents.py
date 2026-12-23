@@ -74,6 +74,7 @@ from tests.harness.sub_agents._sent import sent_texts
 
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
+from .._recording_durability import RecordingDurability
 from ..conftest import CountingModel, openai_imports_successful, openai_without_token_counting
 
 
@@ -511,10 +512,8 @@ class TestDelegation:
     async def test_durable_read_only_delegate_needs_its_own_workspace_read_only(self, tmp_path: Path) -> None:
         # A durable unit rebuilds the workspace from the delegate's own capabilities, which a run-level read-only
         # wrapper isn't one of, so the run is refused rather than leaving a tool in a unit with a writable workspace.
-        from tests.durable_exec.test_durable_workspace import FakeDurability
-
         worker: Agent[object, str] = Agent(
-            TestModel(), name='worker', capabilities=[LocalWorkspace(tmp_path), FakeDurability()]
+            TestModel(), name='worker', capabilities=[LocalWorkspace(tmp_path), RecordingDurability()]
         )
         parent: Agent[object, str] = Agent(
             _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
@@ -523,12 +522,10 @@ class TestDelegation:
             await parent.run('go')
 
     async def test_durable_read_only_delegate_with_a_read_only_workspace_runs(self, tmp_path: Path) -> None:
-        from tests.durable_exec.test_durable_workspace import FakeDurability
-
         worker: Agent[object, str] = Agent(
             TestModel(call_tools=['workspace_write']),
             name='worker',
-            capabilities=[LocalWorkspace(tmp_path, read_only=True), FakeDurability()],
+            capabilities=[LocalWorkspace(tmp_path, read_only=True), RecordingDurability()],
         )
 
         @worker.tool
