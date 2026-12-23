@@ -83,9 +83,12 @@ async def test_dbos_plan_survives_tool_calls_and_recovery(dbos: DBOS) -> None:
         output = await _dbos_workflow()
     _assert_plan_in_progress(output)
 
-    # A fork from the last step reruns the workflow code with every step's recorded result, as recovery does.
+    # Recovery: a fork just after the plan's last write replays the steps that built it from their recorded results,
+    # and runs every later step live, so the plan reads and model requests after it see the plan the replay restored.
+    # A plan lost on recovery would read as empty there, and the answer would differ.
     steps = await dbos.list_workflow_steps_async(workflow_id)
-    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    last_write = max(step['function_id'] for step in steps if step['function_name'].endswith('.update_item'))
+    handle = await DBOS.fork_workflow_async(workflow_id, last_write + 1)
     assert await handle.get_result(polling_interval_sec=0.01) == output
 
 
