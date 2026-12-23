@@ -484,8 +484,10 @@ def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
 
 def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """`--shard-ignore-file` wires through `pytest_addoption`/`pytest_configure`/`pytest_ignore_collect` in O(1)."""
-    # Third-party pytest plugins are irrelevant here and add ~5s per in-process session under CI's 8s budget.
+    # Disable third-party plugins and inner budget warming so in-process collection stays well under CI's 8s budget.
     monkeypatch.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1')
+    monkeypatch.delenv('PYTEST_COLLECT_BUDGET_SECONDS', raising=False)
+    monkeypatch.delenv('PYTEST_TEST_BUDGET_SECONDS', raising=False)
     pytester.makeconftest('from tests.conftest import pytest_addoption, pytest_configure, pytest_ignore_collect\n')
     pytester.makepyfile(
         test_kept='def test_ok(): pass\n',
@@ -496,9 +498,13 @@ def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeyp
     ignore_file = pytester.path / 'shard-ignore.txt'
     ignore_file.write_text('test_skipped.py\n\n  sub_skipped  \n', encoding='utf-8')
 
-    result = pytester.runpytest_inprocess(f'--shard-ignore-file={ignore_file}')
-    result.assert_outcomes(passed=1)
+    result = pytester.runpytest_inprocess('--collect-only', f'--shard-ignore-file={ignore_file}')
+    assert result.ret == pytest.ExitCode.OK
+    result.stdout.fnmatch_lines(['*<Function test_ok>*'])
+    assert 'test_skipped' not in result.stdout.str()
+    assert 'sub_skipped' not in result.stdout.str()
 
     assert conftest._load_shard_ignored_paths(pytester.path, None) == frozenset()  # pyright: ignore[reportPrivateUsage]
-    result_unfiltered = pytester.runpytest_inprocess('test_kept.py')
-    result_unfiltered.assert_outcomes(passed=1)
+    result_unfiltered = pytester.runpytest_inprocess('--collect-only', 'test_kept.py')
+    assert result_unfiltered.ret == pytest.ExitCode.OK
+    result_unfiltered.stdout.fnmatch_lines(['*<Function test_ok>*'])
