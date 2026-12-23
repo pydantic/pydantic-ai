@@ -783,9 +783,16 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         if profile is None or isinstance(profile, BrowserProfile):
             return profile
         resolved = await _call_resolver(profile, ctx)
-        if resolved is not None and not isinstance(resolved, BrowserProfile):
+        if resolved is None:
+            return None
+        if not isinstance(resolved, BrowserProfile):
             raise UserError('`BrowserUse.browser_profile` callable must return a `BrowserProfile` or `None`.')
-        return resolved.model_copy(deep=True) if resolved is not None else None
+        if self._allowed_domains is None and resolved.allowed_domains is not None and not resolved.allowed_domains:
+            raise UserError(
+                '`BrowserUse.browser_profile` callable returned a profile with an empty `allowed_domains`; '
+                'browser-use treats an empty list as unrestricted. Use `None` to leave navigation unrestricted.'
+            )
+        return resolved.model_copy(deep=True)
 
     async def _resolve_allowed_domains(self, ctx: RunContext[AgentDepsT]) -> list[str] | None:
         if not callable(self._allowed_domains):

@@ -110,7 +110,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
 
     Accepts a static `BrowserProfile`, or a sync/async callable `(ctx: RunContext) -> BrowserProfile | None`
     resolved per `browse_web` call for multi-tenant runs (requires `session_scope='call'`). Resolved profiles
-    are deep-copied so per-call overrides cannot mutate caller-owned state.
+    are deep-copied so per-call overrides cannot mutate caller-owned state; returning a profile with an empty
+    `allowed_domains` fails closed with `UserError` unless the capability's own `allowed_domains` overrides it.
 
     Kept out of `repr()` for the same reason as `sensitive_data`: a profile carries proxy
     credentials and `storage_state` cookies.

@@ -309,8 +309,10 @@ domain, so add `allowed_domains` to bound where such a request can go.
   `cdp_url` callable must return a non-empty string, and an `allowed_domains`
   callable must return a non-empty list of domain strings (because browser-use
   treats an empty list as unrestricted). A `browser_profile` callable may
-  return `None` (or a profile without `allowed_domains`), which leaves
-  navigation unrestricted unless `allowed_domains` is also configured. Sync
+  return `None` (or a profile with `allowed_domains=None`), which leaves
+  navigation unrestricted unless `allowed_domains` is also configured; a
+  returned profile with an explicit empty `allowed_domains=[]` fails closed with
+  `UserError` unless overridden by the capability's `allowed_domains`. Sync
   callables run in a worker thread; async callables run on the event loop. When
   a callable `sensitive_data` is paired with a custom `agent_settings.tools`
   instance, `evaluate` is excluded upfront so tool availability does not depend

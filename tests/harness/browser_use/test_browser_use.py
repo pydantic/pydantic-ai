@@ -2397,8 +2397,12 @@ class TestPerRunCallables:
         assert factory_none.requests[0].browser_session.browser_profile.headless is True
 
     async def test_resolved_browser_profile_is_deep_copied(self, kill_calls: list[BrowserSession]) -> None:
-        """Per-call overrides on a profile returned by a callable do not mutate the caller's object."""
-        shared_profile = BrowserProfile(cross_origin_iframes=True, prohibited_domains=['bad.example'])
+        """A profile returned by a callable is deep-copied so neither per-call overrides nor nested fields are shared."""
+        shared_profile = BrowserProfile(
+            cross_origin_iframes=True,
+            prohibited_domains=['bad.example'],
+            args=['--lang=en-US'],
+        )
         factory = _success_factory()
         capability = BrowserUse[None](
             browser_profile=lambda ctx: shared_profile,
@@ -2408,7 +2412,10 @@ class TestPerRunCallables:
 
         await capability.get_toolset().browse_web(_ctx(), 'task')
 
-        assert factory.requests[0].browser_session.browser_profile.cross_origin_iframes is False
+        session_profile = factory.requests[0].browser_session.browser_profile
+        assert session_profile.cross_origin_iframes is False
+        assert session_profile.args == ['--lang=en-US']
+        assert session_profile.args is not shared_profile.args
         assert shared_profile.cross_origin_iframes is True
         assert shared_profile.prohibited_domains == ['bad.example']
 
@@ -2510,6 +2517,57 @@ class TestPerRunCallables:
                 allowed_domains=[],
                 sensitive_data={'x_password': 'hunter2'},
             )
+
+    async def test_browser_profile_callable_empty_allowed_domains_fails_closed(
+        self, kill_calls: list[BrowserSession]
+    ) -> None:
+        """A callable `browser_profile` returning `allowed_domains=[]` fails closed unless overridden."""
+        factory = _success_factory()
+        toolset = BrowserUse[None](
+            browser_profile=lambda ctx: BrowserProfile(allowed_domains=[]),
+            browser_agent=factory,
+        ).get_toolset()
+
+        with pytest.raises(UserError, match='empty `allowed_domains`'):
+            await toolset.browse_web(_ctx(), 'task')
+        assert factory.requests == []
+
+        # When the capability's own `allowed_domains` overrides the profile, the empty profile list is ignored.
+        toolset_overridden = BrowserUse[None](
+            browser_profile=lambda ctx: BrowserProfile(allowed_domains=[]),
+            allowed_domains=['safe.example'],
+            browser_agent=factory,
+        ).get_toolset()
+        await toolset_overridden.browse_web(_ctx(), 'task')
+        assert factory.requests[0].browser_session.browser_profile.allowed_domains == [
+            'http*://safe.example',
+            'http*://www.safe.example',
+        ]
+
+    async def test_static_flat_secrets_with_callable_browser_profile(self, kill_calls: list[BrowserSession]) -> None:
+        """Static flat secrets defer allowlist validation to per-call resolution when `browser_profile` is callable."""
+        factory = _success_factory()
+
+        toolset_ok = BrowserUse[None](
+            browser_profile=lambda ctx: BrowserProfile(allowed_domains=['safe.example']),
+            sensitive_data={'x_password': 'hunter2'},
+            browser_agent=factory,
+        ).get_toolset()
+        await toolset_ok.browse_web(_ctx(), 'task')
+        assert factory.requests[0].sensitive_data == {
+            'http*://safe.example': {'x_password': 'hunter2'},
+            'http*://www.safe.example': {'x_password': 'hunter2'},
+        }
+
+        for bad_domains in (None, ['*.example.com']):
+            toolset_bad = BrowserUse[None](
+                browser_profile=lambda ctx, domains=bad_domains: BrowserProfile(allowed_domains=domains),
+                sensitive_data={'x_password': 'hunter2'},
+                browser_agent=factory,
+            ).get_toolset()
+            with pytest.raises(ValueError, match='Flat `sensitive_data` values require'):
+                await toolset_bad.browse_web(_ctx(), 'task')
+        assert len(factory.requests) == 1
 
     async def test_callable_profile_prohibited_domains_threshold_is_enforced(
         self, kill_calls: list[BrowserSession]
