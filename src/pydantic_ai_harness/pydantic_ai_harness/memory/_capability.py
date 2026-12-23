@@ -626,6 +626,10 @@ def _state_to_record(
     # is just this request and states no memory.
     if skippable and len(ctx.messages) <= 1 and current is None:
         return None
+    if isinstance(source, WorkspaceSource):
+        # A statement of state takes its source's authority, where a data part had none whatever its source said.
+        # Memory never has any: the agent writes it, often from tool output, even in a `'user'` workspace.
+        source = source.lowered('none')
     return MemoryState(key=key, content=rendered, source=source)
 
 
