@@ -156,12 +156,7 @@ def _migrated_parts(message: ModelRequest, *, keep_newest: bool) -> list[ModelRe
 def _migrates(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
     # A dynamic prompt is the application's own, written again by its function: earlier releases' summaries had
     # neither a `dynamic_ref` nor a `context_id`.
-    return (
-        is_legacy_summary(part)
-        and part.scope != 'request'
-        and part.dynamic_ref is None
-        and part.context_id is None
-    )
+    return is_legacy_summary(part) and part.scope != 'request' and part.dynamic_ref is None and part.context_id is None
 
 
 class MigratesLegacySummaries:
