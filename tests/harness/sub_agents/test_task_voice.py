@@ -1448,12 +1448,15 @@ class TestABlockedTaskIsNotReplayedAsTheUsers:
         assert len(parts) == 1 and isinstance(parts[0], ParentMessagePart)
         assert parts[0].content == snapshot('An earlier task I sent you was blocked by a guardrail, so it is left out.')
 
+
 class _KeepLastExchange(AbstractCapability[object]):
     """Summarizes everything but the latest exchange, as a summarizing compaction would."""
 
     async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
         part = CompactionPart(content='summary')
-        return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep'
+        )
 
 
 class TestCreatedAgentInstructionsAcrossCompaction:
@@ -1516,6 +1519,7 @@ class TestCreatedAgentInstructionsAcrossCompaction:
         await agent.run(TASK)
 
         assert seen == [True, False]
+
     async def test_the_note_for_blocked_instructions_is_compacted_like_a_message(self) -> None:
         """A blocked part holding the instructions becomes the blocked-task note, which keeps none of their policy."""
 
