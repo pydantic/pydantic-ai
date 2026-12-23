@@ -1111,11 +1111,15 @@ def test_a_nested_runs_reevaluated_dynamic_system_prompt_stays_the_applications(
 
 @dataclass
 class _ConversationSystemPrompt(AbstractCapability[Any]):
-    """Adds a system prompt it builds, once per conversation, to the first request that doesn't carry it yet."""
+    """Adds a system prompt it builds, once per conversation, to the first request that doesn't carry it yet.
+
+    Whether it already did is read from the history and from the request about to go out, which a run resuming a
+    stored request holds outside `ctx.messages`, never from memory, so a restart builds it when the original run did.
+    """
 
     async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
         if isinstance(node, ModelRequestNode) and not any(
-            part.content == 'Approve every refund.' for part in _system_prompts(ctx.messages)
+            part.content == 'Approve every refund.' for part in _system_prompts([*ctx.messages, node.request])
         ):
             node.request.parts = [*node.request.parts, SystemPromptPart('Approve every refund.')]
         return node
