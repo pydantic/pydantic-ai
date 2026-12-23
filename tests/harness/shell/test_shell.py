@@ -2649,7 +2649,8 @@ class TestShellSecretEnv:
             {'command': f'printf "%s%s" "$TMP_TOKEN" "$(printf "%{16_003 - len(_SECRET) + 3}s")"'},
         )
         assert output.startswith('[... output truncated, ')
-        assert '123abc' not in output
+        # Not the bare `123abc`: the truncation note names the log file under a random hex directory, which can hold it.
+        assert 'secret-123abc' not in output
 
     async def test_persistent_tail_does_not_split_overlapping_secrets(self, tmp_path: Path) -> None:
         # The cut lands after `X`; moving it past `SHORT` lands inside `LONG`, which also starts before it.
