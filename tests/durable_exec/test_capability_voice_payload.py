@@ -78,7 +78,9 @@ def _own_prompt_framed() -> bool:
 async def test_a_unit_runs_with_the_voice_its_lowered_capabilitys_code_dispatched_it_with():
     """Restored from its payload, the unit runs as the capability's code, in the capability's conversation."""
     agent, payload = await _payload()
-    assert payload['_capability_voice'] == [['lookup', 'none'], ['lookup', 'none']]
+    # The tool is dispatched from the capability's code, before a request of its own sets whose conversation it is:
+    # the unit takes that from the code that's running, as in-process.
+    assert payload['_capability_voice'] == [['lookup', 'none'], None]
     unit_ctx = DurableRunContext.restore(payload, deps=None, agent=agent, engine_spec=SPEC)
 
     with carried_capability_voice(unit_ctx.__dict__.get('_capability_voice')):

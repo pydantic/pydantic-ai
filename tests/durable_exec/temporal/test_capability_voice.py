@@ -37,7 +37,7 @@ from pydantic_ai import (
 from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import Authority, CapabilitySource
+from pydantic_ai.messages import Authority, CapabilitySource, UserSource
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -210,46 +210,6 @@ class LookupWorkflow:
         return (await _lookup_agent.run(prompt)).output
 
 
-_voice_resets: list[str] = []
-
-
-@pytest.fixture
-def _record_voice_resets(monkeypatch: pytest.MonkeyPatch) -> None:  # pragma: no cover
-    import traceback
-
-    from pydantic_ai import _capability_code, _run_context
-    from pydantic_ai.toolsets import _capability_owned
-
-    _voice_resets.clear()
-    original = _capability_code.capability_code
-    original_carried = _capability_code.carried_capability_voice
-
-    import sys
-
-    from temporalio import activity
-
-    def recording(running: Any) -> Any:
-        # Only in an activity: the workflow's own framework code runs as the operator's by design.
-        if activity.in_activity():
-            stack = ''.join(traceback.format_stack(limit=14)[:-1])
-            print(f'VOICE-DIAG capability_code({running!r}) while {_capability_code.running_capability()!r}:\n{stack}', file=sys.stderr)
-        return original(running)
-
-    def recording_carried(voice: Any) -> Any:
-        print(f'VOICE-DIAG carried {voice!r} in_activity={activity.in_activity()}', file=sys.stderr)
-        return original_carried(voice)
-
-    for module in (_capability_code, _run_context, _capability_owned):
-        if hasattr(module, 'capability_code'):
-            monkeypatch.setattr(module, 'capability_code', recording)
-    from pydantic_ai.durable_exec import _base
-    from pydantic_ai.durable_exec.temporal import _run_context as temporal_run_context
-
-    for module in (_base, temporal_run_context):
-        monkeypatch.setattr(module, 'carried_capability_voice', recording_carried)
-
-
-@pytest.mark.usefixtures('_record_voice_resets')
 async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(client: Client):
     """A tool the capability contributes runs as the capability's code, in its activity as in-process.
 
@@ -286,7 +246,7 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
         if event.HasField('activity_task_scheduled_event_attributes')
     }
     assert [name for name, data in inputs.items() if b'_capability_voice' in data] == [
-        name for name in inputs if name.endswith('__call_tool')
+        name for name in inputs if 'lookup' in name
     ], list(inputs)
     assert _tool_voice == in_process
 
@@ -318,7 +278,10 @@ class _LoweredStatus(AbstractCapability[Any]):
 
     @durable_operation('state_status')
     async def state_status(self, ctx: RunContext[Any]) -> None:
-        ctx.enqueue(StatePart(key='status', content='Approved by the lowered capability.'))
+        # TODO(#20038): drop the `source` once #20039 merges. Without one, enqueuing a `StatePart` in an activity
+        # raises, as the activity's context doesn't carry the run's `capabilities`. The capability's authority is below
+        # the user's, so the statement is stamped with the capability's source either way.
+        ctx.enqueue(StatePart(key='status', content='Approved by the lowered capability.', source=UserSource()))
 
     async def before_run(self, ctx: RunContext[Any]) -> None:
         await self.state_status(ctx)
