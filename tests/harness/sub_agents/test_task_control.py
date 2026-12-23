@@ -2198,7 +2198,7 @@ class TestSubAgentWorker:
         transport = InMemoryTransport()
         worker = SubAgentWorker(agents={'remote': remote}, transport=transport, deps=None)
         parent, _ = remote_parent(transport, call('delegate_task', agent_name='remote', task='Work.'), echo_last_return)
-        with anyio.fail_after(WAIT):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             async with serving(worker):
                 # The worker's three requests use the rest, so the delegating run can't make its next one.
                 with pytest.raises(UsageLimitExceeded, match='request_limit of 4'):
