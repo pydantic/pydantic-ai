@@ -6,12 +6,12 @@ import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Final, Literal, TypeAlias, TypeVar
+from typing import ClassVar, Final, Literal, TypeAlias, TypeVar
 
 from opentelemetry.trace import Span
 
 from pydantic_ai.agent.abstract import AgentInstructions
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, durable_operation
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -141,6 +141,26 @@ WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, s
 
 
 @dataclass
+class _RunFlags:
+    """What `Memory` decided about the run it's in, and the snapshot it loaded."""
+
+    noted: bool = False
+    """Whether `_note_run_start` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
+
+    continues: bool = False
+    """Whether this run continues earlier work instead of answering a prompt, decided once when it starts."""
+
+    loads_in_hook: bool = False
+    """Whether this run loads the snapshot in `before_model_request`: a durable run recorded before that moved."""
+
+    loaded: bool = False
+    """Whether this run's first `get_state` call ran, which loads the snapshot, or decides not to, once per run."""
+
+    state: MemoryState | None = None
+    """The snapshot this run loaded, or `None` when it loaded none, so `get_state` keeps stating the history's."""
+
+
+@dataclass
 class Memory(AbstractCapability[AgentDepsT]):
     """Persistent agent memory across sessions.
 
@@ -227,20 +247,10 @@ class Memory(AbstractCapability[AgentDepsT]):
 
     _resolved_scope: tuple[MemoryStore, str] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _run_state: MemoryState | None = field(default=None, init=False, repr=False, compare=False)
-    """The snapshot this run loaded, or `None` when it loaded none, so `get_state` keeps stating the history's."""
-
-    _run_loaded: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run's first `get_state` call ran, which loads the snapshot, or decides not to, once per run."""
-
-    _run_continues: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run continues earlier work instead of answering a prompt, decided once when it starts."""
-
-    _run_noted: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether `_note_run_start` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
-
-    _run_loads_in_hook: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether this run loads the snapshot in `before_model_request`: a durable run recorded before that moved."""
+    # Only hooks read and change it (`before_run`, `on_activate`, `get_state` and `before_model_request`), in the
+    # run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload. The memory tools and the `load_snapshot` operation don't read it.
+    _run: ClassVar[CapabilityState[_RunFlags]] = CapabilityState(_RunFlags)
 
     _toolset: MemoryToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `memory` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
@@ -260,14 +270,12 @@ class Memory(AbstractCapability[AgentDepsT]):
             require_metadata_store(self.store)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Memory[AgentDepsT]:
-        """Return a clone with scope resolution isolated to this run."""
+        """Return a clone with scope resolution isolated to this run.
+
+        What the run decided about loading the snapshot, and the snapshot it loaded, are per-run capability state.
+        """
         clone = copy(self)
         clone._resolved_scope = None
-        clone._run_state = None
-        clone._run_loaded = False
-        clone._run_continues = False
-        clone._run_noted = False
-        clone._run_loads_in_hook = False
         store, scope = clone._resolve_scope(ctx)
         clone._resolved_scope = (store.bind(ctx.workspace) if isinstance(store, FileMemoryStore) else store, scope)
         return clone
@@ -285,7 +293,7 @@ class Memory(AbstractCapability[AgentDepsT]):
 
         So the load fails when a `FileMemoryStore` has no workspace, as the run would have.
         """
-        if not self._run_noted:
+        if not self._run(ctx).noted:
             await self._note_run_start(ctx)
 
     def durable_traits(self) -> DurableTraits:
@@ -296,10 +304,11 @@ class Memory(AbstractCapability[AgentDepsT]):
         return DurableTraits(replay_patches=(_STATE_LOAD_PATCH,))
 
     async def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
+        run = self._run(ctx)
         # The run asked it as it started, so this reads the recorded answer, before any load.
-        self._run_loads_in_hook = not await replay_patched(ctx, _STATE_LOAD_PATCH)
+        run.loads_in_hook = not await replay_patched(ctx, _STATE_LOAD_PATCH)
         store, _ = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
-        self._run_continues = _continues_earlier_work(ctx)
+        run.continues = _continues_earlier_work(ctx)
         if isinstance(store, FileMemoryStore) and store.workspace is None and not ctx.workspace.attached:
             raise UserError(
                 "`Memory(store=FileMemoryStore(...))` keeps memory files in the run's workspace, but none is attached "
@@ -307,7 +316,7 @@ class Memory(AbstractCapability[AgentDepsT]):
                 '`FileMemoryStore(..., workspace=LocalWorkspaceBackend(...))` to keep them somewhere else.'
             )
         # Set only once the check passed, so a copy that raised here isn't marked as noted.
-        self._run_noted = True
+        run.noted = True
 
     def resolve_scope(self, ctx: RunContext[AgentDepsT]) -> tuple[MemoryStore, str]:
         """Return the cached run scope, or resolve one for direct toolset use.
@@ -407,13 +416,14 @@ class Memory(AbstractCapability[AgentDepsT]):
         stays current.
         """
         key = memory_state_key(self.id)
+        run = self._run(ctx)
         # A durable run recorded before the load moved here loads in `before_model_request`, and states what the
         # history states, so nothing new.
-        if not (self._run_loaded or self._run_loads_in_hook):
-            self._run_loaded = True
-            if self._loads_snapshot(ctx):
-                self._run_state = await self._load_state(ctx, key)
-        state = self._run_state if self._run_state is not None else MemoryState.current(ctx.messages, key)
+        if not (run.loaded or run.loads_in_hook):
+            run.loaded = True
+            if self._loads_snapshot(ctx, run):
+                run.state = await self._load_state(ctx, key)
+        state = run.state if run.state is not None else MemoryState.current(ctx.messages, key)
         return {} if state is None else {key: state}
 
     async def before_model_request(
@@ -425,15 +435,16 @@ class Memory(AbstractCapability[AgentDepsT]):
         capabilities ahead of `Memory`, and records a changed snapshot as a `MemorySnapshotPart` before the prompt.
         Every other run loads it in `get_state`.
         """
-        if self._run_loads_in_hook and not self._run_loaded:
-            self._run_loaded = True
-            if self._loads_snapshot(ctx):
+        run = self._run(ctx)
+        if run.loads_in_hook and not run.loaded:
+            run.loaded = True
+            if self._loads_snapshot(ctx, run):
                 await self._load_snapshot_part(ctx)
         return request_context
 
-    def _loads_snapshot(self, ctx: RunContext[AgentDepsT]) -> bool:
+    def _loads_snapshot(self, ctx: RunContext[AgentDepsT], run: _RunFlags) -> bool:
         """Whether the run's first request loads the snapshot: not when it would follow tool results or a response."""
-        return self.inject_memory and not (self._run_continues or _responded_in_run(ctx))
+        return self.inject_memory and not (run.continues or _responded_in_run(ctx))
 
     async def _load_state(self, ctx: RunContext[AgentDepsT], key: str) -> MemoryState | None:
         """The snapshot to state this run, or `None` to keep stating what the history states."""
