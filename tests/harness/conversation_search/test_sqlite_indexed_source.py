@@ -1805,23 +1805,22 @@ class TestPartWords:
         await _seed_part_copies(sqlite)
         # Every run's messages are read front to back first, as for a first index of a large database.
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._PREPARE_FROM_RUNS', 1)
-        decoded: list[str] = []
+        decoded: list[tuple[str, bool]] = []
         # Patched by path, as the other internals here are, so the test doesn't import the private class.
         messages = importlib.import_module('pydantic_ai_harness.conversation_search._fts')._StoredRecords.messages
 
         def counted(
             self: object, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False
         ) -> dict[str, ModelMessage]:
-            # Showing a match decodes it, with its instructions; indexing must not.
-            if not full:
-                decoded.extend(shas)
+            decoded.extend((sha, full) for sha in shas)
             return messages(self, conn, shas, full=full)
 
         monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._StoredRecords.messages', counted)
 
         await _same_excerpts(memory, sqlite, (None,))
 
-        assert decoded == []
+        # Showing a match decodes it, with its instructions (`full`); indexing must not.
+        assert [sha for sha, full in decoded if not full] == []
         # Each part's words are kept once, though every version of the growing request holds the first event.
         first_event = "SELECT COUNT(*) FROM conversation_search_parts WHERE words LIKE '%event 0%'"
         assert _rows(tmp_path / 'sessions.db', first_event) == [(1,)]
