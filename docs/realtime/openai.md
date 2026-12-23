@@ -311,11 +311,14 @@ without telling Live what was typed, so Live may leave a terse answer to it unsa
 `respond=False` over the cap raises [`UserError`][pydantic_ai.exceptions.UserError] before anything is
 sent, so it is not recorded in history; split it, send it as a typed turn, which the backend takes at any
 length, or give long material to the backend as a tool result instead.
-[`enqueue()`](tools.md#enqueuing-prompts) delivers text the same way once the model is idle, except that
-[system prompts](turns.md#system-prompts), sent with `send()` or enqueued on their own, aren't the user's
-words: Live hears them as context as they are (`<system>`-tagged), and with a reply asked for, the backend
-gets them as a developer message, so the model doesn't later tell the caller they said it. Enqueued together with user text, they go out with it as the user's turn,
-so enqueue a system prompt on its own when the caller mustn't be credited with it. The
+[`enqueue()`](tools.md#enqueuing-prompts) delivers text the same way once the model is idle, except that it
+isn't something the caller typed: Live hears it as added by the application (`The application added: ...`),
+while the backend still gets it as the user's message, as it's recorded. That includes what a capability
+enqueues, which comes with its own frame and note. [System prompts](turns.md#system-prompts), sent with
+`send()` or enqueued on their own, aren't the user's words either: Live hears them as context as they are
+(`<system>`-tagged), and with a reply asked for, the backend gets them as a developer message, so the model
+doesn't later tell the caller they said it. Enqueued together with user text, they go to the backend with it
+as the user's turn, so enqueue a system prompt on its own when the backend mustn't take it for the user's. The
 [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] it produces marks when the text
 was sent, not when the model took it in. Live speaks to text in the reply it is giving, if it is giving one, rather
 than in a reply of its own: text sent while the model is speaking is answered by that reply once it says anything more,
