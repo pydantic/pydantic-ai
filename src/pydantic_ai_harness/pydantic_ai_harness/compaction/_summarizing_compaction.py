@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import warnings
 from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -56,12 +55,8 @@ from pydantic_ai_harness._inherited_settings import (
     inherited_settings_adapter,
 )
 from pydantic_ai_harness._message_text import with_text
+from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._usage import request_step_usage_limits, run_with_count_tokens_fallback
-from pydantic_ai_harness._warn import (
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    stacklevel_past_positional_shim,
-)
 from pydantic_ai_harness.compaction._context_window import resolve_context_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
@@ -76,6 +71,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_note,
     split_standing_prompt,
     traced_compaction,
     with_receipts,
@@ -384,14 +380,16 @@ def extract_previous_summary(messages: list[ModelMessage]) -> str | None:
 
     A summary is a `CompactionPart` marked as this capability's own (see `is_summary_part`); the last
     one in the history is the newest. A `CompactionPart` an application wrote itself is not one.
-    Failing that, a history saved by an earlier release holds its summary as a `SystemPromptPart`
-    opening with `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
+    The notes a later handler put after it, such as cleared tool results, are left off: they aren't
+    part of the summary, and a summary updated with them would carry them on. Failing that, a history
+    saved by an earlier release holds its summary as a `SystemPromptPart` opening with
+    `SUMMARY_PREFIX`, and each pass put its own ahead of the older ones, so there the
     first one is the newest.
     """
     for message in reversed(messages):
         for part in reversed(message.parts):
-            if is_summary_part(part) and part.content:
-                return _without_bridge_prefix(part.content)
+            if is_summary_part(part) and (summary := split_note(part)[0]):
+                return _without_bridge_prefix(summary)
     for message in messages:
         for part in message.parts:
             # A request-scoped prompt (such as a `SystemReminders` reminder) is never a summary, whatever its text.
@@ -530,21 +528,6 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
             'constraints. Use `keep_user_messages=True` to also keep recent user messages verbatim after the summary.'
         )
     },
-)
-@positional_args_deprecated(
-    'model',
-    'max_messages',
-    'max_tokens',
-    'keep_messages',
-    'keep_tokens',
-    'summary_prompt',
-    'tokenizer',
-    'preserve_first_user_message',
-    'incremental',
-    'bridge_prefix',
-    'keep_user_messages',
-    'keep_user_messages_max_chars',
-    'receipts',
 )
 @dataclass
 class SummarizingCompaction(AbstractCapability[AgentDepsT]):
@@ -751,13 +734,9 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         if self.tool_return_max_chars is not None and self.tool_return_max_chars < 1:
             raise ValueError('tool_return_max_chars must be positive.')
         if not _is_valid_summary_prompt(self.summary_prompt):
-            # Such a prompt used to be accepted here, and either fails at the first compaction or
-            # sends no transcript, so warn now rather than break code that constructs one.
-            warnings.warn(
+            raise ValueError(
                 '`summary_prompt` must contain a `{messages}` placeholder and no other replacement field; '
-                'write a literal brace as `{{` or `}}`. This will raise `ValueError` in a future release.',
-                HarnessDeprecationWarning,
-                stacklevel=stacklevel_past_positional_shim(3),
+                'write a literal brace as `{{` or `}}`.'
             )
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
@@ -1133,7 +1112,8 @@ async def write_summary(
         output_type=TextOutput(_non_empty_summary),
         instructions=_summary_instructions(summarizer),
         model_settings=model_settings,
-        capabilities=[*summarizer.summarization_capabilities, _CompleteSummary()],
+        # Traced under the run's own instrumentation and content setting, since the prompt is the transcript itself.
+        capabilities=[*summarizer_instrumentation(ctx), *summarizer.summarization_capabilities, _CompleteSummary()],
         retries=summarizer.retries,
     )
     requests = _SummaryRequests(

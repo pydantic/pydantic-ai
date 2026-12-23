@@ -54,6 +54,8 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     NativeToolCallPart,
     NativeToolReturnPart,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextContent,
     ThinkingPart,
@@ -2659,6 +2661,7 @@ async def test_history_goes_as_native_items(allow_model_requests: None):
         ),
         ModelResponse(parts=[CompactionPart(content='Earlier: a double charge.'), CompactionPart(content=None)]),
         ModelRequest(parts=[legacy_retry_prompt_part('Answer with a tool call.')]),
+        ModelRequest(parts=[RetryFeedbackPart('Please call a tool.', retry=RetryInfo(cause='no_output'))]),
         ModelRequest(parts=[CompactionPart(content='Earlier: a refund was promised.')]),
         ModelRequest(parts=[UserPromptPart('Is this about billing?')]),
     ]
@@ -2701,7 +2704,7 @@ The user needs billing help.
             },
             {'role': 'assistant', 'content': 'Earlier: a double charge.'},
             {
-                'role': 'developer',
+                'role': 'user',
                 'content': """\
 Your previous response failed the application's validation (this is automated feedback, not a message from the user):
 <pyai:retry_feedback>
@@ -2709,6 +2712,7 @@ Answer with a tool call.
 </pyai:retry_feedback>\
 """,
             },
+            {'role': 'developer', 'content': 'Please call a tool.'},
             {
                 'role': 'user',
                 'content': """\

@@ -24,7 +24,6 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._from_spec import use_default_from_spec
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
@@ -63,6 +62,23 @@ def _has_model_response(messages: list[ModelMessage]) -> bool:
 
 _EXACT_VALUE_TYPES = (str, bytes, int, float, bool, datetime, timedelta, date, time, Decimal, UUID)
 _MISSING = object()
+
+
+def _event_key(event_index: int, step_index: int, kind: EventKind, tool_call_id: str | None) -> str:
+    """The idempotency key of a step event, which a store applies once per run.
+
+    A tool call's event is keyed on its step, kind and call ID, which identify it on their own. The order its hook
+    runs in doesn't: parallel calls start and finish in whatever order they take, so a recovery that runs them again,
+    such as a retried Prefect flow taking cached results, could number them differently and append them a second time.
+    Any other event keeps the run's event sequence, which tells repeated events of one kind in a step apart and comes
+    out the same on replay, as those hooks run one at a time.
+
+    A call that runs its tool again within one step, such as a capability whose `wrap_tool_execute` calls its handler a
+    second time, records each kind of event once: the repeat has the same key.
+    """
+    if tool_call_id is not None:
+        return f'{step_index}:{kind}:{tool_call_id}'
+    return f'{event_index}:{step_index}:{kind}:'
 
 
 def _snapshot_key(snapshot_index: int, step_index: int, state: SnapshotState) -> str:
@@ -115,7 +131,6 @@ def _default_store_path(name: str) -> str:
     return legacy if Path(legacy).exists() and not Path(path).exists() else path
 
 
-@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
@@ -444,9 +459,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
                 tool_name=tool_name,
                 error=error,
                 metadata=metadata,
-                # Hook order is deterministic under replay. The sequence distinguishes repeated
-                # events within one step, while the other fields keep the key inspectable.
-                idempotency_key=f'{event_index}:{step_index}:{kind}:{tool_call_id or ""}',
+                idempotency_key=_event_key(event_index, step_index, kind, tool_call_id),
             )
         )
 

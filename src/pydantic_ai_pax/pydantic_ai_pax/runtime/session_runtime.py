@@ -33,7 +33,7 @@ from prompt_toolkit import PromptSession
 from pydantic import ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai import AgentRunResult, AgentStreamEvent
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai._utils import cancel_and_drain
 from pydantic_ai.agent import AbstractAgent
@@ -642,6 +642,7 @@ def create_shell(
     # Your home's own files stay at `'operator'` authority in a folder you do not trust.
     session.operator_paths = partial(_operator_paths, loader)
     context.plugin_models = loader.model_names
+    context.sole_context = loader.sole_context
     context.settings_model = lambda model: loader.settings_model(chain_settings_model(context.chains(), model))
     session.untrusted_paths = lambda: context.settings.workspace_untrusted_paths
     session.global_instruction_files = lambda: active_global_file_paths(loader.loaded_plugins())
@@ -805,7 +806,8 @@ def _register_builtin_commands(
         Command(
             name='login',
             description=(
-                'Sign in: openai-codex, github-copilot, or one a plugin adds; NAME@PROFILE adds another account'
+                'Sign in: openai-codex, github-copilot, claude-agent, or one a plugin adds; '
+                'NAME@PROFILE adds another account'
             ),
             handler=models.login,
             complete=lambda args: login_names(models.logins()) if len(args) <= 1 else (),
@@ -1261,6 +1263,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
     _measured_model: str | None = field(default=None, init=False, repr=False)
     """The model whose completed turn measured the status row's figures; `None` once the model changes."""
+    _persistent_reasoning_noticed: bool = field(default=False, init=False, repr=False)
+    """Whether this session already recorded the one-time persistent reasoning notice, so later turns skip the write."""
     _inbox: PromptInbox = field(default_factory=PromptInbox, init=False, repr=False)
     """Input `send_input` entered while no editor reads keys, as in a shell driven only by a plugin."""
     _wake_requested: bool = field(default=False, init=False, repr=False)
@@ -1418,7 +1422,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         where = '' if out is self.console else f' in session {self.session.conversation_id}'
         return out, where
 
-    def _report_unread_steering(self, unread: Sequence[str]) -> bool:
+    def _report_unread_steering(self, unread: Sequence[str]) -> None:
         out, where = self._dropped_console()
         preview = ', '.join(one_line(text) for text in unread[:_DROPPED_SHOWN])
         if len(unread) > _DROPPED_SHOWN:
@@ -1430,9 +1434,6 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 markup=False,
                 highlight=False,
             )
-            # Keep the divider until the next prompt. Only suppress a repeat at close after a successful print.
-            return True
-        return False
 
     async def _close_tools(self) -> None:
         """Persist any running or undelivered detached tool outcomes into history, then close the handle."""
@@ -1446,9 +1447,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         is cancelled and awaited first: a handler that swallows its cancellation holds `close` up.
         """
         self._closing = True
-        unread = () if self.session.steering_reported else self.session.unread_steering
         dropped = [
-            *((text, ' (steering)') for text in unread),
+            *((text, ' (steering)') for text in self.session.unread_steering),
             *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
@@ -1850,7 +1850,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         code = args[0].strip() if args else ''
         if not code:
             raise ValueError("Usage: /monty CODE runs your own cell in Monty, this session's run_code sandbox.")
-        if not (self.speculation.enabled or self.context.settings.code_mode):
+        if not (self.speculation.enabled or self.speculation.code_mode):
             raise ValueError('Code mode is off, so there is no Monty sandbox. Turn it on with /set run.code_mode true.')
         if self.context.settings.code_mode_backend == 'ipython':
             raise ValueError(
@@ -3174,6 +3174,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         extra = override.extra_settings
         return (model_settings_from_json(extra).to_model_settings() if extra is not None else None), override
 
+    def _announce_persistent_reasoning(self, model: str, override: PromptOverrides) -> None:
+        """Say once per user, on their first turn with it on, that persistent reasoning is on and where to turn it off."""
+        from pydantic_ai_pax.models.model_settings import PERSISTENT_REASONING_NOTICE, persistent_reasoning_on
+
+        if self._persistent_reasoning_noticed or override.effort is not None or _agent_sets_reasoning(self.agent):
+            return
+        saved = {**self.context.account_settings(model), **self.context.store.model_settings(model)}
+        if not persistent_reasoning_on(model=self.context.settings_model(model), saved=saved):
+            return
+        self._persistent_reasoning_noticed = True
+        if self.context.store.first_notice('persistent-reasoning'):
+            _report_muted(PERSISTENT_REASONING_NOTICE, self.console)
+
     def _report_effort_error(self, exc: InlineEffortError, session_model: str) -> None:
         """Report a refused inline effort: invalid saved settings get the friendly settings failure."""
         invalid = exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
@@ -3226,6 +3239,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         if override.active:
             _report_muted(override.notice(session_model=session_model), self.console)
+        self._announce_persistent_reasoning(override.model or session_model, override)
         if override.model is not None:
             self.status.model = override.model
             self.status.context_window = None
@@ -3302,6 +3316,16 @@ def _report_unknown_outcomes(session: Session[DepsT, OutputT], console: Console)
         console.print(
             unknown_outcome_notice(session.unknown_outcome_calls), style=theme.color(theme.WARNING), markup=False
         )
+
+
+def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
+    """Whether a supplied agent's own settings may set the reasoning, which Pax's persistent reasoning default yields to."""
+    if isinstance(agent, StockAgent) or not isinstance(agent, Agent):
+        return False
+    own = agent.model_settings
+    return callable(own) or bool(
+        own and own.keys() & {'thinking', 'openai_reasoning_effort', 'openai_reasoning_deadline'}
+    )
 
 
 def _report_muted(text: str, console: Console) -> None:

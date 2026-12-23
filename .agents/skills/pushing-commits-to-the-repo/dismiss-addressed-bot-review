@@ -2,8 +2,18 @@
 # Dismiss one bot verdict after the caller verifies every blocking finding.
 set -euo pipefail
 
-if [ "$#" -ne 6 ] || [ "$6" != '--all-blockers-addressed' ]; then
-  echo 'Usage: dismiss-addressed-bot-review OWNER/REPO PR REVIEW_ID VERIFIED_HEAD REASON_FILE --all-blockers-addressed' >&2
+decision_url=''
+if [ "$#" -ne 6 ] && [ "$#" -ne 8 ]; then
+  echo 'Usage: dismiss-addressed-bot-review OWNER/REPO PR REVIEW_ID VERIFIED_HEAD REASON_FILE --all-blockers-addressed [--decision-url <url>]' >&2
+  exit 2
+fi
+if [ "$#" -eq 8 ]; then
+  [ "$7" = '--decision-url' ] || { echo 'Usage: dismiss-addressed-bot-review OWNER/REPO PR REVIEW_ID VERIFIED_HEAD REASON_FILE --all-blockers-addressed [--decision-url <url>]' >&2; exit 2; }
+  decision_url=$8
+fi
+[ "$6" = '--all-blockers-addressed' ] || { echo 'Usage: dismiss-addressed-bot-review OWNER/REPO PR REVIEW_ID VERIFIED_HEAD REASON_FILE --all-blockers-addressed [--decision-url <url>]' >&2; exit 2; }
+if [ -n "$decision_url" ] && ! [[ "$decision_url" =~ ^https://github\.com/pydantic/pydantic-ai/(issues|pull)/[123456789][0123456789]*#(issuecomment-[123456789][0123456789]*|discussion_r[123456789][0123456789]*)$ ]]; then
+  echo '--decision-url must link a comment on a pydantic/pydantic-ai issue or pull request.' >&2
   exit 2
 fi
 repo=$1
@@ -11,10 +21,10 @@ pr=$2
 review_id=$3
 verified_head=$4
 reason_file=$5
-[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo 'OWNER/REPO must identify a repository.' >&2; exit 2; }
-[[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo 'PR must be a positive integer.' >&2; exit 2; }
-[[ "$review_id" =~ ^[1-9][0-9]*$ ]] || { echo 'REVIEW_ID must be a positive integer.' >&2; exit 2; }
-[[ "$verified_head" =~ ^[0-9a-f]{40}$ ]] || { echo 'VERIFIED_HEAD must be a full 40-character SHA.' >&2; exit 2; }
+[[ "$repo" =~ ^[A-Za-z0123456789_.-]+/[A-Za-z0123456789_.-]+$ ]] || { echo 'OWNER/REPO must identify a repository.' >&2; exit 2; }
+[[ "$pr" =~ ^[123456789][0123456789]*$ ]] || { echo 'PR must be a positive integer.' >&2; exit 2; }
+[[ "$review_id" =~ ^[123456789][0123456789]*$ ]] || { echo 'REVIEW_ID must be a positive integer.' >&2; exit 2; }
+[[ "$verified_head" =~ ^[0123456789abcdef]{40}$ ]] || { echo 'VERIFIED_HEAD must be a full 40-character SHA.' >&2; exit 2; }
 [ -s "$reason_file" ] || { echo 'A reason file with verification evidence is required.' >&2; exit 2; }
 grep -q '[^[:space:]]' "$reason_file" || { echo 'The reason file must contain verification evidence.' >&2; exit 2; }
 
@@ -27,6 +37,12 @@ if ! jq -e --argjson id "$review_id" '
   exit 1
 fi
 reviewer=$(jq -er '.user.login | select(type == "string" and length > 0) | sub("\\[bot\\]$"; "")' <<<"$review")
+if [ -z "$decision_url" ] && jq -e '
+  .user.login == "github-actions[bot]" and ((.body // "") | test("\\n\\n<!-- douwebot:review run=[123456789][0123456789]* head=[0123456789abcdef]{40}( engine=[abcdefghijklmnopqrstuvwxyz0123456789-]+)? -->\\z"))
+' <<<"$review" >/dev/null; then
+  echo 'A douwebot review stays for a maintainer to dismiss. Pass --decision-url <url> linking the public comment that records the maintainer decision.' >&2
+  exit 1
+fi
 
 # Verdicts can be separate from their inline-comment reviews. Check every thread
 # involving this bot identity, including replies in threads opened by a human.
@@ -67,8 +83,8 @@ gh api "$pull" | jq -e --arg head "$verified_head" '
 ' >/dev/null || { echo 'The PR is no longer open at the verified head.' >&2; exit 1; }
 
 # The caller supplies finding evidence and any attribution its instructions require.
-result=$(jq -n --rawfile reason "$reason_file" --arg head "$verified_head" '
-  {event: "DISMISS", message: ($reason + "\n\nVerified at `" + $head + "`.")}
+result=$(jq -n --rawfile reason "$reason_file" --arg head "$verified_head" --arg decision "$decision_url" '
+  {event: "DISMISS", message: ($reason + (if $decision == "" then "" else "\n\nMaintainer decision: " + $decision end) + "\n\nVerified at `" + $head + "`.")}
 ' | gh api --method PUT "$pull/reviews/$review_id/dismissals" --input -)
 jq -e '.state == "DISMISSED"' <<<"$result" >/dev/null
 printf 'Dismissed bot review %s on PR #%s after verification at %s.\n' "$review_id" "$pr" "$verified_head"

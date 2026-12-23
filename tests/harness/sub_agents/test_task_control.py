@@ -124,6 +124,7 @@ from pydantic_ai_harness.sub_agents import (
     serialize_message,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._rendering import sent_messages
 from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_in_parallel
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS, sent_texts
@@ -1802,6 +1803,93 @@ class TestDynamicAgents:
         assert (created.agent_name, created.instructions, created.model) == ('poet', 'Rhyme.', 'fast')
         assert result.output == 'old pond'
 
+    async def test_runs_that_share_a_run_id_each_create_their_own_agents(self) -> None:
+        """Two runs given the same `run_id` each create a `poet`: created agents belong to the run, not to its ID.
+
+        Each run's poet waits until the other run's has been asked, so both runs are in flight at once.
+        """
+        asked: list[str] = []
+        both_asked = anyio.Event()
+
+        async def poet(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            asked.append('poet')
+            if len(asked) == 2:
+                both_asked.set()
+            await both_asked.wait()
+            return text('a poem')
+
+        capability = SubAgents(models={'fast': FunctionModel(poet)}, dynamic_agents=DynamicAgents(models=['fast']))
+
+        async def run() -> list[str]:
+            parent = Agent(
+                scripted(
+                    call('create_agent', name='poet', description='d', instructions='i'),
+                    call('delegate_task', agent_name='poet', task='A poem.'),
+                    text('Done.'),
+                ),
+                capabilities=[capability],
+            )
+            return tool_returns((await parent.run('Go.', run_id='ticket-42')).all_messages())
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first, second = await asyncio.gather(run(), run())
+        created = "Created sub-agent 'poet'. Delegate tasks to it with `delegate_task`."
+        assert first == second == [created, 'a poem']
+
+    async def test_created_agents_survive_a_recovery_that_replays_their_delegations(self) -> None:
+        """A recovery creates the run's agents again, and takes their delegations' results from the journal.
+
+        `RecordingDurability` runs function tools in its journal's own code, as DBOS does: on recovery `create_agent`
+        and `delegate_task` run again, against the recovered run's own state, while each delegation runs in a
+        `delegate` unit, whose recorded result the recovery reuses. The two agents are created, and delegated to, in
+        parallel.
+        """
+        written: list[str] = []
+
+        def write(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            written.append('written')
+            return text('written')
+
+        def parent(durability: RecordingDurability) -> Agent[object, str]:
+            def both(tool_name: str, **args: str) -> ModelResponse:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(tool_name, {**args, key: name}, tool_call_id=f'{tool_name}-{name}')
+                        for key in ['name' if tool_name == 'create_agent' else 'agent_name']
+                        for name in ('poet', 'bard')
+                    ]
+                )
+
+            return Agent(
+                scripted(
+                    both('create_agent', description='d', instructions='i'),
+                    both('delegate_task', task='Write.'),
+                    lambda messages: text(' | '.join(tool_returns(messages))),
+                ),
+                name='durable',
+                capabilities=[
+                    SubAgents(models={'fast': FunctionModel(write)}, dynamic_agents=DynamicAgents(models=['fast'])),
+                    durability,
+                ],
+            )
+
+        recording = RecordingDurability()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await parent(recording).run('Go.')
+        assert first.output == (
+            "Created sub-agent 'poet'. Delegate tasks to it with `delegate_task`. | "
+            "Created sub-agent 'bard'. Delegate tasks to it with `delegate_task`. | written | written"
+        )
+        assert written == ['written', 'written']
+
+        # The recording engine journals by operation name, which both delegations share: they wrote the same.
+        journal = {name: result for name, result in recording.results if name.endswith('sub_agents.delegate')}
+        assert list(journal) == ['durable__capability__sub_agents.delegate']
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            recovered = await parent(RecordingDurability(journal=journal)).run('Go.')
+        assert recovered.output == first.output
+        assert written == ['written', 'written']
+
 
 class SerializingTransport(InMemoryTransport):
     """An in-memory transport that puts every message through the wire format, like a cross-process one."""
@@ -2927,7 +3015,6 @@ class TestTaskControlTelemetry:
         toolset = SubAgentToolset[object](
             agents={'researcher': researcher(), 'limited': researcher(max_calls=0)},
             forward_usage=True,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -3836,7 +3923,6 @@ class TestTaskControlEdges:
         toolset = SubAgentToolset[Any](
             agents={'researcher': researcher()},
             forward_usage=True,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -3917,7 +4003,6 @@ class TestTaskControlEdges:
         common: dict[str, Any] = dict(
             agents={},
             forward_usage=True,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',
@@ -5283,3 +5368,271 @@ async def test_unclassified_subagent_exception_leaves_error_summary_unset() -> N
     assert record.error_summary is None
     assert 'RuntimeError: private child text' in record.output
     assert [e.error_summary for e in observed if e.outcome != 'ok'] == [None]
+
+
+def _task_reports(ctx: RunContext[None]) -> DelegationReports:
+    """The `DelegationReports` the delegate tool passed the task run `ctx` belongs to, naming its owner and task."""
+    found: list[DelegationReports] = []
+
+    def visit(capability: AbstractCapability[None]) -> None:
+        if isinstance(capability, DelegationReports):
+            found.append(capability)
+
+    assert ctx.root_capability is not None
+    ctx.root_capability.apply(visit)
+    [reports] = found
+    return reports
+
+
+def _deferred(*agents: SubAgent[None]) -> SubAgents[None]:
+    """`SubAgents` with task control that the model loads with `load_capability`."""
+    return SubAgents(
+        agents=agents, task_control=TaskControl(), defer_loading=True, description='Delegates tasks to sub-agents.'
+    )
+
+
+def _assert_closed(owner: DelegationTasks) -> None:
+    with pytest.raises(RuntimeError, match='Open the delegation task owner before binding it'):
+        with owner.bind():
+            pass  # pragma: no cover
+
+
+class TestLoadedMidRun:
+    """A `SubAgents` with `defer_loading=True` that the model loads mid-run gets task control, as one active from the
+    start does: `on_activate` opens its owner, and `on_deactivate` stops its tasks and closes it."""
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_background_task_reports_back_and_the_owner_closes_with_the_run(self) -> None:
+        gate = Gate()
+        tasks: list[DelegationReports] = []
+
+        async def pause(ctx: RunContext[None]) -> str:
+            """Wait for the gate."""
+            tasks.append(_task_reports(ctx))
+            return await gate.pause()
+
+        slow = Agent(scripted(call('pause'), text('slow result')), deps_type=type(None), tools=[pause])
+        recorder = Recorder()
+
+        def end_turn(messages: list[ModelMessage]) -> ModelResponse:
+            gate.opened.set()
+            return text('Waiting for the report.')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Slow work.', background=True),
+                call('list_tasks'),
+                end_turn,
+                text('Done.'),
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(slow)), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output == 'Done.'
+        _, receipt, listed = tool_returns(result.all_messages())
+        assert 'is running in the background' in receipt
+        [task] = tasks
+        assert listed.startswith(f'- {task.task_id} (researcher, running, background, resumable)')
+        assert 'slow result' in task_texts(result.all_messages())[-1]
+        assert [event.reason for event in recorder.of(TaskBackgroundedEvent)] == ['requested']
+        # Published into the run's event stream, not attributed to the `load_capability` call that loaded the copy.
+        [completed] = recorder.of(TaskCompletedEvent)
+        assert completed.task_id == task.task_id and completed.tool_call_id is None
+        [record] = task.owner.records.values()
+        assert (record.id, record.status, record.outcome) == (task.task_id, 'finished', 'ok')
+        _assert_closed(task.owner)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_unloading_it_stops_its_tasks(self) -> None:
+        gate = Gate()
+        tasks: list[DelegationReports] = []
+
+        async def pause(ctx: RunContext[None]) -> str:
+            """Wait for the gate."""
+            tasks.append(_task_reports(ctx))
+            return await gate.pause()
+
+        slow = Agent(scripted(call('pause'), text('never')), deps_type=type(None), tools=[pause])
+
+        async def stop_once_started(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            return call('stop_delegating')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Slow work.', background=True),
+                stop_once_started,
+                text('Done.'),
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(slow))],
+        )
+
+        @parent.tool
+        def stop_delegating(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('sub_agents')
+            return 'Stopped delegating.'
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output == 'Done.'
+        [task] = tasks
+        [record] = task.owner.records.values()
+        assert (record.status, record.outcome) == ('finished', 'cancelled')
+        assert not task_texts(result.all_messages())
+        _assert_closed(task.owner)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_task_that_wont_stop_doesnt_replace_the_error_the_run_failed_with(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The owner is closed with the run's error, as on the always-on path, so the drain timeout is only logged."""
+        monkeypatch.setattr('pydantic_ai_harness.sub_agents._tasks._DRAIN_SECONDS', 0.01)
+        started, release = anyio.Event(), anyio.Event()
+
+        async def stuck() -> str:
+            """Ignore cancellation until released."""
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+            return 'released'
+
+        worker = Agent(scripted(call('stuck'), text('never')), deps_type=type(None), tools=[stuck])
+
+        async def fail_once_started(messages: list[ModelMessage]) -> ModelResponse:
+            await started.wait()
+            return call('fail')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Stuck work.', background=True),
+                fail_once_started,
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(worker))],
+        )
+
+        @parent.tool_plain
+        def fail() -> str:
+            raise LookupError('the run failed')
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(LookupError, match='the run failed'):
+                await parent.run('Go.')
+        assert 'Delegation cleanup timed out' in caplog.text
+        release.set()
+        [stuck_worker] = [task for task in asyncio.all_tasks() if task.get_name().startswith('delegate-')]
+        await stuck_worker
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_nested_task_gets_its_parent_and_depth_from_the_task_it_runs_in(self) -> None:
+        inner = Agent(TestModel(call_tools=[], custom_output_text='inner output'), name='inner')
+        inner_recorder = Recorder()
+        middle = Agent(
+            scripted(call('delegate_task', agent_name='inner', task='Deep.'), echo_last_return),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl()), inner_recorder],
+        )
+        outer_recorder = Recorder()
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='middle', task='Go deep.'),
+                echo_last_return,
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(SubAgent(middle)), outer_recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        assert result.output.endswith('(ok):\ninner output')
+        [outer_assigned] = outer_recorder.of(TaskAssignedEvent)
+        [inner_assigned] = inner_recorder.of(TaskAssignedEvent)
+        assert (outer_assigned.depth, outer_assigned.parent_task_id) == (2, None)
+        assert (inner_assigned.depth, inner_assigned.parent_task_id) == (3, outer_assigned.task_id)
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_its_tasks_run_under_its_owner_inside_a_task_of_a_bound_owner(self) -> None:
+        """In a task of the copy's owner, `current()` is that owner, not the bound one, and `child_id()` is the task."""
+        seen: list[tuple[DelegationTasks | None, str | None, DelegationReports]] = []
+
+        async def probe(ctx: RunContext[None]) -> str:
+            """Record the owner and task this run is in."""
+            seen.append((DelegationTasks.current(), DelegationTasks.child_id(), _task_reports(ctx)))
+            return 'probed'
+
+        worker = Agent(scripted(call('probe'), text('worker done')), deps_type=type(None), tools=[probe])
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Probe.'),
+                text('Done.'),
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(worker))],
+        )
+
+        async def run_parent(record: DelegationTask) -> str:
+            # A tool of one of the bound owner's tasks starts another agent, whose copy loaded mid-run opens its own.
+            return (await parent.run('Go.')).output
+
+        bound = DelegationTasks()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with bound.opened():
+                with bound.bind():
+                    await bound.delegate(
+                        agent_name='outer',
+                        prompt='go',
+                        conversation_id='root',
+                        model=None,
+                        background=False,
+                        resume=None,
+                        run=run_parent,
+                    )
+
+        [(current, child_id, reports)] = seen
+        assert reports.owner is not bound
+        assert current is reports.owner
+        assert child_id == reports.task_id
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_under_durable_execution_it_delegates_without_an_owner(self) -> None:
+        recorder = Recorder()
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('list_tasks'),
+                call('delegate_task', agent_name='researcher', task='Find x.'),
+                echo_last_return,
+            ),
+            name='durable',
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(child('durable output'))), recorder, RecordingDurability()],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await parent.run('Go.')
+
+        # As before a copy loaded mid-run could be set up: it opens no owner, so the delegation runs in the foreground
+        # and returns the child's output as it is, not a task's report.
+        assert result.output == 'durable output'
+        assert not recorder.of(TaskAssignedEvent)
+        # With no owner, the task-control tools aren't offered: a call to one is retried as an unknown tool.
+        [retry] = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+        ]
+        assert retry.tool_name == 'list_tasks'
