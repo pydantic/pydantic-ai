@@ -731,9 +731,7 @@ def _body_lookalikes(
     Pydantic AI Harness puts a stopped sub-agent's partial output in.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
-    delivers_tool_return = isinstance(part, DataCapabilityPart) and (
-        part._delivers_tool_return  # pyright: ignore[reportPrivateUsage]
-    )
+    delivers_tool_return, own_tags = _own_frames(part)
     registered = not delivers_tool_return
     found: dict[LookalikeSource, Lookalikes] = {}
     for item in items:
@@ -745,21 +743,30 @@ def _body_lookalikes(
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
             record_lookalikes(found, 'file', text, registered=registered)
-    return _noted(part, found)
+    return _noted(found, part.kind, own_tags)
 
 
-def _noted(part: CapabilityPart, found: dict[LookalikeSource, Lookalikes]) -> list[tuple[LookalikeSource, Lookalikes]]:
-    """What a note on `part`'s body names, for each author in `found`: not the part's own kind or own tags.
+def _own_frames(part: CapabilityPart) -> tuple[bool, frozenset[str]]:
+    """Whether `part`'s kind delivers a tool's return as returned, and the registered tags it writes in its own body.
+
+    Its `_delivers_tool_return` and `_writes_tags`, which only a `DataCapabilityPart` kind sets.
+    """
+    if isinstance(part, DataCapabilityPart):
+        return part._delivers_tool_return, part._writes_tags  # pyright: ignore[reportPrivateUsage]
+    return False, frozenset()
+
+
+def _noted(
+    found: dict[LookalikeSource, Lookalikes], kind: str, own_tags: frozenset[str]
+) -> list[tuple[LookalikeSource, Lookalikes]]:
+    """What a note on a body of `kind` names, for each author in `found`: not the part's own kind or own tags.
 
     An author whose copies were all of those gets no note: the kinds a note names come from `<pyai:data>` copies,
     which are never one of the part's own tags.
     """
-    own_tags: frozenset[str] = (
-        part._writes_tags  # pyright: ignore[reportPrivateUsage]
-        if isinstance(part, DataCapabilityPart)
-        else frozenset()
-    )
-    noted = [(source, _without_kind(lookalikes, part.kind, own_tags)) for source, lookalikes in found.items()]
+    noted: list[tuple[LookalikeSource, Lookalikes]] = [
+        (source, _without_kind(lookalikes, kind, own_tags)) for source, lookalikes in found.items()
+    ]
     return [(source, lookalikes) for source, lookalikes in noted if lookalikes.tags]
 
 
