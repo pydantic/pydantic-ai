@@ -2866,7 +2866,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         if pending is None or frame_at is None or (pending is _StateAnnouncement and other_frame):
             return pending
-        timestamp = request.timestamp or _utils.now_utc()
+        timestamp = request.timestamp or _UNDATED_REQUEST_TIME
         # The framework's fixed wording.
         parts.insert(
             frame_at,
@@ -3186,7 +3186,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                     imitated=framed_kinds.imitated(found.kinds),
                 )
             ),
-            timestamp=request.timestamp or _utils.now_utc(),
+            timestamp=request.timestamp or _UNDATED_REQUEST_TIME,
         )
 
     def _announcement_index(
