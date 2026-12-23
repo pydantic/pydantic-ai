@@ -1,4 +1,4 @@
-"""Tests for planning storage backends (in-memory and SQLite)."""
+"""Tests for planning storage backends: in-memory, SQLite, and the store a durable run keeps in its capability state."""
 
 from __future__ import annotations
 

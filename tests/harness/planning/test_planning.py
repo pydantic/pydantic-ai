@@ -8,7 +8,7 @@ from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -135,16 +135,17 @@ class FunctionToolWrappingDurability(RecordingDurability):
 
 
 @pytest.mark.parametrize(
-    ('durability', 'custom_store', 'expected'),
+    ('durability', 'store', 'expected'),
     [
-        pytest.param(None, False, False, id='no-durability'),
-        pytest.param(RecordingDurability, True, True, id='tools-in-workflow-code'),
-        pytest.param(FunctionToolWrappingDurability, True, False, id='tools-in-their-own-units'),
-        pytest.param(FunctionToolWrappingDurability, False, True, id='tools-in-their-own-units-run-plan'),
+        pytest.param(None, 'none', False, id='no-durability'),
+        pytest.param(RecordingDurability, 'store', True, id='tools-in-workflow-code'),
+        pytest.param(FunctionToolWrappingDurability, 'store', False, id='tools-in-their-own-units'),
+        pytest.param(FunctionToolWrappingDurability, 'resolver', False, id='tools-in-their-own-units-resolver'),
+        pytest.param(FunctionToolWrappingDurability, 'none', True, id='tools-in-their-own-units-run-plan'),
     ],
 )
 async def test_plan_tool_calls_run_alone_where_tools_run_in_workflow_code_or_the_run_keeps_the_plan(
-    durability: type[RecordingDurability] | None, custom_store: bool, expected: bool
+    durability: type[RecordingDurability] | None, store: Literal['none', 'store', 'resolver'], expected: bool
 ) -> None:
     """Concurrent plan tools in workflow code would interleave their recorded store steps by timing.
 
@@ -157,9 +158,14 @@ async def test_plan_tool_calls_run_alone_where_tools_run_in_workflow_code_or_the
         sequential.update({tool.name: tool.sequential for tool in info.function_tools})
         return ModelResponse(parts=[TextPart('done')])
 
-    capabilities: list[AbstractCapability[None]] = [
-        Planning[None](store=InMemoryPlanStore()) if custom_store else Planning[None]()
-    ]
+    # A configured `store` or `store_resolver` keeps the plan out of the run, so its tools aren't made sequential.
+    plan_store = InMemoryPlanStore()
+    planning = {
+        'none': Planning[None](),
+        'store': Planning[None](store=plan_store),
+        'resolver': Planning[None](store_resolver=lambda ctx: plan_store),
+    }[store]
+    capabilities: list[AbstractCapability[None]] = [planning]
     if durability is not None:
         capabilities.append(durability())
     agent = Agent(FunctionModel(respond), name='sequential_plan', deps_type=type(None), capabilities=capabilities)
