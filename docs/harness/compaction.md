@@ -118,6 +118,8 @@ The window is the model's [`context_window`](../models/overview.md#inspecting-a-
 
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it, the budget follows.
 
+Under durable execution, a model request records the window of the model that served it on its response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read the window the latest response from that model recorded ahead of the one it reports now, so a replay under another release or pricing data decides as the recorded run did.
+
 ### When the window does not resolve
 
 Local endpoints, bespoke deployments, registry models without a recorded window, and a `FallbackModel` with no windowed model resolve to nothing. `CompactionThreshold(fraction=...)` then doesn't compact, and warns once; a request that overflows the window is still compacted and retried. The harness capabilities that take a fraction take it of `fallback_context_window` instead, by default a conservative 200K (`DEFAULT_CONTEXT_WINDOW`): compacting early costs one summary, overestimating costs the request. Pass the window you know as `context_window=`:
@@ -450,7 +452,7 @@ agent = Agent(
 
 The function runs once per result, when it is cleared, and the history stores its output; a clear that `min_clear_tokens` drops calls it again later. It must be deterministic, or a history cleared again on a resumed or replayed run comes out different and the prompt cache misses. A result whose `metadata` is neither `None` nor a `dict` isn't cleared with a function, and an [agent spec](../agent-spec.md) only takes a string.
 
-Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. The note isn't part of the summary: an [incremental](#anchored-incremental-summarization-and-the-cross-model-bridge) summary update is sent the summary without it. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
 A history held at a [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every `'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
 
