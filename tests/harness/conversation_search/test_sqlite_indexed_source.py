@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -868,6 +869,27 @@ class TestStoredMessages:
 
         assert 'the shared HERON question' in rendered
         assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words = 'stale'") == [(0,)]
+
+    async def test_an_index_holding_a_request_scoped_system_prompt_is_rebuilt(self, tmp_path: Path) -> None:
+        """An index a release that searched request-scoped prompts wrote stops matching them once it is rebuilt."""
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        request = ModelRequest(
+            parts=[SystemPromptPart(content='the QUINCE budget', scope='request'), UserPromptPart(content='a question')]
+        )
+        await _seed_run(store, 'r1', [request, _reply('an answer')], minute=1)
+        assert 'No matches' in await _search(_toolset(store), 'quince')
+        # What a release that indexed request-scoped prompts left behind.
+        await _write(database, "UPDATE conversation_search_documents SET words = words || ' quince'")
+        assert 'No matches' not in await _search(_toolset(store), 'quince')
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'old.1'")
+        await _write(database, "UPDATE conversation_search_meta SET value = 'old' WHERE key = 'format'")
+
+        assert 'No matches' in await _search(_toolset(store), 'quince')
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE '%quince%'") == [
+            (0,)
+        ]
+        assert 'a question' in await _search(_toolset(store), 'question')
 
     async def test_a_stored_message_that_stops_decoding_is_left_out_not_raised(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
