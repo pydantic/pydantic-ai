@@ -48,7 +48,7 @@ parent picks one per call:
 
 | Control | `DynamicWorkflow` | `SubAgents` |
 |---|---|---|
-| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `tool_retries` |
+| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `max_retries` |
 | Number of sub-agent runs | `max_agent_calls`, across the catalog | `SubAgent.max_calls`, per delegate |
 | Usage limits of one sub-agent run | `sub_agent_usage_limits`, for every run | `SubAgent.usage_limits`, per delegate |
 | Shared usage accounting | `forward_usage` | `forward_usage` |
@@ -375,8 +375,7 @@ DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set
 `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial
 limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the
-separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of
-`max_duration_seconds` and still works, with a warning.
+separate 10 MiB print cap remains.
 
 ### Workflows do not nest
 
@@ -411,29 +410,30 @@ DynamicWorkflow(
 Now the model calls `check(task=...)` instead of `reviewer(task=...)`. Passing a bare agent is just
 shorthand for wrapping it in a `WorkflowAgent` with no overrides.
 
-## Adding sub-agents while a run is going: `reveal()`
+## Adding sub-agents while a run is going: `reveal_permanently()`
 
 The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To
 make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a
-reference to the `DynamicWorkflow` instance and call `reveal()`:
+reference to the `DynamicWorkflow` instance and call `reveal_permanently()`:
 
 ```python
 workflow = DynamicWorkflow(agents=[reviewer])
 orchestrator = Agent('openai:gpt-5', capabilities=[workflow])
 
 # later, from the host or from another tool:
-workflow.reveal(fixer)
+workflow.reveal_permanently(fixer)
 ```
 
 The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a capability
 part whose `agent_name` field names the sub-agent) containing its signature. The tool description
-stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the
-announcement, it is sent again.
+stays fixed to preserve the prompt-cache prefix. A compaction during the run puts the announcement
+back where it records what the compaction dropped, and if a history processor removes it, it is sent
+again. A later run lists the agent in the tool description, so it isn't announced there.
 
-`reveal()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions
+`reveal_permanently()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions
 raise `UserError` immediately.
 
-When one `DynamicWorkflow` instance is shared across concurrent runs, `reveal()` reaches every
+When one `DynamicWorkflow` instance is shared across concurrent runs, `reveal_permanently()` reaches every
 in-flight run and joins the baseline for later runs.
 
 ## Loading it only when needed: `defer_loading`
@@ -640,7 +640,7 @@ DynamicWorkflow(  # all parameters are keyword-only
     defer_loading=False,
 )
 
-workflow.reveal(agent)  # AbstractAgent | WorkflowAgent; validates before appending
+workflow.reveal_permanently(agent)  # AbstractAgent | WorkflowAgent; validates before appending
 
 WorkflowAgent(
     agent,  # AbstractAgent, required, positional

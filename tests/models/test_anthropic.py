@@ -154,6 +154,7 @@ with try_import() as imports_successful:
         AsyncAnthropicBedrock,
         AsyncAnthropicBedrockMantle,
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,
         AsyncStream,
         omit as OMIT,
@@ -4147,6 +4148,96 @@ async def test_anthropic_speed_omitted_on_non_direct_clients(allow_model_request
     assert 'fast-mode-2026-02-01' not in call_kwargs['betas']
 
 
+def _speed_transport(captured: list[tuple[dict[str, Any], dict[str, str]]]) -> httpx2.MockTransport:
+    """A transport that records each request's JSON body and headers and answers with one text reply."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append((json.loads(request.content), dict(request.headers)))
+        return httpx2.Response(
+            200,
+            json={
+                'id': 'msg_1',
+                'type': 'message',
+                'role': 'assistant',
+                'model': 'claude-opus-5-6',
+                'content': [{'type': 'text', 'text': 'hi'}],
+                'stop_reason': 'end_turn',
+                'stop_sequence': None,
+                'usage': {
+                    'input_tokens': 5,
+                    'output_tokens': 10,
+                    'cache_creation_input_tokens': 0,
+                    'cache_read_input_tokens': 0,
+                },
+            },
+        )
+
+    return httpx2.MockTransport(handler)
+
+
+async def test_anthropic_opus_5_6_speed_fast_omitted_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.6 rejects `speed: 'fast'` on the Claude API itself, so a plain `AsyncAnthropic` client omits it and warns."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    # An explicit `max_tokens` keeps this a plain request rather than one streamed behind the scenes.
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+
+    with pytest.warns(UserWarning, match='anthropic_speed=.fast. is not supported'):
+        await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body.get('speed') is None
+    assert 'fast-mode-2026-02-01' not in headers.get('anthropic-beta', '')
+
+
+async def test_anthropic_opus_5_6_speed_fast_sent_on_google_cloud_client(allow_model_requests: None) -> None:
+    """Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so that client still sends it.
+
+    The Google Cloud client builds its own transport, so the request is captured at `messages.create`
+    instead of on the wire.
+    """
+    c = completion_message([BetaTextBlock(text='hi', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
+    client = AsyncAnthropicGoogleCloud(
+        project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
+    )
+    client.beta.messages.create = AsyncMock(return_value=c)
+
+    m = AnthropicModel('claude-opus-5-6', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    call_kwargs = client.beta.messages.create.call_args.kwargs
+    assert call_kwargs['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in call_kwargs['betas']
+
+
+async def test_anthropic_opus_5_5_speed_fast_sent_on_plain_client(allow_model_requests: None) -> None:
+    """Opus 5.5 still accepts `speed: 'fast'` on the plain `AsyncAnthropic` client."""
+    captured: list[tuple[dict[str, Any], dict[str, str]]] = []
+    client = AsyncAnthropic(
+        api_key='test',
+        base_url='http://localhost',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=_speed_transport(captured)),
+    )
+    m = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client))
+    settings = AnthropicModelSettings(anthropic_speed='fast', max_tokens=1024)
+    agent = Agent(m, model_settings=settings)
+    await agent.run('hello')
+
+    body, headers = captured[0]
+    assert body['speed'] == 'fast'
+    assert 'fast-mode-2026-02-01' in headers.get('anthropic-beta', '')
+
+
 async def test_stream_structured(allow_model_requests: None):
     """Test streaming structured responses with Anthropic's API.
 
@@ -6975,12 +7066,44 @@ async def test_anthropic_opus_5_5_features(allow_model_requests: None, anthropic
     assert any(isinstance(p, TextPart) for p in response.parts)
 
 
-@pytest.mark.parametrize('model_name', ['claude-opus-5-5', 'claude-fable-5', 'claude-fable-5-1'])
+@pytest.mark.parametrize('model_name', ['claude-opus-5-6', 'claude-sonnet-5-6'])
+async def test_anthropic_5_6_features(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
+):
+    """Claude Opus 5.6 and Sonnet 5.6 accept adaptive thinking at `xhigh` effort with a thinking summary.
+
+    Recorded evidence for the shared part of both 5.6 profiles, mirroring `test_anthropic_opus_5_5_features`.
+    """
+    settings = AnthropicModelSettings(
+        anthropic_thinking={'type': 'adaptive', 'display': 'summarized'},
+        anthropic_effort='xhigh',
+    )
+    m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
+    agent = Agent(m, model_settings=settings)
+
+    result = await agent.run('What is 2+2?')
+    response = message(result.all_messages(), ModelResponse, index=-1)
+    assert response.model_name == model_name
+    request_body = single_request_body(vcr)
+    assert {k: request_body[k] for k in ('model', 'thinking', 'output_config')} == snapshot(
+        {
+            'model': model_name,
+            'thinking': {'type': 'adaptive', 'display': 'summarized'},
+            'output_config': {'effort': 'xhigh'},
+        }
+    )
+    assert any(isinstance(p, TextPart) for p in response.parts)
+
+
+@pytest.mark.parametrize(
+    'model_name', ['claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5', 'claude-fable-5-1']
+)
 async def test_anthropic_thinking_false_uses_lowest_effort_where_thinking_cant_be_turned_off(
     allow_model_requests: None, anthropic_api_key: str, vcr: Cassette, model_name: str
 ):
-    """Claude Opus 5.5 and Fable reject `thinking: {'type': 'disabled'}` and `{'type': 'between_tools'}`, so unified
-    `thinking=False` asks for the least thinking they accept: adaptive thinking at `low` effort.
+    """Claude Opus 5.5, Opus 5.6, Sonnet 5.6, and Fable reject `thinking: {'type': 'disabled'}` and
+    `{'type': 'between_tools'}`, so unified `thinking=False` asks for the least thinking they accept: adaptive
+    thinking at `low` effort.
     """
     m = AnthropicModel(model_name, provider=AnthropicProvider(api_key=anthropic_api_key))
     agent = Agent(m, model_settings={'thinking': False})

@@ -13,12 +13,15 @@ def _covered(own: ModelSettings) -> set[str]:
 
     As each model's `_settings_overriding_thinking` and provider cache settings name them, for only the
     provider-specific settings Pax's defaults and saved settings produce: extend it when Pax saves another.
+    An agent's own reasoning deadline also drops Pax's reasoning effort, which core refuses beside it.
     """
     covered: set[str] = set()
     if 'thinking' in own:
-        covered |= {'openai_reasoning_effort', 'anthropic_thinking'}
+        covered |= {'openai_reasoning_effort', 'openai_reasoning_deadline', 'anthropic_thinking'}
         if isinstance(own['thinking'], str):
             covered.add('anthropic_effort')
+    if 'openai_reasoning_deadline' in own:
+        covered.add('openai_reasoning_effort')
     if 'thinking_summary' in own:
         covered |= {'openai_reasoning_summary', 'anthropic_thinking', 'anthropic_thinking_display'}
     if 'cache' in own:

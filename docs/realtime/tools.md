@@ -105,7 +105,7 @@ says which:
 | --- | --- | --- |
 | `'always'` | OpenAI (GPT-Live and gpt-realtime), Azure OpenAI, xAI, `gemini-3.8-live-extended-thinking` | The model keeps talking; there's no mode that waits |
 | `'optional'` | Gemini native-audio models, `gemini-3.8-live`, `gemini-4-live` | The model waits for the result, unless the session asks otherwise |
-| `'never'` | Other Gemini Live models, ElevenLabs Agents | The model waits for the result |
+| `'never'` | Other Gemini Live models, ElevenLabs Agents, Fish Audio Agents | The model waits for the result |
 
 On an `'optional'` model, set the shared
 [`async_tool_calls`][pydantic_ai.realtime.RealtimeModelSettings.async_tool_calls] setting to `True` to
@@ -204,7 +204,10 @@ with no handler, the model is told the tool cannot complete during a realtime se
 never runs.
 
 The handler resolves each call inline: approve it (the tool then runs and returns normally), deny it
-(recorded with `outcome='denied'`), substitute a result, or request a retry. This handler approves
+(recorded with `outcome='denied'`), substitute a result, or request a retry. As in a standard run, an
+approved call counts toward a [`tool_calls_limit`](../agent.md#usage-limits) and a denied one doesn't.
+A call approved past the limit doesn't run: it's recorded with `outcome='interrupted'` and the session
+raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded]. This handler approves
 small refunds from policy and denies the rest:
 
 ```python

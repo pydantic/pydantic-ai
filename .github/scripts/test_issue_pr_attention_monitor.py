@@ -2921,7 +2921,10 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
         ),
         'a smoke install of the packages the run built',
     ),
-    (re.compile(r'pip install --no-config "browser-use>=[^"]+"'), 'a test dependency of one ci.yml job'),
+    (
+        re.compile(r'pip install --no-config "browser-use>=[^"]+" fastmcp fastmcp-slim fastmcp-tasks'),
+        'a test dependency of one ci.yml job, and the FastMCP packages that resolve against its mcp pin',
+    ),
     (
         re.compile(r'--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"'),
         'the FastMCP versions of the MCP test matrix',

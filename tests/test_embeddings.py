@@ -458,6 +458,7 @@ class TestOpenAI:
                 model_name='test-model',
                 provider_name='openai',
                 timestamp=IsDatetime(),
+                usage=RequestUsage(unmeasured_requests=1),
             )
         )
 
