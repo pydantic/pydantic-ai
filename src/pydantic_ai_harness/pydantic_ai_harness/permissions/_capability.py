@@ -222,7 +222,7 @@ _CARGO_GLOBAL_OPTIONS = tuple(
 )
 
 _BREW_GLOBAL_OPTIONS = tuple(
-    re.compile(rf'((?<!\.)\bbrew{_PROGRAM_END})(?:\s++-(?:{part})++)++\s*+', re.IGNORECASE) for part in _SHELL_WORDS
+    re.compile(rf'((?<!\.)\bbrew{_PROGRAM_END})(?:\s++(?:-(?:{part})++))++\s*+', re.IGNORECASE) for part in _SHELL_WORDS
 )
 """`brew` takes no option value before its subcommand: its `--prefix`, `--cellar` and `--cache` words are info
 commands taking no value, and its other options follow the subcommand."""
