@@ -1636,7 +1636,7 @@ async def test_render_table_result_shows_backslash_brackets_verbatim():
     report = EvaluationReport(
         name='backslash_report',
         cases=[],
-        analyses=[TableResult(title='[b]x\\', columns=['\\[b]x'], rows=[['[b]x\\', '\\[b]x']])],
+        analyses=[TableResult(title='[b]x\\', columns=['\\[b]x', '[b]x\\'], rows=[['[b]x\\', '\\[b]x']])],
     )
 
     output = report.render(width=120)
@@ -1650,7 +1650,7 @@ async def test_render_table_result_shows_backslash_brackets_verbatim():
 └─────────┴──────────┘
       [b]x\\
 ┏━━━━━━━┳━━━━━━━┓
-┃ \\[b]x ┃       ┃
+┃ \\[b]x ┃ [b]x\\ ┃
 ┡━━━━━━━╇━━━━━━━┩
 │ [b]x\\ │ \\[b]x │
 └───────┴───────┘
