@@ -22,9 +22,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
     CompactionPart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    OperatorSource,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -901,6 +903,95 @@ class TestToolset:
 
         # Not before the load, and in the instructions the load reveals after it.
         assert ['Always answer in haiku.' in text for text in seen] == [False, True]
+
+    @staticmethod
+    async def _load_mid_run(
+        workspace: Workspace, message_history: list[ModelMessage] | None = None, *, home_dir: Path | None = None
+    ) -> AgentRunResult[str]:
+        """Run an agent whose deferred `RepoContext` the model loads with its first call, unless the history did."""
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            loaded = any(
+                isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability'
+                for message in messages
+                for part in message.parts
+            )
+            if loaded:
+                yield 'done'
+            else:
+                yield {0: DeltaToolCall(name='load_capability', json_args='{"id": "repo"}', tool_call_id='load')}
+
+        repo = RepoContext[object](id='repo', description='Repository context.', defer_loading=True, home_dir=home_dir)
+        agent = Agent(FunctionModel(stream_function=respond), capabilities=[repo])
+        return await agent.run('go', workspace=workspace, message_history=message_history)
+
+    @staticmethod
+    def _repo_deltas(messages: list[ModelMessage]) -> list[InstructionDeltaPart]:
+        """The changes to the `repo` capability's instructions the run recorded, in order."""
+        return [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:repo'
+        ]
+
+    async def test_a_copy_loaded_mid_run_records_its_files_as_an_instruction_change(self, tmp_path: Path) -> None:
+        """The operator file lands as one change to the capability's instructions, after the load's tool return."""
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        result = await self._load_mid_run(Workspace(LocalWorkspaceBackend(working_dir=tmp_path)))
+        messages = result.all_messages()
+
+        [delta] = self._repo_deltas(messages)
+        assert delta.content is not None and 'Always answer in haiku.' in delta.content
+        assert (delta.base_hash, delta.source) == (None, OperatorSource())
+        # In the request that carries the load's tool return, not before it.
+        [request] = [
+            message
+            for message in messages
+            if isinstance(message, ModelRequest) and any(part is delta for part in message.parts)
+        ]
+        assert any(isinstance(part, ToolReturnPart) and part.tool_name == 'load_capability' for part in request.parts)
+
+    async def test_a_rerun_after_a_mid_run_load_appends_only_a_change_to_the_files(self, tmp_path: Path) -> None:
+        """Rerunning from the history keeps the recorded text, and appends a change only when a file changed."""
+        _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
+        workspace = Workspace(LocalWorkspaceBackend(working_dir=tmp_path))
+        first = await self._load_mid_run(workspace)
+        [recorded] = self._repo_deltas(first.all_messages())
+
+        # Unchanged: no new change, and the recorded one is kept as it was.
+        unchanged = await self._load_mid_run(workspace, message_history=first.all_messages())
+        assert self._repo_deltas(unchanged.new_messages()) == []
+        assert self._repo_deltas(unchanged.all_messages()) == [recorded]
+
+        # Changed: exactly one new change, after the recorded one, which isn't rewritten.
+        _write(tmp_path / 'AGENTS.md', 'Always answer in limericks.')
+        changed = await self._load_mid_run(workspace, message_history=unchanged.all_messages())
+        [change] = self._repo_deltas(changed.new_messages())
+        assert change.content is not None and 'Always answer in limericks.' in change.content
+        assert 'haiku' not in change.content
+        assert self._repo_deltas(changed.all_messages()) == [recorded, change]
+        assert recorded.content is not None and 'Always answer in haiku.' in recorded.content
+
+    async def test_a_copy_loaded_mid_run_sends_a_file_below_operator_as_a_context_file(self, tmp_path: Path) -> None:
+        """An ancestor file below `'operator'` lands as a `ContextFilePart` after the load, as on the always-on path."""
+        _write(tmp_path / 'AGENTS.md', 'repo rules')
+        working_dir = tmp_path / 'packages' / 'foo'
+        working_dir.mkdir(parents=True)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
+        result = await self._load_mid_run(workspace, home_dir=tmp_path)
+
+        parts = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFilePart)
+        ]
+        assert [(part.path, part.content, part.source.authority) for part in parts] == [
+            ('../../AGENTS.md', 'repo rules', 'none')
+        ]
 
     async def test_a_copy_loaded_mid_run_in_a_run_recorded_before_the_patch_loads_no_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
