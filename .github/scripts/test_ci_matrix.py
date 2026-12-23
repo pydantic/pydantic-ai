@@ -20,6 +20,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,7 @@ def _list(value: object) -> list[object]:
     return _LIST.validate_python(value)
 
 
+@cache
 def _workflow() -> dict[str, object]:
     loaded = _TOP_LEVEL.validate_python(yaml.safe_load(WORKFLOW.read_text(encoding='utf-8')))
     # PyYAML reads the bare `on` key as the boolean `True`.

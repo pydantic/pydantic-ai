@@ -613,7 +613,7 @@ strict = true
 [tool.pytest.ini_options]
 # Every `async def` test runs via anyio; no `@pytest.mark.anyio` needed.
 anyio_mode = "auto"
-testpaths = ["tests", ".github/scripts/test_ci_duration.py"]
+testpaths = ["tests"]
 xfail_strict = true
 # Print every thread's stack once a test has run this long, so a shard that hangs until its job times out shows
 # where it hung. The test keeps running.

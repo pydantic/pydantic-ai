@@ -483,9 +483,10 @@ def test_select_ignores_the_other_shards_modules(
 
 def test_find_test_modules_lists_this_repo():
     root = Path(__file__).parents[2]
-    modules = shard_durations.find_test_modules(root, ['tests/durable_exec'])
+    modules = shard_durations.find_test_modules(root, ['tests/durable_exec', 'tests/test_examples.py'])
     assert 'tests/test_agent.py' in modules
     assert 'tests/conftest.py' not in modules
+    assert 'tests/test_examples.py' not in modules
     assert not any(path.startswith('tests/durable_exec/') for path in modules)
 
 
