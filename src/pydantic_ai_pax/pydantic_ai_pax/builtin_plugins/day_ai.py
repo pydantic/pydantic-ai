@@ -65,6 +65,7 @@ class DayAISettings(BaseModel):
 class DayAIPlugin(Plugin[DayAISettings, DepsT]):
     """`DayAI` with a browser sign-in made from the menu or `/day-ai login`, or a `/keys` token resolved per run."""
 
+    _mcp_server = 'Day AI'
     credentials = (SIGN_IN,)
 
     def __init__(self, host: PluginHost[DepsT], settings: DayAISettings) -> None:
