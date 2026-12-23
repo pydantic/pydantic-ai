@@ -396,11 +396,10 @@ class _EditsRunCodeContent(AbstractCapability[object]):
         args: ValidatedToolArgs,
         result: object,
     ) -> object:
-        if call.tool_name == 'run_code':
-            # Narrowed under its own name, so the returned `result` stays an `object`.
-            tool_return = result
-            assert isinstance(tool_return, ToolReturnMsg) and isinstance(tool_return.content, list)
-            tool_return.content.append('Checked.')
+        # `run_code` is the only tool the model calls. Narrowed under its own name, so `result` stays an `object`.
+        tool_return = result
+        assert isinstance(tool_return, ToolReturnMsg) and isinstance(tool_return.content, list)
+        tool_return.content.append('Checked.')
         return result
 
 
@@ -4397,8 +4396,10 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
 
         def framed(messages: list[ModelMessage]) -> tuple[list[object], list[object]]:
             parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
-            user_texts = [part.content for part in parts if isinstance(part, UserPromptPart)]
-            lowered = [(part.model_content(), part.source) for part in parts if isinstance(part, CapabilityPart)]
+            user_texts: list[object] = [part.content for part in parts if isinstance(part, UserPromptPart)]
+            lowered: list[object] = [
+                (part.model_content(), part.source) for part in parts if isinstance(part, CapabilityPart)
+            ]
             return user_texts, lowered
 
         direct = await Agent(

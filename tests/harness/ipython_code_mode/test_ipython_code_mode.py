@@ -945,8 +945,10 @@ def book(*, trip: Trip, travellers: int) -> str:
 
         def framed(messages: list[ModelMessage]) -> tuple[list[object], list[object]]:
             parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
-            user_texts = [part.content for part in parts if isinstance(part, UserPromptPart)]
-            lowered = [(part.model_content(), part.source) for part in parts if isinstance(part, CapabilityPart)]
+            user_texts: list[object] = [part.content for part in parts if isinstance(part, UserPromptPart)]
+            lowered: list[object] = [
+                (part.model_content(), part.source) for part in parts if isinstance(part, CapabilityPart)
+            ]
             return user_texts, lowered
 
         direct = await Agent(
