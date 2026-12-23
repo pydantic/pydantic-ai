@@ -751,7 +751,8 @@ def _body_lookalikes(
 def _noted(part: CapabilityPart, found: dict[LookalikeSource, Lookalikes]) -> list[tuple[LookalikeSource, Lookalikes]]:
     """What a note on `part`'s body names, for each author in `found`: not the part's own kind or own tags.
 
-    An author whose copies were all of those gets no note.
+    An author whose copies were all of those gets no note: the kinds a note names come from `<pyai:data>` copies,
+    which are never one of the part's own tags.
     """
     own_tags: frozenset[str] = (
         part._writes_tags  # pyright: ignore[reportPrivateUsage]
@@ -759,9 +760,10 @@ def _noted(part: CapabilityPart, found: dict[LookalikeSource, Lookalikes]) -> li
         else frozenset()
     )
     noted = [(source, _without_kind(lookalikes, part.kind, own_tags)) for source, lookalikes in found.items()]
-    return [(source, lookalikes) for source, lookalikes in noted if lookalikes.tags or lookalikes.kinds]
+    return [(source, lookalikes) for source, lookalikes in noted if lookalikes.tags]
 
-def _without_kind(lookalikes: Lookalikes, kind: str, own_tags: frozenset[str] = frozenset()) -> Lookalikes:
+
+def _without_kind(lookalikes: Lookalikes, kind: str, own_tags: frozenset[str]) -> Lookalikes:
     """`lookalikes` without the copies of `kind` among the kinds a note names, nor the registered tags in `own_tags`.
 
     A copy of a part's own kind in its own body gets the generic note: naming the kind there would read as

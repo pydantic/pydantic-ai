@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar, TypeGuard
 
+from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import DataCapabilityPart, ModelRequestPart, ModelSource, UserPromptPart
 from pydantic_ai_harness._provenance import tagged_text
 
@@ -16,6 +17,10 @@ _TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
 
 _TASK_QUESTION_ORIGIN = 'pydantic-ai-harness.subagents.question.v1'
 """The `origin` in the metadata of the `TextContent` an earlier version carried a task's question to its parent in."""
+
+
+PARTIAL_OUTPUT_TAG = register_tag('partial_output')
+"""The frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in."""
 
 
 @dataclass(kw_only=True)
@@ -45,7 +50,7 @@ class TaskOutputPart(
     generation: int = 0
     """Which run of the task this reports on. Never sent to the model."""
 
-    _writes_tags: ClassVar[frozenset[str]] = frozenset({'partial_output'})
+    _writes_tags: ClassVar[frozenset[str]] = frozenset({PARTIAL_OUTPUT_TAG})
     """The `<partial_output>` frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in.
 
     It's the harness's own, so core doesn't note the report for it, as it does every other registered tag the child
