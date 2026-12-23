@@ -5708,7 +5708,11 @@ class TestDynamicCatalog:
         assert CodeModeToolset(wrapped=_build_function_toolset(add), dynamic_catalog=True).id == 'code_mode'
 
     def test_toolset_id_follows_a_code_mode_given_another_id(self) -> None:
-        """A `CodeMode` given its own `id` keys its catalog by it; the default and an unset `id` keep `code_mode`."""
+        """A `CodeMode` given its own `id` keys its catalog by it; the default and an unset `id` keep `code_mode`.
+
+        Not a VCR test: the toolset id is configuration, read without a run or a model request. The run below
+        covers how the id keys the catalog instruction.
+        """
         base = _build_function_toolset(add)
 
         def toolset_id(cap: CodeMode[object]) -> str | None:
