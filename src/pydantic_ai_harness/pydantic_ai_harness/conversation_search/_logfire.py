@@ -568,25 +568,27 @@ class LogfireHistorySource:
         With `agents='self'` the searching agent is only known inside a search, so called directly this returns `[]`;
         pass `agents='all'` or a list of names to list runs outside a search.
 
-        A run with several spans, as a retried or resumed run can have, is listed once, as its latest span.
+        A run with several spans, as a retried or resumed run can have, is listed once, started when its first span did,
+        so `MAX_LISTED_RUNS` counts runs, not spans.
         """
-        sql = (
+        spans = (
             f'SELECT {_RUN_ID} AS run_id, {_CONVERSATION_ID} AS conversation_id, '
             "attributes->>'gen_ai.agent.name' AS agent_name, start_timestamp "
-            f'FROM records WHERE {self._where(None, None)} ORDER BY start_timestamp DESC'
+            f'FROM records WHERE {self._where(None, None)}'
         )
-        # Newest first, so the first span of each run id is its latest.
-        latest: dict[str, dict[str, object]] = {}
-        for row in await self._query(sql, MAX_LISTED_RUNS):
-            latest.setdefault(str(row['run_id']), row)
+        # A run's spans share its conversation and agent name, so `max` only picks the one value they hold.
+        sql = (
+            'SELECT run_id, max(conversation_id) AS conversation_id, max(agent_name) AS agent_name, '
+            f'min(start_timestamp) AS start_timestamp FROM ({spans}) GROUP BY run_id ORDER BY min(start_timestamp) DESC'
+        )
         return [
             RunRecord(
-                run_id=run_id,
+                run_id=str(row['run_id']),
                 conversation_id=_str_or_none(row.get('conversation_id')),
                 agent_name=_str_or_none(row.get('agent_name')),
                 started_at=datetime.fromisoformat(str(row['start_timestamp'])),
             )
-            for run_id, row in reversed(latest.items())
+            for row in reversed(await self._query(sql, MAX_LISTED_RUNS))
         ]
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
