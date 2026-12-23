@@ -966,10 +966,11 @@ async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_
             streaming.set()
             try:
                 await anyio.sleep_forever()
-            finally:
+            except anyio.get_cancelled_exc_class():
                 if stage == 'cleanup':
                     assert not shell.session.steering_closed
                     deliveries.append(shell.send_message('peer hello', sender='bob'))
+                raise
         yield 'handled peer'
         handled.set()
 
