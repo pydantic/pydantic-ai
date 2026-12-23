@@ -265,8 +265,17 @@ class TenantDeps:
     allowed_domains: list[str]
 
 
+PROFILES_BASE = Path('/var/lib/my-agent/profiles')
+
+
 def tenant_profile(ctx: RunContext[TenantDeps]) -> Path:
-    return Path(f'/var/lib/my-agent/profiles/{ctx.deps.tenant_id}')
+    tenant_id = ctx.deps.tenant_id
+    if not tenant_id or '/' in tenant_id or '\\' in tenant_id:
+        raise ValueError(f'Invalid tenant_id: {tenant_id!r}')
+    path = PROFILES_BASE / tenant_id
+    if path.parent != PROFILES_BASE:
+        raise ValueError(f'Invalid tenant_id: {tenant_id!r}')
+    return path
 
 
 async def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
