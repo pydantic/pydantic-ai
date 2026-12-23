@@ -143,7 +143,7 @@ def _redefined_with_other_fields(event_cls: type, value: object) -> bool:
     Such as one made before an edited class was defined again by `importlib.reload`. Compares the field names, which
     is what `_canonicalize` reads off the instance.
     """
-    value_type = type(value)
+    value_type: type = type(value)
     if value_type is event_cls or not is_redefinition(event_cls, value_type):
         return False
     names = {f.name for f in dataclasses.fields(event_cls)}
@@ -403,7 +403,8 @@ def _with_late_registration(
             # The wrapped schema's own serializer flattens the unknown envelope.
             return serialize_unknown(value)
         if _redefined_with_other_fields(cls, value):
-            return _dump_as(type(value), frozen, value, info)
+            own_cls: type[Any] = type(value)
+            return _dump_as(own_cls, frozen, value, info)
         return _dump_as(cls, frozen, _canonicalize(value, cls), info)
 
     return pydantic_core.core_schema.with_info_wrap_validator_function(
@@ -428,6 +429,8 @@ def _dump_as(
         exclude_defaults=info.exclude_defaults,
         exclude_none=info.exclude_none,
         round_trip=info.round_trip,
+        # Passed on, so a field serializer that redacts on `context={'redact': True}` still does.
+        context=info.context,
     )[0]
 
 
@@ -505,7 +508,8 @@ def _canonicalizing_schema(
         info: pydantic_core.core_schema.SerializationInfo,
     ) -> Any:
         if _redefined_with_other_fields(event_cls, value):
-            return _dump_as(type(value), frozen, value, info)
+            own_cls: type[Any] = type(value)
+            return _dump_as(own_cls, frozen, value, info)
         return serializer(_canonicalize(value, event_cls))
 
     return pydantic_core.core_schema.no_info_before_validator_function(

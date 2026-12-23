@@ -388,12 +388,14 @@ def _define_report_part(fields: dict[str, type], defaults: dict[str, object]) ->
         namespace.update({'__module__': __name__, '__annotations__': dict(fields), **defaults})
 
     cls = new_class('ReportPart', (DataCapabilityPart,), {'namespace': 'test_redefined', 'tag': 'report'}, body)
+    assert issubclass(cls, DataCapabilityPart)
     return dataclass(kw_only=True)(cls)
 
 
 def _report_part(cls: type[DataCapabilityPart], **fields: Any) -> DataCapabilityPart:
     """An instance of a `ReportPart` defined by `_define_report_part`, whose fields no type checker can see."""
-    return cls(**{'content': 'x', 'source': OperatorSource(), **fields})
+    arguments: dict[str, Any] = {'content': 'x', 'source': OperatorSource(), **fields}
+    return cls(**arguments)
 
 
 def _messages_adapter(late: bool) -> TypeAdapter[list[ModelMessage]]:

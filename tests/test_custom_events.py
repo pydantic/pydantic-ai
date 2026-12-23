@@ -584,7 +584,9 @@ def _define_report_event(fields: dict[str, type], defaults: dict[str, object]) -
     def body(namespace: dict[str, Any]) -> None:
         namespace.update({'__module__': __name__, '__annotations__': dict(fields), **defaults})
 
-    return dataclass(kw_only=True)(new_class('ReportEvent', (CustomEvent,), {}, body))
+    cls = new_class('ReportEvent', (CustomEvent,), {}, body)
+    assert issubclass(cls, CustomEvent)
+    return dataclass(kw_only=True)(cls)
 
 
 def test_an_event_made_before_its_class_was_redefined_with_other_fields_is_saved_as_it_is():
