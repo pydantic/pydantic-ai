@@ -90,10 +90,12 @@ class _Hit:
     text: str
 
 
+@dataclass(kw_only=True)
 class _UserNote(DataCapabilityPart[str], namespace='test_record_lookalikes', name='user_note', tag='user_note'):
     """Data the user wrote, which the record request leaves as it is."""
 
 
+@dataclass(kw_only=True)
 class _ShoutedNote(DataCapabilityPart[str], namespace='test_record_lookalikes', name='shouted', tag='shouted'):
     """A kind whose model reads a rendering of its content, which the record request can't rewrite."""
 
