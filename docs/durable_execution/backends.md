@@ -569,7 +569,8 @@ class TestMyEngine(DurableEngineSuite):
 - If your engine runs tool calls one at a time, it runs a `BackgroundTools` call in the foreground: the result
   comes back inline, with no follow-up request. Return `True` from the `runs_background_in_foreground` fixture, so
   the `BackgroundTools` case expects no follow-up, and document that limit for your users. With it, the suite fails
-  the case while `support` declares any `BackgroundTools` cell `'supported'`. Either way, it fails the case when a
+  the case while `support` declares any `BackgroundTools` cell `'supported'`, or none `'limited'`: declare the
+  `BackgroundTools` scenarios the limit affects `'limited'`. Either way, it fails the case when a
   follow-up came and the fixture says none would, or the other way around, which it can tell when your engine makes
   the model requests in the test's process.
 - A cell you don't list must be supported. Set `unlisted = 'pending'` to report a failing unlisted cell as an

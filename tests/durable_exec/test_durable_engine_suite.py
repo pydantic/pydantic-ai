@@ -353,8 +353,13 @@ async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_f
     script = Calls((), build=_builds_nothing, follow_ups=1)
     run = EngineRun('', ANSWER)
 
+    # With the fixture, a cell of the case's capability declares the limit, as the suite requires.
+    declared = {'support': {'case.scenario': Support('limited', 'runs inline', check=lambda run: None, issue=1)}}
+
     async def breaks(asks: int, *, foreground: bool, overrides: Mapping[str, object] | None = None) -> list[str]:
         engine = _AsksTimes([run, run], asks=asks)
+        if overrides is None and foreground:
+            overrides = declared
         return await _breaks(
             engine, {}, {}, {}, directory=tmp_path, script=script, foreground=foreground, overrides=overrides
         )
@@ -402,6 +407,10 @@ async def test_runs_background_in_foreground_agrees_with_the_cells(
     support = {'case.scenario': cell, 'other.scenario': cell}
     with pytest.raises(pytest.fail.Exception, match=rf'{error}: case\.scenario$'):
         await _judge(_suite(support, cases=cases), _Engine([]), directory=tmp_path, foreground=foreground)
+    if foreground:
+        # A cell `support` leaves out is `supported`, so the fixture needs one declared `limited`.
+        with pytest.raises(pytest.fail.Exception, match=r'declares no case cell `limited`'):
+            await _judge(_suite(cases=cases), _Engine([]), directory=tmp_path, foreground=True)
     # A case without follow-ups isn't judged by its cells.
     other = EngineRun('', ANSWER)
     suite = _suite(support, cases=cases)

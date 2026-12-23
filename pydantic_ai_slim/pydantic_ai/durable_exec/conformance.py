@@ -372,8 +372,8 @@ class DurableEngineSuite:
 
         An engine that runs tool calls one at a time does: a `BackgroundTools` call's result then comes back inline,
         as its tool return, so a case whose calls cause follow-ups causes none. The suite then expects no follow-up
-        request, and fails the case while `support` declares any of its capability's cells `supported`. Declare them
-        `limited`, and document the limit.
+        request, and fails the case while `support` declares any of its capability's cells `supported`, or none
+        `limited`. Declare the cells the limit affects `limited`, and document the limit.
         """
         return False
 
@@ -537,18 +537,24 @@ class DurableEngineSuite:
         `runs_background_in_foreground`.
 
         The capability's cells are its case's and its scenarios', named `<owner>.<scenario>` after it. With the fixture,
-        none may be declared `supported`; without it, none may be `limited` by `ran_in_foreground`, the check of a
-        call that ran in the foreground.
+        none may be declared `supported`, and one must be `limited`, as a cell `support` doesn't list is `supported`;
+        without it, none may be `limited` by `ran_in_foreground`, the check of a call that ran in the foreground.
         """
         calls = self.cases.get(name)
         if calls is None or not calls.follow_ups:
             return
+        cells = {cell_name: cell for cell_name, cell in self.support.items() if cell_name.partition('.')[0] == name}
         disagreeing = sorted(
             cell_name
-            for cell_name, cell in self.support.items()
-            if cell_name.partition('.')[0] == name
-            and (cell.level == 'supported' if foreground else cell.check is ran_in_foreground)
+            for cell_name, cell in cells.items()
+            if (cell.level == 'supported' if foreground else cell.check is ran_in_foreground)
         )
+        if foreground and not disagreeing and not any(cell.level == 'limited' for cell in cells.values()):
+            pytest.fail(
+                f'`runs_background_in_foreground` returns `True` under {engine.name}, but `support` declares no '
+                f'{name} cell `limited`: declare the limit on the cells it affects',
+                pytrace=False,
+            )
         if disagreeing:
             says = 'returns `True`' if foreground else 'returns `False`'
             declared = 'declares them `supported`' if foreground else 'limits them by `ran_in_foreground`'
