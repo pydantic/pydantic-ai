@@ -90,8 +90,8 @@ its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-co
   Fix the first regression any review finds: the pre-push review, a bot, or a human. The second time
   any review finds one, stop fixing and bring the PR to the maintainer with what it now changes
   against its issue, the regressions, and three options: narrow it to the reported case, split it,
-  or close it. When the maintainer picks close, keep the issue open, post the regressions on it
-  as the constraints a new approach must meet, and add `parked:needs-new-approach`. Two rounds of
+  or close it. When the maintainer picks close, keep the issue open, post the regressions on it as
+  the constraints a new approach must meet, and add `parked:needs-new-approach`. Two rounds of
   regressions mean the approach is wrong.
 - Documented non-fix. When the maintainer decides a reproduced defect is not worth fixing, land the
   reason in the repo: a docstring or comment at the decision point, and a test that pins the current
