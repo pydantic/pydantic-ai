@@ -5130,8 +5130,10 @@ async def test_a_response_a_capability_at_none_appends_before_a_cancellation_doe
     """Holding refuses the response, but the cancellation, which the code that cancelled the run waits for, goes on."""
     capability = _AppendsInARunHook(hook, response=True, then_cancel=True, id='plugin').with_authority('none')
     model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as exc_info:
         await Agent(model, capabilities=[capability]).run('Run the tests.')
+    notes: list[str] = getattr(exc_info.value, '__notes__', [])
+    assert any("'plugin' has 'none' authority, so it cannot enqueue a `ModelResponse`" in note for note in notes)
 
 
 @pytest.mark.parametrize('then_raise', [True, False], ids=['then_raises', 'then_recovers'])
