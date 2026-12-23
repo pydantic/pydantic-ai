@@ -3584,6 +3584,83 @@ class AliasedContextOperation(AbstractCapability[Any]):
     assert result == 'PREFIX:2'
 
 
+async def test_durable_operation_with_annotated_context(create_module: Callable[[str], Any]) -> None:
+    """An `Annotated[RunContext]` on a durable operation is injected as context, not serialized operation input.
+
+    Not a VCR test: `_declaration` classifies the context parameter from the signature at build time,
+    before any model request, and `call_declaration` runs the body in-process.
+    """
+    mod = create_module("""
+from typing import Annotated, Any
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+
+
+class AnnotatedContextOperation(AbstractCapability[Any]):
+    id = 'annotated_context_operation'
+
+    @durable_operation('greet')
+    async def greet(self, ctx: Annotated[RunContext[str], 'meta'], value: int) -> str:
+        return f'{ctx.deps}:{value}'
+""")
+    capability = mod.AnnotatedContextOperation()
+    declaration = collect_capability_operations(capability)['greet']
+
+    assert declaration.ctx_parameter == 'ctx'
+
+    ctx = RunContext(deps='PREFIX', model=TestModel(), usage=RunUsage())
+    # The context parameter is not part of the operation's serialized input.
+    assert bind_arguments(declaration, ctx=ctx, args=(ctx, 2), kwargs={}) == {'value': 2}
+
+    result = await call_declaration(
+        declaration,
+        capability,
+        params=CapabilityOperationParams(ctx, arguments={'value': 2}),
+    )
+    assert result == 'PREFIX:2'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_durable_operation_with_alias_of_annotated_context(create_module: Callable[[str], Any]) -> None:
+    """An alias of `Annotated[RunContext]` on a durable operation is injected as context.
+
+    Not a VCR test: `_declaration` classifies the context parameter from the signature at build time,
+    before any model request, and `call_declaration` runs the body in-process.
+    """
+    mod = create_module("""
+from typing import Annotated, Any
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
+
+type Ctx = Annotated[RunContext[str], 'meta']
+
+
+class AliasedAnnotatedContextOperation(AbstractCapability[Any]):
+    id = 'aliased_annotated_context_operation'
+
+    @durable_operation('greet')
+    async def greet(self, ctx: Ctx, value: int) -> str:
+        return f'{ctx.deps}:{value}'
+""")
+    capability = mod.AliasedAnnotatedContextOperation()
+    declaration = collect_capability_operations(capability)['greet']
+
+    assert declaration.ctx_parameter == 'ctx'
+
+    ctx = RunContext(deps='PREFIX', model=TestModel(), usage=RunUsage())
+    # The context parameter is not part of the operation's serialized input.
+    assert bind_arguments(declaration, ctx=ctx, args=(ctx, 2), kwargs={}) == {'value': 2}
+
+    result = await call_declaration(
+        declaration,
+        capability,
+        params=CapabilityOperationParams(ctx, arguments={'value': 2}),
+    )
+    assert result == 'PREFIX:2'
+
+
 def _define_prepare_capabilities() -> tuple[type[AbstractCapability[Any]], type[AbstractCapability[Any]]]:
     """Define the classes afresh, as Temporal's sandbox does each time it re-imports a workflow module."""
 

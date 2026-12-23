@@ -1578,6 +1578,151 @@ def ctx_tool(x: int, ctx: Ctx) -> int:
     """)
 
 
+def test_annotated_ctx_decorator(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(ctx: Annotated[RunContext[int], 'meta'], x: int) -> int:
+    return x + ctx.deps
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+def test_annotated_ctx_tools_list(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+
+def ctx_tool(ctx: Annotated[RunContext[int], 'meta'], x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+def test_annotated_ctx_output_type(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+
+def output_fn(ctx: Annotated[RunContext[int], 'meta']) -> str:
+    return f'deps={ctx.deps}'
+
+
+agent = Agent('test', output_type=output_fn, deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == 'deps=5'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_pep695_alias_of_annotated_ctx(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+type Ctx = Annotated[RunContext[int], 'meta']
+
+
+def ctx_tool(ctx: Ctx, x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_annotated_type_alias_ctx(create_module: Callable[[str], Any]):
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+type Ctx = RunContext[int]
+
+
+def ctx_tool(ctx: Annotated[Ctx, 'meta'], x: int) -> int:
+    return x + ctx.deps
+
+
+agent = Agent('test', tools=[ctx_tool], deps_type=int)
+    """)
+    result = mod.agent.run_sync('foobar', deps=5)
+    assert result.output == snapshot('{"ctx_tool":5}')
+
+
+def test_annotated_ctx_second_position(create_module: Callable[[str], Any]):
+    with pytest.raises(UserError, match='RunContext annotations can only be used as the first argument'):
+        create_module("""
+from typing import Annotated
+
+from pydantic_ai import Agent, RunContext
+
+agent = Agent('test', deps_type=int)
+
+
+@agent.tool
+def ctx_tool(x: int, ctx: Annotated[RunContext[int], 'meta']) -> int:
+    return x
+    """)
+
+
+def test_is_call_ctx_annotated_run_context():
+    from pydantic_ai._utils import is_call_ctx
+
+    assert is_call_ctx(Annotated[RunContext[int], 'meta']) is True
+    assert is_call_ctx(Annotated[Annotated[RunContext[int], 'outer'], 'inner']) is True
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_is_call_ctx_annotated_interleaved_aliases():
+    from pydantic_ai._utils import is_call_ctx
+
+    namespace: dict[str, Any] = {'Annotated': Annotated, 'RunContext': RunContext}
+    exec(
+        'type Ctx = RunContext[int]\n'
+        "type AnnCtx = Annotated[Ctx, 'meta']\n"
+        "type DirectAnn = Annotated[RunContext[int], 'meta']\n",
+        namespace,
+    )
+    assert is_call_ctx(namespace['AnnCtx']) is True
+    assert is_call_ctx(namespace['DirectAnn']) is True
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+def test_annotated_recursive_type_alias_ctx():
+    from pydantic_ai._utils import is_call_ctx
+
+    namespace: dict[str, Any] = {}
+    exec("from typing import Annotated\ntype Loop = Annotated[Loop, 'meta']", namespace)
+    # A self-referential alias through `Annotated` never resolves to a concrete type.
+    assert is_call_ctx(namespace['Loop']) is False
+
+
+def test_annotated_non_context_is_not_ctx():
+    from pydantic_ai._utils import is_call_ctx
+
+    assert is_call_ctx(Annotated[int, 'meta']) is False
+
+
 async def tool_without_return_annotation_in_docstring() -> str:  # pragma: no cover
     """A tool that documents what it returns but doesn't have a return annotation in the docstring."""
 
