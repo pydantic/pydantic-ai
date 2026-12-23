@@ -182,6 +182,12 @@ The tools offer the skills the run started with, read again on each call. A
 skill skipped on that read, such as one an artifact scan now flags, is reported
 in the tool's result; the run warns about skips only once, at its start.
 
+The run keeps the names of those skills in a
+[`CapabilityState`](../capabilities/custom.md#per-run-state-isolation).
+Under durable execution each call gets a copy of it, so a tool that runs in an
+activity of its own, such as on a Temporal worker in another process, offers
+the same skills.
+
 Each skill takes the level of its own file, [`Workspace.authority_of`][pydantic_ai.workspaces.Workspace.authority_of], in the workspace its library is read from. So with a run workspace at `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))` keeps its skills in the catalog, while `Skills('skills')`, read from the run's workspace, offers its skills through `list_skills`; and an `authority` mapping entry such as `{'skills/vendored': 'none'}` moves just those skills.
 
 When two libraries have a skill with the same name, one at `'operator'` and the
