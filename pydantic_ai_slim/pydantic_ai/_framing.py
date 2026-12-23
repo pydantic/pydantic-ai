@@ -1015,8 +1015,9 @@ _CONFUSABLES: Final = str.maketrans(
     {
         # Cyrillic and Greek letters that look like the Latin letters of `system`, `pyai:context` and
         # `pyai:context_diff`, then those that look like other Latin letters, for names registered with
-        # `register_tag`, such as the `l` and `k` of `plan_reminder` or `feedback`. Drawn from Unicode's
-        # `confusables.txt`, limited to Cyrillic and Greek letters that NFKC doesn't fold.
+        # `register_tag`, such as the `l` and `k` of `plan_reminder` or `feedback`. These are the Cyrillic and
+        # Greek-block entries of Unicode's `confusables.txt` that map to one Latin letter and that NFKC doesn't
+        # fold, plus a few close look-alikes it doesn't list, such as `Ѡ` for `W`.
         'р': 'p', 'Р': 'P', 'ρ': 'p', 'Ρ': 'P',
         'а': 'a', 'А': 'A', 'α': 'a', 'Α': 'A',
         'е': 'e', 'Е': 'E', 'ε': 'e', 'Ε': 'E',
@@ -1031,7 +1032,8 @@ _CONFUSABLES: Final = str.maketrans(
         'В': 'B', 'Β': 'B', 'Н': 'H', 'Η': 'H', 'Һ': 'H', 'һ': 'h', 'Ι': 'I', 'Ӏ': 'I',
         'ӏ': 'l', 'Ј': 'J', 'ј': 'j', 'К': 'K', 'к': 'k', 'Κ': 'K', 'κ': 'k', 'Ԛ': 'Q',
         'ԛ': 'q', 'ν': 'v', 'Ԝ': 'W', 'ԝ': 'w', 'Ζ': 'Z', 'υ': 'u', 'ι': 'i', 'ϳ': 'j', 'ѵ': 'v',
-        'ѡ': 'w', 'Ѵ': 'V', 'Ѡ': 'W',
+        'ѡ': 'w', 'Ѵ': 'V', 'Ѡ': 'W', 'Ь': 'b', 'г': 'r', 'ш': 'w', 'ҽ': 'e', 'σ': 'o', 'ϭ': 'o',
+        'ϸ': 'p', 'Ϻ': 'M', 'Ϝ': 'F', 'Ϳ': 'J', 'Ԍ': 'G',
         # Latin small capitals, which NFKC leaves alone and `re.IGNORECASE` doesn't match to ASCII.
         'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
         'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u',

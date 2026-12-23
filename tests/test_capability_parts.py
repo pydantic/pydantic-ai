@@ -1792,6 +1792,17 @@ def test_a_registered_tag_spelled_with_look_alike_letters_gets_a_lookalike_note(
         ('\u0461', 'w'),  # Cyrillic small omega
         ('\u0474', 'v'),  # Cyrillic capital izhitsa
         ('\u0460', 'w'),  # Cyrillic capital omega
+        ('\u042c', 'b'),  # Cyrillic capital soft sign
+        ('\u0433', 'r'),  # Cyrillic small ghe
+        ('\u0448', 'w'),  # Cyrillic small sha
+        ('\u04bd', 'e'),  # Cyrillic small Abkhasian che
+        ('\u03c3', 'o'),  # Greek small sigma
+        ('\u03ed', 'o'),  # Coptic small shima
+        ('\u03f8', 'p'),  # Greek small sho
+        ('\u03fa', 'm'),  # Greek capital san
+        ('\u03dc', 'f'),  # Greek digamma
+        ('\u037f', 'j'),  # Greek capital letter J (U+037F)
+        ('\u050c', 'g'),  # Cyrillic capital Komi sje
     ],
 )
 def test_each_look_alike_letter_folds_in_a_registered_tag(look_alike: str, letter: str) -> None:
