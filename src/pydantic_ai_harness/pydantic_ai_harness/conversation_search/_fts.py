@@ -1166,24 +1166,21 @@ class _IndexReader:
         ]
 
     def statement_length(self, spans: Mapping[str, int], replaced: Mapping[str, frozenset[str]]) -> float:
-        """Summed token count of the statements the messages in `spans` keep, given each run's `replaced` ones."""
-        groups = list(dict.fromkeys(replaced.values()))
-        index = {group: number for number, group in enumerate(groups)}
-        (total,) = self._conn.execute(
-            'SELECT TOTAL(st.length) FROM conversation_search_messages m '
-            'JOIN json_each(?) s ON s.key = m.run_id JOIN json_each(?) g ON g.key = m.run_id '
+        """Summed token count of the statements the messages in `spans` keep, given each run's `replaced` ones.
+
+        Summed per run and `record_id` in SQL, then the replaced ones are left out with one set lookup per sum, so the
+        cost doesn't grow with how many statements a conversation replaced.
+        """
+        rows = self._conn.execute(
+            'SELECT m.run_id, st.record_id, TOTAL(st.length) FROM conversation_search_messages m '
+            'JOIN json_each(?) s ON s.key = m.run_id '
             'JOIN conversation_search_documents d ON d.hash = m.hash AND d.deltas = m.deltas '
             'JOIN conversation_search_document_statements ds ON ds.document = d.id '
             'JOIN conversation_search_statements st ON st.id = ds.statement '
-            'WHERE m.position >= s.value AND st.record_id NOT IN '
-            "(SELECT value FROM json_each(?, '$[' || g.value || ']'))",
-            (
-                json.dumps(dict(spans)),
-                json.dumps({run_id: index[replaced[run_id]] for run_id in spans}),
-                json.dumps([sorted(group) for group in groups]),
-            ),
-        ).fetchone()
-        return total
+            'WHERE m.position >= s.value GROUP BY m.run_id, st.record_id',
+            (json.dumps(dict(spans)),),
+        )
+        return sum((length for run_id, record_id, length in rows if record_id not in replaced[run_id]), 0.0)
 
     def message_statements(
         self, locations: Collection[tuple[str, int]]
