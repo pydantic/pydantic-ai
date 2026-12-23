@@ -263,6 +263,18 @@ def test_the_hidden_use_scan():
             id='adjacent-repeats-after-a-lookbehind',
         ),
         pytest.param(r'(a*)\1b', snapshot("'a' * 18: over 1140 steps"), id='a-backreference-compares-each-split'),
+        # The git global-options patterns from before they were rewritten possessive: an option's argument can be
+        # read as a quoted string or as an unquoted one, so the options repeat's body matches one text two ways.
+        pytest.param(
+            r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*\s+push\b""",
+            snapshot('repeat body matches \' -a ""\' in more than one way'),
+            id='an-ambiguous-arguments-repeat-push',
+        ),
+        pytest.param(
+            r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*\s+(reset\s+--hard|clean)\b""",
+            snapshot('repeat body matches \' -a ""\' in more than one way'),
+            id='an-ambiguous-arguments-repeat-reset',
+        ),
     ],
 )
 def test_a_super_linear_pattern_fails(pattern: str, failure: str):
