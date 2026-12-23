@@ -427,6 +427,32 @@ def _statement(previous: _state.Statement | None, fold: StateFold, wanted: State
     return replace(wanted, base_hash=None, change=None)
 
 
+def _may_replace(
+    capability_id: str | None, authority: Authority, earlier_capability_id: str | None, earlier: Authority
+) -> bool:
+    """Whether a statement by `capability_id` at `authority` may replace one by `earlier_capability_id` at `earlier`.
+
+    Only the capability that made a statement, or one with at least its authority, can supersede or withdraw it, so a
+    capability lowered below another's authority can't suppress what that one states.
+    """
+    return capability_id == earlier_capability_id or _lower_authority(authority, earlier) == earlier
+
+
+def statement_supersedes(statement: StateStatement, earlier: StateStatement | None) -> bool:
+    """Whether `statement` may take the place of `earlier`, another capability's statement of its key this request."""
+    return earlier is None or _may_replace(
+        statement.capability_id, statement.authority, earlier.capability_id, earlier.authority
+    )
+
+
+def _supersedes(part: StatePart, latest: StatePart | None) -> bool:
+    """Whether `part` may be recorded after `latest`, the latest statement of its key: always once that's withdrawn."""
+    if latest is None or latest.withdrawn:
+        return True
+    authority, earlier = effective_authority(part), effective_authority(latest)
+    return _may_replace(part.capability_id, authority, latest.capability_id, earlier)
+
+
 def _state_source(authority: Authority, capability_id: str) -> CapabilitySource | OperatorSource:
     return OperatorSource() if authority == 'operator' else CapabilitySource(capability_id, authority=authority)
 
@@ -455,11 +481,16 @@ def record_state(
     withdraw it, and its tools and instructions are gone with it. A key whose latest statement in `persisted` isn't the
     one the window ends with, because a compaction left it out, is stated again: its value, or its withdrawal.
 
+    A statement or withdrawal that would replace its key's latest statement in `persisted`, while that one is live, is
+    dropped when another capability made that one with more authority: only that capability, or one with at least its
+    authority, can supersede or withdraw it. Its own capability can still withdraw it, as when it no longer states it.
+
     Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
     wanted = _wanted(statements, _take_enqueued(targets), stored=_statements_by_record(persisted))
     visible = StateFold.of(messages, window=True)
     history = StateFold.of(persisted, window=False)
+    wanted = {key: part for key, part in wanted.items() if _supersedes(part, history.parts.get(key))}
     live = history.values.live()
     for key, last in history.parts.items():
         if key in wanted:
@@ -533,6 +564,9 @@ def record_enqueued_state(
     queue delivered as messages of their own during the hooks, as a hook that enqueues a message after a statement
     leaves the statement: the statements on those still in `messages`, other than `targets`, are taken out to be judged
     with the targets' own. No other request is touched. Returns the requests this left empty, for the caller to remove.
+
+    An enqueued statement that can't replace its key's latest statement in `messages`, as `record_state` judges, is
+    dropped.
     """
     stated = {statement.state_key for statement in statements}
     moved, emptied = _take_delivered(messages, targets, delivered, keep=recorded)
@@ -541,13 +575,13 @@ def record_enqueued_state(
     if not enqueued:
         return emptied
     visible = StateFold.of(messages, window=True)
-    live = StateFold.of(messages, window=False).values.live()
+    latest = StateFold.of(messages, window=False)
+    live = latest.values.live()
     changes: list[ModelRequestPart] = [
         _statement(visible.values.statements.get(key), visible, part)
         for part in enqueued
-        if _needs_statement(
-            part, visible.values.statements.get(key := state_key(part)), visible.parts.get(key), live=key in live
-        )
+        if _supersedes(part, latest.parts.get(key := state_key(part)))
+        and _needs_statement(part, visible.values.statements.get(key), visible.parts.get(key), live=key in live)
     ]
     for target in targets:
         target.parts = placed(target.parts, changes)

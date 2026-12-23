@@ -202,6 +202,7 @@ from ._state_parts import (
     record_state,
     record_state_after_compaction,
     restate_state_hooks_dropped,
+    statement_supersedes,
     withdraw_state_of,
 )
 from ._telemetry import current_run_span
@@ -2832,7 +2833,9 @@ async def _get_state(
             capability_id=capability_id,
             on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
         ):
-            statements[statement.state_key] = statement
+            # A later capability's statement of a key takes the earlier one's place, unless it has less authority.
+            if statement_supersedes(statement, statements.get(statement.state_key)):
+                statements[statement.state_key] = statement
     return list(statements.values()), producers
 
 

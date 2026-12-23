@@ -1290,7 +1290,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded,
         and its keys are withdrawn while it isn't, as after it's unloaded.
         Capabilities are asked first to last, so when two state the same key, the later one's value is the one
-        recorded.
+        recorded, unless it has less authority than the earlier one's. A statement only supersedes or withdraws another
+        capability's latest statement of its key at that statement's authority or more: below it, it's dropped, so a
+        lowered capability can't suppress what an operator capability states.
 
         It may be `async def`, for state it has to await, such as from a durable operation. An override that relays
         `super().get_state(ctx)` then gets an awaitable whenever what it relays is async (a `Capability` with an async
