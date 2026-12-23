@@ -866,9 +866,11 @@ Two on one agent, such as one of your own beside `Coder`'s, share the default `i
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
 workspace, by someone else (a user, another agent, a build step). It records each file's content hash from
 `FileReadEvent` / `FileWrittenEvent` and, before each model request, reads the recorded files through
-`ctx.workspace`; a mismatch is named in a request-scoped `StaleFilesPart` (`.report_stale_files`, with the
-workspace's authority), on every request until the model reads the file again (a deleted file once). The model's
-own writes and edits refresh the record. Records are per conversation and workspace, in memory on the instance, so
+`ctx.workspace`; the mismatches are stated as a `StaleFilesState` (a `StatePart` under the key `stale_files`, with
+the workspace's authority, its kind's `description` telling the model what the files are), listed under
+`Changed:` and `Deleted:`, sent when the set of stale files changes and withdrawn once none is, and stated again
+after a compaction. A file stays stale until the model reads or writes it again. The model's own writes and edits
+refresh the record. Records are per conversation and workspace, in memory on the instance, so
 a continued run hears about changes made between runs.
 
 ```python

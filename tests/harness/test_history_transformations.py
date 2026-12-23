@@ -736,6 +736,13 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._capability_parts.render_capability_parts',
             'pydantic_ai._capability_parts.render_capability_parts_for_live_channel',
+            # Another provider's native tool parts as function tool calls and returns, rendered for one request; the
+            # stored history keeps the parts.
+            'pydantic_ai._native_tool_history.native_tool_parts_as_tool_calls',
+            'pydantic_ai._native_tool_history._ResponseSplit.pieces',
+            'pydantic_ai.models.Model._native_tool_parts_as_tool_calls',
+            'pydantic_ai.models._standing_prompt_ahead_of',
+            'pydantic_ai.models._with_native_tool_history_note',
             'pydantic_ai._special_tokens.break_special_tokens_in_messages',
             'pydantic_ai._tool_search.synthesize_local_tool_search_messages',
             'pydantic_ai._tool_search._synthesize_local_response',
@@ -906,6 +913,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',
             'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.compact',
+            'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.process_history',
             'pydantic_ai_harness.compaction._manual.compact_now',
             'pydantic_ai_harness.compaction._pinning.reinject_pinned',
             'pydantic_ai_harness.compaction._prune_tool_results.PruneToolResults.after_tool_execute.<locals>.prune',
