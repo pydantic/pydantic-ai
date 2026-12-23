@@ -8,7 +8,20 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.capabilities.abstract import (
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai.capabilities.combined import (
+    _ctx_for_active_cap,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -16,7 +29,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness._coding_helpers import _DefaultCaching, _SetToolStrict
 from pydantic_ai_harness._from_spec import use_default_from_spec
-from pydantic_ai_harness._warn import warn_argument_ignored
 from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
@@ -60,6 +72,77 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     def get_toolset(self) -> None:
         """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
+
+
+class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
+    """`ClearToolResults` that leaves the requests any capability may serve to the other strategies in the run.
+
+    Core gives a request any capability may serve, like another `CompactionThreshold`'s, a `/compact` command's or
+    one the model asked for, to the first `compact_history` hook in capability order. Answering those while another
+    strategy is bound after `Coder` would make it run only when there's nothing left to clear, so it leaves them to
+    that strategy. A strategy listed before `Coder` was already asked and declined, so with only those, or none, it
+    answers them as a plain `ClearToolResults` does. A request scoped to it, like `Coder`'s own threshold's, and one
+    after the model rejected a request as too long, it always answers. A request scoped to other capabilities only
+    reaches it on their `fallback`, after they declined, and then it steps aside only for a strategy outside that scope.
+    """
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        if request.reason != 'context_overflow':
+            # A scoped request is matched by core's own rule: one for this capability, a wrapper around it, or the
+            # `Coder` that bundles it. One scoped elsewhere is a fallback whose scoped capabilities already declined.
+            scope = request.capabilities
+            if (scope is None or not _serves_compaction_for(self, scope)) and self._another_strategy(ctx, scope or ()):
+                return None
+        return await super().compact_history(ctx, request)
+
+    def _another_strategy(self, ctx: RunContext[AgentDepsT], declined: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether core would still ask a strategy of the run, besides this one and `declined`, to compact.
+
+        Core asks the capabilities in dispatch order and stops at the first that compacts, so the strategies before
+        this one already declined: only the ones after it count. It walks the run's root capability the way core's
+        dispatch does, so a deferred strategy counts once it's loaded, including one in a deferred group or behind a
+        deferred wrapper, whose hook core skips until the group or wrapper is loaded.
+        """
+        root = ctx.root_capability
+        if root is None:  # pragma: lax no cover
+            return False
+        return self._serving_after_self(root, ctx, declined)
+
+    def _serving_after_self(
+        self,
+        capability: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        declined: Sequence[AbstractCapability[Any]],
+    ) -> bool:
+        """Whether a strategy after this one in `capability`, which holds it, would be asked to compact."""
+        if capability is self or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+            return False
+        # It holds this one, like the run's root, a group or a wrapper around `Coder`: look at what it holds, in
+        # dispatch order. A `ClearToolResults` holds nothing, so only a wrapper or a combined capability gets here.
+        if isinstance(capability, WrapperCapability):
+            return self._serving_after_self(capability.wrapped, cap_ctx, declined)
+        assert isinstance(capability, CombinedCapability)
+        children: Sequence[AbstractCapability[AgentDepsT]] = capability._dispatch  # pyright: ignore[reportPrivateUsage]
+        for index, child in enumerate(children):
+            if _serves_compaction_for(child, (self,)):
+                return self._serving_after_self(child, cap_ctx, declined) or any(
+                    self._would_compact(later, cap_ctx, declined) for later in children[index + 1 :]
+                )
+        return False  # pragma: lax no cover
+
+    @staticmethod
+    def _would_compact(
+        capability: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        declined: Sequence[AbstractCapability[Any]],
+    ) -> bool:
+        """Whether core would ask `capability`, unless it's in `declined`, to compact, by its own dispatch rule."""
+        return (
+            capability._has_compact_history
+            and not _serves_compaction_for(capability, declined)
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compact_history(cap_ctx)
+        )
 
 
 @dataclass
@@ -291,7 +374,6 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; pass `working_dir` or attach a workspace capability instead.
         working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
             on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
             at its start.
@@ -365,7 +447,6 @@ class Coder(CombinedCapability[AgentDepsT]):
 
     def __init__(
         self,
-        workspace: str | Path | None = None,
         *,
         working_dir: str | Path | None = None,
         instructions: str | None = None,
@@ -385,14 +466,6 @@ class Coder(CombinedCapability[AgentDepsT]):
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
         delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
-        if workspace is not None:
-            warn_argument_ignored(
-                'Coder',
-                'workspace',
-                "the project directory is the workspace's working directory; pass "
-                f'`working_dir={str(workspace)!r}` (or attach a sandbox) instead.',
-                stacklevel=3,
-            )
         bundled_repo_context = (
             repo_context
             if isinstance(repo_context, RepoContext)
@@ -440,10 +513,16 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
-        clear_tool_results = ClearToolResults[AgentDepsT]()
+        # Clearing a few results rewrites the cached prompt only to cross the threshold again soon. Wait until
+        # clearing frees a quarter of the history: at Anthropic's 1h cache-write price, reading a quarter less from
+        # cache repays a whole-prompt rewrite in about 76 requests. Past 90% of the window, clear whatever we can.
+        # The id keeps it in traces, which leave out a private piece without one, and apart from a standalone
+        # `ClearToolResults`.
+        clear_tool_results = _CoderClearToolResults[AgentDepsT](id='coder_clear_tool_results', min_clear_fraction=0.25)
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
-            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
+            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold,
+            # and the other requests go to the strategies next to `Coder`, if any, wherever they're listed.
             _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
@@ -466,14 +545,14 @@ class Coder(CombinedCapability[AgentDepsT]):
         super().__init__(capabilities)
 
     # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
-    # form for a configured part or a `TaskControl`, whose transport is a live object. `*args`/`**kwargs`, which the
-    # schema leaves out, still pass the deprecated `workspace` and a Python spec's `task_control` on. A configured
-    # part passed here from Python still loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `**kwargs`, which the schema
+    # leaves out, still passes a Python spec's `task_control` on. A configured part passed here from Python still
+    # loads, but is typed only on the constructor, so build `Coder(...)` for that.
     # A subclass loads through the default `from_spec`.
     @classmethod
     def from_spec(
         cls,
-        *args: Any,
+        *,
         working_dir: str | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
@@ -491,7 +570,6 @@ class Coder(CombinedCapability[AgentDepsT]):
     ) -> Coder[Any]:
         """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
         return cls(
-            *args,
             working_dir=working_dir,
             instructions=instructions,
             autonomy=autonomy,

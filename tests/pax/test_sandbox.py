@@ -128,7 +128,6 @@ from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.shell_parts import ShellOutputPart
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.function_model_prefix import REQUEST_SCOPED_PROMPT_DROPPED
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -1048,7 +1047,6 @@ async def test_runs_use_the_sandbox(checkout: Path, provider: FakeProvider) -> N
     assert result.response.workspace_ref == WorkspaceRef(provider='fake', id='sbx-1')
 
 
-@pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
 async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: FakeProvider) -> None:
     """`coder`'s `report_stale_files` reads a sandboxed conversation's files in the sandbox, not the checkout."""
     from tests.pax.test_coder_plugin import coder_capabilities, notices, reads_then_answers
@@ -1066,12 +1064,9 @@ async def test_stale_file_notices_check_the_sandbox(checkout: Path, provider: Fa
     readme = anyio.Path(provider.folder(WorkspaceRef(provider='fake', id='sbx-1'))) / 'README.md'
     await readme.write_text('edited in the sandbox\n')
     await session.prompt('and now?')
-    changed = (
-        'These files changed in the workspace after you last read or wrote them, so what you saw of them is out of '
-        'date. Read them again before relying on them or editing them:\n- `README.md`'
-    )
-    # The first exchange is the sandbox's own note; each prompt then reads and answers.
-    assert notices(session.messages) == [[], [], [], [], [], [changed], []]
+    # The first exchange is the sandbox's own note; each prompt then reads and answers. The re-read withdraws the
+    # statement, which reaches the model in the user turn, so the model reads once more before it answers.
+    assert notices(session.messages) == [[], [], [], [], [], ['Changed:\n- `README.md`'], [None], []]
 
 
 def sandboxed_shell(
@@ -1129,7 +1124,10 @@ async def test_shell_lines_run_in_the_sandbox(checkout: Path, provider: FakeProv
     assert await shell.run() == 'exit'
 
     text = output.getvalue()
-    assert f'Runs in the Fake sandbox; command and output saved for the next prompt\n{folder}\nDone (' in text
+    assert (
+        'Runs in the Fake sandbox; command and output saved for the next prompt\n'
+        f'Exit status included; stdout and stderr cut at 100,000 characters each\n{folder}\nDone ('
+    ) in text
     assert str(checkout.resolve()) not in text
     assert '!! needs this terminal, which the Fake sandbox does not have. Nothing ran.' in text
     cut = f'{"x" * 100_000}\n[Output truncated after 100000 characters]\n'

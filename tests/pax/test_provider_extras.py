@@ -33,8 +33,10 @@ EXCLUDED: dict[str, str] = {
     'xai-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'elevenlabs-agents-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'elevenlabs-realtime': 'Speech-to-speech sessions, which Pax does not run.',
+    'fishaudio-agents-realtime': 'Speech-to-speech sessions, which Pax does not run.',
     'mcp': 'Installed by default.',
     'mcp-tasks': 'Explicit MCP task execution pulls the FastMCP server stack; Pax does not use it.',
+    'mcp-skills': 'Skills that MCP servers publish, which Pax does not turn on with `include_skills`.',
     'evals': 'Pydantic Evals, which Pax does not use.',
     'ui': 'UI adapters mounted in your own app; Pax serves its own web UI.',
     'ag-ui': 'UI adapters mounted in your own app; Pax serves its own web UI.',
@@ -46,7 +48,7 @@ EXCLUDED: dict[str, str] = {
     'hatchet': 'Durable execution, which Pax does not use.',
     'spec': 'YAML agent specs, which Pax does not load.',
     'jsonschema': '`StructuredDict(validate=True)`, which Pax does not use.',
-    'claude-agent': 'A model for your own code that runs on your own Claude subscription; Pax does not offer it.',
+    'claude-agent': '170 MB, so `/login claude-agent` installs it on demand; for your own use only, as its docs page says.',
 }
 """The `pydantic-ai-slim` extras Pax does not mirror, each with the reason."""
 

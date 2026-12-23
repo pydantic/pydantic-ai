@@ -655,14 +655,10 @@ def _plugins(app: FastAPI, service: WebService) -> None:
     async def plugins() -> list[PluginRow]:
         return _run(service.plugins)
 
-    # Before the action route, which would otherwise take `settings` and `menu` for actions.
+    # Before the action route, which would otherwise take `settings` for an action.
     @app.post('/api/plugins/{name}/settings', status_code=204)
     async def settings(name: str, body: PluginChanges) -> None:
         await _wait(service.configure_plugin(name, body.changes, body.reset))
-
-    @app.post('/api/plugins/{name}/menu', status_code=204)
-    async def menu(name: str) -> None:
-        _run(lambda: service.open_plugin_menu(name))
 
     @app.get('/api/plugins/{name}/fields')
     async def fields(name: str, path: MenuPath = ()) -> MenuInfo:

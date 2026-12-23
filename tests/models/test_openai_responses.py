@@ -18367,6 +18367,74 @@ async def test_openai_responses_stateless_compaction_leaves_another_model_to_the
     assert result.compactions[0].handler == 'summarize'
 
 
+async def test_openai_responses_stateless_compaction_never_stores_a_request_only_change(allow_model_requests: None):
+    """A hook's change to this request only is sent, but neither compacted nor stored (#11637).
+
+    Not a VCR test: the claim is about what each of two calls is given, which the stubs record.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    @dataclass
+    class Reminder(AbstractCapability[Any]):
+        """Adds a reminder to a copy of the last request, for this request only, like `Planning`."""
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            *earlier, last = request_context.messages
+            request_context.messages = [*earlier, replace(last, parts=[*last.parts, UserPromptPart('REMINDER')])]
+            return request_context
+
+    client = MockOpenAIResponses.create_mock(
+        response_message(
+            [
+                ResponseOutputMessage(
+                    id='msg_1',
+                    content=[ResponseOutputText(text='Hola.', type='output_text', annotations=[])],
+                    role='assistant',
+                    status='completed',
+                    type='message',
+                )
+            ]
+        )
+    )
+    compacted: list[Any] = []
+
+    async def fake_compact(**kwargs: Any) -> CompactedResponse:
+        compacted.append(kwargs['input'])
+        return CompactedResponse(
+            id='resp-compact',
+            created_at=0,
+            object='response.compaction',
+            output=[ResponseCompactionItem(id='comp-1', encrypted_content='encrypted', type='compaction')],
+            usage=ResponseUsage.model_construct(input_tokens=1, output_tokens=1, total_tokens=2),
+        )
+
+    model = OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client))
+    model.client.responses.compact = fake_compact
+    agent = Agent(model, capabilities=[Reminder(), OpenAICompaction(message_count_threshold=2)])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('a')], provider_name='openai'),
+    ]
+    result = await agent.run('second', message_history=history)
+
+    # The compaction is made from the history, without the reminder.
+    assert compacted == snapshot([[{'role': 'user', 'content': 'first'}, {'role': 'assistant', 'content': 'a'}]])
+    # The request sent after it still has the reminder.
+    assert get_mock_responses_kwargs(client)[0]['input'] == snapshot(
+        [
+            {'id': 'comp-1', 'encrypted_content': 'encrypted', 'type': 'compaction'},
+            {'role': 'user', 'content': 'second'},
+            {'role': 'user', 'content': 'REMINDER'},
+        ]
+    )
+    # The history never does.
+    assert [
+        part.content for message in result.all_messages() for part in message.parts if isinstance(part, UserPromptPart)
+    ] == ['second']
+
+
 async def test_openai_responses_phase_non_streamed(allow_model_requests: None):
     """`phase` on ResponseOutputMessage is captured into TextPart.provider_details."""
     c = response_message(
@@ -18939,6 +19007,7 @@ async def test_background_mode_vcr(allow_model_requests: None, openai_api_key: s
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_06a562f31ab7703300698b9df109c481979ebf760b2ff5fc75',
                 finish_reason='stop',
@@ -19004,6 +19073,7 @@ async def test_background_mode_reasoning_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_047f9036fb333784006a5fe9db456c819095d041b89bf6629e',
                 finish_reason='stop',
@@ -19075,6 +19145,7 @@ async def test_background_mode_with_tool_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_01b4d93abce33afe00698b9df44be4819bb99fff16d77a0236',
                 finish_reason='stop',
@@ -19120,6 +19191,7 @@ async def test_background_mode_with_tool_vcr(allow_model_requests: None, openai_
                     'timestamp': IsDatetime(),
                     'background': True,
                     'service_tier': 'default',
+                    'completed_at': IsDatetime(),
                 },
                 provider_response_id='resp_0e6b15873828668f00698b9df63cb08196a7f29ecc4788d6b6',
                 finish_reason='stop',
@@ -19180,6 +19252,7 @@ async def test_background_mode_streaming_vcr(allow_model_requests: None, openai_
                 provider_details={
                     'timestamp': IsDatetime(),
                     'background': True,
+                    'completed_at': IsDatetime(),
                     'finish_reason': 'completed',
                     'service_tier': 'default',
                 },

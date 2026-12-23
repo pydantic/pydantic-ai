@@ -9,14 +9,14 @@ from dataclasses import KW_ONLY, dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
 import anyio
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolFailedError, ToolRetryError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart
@@ -24,13 +24,11 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai_harness._from_spec import use_default_from_spec
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._workspace import METADATA_DIR
 from pydantic_ai_harness.step_persistence._context import (
     IncrementalSaveHint,
     current_run_id,
     incremental_save_hint,
-    live_run_history,
 )
 from pydantic_ai_harness.step_persistence._events import SnapshotSavedEvent
 from pydantic_ai_harness.step_persistence._helpers import is_provider_valid
@@ -64,6 +62,23 @@ def _has_model_response(messages: list[ModelMessage]) -> bool:
 
 _EXACT_VALUE_TYPES = (str, bytes, int, float, bool, datetime, timedelta, date, time, Decimal, UUID)
 _MISSING = object()
+
+
+def _event_key(event_index: int, step_index: int, kind: EventKind, tool_call_id: str | None) -> str:
+    """The idempotency key of a step event, which a store applies once per run.
+
+    A tool call's event is keyed on its step, kind and call ID, which identify it on their own. The order its hook
+    runs in doesn't: parallel calls start and finish in whatever order they take, so a recovery that runs them again,
+    such as a retried Prefect flow taking cached results, could number them differently and append them a second time.
+    Any other event keeps the run's event sequence, which tells repeated events of one kind in a step apart and comes
+    out the same on replay, as those hooks run one at a time.
+
+    A call that runs its tool again within one step, such as a capability whose `wrap_tool_execute` calls its handler a
+    second time, records each kind of event once: the repeat has the same key.
+    """
+    if tool_call_id is not None:
+        return f'{step_index}:{kind}:{tool_call_id}'
+    return f'{event_index}:{step_index}:{kind}:'
 
 
 def _snapshot_key(snapshot_index: int, step_index: int, state: SnapshotState) -> str:
@@ -102,13 +117,52 @@ def _identical(a: object, b: object) -> bool:
             return False
 
 
+@dataclass
+class _LiveHistory:
+    """The run's live message list, held by reference, and the step of the boundary that last stashed it."""
+
+    messages: list[ModelMessage] | None = None
+    run_step: int = 0
+
+
 def _default_store_path(name: str) -> str:
     """`.pydantic-ai-harness/<name>`, or the old `.<name>` default while only that exists."""
     path, legacy = f'{METADATA_DIR}/{name}', f'.{name}'
     return legacy if Path(legacy).exists() and not Path(path).exists() else path
 
 
-@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
+def _freeze(previous: list[ModelMessage] | None, messages: list[ModelMessage]) -> tuple[list[ModelMessage], int]:
+    """Copy `messages` so later changes to the live history can't reach the saved one.
+
+    Messages identical to the previous snapshot's copy reuse that copy, so a step copies only
+    what changed or was added, and a store can recognize the unchanged prefix by identity. A message
+    the run changed in place (such as one marked interrupted) is copied again from there on.
+    """
+    previous = previous or []
+    shared = 0
+    for old, new in zip(previous, messages):
+        if not _identical(old, new):
+            break
+        shared += 1
+    return [*previous[:shared], *deepcopy(messages[shared:])], shared
+
+
+@dataclass
+class _RunLog:
+    """The sequences that key a run's writes, its last saved snapshot, and its open tool calls."""
+
+    events: int = 0
+    """How many events the run has recorded, which keys the next one."""
+    snapshots: int = 0
+    """How many snapshots the run has saved, which keys the next one."""
+    last_snapshot_messages: list[ModelMessage] | None = None
+    last_snapshot_key: str | None = None
+    last_snapshot_step: int | None = None
+    last_snapshot_state: SnapshotState | None = None
+    open_tool_calls: set[int] = field(default_factory=set[int])
+    """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
+
+
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
@@ -215,14 +269,16 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     a settled tool cycle inspectable; they do not make side effects safe to replay.
     """
 
-    _event_sequence: int = field(default=0, init=False, repr=False)
-    _snapshot_sequence: int = field(default=0, init=False, repr=False)
-    _last_snapshot_messages: list[ModelMessage] | None = field(default=None, init=False, repr=False)
-    _last_snapshot_key: str | None = field(default=None, init=False, repr=False)
-    _last_snapshot_step: int | None = field(default=None, init=False, repr=False)
-    _last_snapshot_state: SnapshotState | None = field(default=None, init=False, repr=False)
-    _open_tool_calls: set[int] = field(default_factory=set[int], init=False, repr=False)
-    """`id()` of each call whose `started` effect this run wrote and no terminal hook has finished yet."""
+    # Only hooks read and change it, in the run's own code, which a durable engine replays; the durable operations
+    # take the sequences as arguments. So the default `tool_access='refuse'` keeps it out of every durable unit's
+    # payload.
+    _log: ClassVar[CapabilityState[_RunLog]] = CapabilityState(_RunLog)
+
+    # Only hooks read and change it (`after_node_run` and `before_model_request` stash, `on_run_error` reads), in the
+    # run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload. It holds the live message list by reference, which a serialized copy couldn't.
+    _live_history: ClassVar[CapabilityState[_LiveHistory]] = CapabilityState(_LiveHistory)
+    """The live message list `on_run_error` saves the at-failure history from, held by the run."""
 
     @classmethod
     def from_spec(
@@ -332,6 +388,9 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         before the local run overwrites it, so a delegate's `parent_run_id`
         ends up pointing at its orchestrator's `run_id`.
 
+        The sequences that key the run's writes are per-run capability state, kept for each `for_run` copy apart
+        from the others.
+
         A separate `ContextVar` is needed because pydantic_ai's own
         cross-run signals (`RUN_ID_BAGGAGE_KEY` via OTel baggage,
         `RunContext.run_id`, and `_CURRENT_RUN_CONTEXT`) are single-slot:
@@ -431,9 +490,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
                 tool_name=tool_name,
                 error=error,
                 metadata=metadata,
-                # Hook order is deterministic under replay. The sequence distinguishes repeated
-                # events within one step, while the other fields keep the key inspectable.
-                idempotency_key=f'{event_index}:{step_index}:{kind}:{tool_call_id or ""}',
+                idempotency_key=_event_key(event_index, step_index, kind, tool_call_id),
             )
         )
 
@@ -446,8 +503,9 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         tool_name: str | None = None,
         error: str | None = None,
     ) -> None:
-        event_index = self._event_sequence
-        self._event_sequence += 1
+        log = self._log(ctx)
+        event_index = log.events
+        log.events += 1
         await self._append_event(
             run_id=self._effective_run_id(ctx),
             kind=kind,
@@ -492,8 +550,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             state=state,
             # The store scopes keys by run id. Within that scope the sequence distinguishes
             # separate save calls, step_index identifies the graph position, and state keeps
-            # settled and interrupted histories distinct. `for_run` creates the capability
-            # instance that owns this zero-based counter, so each run starts at zero. Replay
+            # settled and interrupted histories distinct. The zero-based counter is per-run
+            # capability state, so each run starts at zero. Replay
             # executes the same saves in order and regenerates the claimed key; a new save
             # advances to a key no earlier write has used.
             idempotency_key=_snapshot_key(snapshot_index, step_index, state),
@@ -514,21 +572,6 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             await store.save_snapshot(snapshot)
         finally:
             incremental_save_hint.reset(token)
-
-    def _freeze(self, messages: list[ModelMessage]) -> tuple[list[ModelMessage], int]:
-        """Copy `messages` so later changes to the live history can't reach the saved one.
-
-        Messages identical to the previous snapshot's copy reuse that copy, so a step copies only
-        what changed or was added, and a store can recognize the unchanged prefix by identity. A message
-        the run changed in place (such as one marked interrupted) is copied again from there on.
-        """
-        previous = self._last_snapshot_messages or []
-        shared = 0
-        for old, new in zip(previous, messages):
-            if not _identical(old, new):
-                break
-            shared += 1
-        return [*previous[:shared], *deepcopy(messages[shared:])], shared
 
     @durable_operation('record_tool_effect')
     async def _record_tool_effect(self, run_id: str, tool_call_id: str, tool_name: str) -> None:
@@ -570,11 +613,9 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> AgentRunResult[Any]:
         """Push this run's id onto the contextvar so nested delegates can read it."""
         token = current_run_id.set(self._effective_run_id(ctx))
-        history_token = live_run_history.set(None)
         try:
             return await handler()
         finally:
-            live_run_history.reset(history_token)
             current_run_id.reset(token)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -611,7 +652,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         `after_run` `ctx.run_step` is reset to 0 -- so re-saving would both
         duplicate the tail and stamp a misleading `step_index`. We save only
         when the final content differs from the newest boundary snapshot,
-        including same-length rewrites. The comparison uses per-run copied
+        including same-length rewrites. The comparison uses per-run capability
         state, not an external store read which could change under durable replay.
 
         That covers a run which reached no provider-valid boundary at all, and
@@ -621,7 +662,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         """
         messages = result.all_messages()
         if is_provider_valid(messages):
-            step = self._last_snapshot_step if self._last_snapshot_step is not None else ctx.run_step
+            last_step = self._log(ctx).last_snapshot_step
+            step = last_step if last_step is not None else ctx.run_step
             await self._save_continuable_snapshot(ctx, list(messages), step)
         await self._record_event(ctx, kind='run_completed')
         return result
@@ -645,8 +687,12 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         the next boundary on, the stashed reference is the live list. The
         stashed `run_step` is the last completed boundary's, so an error
         snapshot's `step_index` can lag the failing request by one.
+
+        The stash is per-run capability state, so a run starts without one and never sees a prior or nested run's.
         """
-        live_run_history.set((ctx.messages, ctx.run_step))
+        live = self._live_history(ctx)
+        live.messages = ctx.messages
+        live.run_step = ctx.run_step
 
     async def _save_continuable_snapshot(
         self,
@@ -656,17 +702,18 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         state: SnapshotState = 'complete',
     ) -> None:
         """Save and announce a snapshot, unless it repeats the last one saved."""
-        previous = self._last_snapshot_messages
-        frozen, unchanged_prefix = self._freeze(messages)
+        log = self._log(ctx)
+        previous = log.last_snapshot_messages
+        frozen, unchanged_prefix = _freeze(previous, messages)
         if (
             previous is not None
-            and state == self._last_snapshot_state
+            and state == log.last_snapshot_state
             and unchanged_prefix == len(messages) == len(previous)
         ):
             return
         run_id = self._effective_run_id(ctx)
-        snapshot_index = self._snapshot_sequence
-        self._snapshot_sequence += 1
+        snapshot_index = log.snapshots
+        log.snapshots += 1
         await self._persist_snapshot(
             run_id=run_id,
             step_index=step_index,
@@ -677,14 +724,14 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             state=state,
             snapshot_index=snapshot_index,
             unchanged_prefix=unchanged_prefix,
-            parent_idempotency_key=self._last_snapshot_key,
+            parent_idempotency_key=log.last_snapshot_key,
         )
         # Rebuilt on durable replay even when the operation body is journaled. Reading
         # the external store here would make replay take different save branches.
-        self._last_snapshot_messages = frozen
-        self._last_snapshot_key = _snapshot_key(snapshot_index, step_index, state)
-        self._last_snapshot_step = step_index
-        self._last_snapshot_state = state
+        log.last_snapshot_messages = frozen
+        log.last_snapshot_key = _snapshot_key(snapshot_index, step_index, state)
+        log.last_snapshot_step = step_index
+        log.last_snapshot_state = state
         await ctx.emit(
             SnapshotSavedEvent(
                 persistence_run_id=run_id,
@@ -720,12 +767,11 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         # Shielded so an `anyio` scope cancelling the run cannot cut these writes. No deadline: under
         # Temporal, `anyio`'s deadline becomes a durable timer, which breaks replay of earlier histories.
         with anyio.CancelScope(shield=True):
-            stashed = live_run_history.get()
-            if stashed is not None:
-                messages, step_index = stashed
-                captured = list(messages)
+            live = self._live_history(ctx)
+            if live.messages is not None:
+                captured = list(live.messages)
                 if _has_model_response(captured) or (self.capture_frontier and captured):
-                    await self._save_continuable_snapshot(ctx, captured, step_index, _snapshot_state(captured))
+                    await self._save_continuable_snapshot(ctx, captured, live.run_step, _snapshot_state(captured))
             await self._record_event(ctx, kind='run_failed', error=repr(error))
         raise error
 
@@ -738,12 +784,13 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             self._stash_live_history(ctx)
             messages = list(ctx.messages)
             state = _snapshot_state(messages)
-            saved = self._last_snapshot_messages
+            log = self._log(ctx)
+            saved = log.last_snapshot_messages
             # The preceding `CallToolsNode` saved the pending request before `_prepare_request` stamped
             # per-request metadata (`timestamp`, `run_id`, `conversation_id`, `instructions`); skip the
             # frontier write unless content changed (for example via `ProcessHistory` redaction or compaction).
             matches_pending = (
-                state == self._last_snapshot_state
+                state == log.last_snapshot_state
                 and saved is not None
                 and len(messages) == len(saved)
                 and bool(messages)
@@ -796,7 +843,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     ) -> dict[str, Any]:
         run_id = self._effective_run_id(ctx)
         await self._record_tool_effect(run_id, call.tool_call_id, tool_def.name)
-        self._open_tool_calls.add(id(call))
+        self._log(ctx).open_tool_calls.add(id(call))
         await self._record_event(
             ctx,
             kind='tool_call_started',
@@ -814,7 +861,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         result: Any,
     ) -> Any:
-        self._open_tool_calls.discard(id(call))
+        self._log(ctx).open_tool_calls.discard(id(call))
         run_id = self._effective_run_id(ctx)
         await self._finish_tool_effect(run_id, call.tool_call_id, tool_def.name, 'completed')
         await self._record_event(
@@ -834,7 +881,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         args: dict[str, Any],
         error: Exception,
     ) -> Any:
-        self._open_tool_calls.discard(id(call))
+        self._log(ctx).open_tool_calls.discard(id(call))
         await self._record_tool_failure(ctx, call, tool_def, error)
         raise error
 
@@ -857,14 +904,15 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         and its terminal hook, so a retry raised after `after_tool_execute` recorded `completed`, or
         before `started` was written, leaves the ledger as it is.
         """
+        open_tool_calls = self._log(ctx).open_tool_calls
         try:
             return await handler(args)
         except (ToolRetryError, ToolFailedError, ModelRetry, ToolFailed, ValidationError) as error:
-            if id(call) in self._open_tool_calls:
+            if id(call) in open_tool_calls:
                 await self._record_tool_failure(ctx, call, tool_def, error)
             raise
         finally:
-            self._open_tool_calls.discard(id(call))
+            open_tool_calls.discard(id(call))
 
     async def _record_tool_failure(
         self,

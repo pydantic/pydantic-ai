@@ -1,5 +1,6 @@
 """Conversation state and run-scoped capability plugins."""
 
+import asyncio
 import logging
 import os
 import sqlite3
@@ -22,10 +23,11 @@ from copy import copy as shallow_copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
-from typing import Generic, Literal, TypeVar, cast
+from time import monotonic
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
-from anyio import Lock, get_cancelled_exc_class, move_on_after, to_thread
+from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
 
 from pydantic_ai import (
     Agent,
@@ -143,7 +145,6 @@ from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checkout, project_identity
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
-from pydantic_ai_pax.runtime.saved_metadata import saved_metadata
 from pydantic_ai_pax.runtime.search_index import SearchIndex
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
@@ -160,6 +161,9 @@ from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs, WriteDiff, Wri
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.prompt.interrupts import CancelStage
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 
 DepsT = TypeVar('DepsT')
 OutputT = TypeVar('OutputT')
@@ -988,6 +992,15 @@ class ModelDefaults(AbstractCapability[DepsT]):
             return settings_beneath(defaults, own)
 
         return resolve
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Drop the persistent reasoning deadline beside a reasoning effort, which core refuses: the effort wins."""
+        settings = cast('OpenAIResponsesModelSettings', request_context.model_settings or {})
+        if settings.get('openai_reasoning_effort') is None or not settings.get('openai_reasoning_deadline'):
+            return request_context
+        return replace(request_context, model_settings={**settings, 'openai_reasoning_deadline': None})
 
 
 @dataclass
@@ -1818,6 +1831,16 @@ def _steering_text(part: UserPromptPart) -> str:
     return ' '.join(item if isinstance(item, str) else '[image]' for item in part.content)
 
 
+def _steering_parts(requests: Sequence[ModelRequest]) -> list[UserPromptPart]:
+    """The prompt parts of each steering request in `requests`, in order."""
+    return [part for request in requests for part in request.parts if isinstance(part, UserPromptPart)]
+
+
+def _steering_texts(requests: Sequence[ModelRequest]) -> list[str]:
+    """The text of each steering prompt in `requests`, in order."""
+    return [_steering_text(part) for request in requests for part in request.parts if isinstance(part, UserPromptPart)]
+
+
 def _first_title(text: str | None) -> str:
     """A new conversation's title: its first prompt's printable text on one line, cut to 64 characters."""
     printable = ''.join(c for c in (text or '') if c.isprintable() or c.isspace())
@@ -1985,7 +2008,7 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
         """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
         self.project_instructions: Callable[[], ProjectInstructions[DepsT] | None] = lambda: None
-        """The project file's `instructions` you have not approved, added to each run as marked user-channel data."""
+        """The project file's `instructions` you have not approved, stated to each run as the repository's data."""
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
@@ -2030,14 +2053,22 @@ class Session(Generic[DepsT, OutputT]):
         self._last_context: RunContext[DepsT] | None = None
         """The running turn's latest context, kept past its stream to find the steering left in its queue."""
         self._pending_steering: list[ModelRequest] = []
-        self._steering_ids: set[str] = set()
+        self._steering_requests: dict[str, ModelRequest] = {}
+        """The steering enqueued in the running turn's run that it has not delivered yet, by enqueue ID."""
+        self._accepted_steering: list[ModelRequest] = []
+        """Every steering request the running turn accepted, in order."""
+        self._delivered_steering_parts: dict[int, tuple[ModelRequestPart, ...]] = {}
+        """The parts each accepted steering request put in the running turn's history when delivered, by request id."""
+        self._completed_run: str | None = None
+        """The run of the last turn that completed, whose history holds everything it delivered."""
         self._delivered_steering = 0
-        self.on_unread_steering: Callable[[Sequence[str]], bool] | None = None
-        """Called when a turn ends with steering its model never read, with that steering's text; returns whether it was reported."""
-        self.steering_reported = False
-        """Whether `on_unread_steering` reported the last turn's unread steering, so `close()` doesn't list it again."""
+        self._steering_delivered_at = 0.0
+        self._held_steering: list[ModelRequest] = []
+        """The steering the last turn's model never read, as the turn ended first, which the next prompt sends first."""
+        self.on_unread_steering: Callable[[Sequence[str]], None] | None = None
+        """Called with the text of the steering held for the next prompt when a new or resumed conversation drops it."""
         self.unread_steering: list[str] = []
-        """The steering the last turn's model never read, as the turn ended first; a new or resumed conversation clears it."""
+        """The text of the steering held for the next prompt; a new or resumed conversation drops it."""
         self.unknown_outcome_calls: tuple[str, ...] = ()
         """The tools whose calls the last turn left running when it failed or was cancelled, with no recorded outcome.
 
@@ -2267,7 +2298,7 @@ class Session(Generic[DepsT, OutputT]):
             self._messages = []
             self._checkpoint.reset()
             self._auxiliary_usage.clear()
-            self.unread_steering = []
+            self._drop_held_steering()
             # Peer messages were addressed to the conversation this replaces.
             self.peer_input.pending.clear()
             telemetry.record('conversation cleared', messages=cleared)
@@ -2335,7 +2366,7 @@ class Session(Generic[DepsT, OutputT]):
             if self.write_diffs is not None:
                 await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
-            self.unread_steering = []
+            self._drop_held_steering()
             self.peer_input.pending.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
@@ -2396,8 +2427,10 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
-            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
+            # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
+            # from before this replacement, isn't refused as changed in another process.
+            self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
             self._unsaved_turn = False
         self._messages = list(messages)
         if self.write_diffs is not None:
@@ -2611,7 +2644,7 @@ class Session(Generic[DepsT, OutputT]):
             if forking is None and self.write_diffs is not None:
                 await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
-            self.unread_steering = []
+            self._drop_held_steering()
             self.peer_input.pending.clear()
             self._record_resumed = partial(
                 telemetry.record,
@@ -2714,10 +2747,49 @@ class Session(Generic[DepsT, OutputT]):
             await to_thread.run_sync(self.write_diffs.sync_store)
         if self.conversations is None:
             return
-        self.summary = await self.conversations.save(
-            summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None), messages=self._messages
+        self.summary = await self._committed(
+            self.conversations.save(
+                summary=replace(self.summary, outcome=outcome, model=self.model, owner_pid=None),
+                messages=self._messages,
+            )
         )
         self._unsaved_turn = False
+
+    async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
+        """Await a store write of this conversation, keeping the revision it committed if cancelled meanwhile.
+
+        Esc and Ctrl+C cancel a turn, or a command such as `/compact`, with `Task.cancel`, which the shield around the
+        store's worker thread doesn't stop: the thread commits while the caller moves on. The session would then keep
+        the revision from before that commit, and every later save of the conversation would be refused as changed in
+        another process.
+
+        So the write runs in a task of its own, and a cancelled caller cancels it through anyio instead: a write that
+        hasn't reached the worker thread, or that is stuck, ends at once, while the store's shield lets a commit in
+        that thread finish, and its revision is kept.
+        """
+        scope = CancelScope()
+
+        async def run() -> ConversationSummary | None:
+            with scope:
+                return await write
+            return None
+
+        writing = asyncio.ensure_future(run())
+        try:
+            saved = await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            scope.cancel()
+            # Waited out as `Interrupts.run` waits out a cancelled operation: the shield stops anyio cancelling
+            # this wait again on every await, and a second `Task.cancel` is absorbed.
+            with CancelScope(shield=True):
+                while not writing.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait({writing})
+            with suppress(Exception):  # A write that failed committed nothing to keep.
+                self.summary = writing.result() or self.summary
+            raise
+        assert saved is not None, 'only a cancelled turn cancels the write'
+        return saved
 
     async def _save_completed_turn(self) -> None:
         """Save a finished turn; while another Pax holds the database too long, keep it to save later instead.
@@ -3006,16 +3078,16 @@ class Session(Generic[DepsT, OutputT]):
             await self._close_retired_models(all_of_them=True)
 
     def steering_status(self) -> str:
-        """The footer divider's steering label: pending, not delivered after the turn, or delivered this turn.
+        """The footer divider's steering label: pending, held for the next prompt, or recently delivered.
 
         Empty when there's none. Delivered means included in history, not acknowledged by the provider. The delivered
-        count stays after the turn ends, until the next prompt starts.
+        count covers the whole turn; it clears a few seconds after the last delivery, or when the turn ends.
         """
-        if count := len(self._pending_steering) + len(self._steering_ids):
+        if count := len(self._pending_steering) + len(self._steering_requests):
             return f'Steering at next checkpoint: {count}'
-        if self.unread_steering and not self.running:
-            return f'Not delivered: {len(self.unread_steering)}. Recall and retry.'
-        if self._delivered_steering:
+        if self._held_steering and not self.running:
+            return f'Steering held for your next prompt: {len(self._held_steering)}'
+        if self._delivered_steering and monotonic() - self._steering_delivered_at < 5:
             return f'Steering delivered: {self._delivered_steering}'
         return ''
 
@@ -3037,7 +3109,8 @@ class Session(Generic[DepsT, OutputT]):
                 self._steering_closed = True
                 return False
             assert enqueue_id is not None
-            self._steering_ids.add(enqueue_id)
+            self._steering_requests[enqueue_id] = request
+        self._accepted_steering.append(request)
         # Only steering the run accepted counts as what the user typed for this turn.
         typed = self.typed_prompt
         self.typed_prompt = [*([typed] if isinstance(typed, str) else typed or ()), *content]
@@ -3358,13 +3431,13 @@ class Session(Generic[DepsT, OutputT]):
         assert self.conversations is not None
         for _ in range(_RUNNING_SAVE_ATTEMPTS - 1):
             try:
-                return await self.conversations.save(summary=summary, messages=messages)
+                return await self._committed(self.conversations.save(summary=summary, messages=messages))
             except sqlite3.OperationalError as exc:
                 if not is_lock_error(exc):
                     raise
                 # Below `WARNING`, so `logging` does not print it over the live display.
                 logging.getLogger(__name__).info('Could not save the running turn yet; trying again: %s', exc)
-        return await self.conversations.save(summary=summary, messages=messages)
+        return await self._committed(self.conversations.save(summary=summary, messages=messages))
 
     async def prompt(
         self,
@@ -3421,26 +3494,30 @@ class Session(Generic[DepsT, OutputT]):
         extra_parts = tuple(
             UserPromptPart(_prompt_content(extra_text, extra_images)) for extra_text, extra_images in extra_prompts
         )
-        prompt_parts = (*primary_parts, *extra_parts)
+        typed_parts = (*primary_parts, *extra_parts)
+        # Steering an earlier turn never read goes first, as new input: the saved history stays as it was saved.
+        carried = self._take_held_steering(typed_parts, pending=self.pending_deferred)
+        prompt_parts = (*_steering_parts(carried), *typed_parts)
         content: str | Sequence[UserContent] | None = _combined_prompt(prompt_parts) if prompt_parts else None
         effective_text = text if text is not None else (extra_prompts[0][0] if extra_prompts else None)
         self.typed_prompt = content
         self._running = self._in_turn = True
         cancelled = False
+        run_id = str(uuid4())
+        submitted = [ModelRequest(parts=list(prompt_parts))] if prompt_parts else []
         try:
             if model is not None:
                 _refuse_override_if_group(self.plugins, stock=isinstance(self._base_agent, StockAgent))
-            submitted = [ModelRequest(parts=list(prompt_parts))] if prompt_parts else []
             pending = self._checkpoint.take()
             deferred_results = (
                 unanswered_deferred_results(pending) if pending is not None and content is not None else None
             )
-            self._delivered_steering = 0
             self._accepting_steering = True
             self.unknown_outcome_calls = ()
             with session_context(self.summary.id), self._folder_authority():
                 return await self._execute_prompt_turn(
                     effective_text,
+                    run_id=run_id,
                     previous=self._messages,
                     submitted=submitted,
                     content=content,
@@ -3456,13 +3533,14 @@ class Session(Generic[DepsT, OutputT]):
             raise
         finally:
             # The teardown owner: `_running` clears only here, together with the models settle, so a
-            # second prompt cannot enter its models while this turn's stack is still closing. Held
-            # steering was already named for close in `_execute_prompt_turn`'s finally.
+            # second prompt cannot enter its models while this turn's stack is still closing.
+            self._hold_unsaved_steering(carried, run_id=run_id, submitted=submitted)
             self._accepting_steering = self._steering_closed = False
             self._checkpoint.end_turn()
             self._run_context = self._last_context = None
             self._pending_steering.clear()
-            self._steering_ids.clear()
+            self._steering_requests.clear()
+            self._delivered_steering = 0
             self._running = False
             self.typed_prompt = None
             if cancelled and self.on_cancel_stage is not None:
@@ -3475,6 +3553,7 @@ class Session(Generic[DepsT, OutputT]):
         self,
         text: str | None,
         *,
+        run_id: str,
         previous: Sequence[ModelMessage],
         submitted: list[ModelRequest],
         content: str | Sequence[UserContent] | None,
@@ -3487,84 +3566,76 @@ class Session(Generic[DepsT, OutputT]):
     ) -> AgentRunResult[OutputT]:
         """Save and run one submitted turn; `prompt` owns turn setup and the teardown `finally`."""
         try:
-            run_id = str(uuid4())
+            await self._begin_turn(
+                run_id=run_id,
+                text=text,
+                content=content,
+                previous=previous,
+                submitted=submitted,
+                pending=pending,
+                deferred_results=deferred_results,
+            )
+        except get_cancelled_exc_class() as cancelled:
+            self._checkpoint.requests = pending
+            await self._save_cancelled_turn(cancelled, [*previous, *submitted], run_id=run_id)
+            raise
+        except Exception:
+            # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
+            # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
+            # prompt still fails it closed instead of running on top of unprocessed tool calls.
+            self._checkpoint.requests = pending
+            raise
+        turn_model: str | None = model or self.model
+        with (
+            capture_run_messages() as messages,
+            self.delegations.bind() if self.delegations is not None else nullcontext(),
+        ):
             try:
-                await self._begin_turn(
-                    run_id=run_id,
-                    text=text,
-                    content=content,
+                # The first save titles a new conversation. Inside the handlers below, so a
+                # failed or cancelled observer still finalizes the `running` head saved above.
+                await self._publish()
+                run_model, active_models, capabilities, workspace = await self._bind_prompt(
+                    text, previous, model=model, override_active=override_active
+                )
+                turn_model = run_model or self.model
+                if len(prompt_parts) > 1 and not _would_flatten_group(capabilities):
+                    capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
+                if content is not None and self._monty_notes:
+                    # Monty holds what the user's cells did; tell the model before this prompt.
+                    capabilities.append(MontyCellNotes(self._take_monty_notes))
+                self._checkpoint.tracking = True
+                result = await self._run_prompt_turn(
+                    content,
                     previous=previous,
-                    submitted=submitted,
-                    pending=pending,
+                    run_model=run_model,
+                    active_models=active_models,
+                    model=model,
+                    override_active=override_active,
+                    model_settings=model_settings,
+                    run_id=run_id,
+                    capabilities=capabilities,
+                    workspace=workspace,
                     deferred_results=deferred_results,
                 )
+                self._close_steering()
+                self._messages = result.all_messages()
+                self._completed_run = run_id
+                if self.model_cooldowns is not None:
+                    self.model_cooldowns.clear_after(result.response, run_model or self.model)
+                await self._save_completed_turn()
+                await self._checkpoint.clear()
+                return result
             except get_cancelled_exc_class() as cancelled:
-                self._checkpoint.requests = pending
-                await self._save_cancelled_turn(cancelled, [*previous, *submitted], run_id=run_id)
+                captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
+                await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
                 raise
-            except Exception:
-                # Ownership stays with the caller until `_begin_turn` succeeds: a strict-delete lock
-                # error (or a locked running-turn save) must keep the pause in memory, so a follow-up
-                # prompt still fails it closed instead of running on top of unprocessed tool calls.
-                self._checkpoint.requests = pending
+            except SkipModelRequest as skip:
+                refused = self._with_skip_response(skip, messages, run_id=run_id)
+                await self._save_failed_turn(skip, refused, run_id=run_id, model_name=turn_model)
                 raise
-            turn_model: str | None = model or self.model
-            with (
-                capture_run_messages() as messages,
-                self.delegations.bind() if self.delegations is not None else nullcontext(),
-            ):
-                try:
-                    # The first save titles a new conversation. Inside the handlers below, so a
-                    # failed or cancelled observer still finalizes the `running` head saved above.
-                    await self._publish()
-                    run_model, active_models, capabilities, workspace = await self._bind_prompt(
-                        text, previous, model=model, override_active=override_active
-                    )
-                    turn_model = run_model or self.model
-                    if len(prompt_parts) > 1 and not _would_flatten_group(capabilities):
-                        capabilities.insert(0, _SplitBatchedPrompt[DepsT](list(prompt_parts)))
-                    if content is not None and self._monty_notes:
-                        # Monty holds what the user's cells did; tell the model before this prompt.
-                        capabilities.append(MontyCellNotes(self._take_monty_notes))
-                    self._checkpoint.tracking = True
-                    result = await self._run_prompt_turn(
-                        content,
-                        previous=previous,
-                        run_model=run_model,
-                        active_models=active_models,
-                        model=model,
-                        override_active=override_active,
-                        model_settings=model_settings,
-                        run_id=run_id,
-                        capabilities=capabilities,
-                        workspace=workspace,
-                        deferred_results=deferred_results,
-                    )
-                    self._close_steering()
-                    self._messages = result.all_messages()
-                    if self.model_cooldowns is not None:
-                        self.model_cooldowns.clear_after(result.response, run_model or self.model)
-                    await self._save_completed_turn()
-                    await self._checkpoint.clear()
-                    return result
-                except get_cancelled_exc_class() as cancelled:
-                    captured = _cancelled_messages(messages, previous=previous, submitted=submitted, run_id=run_id)
-                    await self._save_cancelled_turn(cancelled, captured, run_id=run_id)
-                    raise
-                except SkipModelRequest as skip:
-                    refused = self._with_skip_response(skip, messages, run_id=run_id)
-                    await self._save_failed_turn(skip, refused, run_id=run_id, model_name=turn_model)
-                    raise
-                except Exception as exc:
-                    await self._save_failed_turn(exc, messages, run_id=run_id, model_name=turn_model)
-                    raise
-        finally:
-            # Name held steering for close while pending and the last run context are still
-            # readable; `prompt`'s teardown clears them after this.
-            self.unread_steering = self._unread_steering()
-            self.steering_reported = bool(
-                self.unread_steering and self.on_unread_steering and self.on_unread_steering(self.unread_steering)
-            )
+            except Exception as exc:
+                await self._save_failed_turn(exc, messages, run_id=run_id, model_name=turn_model)
+                raise
 
     def _with_skip_response(
         self, skip: SkipModelRequest, messages: list[ModelMessage], *, run_id: str
@@ -3756,16 +3827,54 @@ class Session(Generic[DepsT, OutputT]):
         self._accepting_steering = False
         self._steering_closed = True
 
-    def _unread_steering(self) -> list[str]:
-        pending = self._last_context.pending_messages if self._last_context is not None else None
-        queued = [message for entry in pending or () for message in entry.messages]
-        return [
-            _steering_text(part)
-            for request in (*self._pending_steering, *queued)
-            if isinstance(request, ModelRequest) and saved_metadata(request.metadata, STEERING, FORMER_STEERING)
-            for part in request.parts
-            if isinstance(part, UserPromptPart)
-        ]
+    def _take_held_steering(
+        self, typed_parts: Sequence[UserPromptPart], *, pending: DeferredToolRequests | None
+    ) -> list[ModelRequest]:
+        """The held steering this turn's prompt sends first, so it is no longer held.
+
+        A turn without a typed prompt sends none, and neither does one resuming a pause for deferred tools, whose
+        first request carries the calls' results.
+        """
+        if not typed_parts or pending is not None:
+            return []
+        held, self._held_steering = self._held_steering, []
+        self.unread_steering = []
+        return held
+
+    def _hold_unsaved_steering(
+        self, carried: Sequence[ModelRequest], *, run_id: str, submitted: Sequence[ModelRequest]
+    ) -> None:
+        """Hold for the next prompt each steering request the turn carried or accepted that its saved history lacks.
+
+        Carried steering opens the turn's prompt, so the history holds it when it holds a message of the run, or the
+        prompt saved before the run began. Delivered steering is consumed once the turn completed, even if a capability
+        such as compaction rebuilt its parts. Other accepted steering is held unless the saved history holds every part
+        of it: the parts its delivery put in the run's history, or its own when no delivery was seen, as when a cancel
+        lands between delivery and its event. So a run cancelled after taking it off its queue, or a turn not kept,
+        doesn't lose it, and steering the saved history holds isn't sent twice.
+        """
+        saved = {id(part) for message in self._messages for part in message.parts}
+        sent = [part for request in submitted for part in request.parts]
+        kept = any(message.run_id == run_id for message in self._messages) or any(id(part) in saved for part in sent)
+        delivered = self._delivered_steering_parts
+        completed = self._completed_run == run_id
+        self._held_steering.extend([] if kept else carried)
+        self._held_steering.extend(
+            request
+            for request in self._accepted_steering
+            if not (completed and id(request) in delivered)
+            and not all(id(part) in saved for part in delivered.get(id(request), request.parts))
+        )
+        self._accepted_steering.clear()
+        delivered.clear()
+        self.unread_steering = _steering_texts(self._held_steering)
+
+    def _drop_held_steering(self) -> None:
+        """Drop the steering held for the next prompt, as its conversation is gone, telling `on_unread_steering`."""
+        if self.unread_steering and self.on_unread_steering is not None:
+            self.on_unread_steering(self.unread_steering)
+        self._held_steering = []
+        self.unread_steering = []
 
     def _report_setup_errors(self, error: BaseException) -> None:
         """Tell `on_setup_error` about each setup failure from one of this session's guards; the turn still fails."""
@@ -3789,7 +3898,7 @@ class Session(Generic[DepsT, OutputT]):
         for request in self._pending_steering:
             enqueue_id = ctx.enqueue(request, priority='asap')
             assert enqueue_id is not None
-            self._steering_ids.add(enqueue_id)
+            self._steering_requests[enqueue_id] = request
         self._pending_steering.clear()
         try:
             await self._stream_events(ctx, events)
@@ -3821,9 +3930,13 @@ class Session(Generic[DepsT, OutputT]):
         """
         reported: ModelResponse | None = None
         async for event in events:
-            if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_ids:
-                self._steering_ids.remove(event.enqueue_id)
+            if isinstance(event, EnqueuedMessagesEvent) and event.enqueue_id in self._steering_requests:
+                request = self._steering_requests.pop(event.enqueue_id)
+                self._delivered_steering_parts[id(request)] = event.parts or tuple(
+                    part for message in event.messages if isinstance(message, ModelRequest) for part in message.parts
+                )
                 self._delivered_steering += 1
+                self._steering_delivered_at = monotonic()
             reported = self._report_new_response(ctx.messages, reported)
             await self._checkpoint.observe(ctx.run_id, ctx.messages, event)
             self._record_write_diff(event)

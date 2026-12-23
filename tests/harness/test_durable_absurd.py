@@ -227,8 +227,9 @@ class AbsurdEngine:
 class TestAbsurd(BuiltInEngineSuite):
     support = engine_table('absurd').support
     recovery = engine_table('absurd').recovery
-    cases = suite_cases(DURABLE_ABSURD, 'absurd')
+    cases = suite_cases(DURABLE_ABSURD)
     durable_steps = 'absurd'
+    background_in_foreground = True
     model_request_units = ('model.request', 'model.request_stream')
 
     @pytest.fixture(scope='class')

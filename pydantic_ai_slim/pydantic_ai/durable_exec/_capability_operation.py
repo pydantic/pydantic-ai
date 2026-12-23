@@ -16,10 +16,10 @@ from pydantic_ai._function_schema import (
     extract_return_schema_type,
     find_typed_parameter,
     function_schema,
-    is_call_ctx,
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
+from pydantic_ai._utils import is_call_ctx
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.wrapper import WrapperCapability
