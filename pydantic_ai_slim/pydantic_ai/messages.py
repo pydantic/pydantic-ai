@@ -287,7 +287,9 @@ class SystemPromptPart:
     [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] naming that capability instead, whatever source it
     was given, with the capability's authority, or the given source's if that's lower still. Below `'operator'`, the
     part reaches the model as framed data at that authority, the way a system prompt that capability
-    [enqueues](../capabilities/custom.md#where-the-content-came-from) does, never as a system message. Left out of the
+    [enqueues](../capabilities/custom.md#where-the-content-came-from) does, not as a system message, except in a
+    conversation that capability holds with a model of its own, where it's that conversation's system prompt (see
+    [system prompts a capability builds](../capabilities/custom.md#capability-system-prompts)). Left out of the
     serialized form when it's an `OperatorSource`, so a history stored before this field existed loads unchanged.
     """
 

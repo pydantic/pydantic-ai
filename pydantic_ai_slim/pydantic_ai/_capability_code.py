@@ -4,7 +4,8 @@ Core marks the code of a capability below `'operator'` as it runs it: a hook, it
 description function, a `DynamicCapability` factory, and the toolsets and tools it contributes (see
 `running_capability_code` in `_run_context.py`). A [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] built
 meanwhile is stamped with a `CapabilitySource` naming the capability and its authority, whichever way it reaches the
-history later, and `Model.prepare_messages` sends one below `'operator'` as framed data, never as a system message.
+history later, and `Model.prepare_messages` sends one below `'operator'` as framed data, not as a system message,
+except in a conversation the capability owns (below).
 
 It's a `ContextVar`, so a task the capability starts, or a thread it hands work to, is marked too. The framework's own
 code that runs while a capability's code is on the stack, such as the handler a `wrap_*` hook calls, or the steps of an

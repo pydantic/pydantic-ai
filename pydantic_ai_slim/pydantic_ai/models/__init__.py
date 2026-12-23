@@ -2408,8 +2408,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
 
         Renders a `SystemPromptPart` whose [`source`][pydantic_ai.messages.SystemPromptPart.source] is below
         `'operator'`, one a capability below `'operator'` built, as that capability's downgraded instruction part:
-        framed data on the user channel behind a note naming it, never a system message, whichever way it reached the
-        history.
+        framed data on the user channel behind a note naming it, not a system message, whichever way it reached the
+        history. The exception is a conversation that capability holds with a model of its own, through an agent run
+        its code starts or a request it makes, where a system prompt it built goes out as that conversation's system
+        prompt.
 
         Renders [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s as
         `SystemPromptPart`s for this model's delivery path, dropping deltas from before the latest
