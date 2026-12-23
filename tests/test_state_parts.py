@@ -4798,6 +4798,45 @@ async def test_two_unnamed_instances_of_a_class_arent_the_same_capability():
     ]
 
 
+@dataclass
+class _MayStateShared(AbstractCapability[Any]):
+    """States `value` for the key `shared` with `get_state`, or states nothing when it's `None`."""
+
+    value: str | None
+
+    def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+        return {} if self.value is None else {'shared': self.value}
+
+
+async def test_two_unnamed_instances_of_a_class_arent_the_same_capability_across_runs():
+    """Instances without an `id` share their class's assigned id, so across runs too the authority decides.
+
+    The operator instance states the key in one run and nothing in the next, where a lowered instance of its class
+    states it: that doesn't replace the operator's statement, and the key is withdrawn, as the operator instance no
+    longer states it. With one instance, a capability whose authority dropped between runs still updates its own key.
+    Each run continues from history stored as JSON.
+    """
+
+    def _stored(result: AgentRunResult[str]) -> list[ModelMessage]:
+        return ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
+
+    stored = _stored(await _shared_agent(_MayStateShared('operator value')).run('One'))
+    lowered = _MayStateShared('plugin value').with_authority('none')
+    result = await _shared_agent(_MayStateShared(None), lowered).run('Two', message_history=stored)
+    assert [(text, withdrawn) for _, text, withdrawn in _shared_statements(_stored(result))] == [
+        ('operator value', False),
+        ('', True),
+    ]
+
+    result = await _shared_agent(_MayStateShared('lowered value').with_authority('none')).run(
+        'Two', message_history=stored
+    )
+    assert [(part.text, part.source) for part in records(_stored(result), key='shared')] == [
+        ('operator value', OperatorSource()),
+        ('lowered value', CapabilitySource(':_may_state_shared', authority='none')),
+    ]
+
+
 async def test_an_operator_withdrawal_isnt_lost_to_a_lowered_part_that_is_dropped():
     """A lowered capability's part for the key, dropped against history, doesn't take the operator's withdrawal with it.
 

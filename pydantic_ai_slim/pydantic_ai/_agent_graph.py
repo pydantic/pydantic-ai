@@ -2886,16 +2886,31 @@ def _state_owners(
     The `lowered_block_id` of each capability in the tree, deferred or loaded, which `_get_state` names a statement's
     producer by, and the key the run registers each one under, which `ctx.enqueue` stamps on a part.
     """
-    owners = set(run_context.capabilities)
+    return {*run_context.capabilities, *_capability_block_ids(ctx)}
+
+
+def _shared_state_ids(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]) -> set[str]:
+    """The ids Pydantic AI assigned that several of this run's capabilities have, being of one class without an `id`.
+
+    A statement naming one can't tell those instances apart, so `_may_supersede` doesn't take it as the same
+    capability's across requests.
+    """
+    counts = Counter(block_id for block_id in _capability_block_ids(ctx) if block_id.startswith(':'))
+    return {block_id for block_id, count in counts.items() if count > 1}
+
+
+def _capability_block_ids(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]) -> list[str]:
+    """The `lowered_block_id` of each capability in the tree, deferred or loaded, once per capability."""
+    block_ids: list[str] = []
     pending: list[AbstractCapability[Any]] = [ctx.deps.root_capability]
     while pending:
         capability = pending.pop()
-        owners.add(lowered_block_id(capability))
+        block_ids.append(lowered_block_id(capability))
         if isinstance(capability, CombinedCapability):
             pending.extend(capability.capabilities)
         elif isinstance(capability, WrapperCapability):
             pending.append(capability.wrapped)
-    return owners
+    return block_ids
 
 
 async def _add_lowered_catalog_entries(
@@ -5474,6 +5489,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _history_recording_targets(ctx, history),
             *self._step_state,
             owners=_state_owners(ctx, run_context),
+            shared=_shared_state_ids(ctx),
         )
         self._step_state_records = frozenset(part.record_id for part in recorded)
         self._step_earlier_state_records = frozenset(
@@ -6187,6 +6203,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             self._step_state_records,
             self._step_earlier_state_records,
             _enqueue.run_queue(run_context).take_delivered(),
+            shared=_shared_state_ids(ctx),
         )
         # A request the queue delivered that held only state, now recorded on the targets, carries nothing else.
         _drop_requests(ctx, messages, emptied)
