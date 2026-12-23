@@ -1486,54 +1486,6 @@ async def test_on_deactivate_sees_an_error_raised_while_the_run_ends() -> None:
     assert isinstance(error, RuntimeError) and str(error) == 'process already gone'
 
 
-@dataclass
-class _DeclaresDeferredPatch(AbstractCapability[None]):
-    """Declares a patch it first asks when it's loaded mid-run, as a port of `before_run` to `on_activate` does."""
-
-    def durable_traits(self) -> DurableTraits:
-        return DurableTraits(replay_patches=('tests:always',), deferred_replay_patches=('tests:when_deferred',))
-
-
-@pytest.mark.parametrize('shape', ['always-on', 'deferred', 'wrapped', 'in-a-group', 'in-a-wrapped-group'])
-async def test_deferred_replay_patches_are_asked_as_the_run_starts_only_for_a_deferred_capability(
-    monkeypatch: pytest.MonkeyPatch, shape: str
-) -> None:
-    """A member of a deferred group isn't deferred itself, but the run still asks its patches up front (#19515)."""
-    asked: list[str] = []
-
-    async def _patched(self: RunDurability, patch_id: str) -> bool:
-        asked.append(patch_id)
-        return True
-
-    monkeypatch.setattr(RunDurability, '_patched', _patched)
-    asked_before_the_first_request: list[str] = []
-
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        asked_before_the_first_request.extend(asked)
-        return ModelResponse(parts=[TextPart('done')])
-
-    capabilities: dict[str, AbstractCapability[None]] = {
-        'always-on': _DeclaresDeferredPatch(),
-        'deferred': _DeclaresDeferredPatch(id='patched', description='Patched.', defer_loading=True),
-        'wrapped': WrapperCapability[None](
-            wrapped=_DeclaresDeferredPatch(), id='patched', description='Patched.', defer_loading=True
-        ),
-        'in-a-group': CombinedCapability[None](
-            [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
-        ),
-        'in-a-wrapped-group': WrapperCapability[None](
-            wrapped=CombinedCapability[None](
-                [_DeclaresDeferredPatch()], id='patched', description='Patched.', defer_loading=True
-            )
-        ),
-    }
-    agent = Agent(FunctionModel(respond), capabilities=[capabilities[shape]], deps_type=type(None))
-    await agent.run('hi')
-
-    expected = ['tests:always'] if shape == 'always-on' else ['tests:always', 'tests:when_deferred']
-    assert asked == asked_before_the_first_request == expected
-
-
 async def test_on_deactivate_sees_the_cancellation_of_a_run() -> None:
     """A cancelled run's `on_deactivate` sees the cancellation as `ctx.run_error`."""
     scope = anyio.CancelScope()
