@@ -36,6 +36,7 @@ from pydantic_ai import (
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, CompactionOptions, WrapperAgent
 from pydantic_ai.capabilities import (
     AbstractCapability,
+    CompactionModelRequest,
     CompactionRequest,
     CompactionResult,
     ModelFallback,
@@ -56,7 +57,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import CompactionInstructionsMode, ModelProfile
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 
 from ._inline_snapshot import snapshot
 from .conftest import IsDatetime
@@ -306,6 +307,43 @@ async def test_native_compaction_keeps_the_system_prompt_when_a_tool_compacts_th
     assert isinstance(messages[1].parts[0], CompactionPart)
     assert messages[2].parts == [ToolCallPart('compact_now', {}, tool_call_id='call')]
     assert result.compactions[0].kept_from == 2
+
+
+async def test_native_compaction_leaves_out_a_request_scoped_prompt_the_tool_call_answered():
+    """Compacting after a tool call, the request that call answered is answered, so its request-scoped prompt is left out.
+
+    On a model that can't clear a request-scoped system prompt itself, the conversation's own request leaves it out,
+    and the history the model compacts did too, rather than sending it as a reminder at its end.
+    Not a VCR test: what's under test is the history handed to `compact_messages`, which a stand-in records exactly.
+    """
+    model = CompactingModel('primary')
+    assert not model.profile.get('supports_request_scoped_system_prompts', False)
+    asked = ModelRequest(
+        parts=[
+            UserPromptPart('Look it up.', timestamp=TIMESTAMP),
+            SystemPromptPart('Answer in one word.', scope='request', timestamp=TIMESTAMP),
+        ],
+        timestamp=TIMESTAMP,
+    )
+    turn = [
+        ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call')], timestamp=TIMESTAMP),
+        ModelRequest(
+            parts=[ToolReturnPart('look_up', 'Bob', tool_call_id='call', timestamp=TIMESTAMP)], timestamp=TIMESTAMP
+        ),
+    ]
+    request = CompactionRequest(
+        reason='threshold',
+        messages=[*history(), asked, *turn],
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+    )
+
+    result = await NativeCompaction().compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+
+    [(compacted, _)] = model.compacted
+    assert compacted[:2] == history()
+    assert [type(message).__name__ for message in compacted] == ['ModelRequest', 'ModelResponse', 'ModelRequest']
+    assert compacted[2].parts == [UserPromptPart('Look it up.', timestamp=TIMESTAMP)]
+    assert result is not None and result.messages[-2:] == turn
 
 
 async def test_native_compaction_sends_the_history_as_prepare_messages_renders_it():
