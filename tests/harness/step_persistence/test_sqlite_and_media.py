@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-import anyio.lowlevel
 import anyio.to_thread
 import pytest
 from pydantic import ValidationError
@@ -49,6 +48,7 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
 
 
@@ -843,18 +843,10 @@ class TestSqliteListSnapshots:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         for step_index in range(3):
             await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
-        checkpoint = anyio.lowlevel.checkpoint
-        checkpoints = 0
-
-        async def counting_checkpoint() -> None:
-            nonlocal checkpoints
-            checkpoints += 1
-            await checkpoint()
-
-        monkeypatch.setattr(anyio.lowlevel, 'checkpoint', counting_checkpoint)
+        checkpoints = counting_checkpoints(monkeypatch)
 
         assert len(await store.list_snapshots(run_id='r1')) == 3
-        assert checkpoints == 3
+        assert checkpoints() == 3
 
     async def test_skips_corrupt_rows(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         db = tmp_path / 'runs.db'

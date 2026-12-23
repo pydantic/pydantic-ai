@@ -50,6 +50,7 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectStatus,
 )
 from tests.harness._postgres_sqlite import SqlitePool
+from tests.harness.step_persistence._checkpoints import counting_checkpoints
 from tests.harness.step_persistence._histories import (
     assert_record_less_tool_files_loaded,
     growing_histories,
@@ -277,6 +278,18 @@ class TestPostgresStepStoreSnapshots:
 
         assert await store.latest_snapshot(run_id='r1') == snapshot
         assert await store.latest_snapshot(run_id='nope') is None
+
+    async def test_list_snapshots_checkpoints_between_snapshots(
+        self, pool: SqlitePool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Decoding yields to the event loop for each snapshot, so a deadline, such as a search's, can end it early."""
+        store = PostgresStepStore(pool, media_store=None)
+        for step_index in range(3):
+            await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=step_index, messages=[]))
+        checkpoints = counting_checkpoints(monkeypatch)
+
+        assert len(await store.list_snapshots(run_id='r1')) == 3
+        assert checkpoints() == 3
 
     async def test_interrupted_snapshots_are_read_only_on_request(self, pool: SqlitePool) -> None:
         """Snapshots list in write order, with `interrupted` ones only when asked for."""
