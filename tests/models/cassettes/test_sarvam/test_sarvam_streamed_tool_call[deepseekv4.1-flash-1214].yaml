@@ -1,0 +1,241 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "658"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: deepseekv4.1-flash-1214
+        stream: true
+        messages:
+        - role: user
+          content: Save an order of 3 mangoes for Asha, then tell me the order number.
+        stream_options:
+          include_usage: true
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: save_order
+            description: Save an order.
+            parameters:
+              additionalProperties: false
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+                customer:
+                  type: string
+              required:
+              - item
+              - customer
+              type: object
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"The"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" user wants to"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" save an order of 3"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" mangoes for Asha."},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" I"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" have"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" the save_order tool. Let"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" me call it.\n\nThe"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" tool returns presumably"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" an order number"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":". Let"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"reasoning_content":" me call it."},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-185f445a-5986-4acc-bd25-e3edb30c4d19","type":"function","function":{"name":"save_order","arguments":"{\"item\":{\"name\": \"mango\", \"quantity\": 3}"}}]},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"customer\":\"Asha"}}]},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls","logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_0ff727fb-48c9-4f5c-a37c-9a1532464ddb","choices":[],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk","usage":{"prompt_tokens":382,"completion_tokens":108,"total_tokens":490,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":79}}}
+        
+        data: [DONE]
+        
+  recorded_at: 2026-12-23T17:09:47.686422+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1185"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: deepseekv4.1-flash-1214
+        stream: true
+        messages:
+        - role: user
+          content: Save an order of 3 mangoes for Asha, then tell me the order number.
+        - role: assistant
+          reasoning_content: |-
+            The user wants to save an order of 3 mangoes for Asha. I have the save_order tool. Let me call it.
+            
+            The tool returns presumably an order number. Let me call it.
+          content: null
+          tool_calls:
+          - id: call-185f445a-5986-4acc-bd25-e3edb30c4d19
+            type: function
+            function:
+              name: save_order
+              arguments: "{\"item\":{\"name\":\"mango\",\"quantity\":3},\"customer\":\"Asha\"}"
+        - role: tool
+          tool_call_id: call-185f445a-5986-4acc-bd25-e3edb30c4d19
+          content: Saved as order 81.
+        stream_options:
+          include_usage: true
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: save_order
+            description: Save an order.
+            parameters:
+              additionalProperties: false
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+                customer:
+                  type: string
+              required:
+              - item
+              - customer
+              type: object
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"content":" — "},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"content":"3 mangoes for Asha"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"content":" saved"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"content":" as **"},"finish_reason":null,"logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[{"index":0,"delta":{"content":"order 81**."},"finish_reason":"stop","logprobs":null}],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_170cce26-d5c9-4d39-bb71-a1e0378b2aff","choices":[],"created":1798045787,"model":"deepseekv4.1-flash-1214","object":"chat.completion.chunk","usage":{"prompt_tokens":506,"completion_tokens":18,"total_tokens":524,"prompt_tokens_details":{"cached_tokens":256},"completion_tokens_details":{"reasoning_tokens":0}}}
+        
+        data: [DONE]
+        
+  recorded_at: 2026-12-23T17:09:48.180209+00:00

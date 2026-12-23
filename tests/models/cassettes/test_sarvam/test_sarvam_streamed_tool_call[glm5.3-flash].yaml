@@ -1,0 +1,213 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "592"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: glm5.3-flash
+        stream: true
+        messages:
+        - role: user
+          content: Save an order of 3 mangoes for Asha, then tell me the order number.
+        stream_options:
+          include_usage: true
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: save_order
+            description: Save an order.
+            parameters:
+              additionalProperties: false
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+                customer:
+                  type: string
+              required:
+              - item
+              - customer
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null,"logprobs":null}],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-5b410fa4-12d7-49ca-94f8-d910667250ed","type":"function","function":{"name":"save_order","arguments":""}}]},"finish_reason":null,"logprobs":null}],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"customer\":\"Asha"}}]},"finish_reason":null,"logprobs":null}],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\""}}]},"finish_reason":null,"logprobs":null}],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"}}]},"finish_reason":null,"logprobs":null}],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls","logprobs":null}],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_4f433b99-91a9-4d10-ab6b-fbf4c154aeaa","choices":[],"created":1798045792,"model":"glm5.3-flash","object":"chat.completion.chunk","usage":{"prompt_tokens":225,"completion_tokens":32,"total_tokens":257,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+        
+        data: [DONE]
+        
+  recorded_at: 2026-12-23T17:09:53.328882+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "936"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: glm5.3-flash
+        stream: true
+        messages:
+        - role: user
+          content: Save an order of 3 mangoes for Asha, then tell me the order number.
+        - role: assistant
+          content: null
+          tool_calls:
+          - id: call-5b410fa4-12d7-49ca-94f8-d910667250ed
+            type: function
+            function:
+              name: save_order
+              arguments: "{\"customer\":\"Asha\",\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"
+        - role: tool
+          tool_call_id: call-5b410fa4-12d7-49ca-94f8-d910667250ed
+          content: Saved as order 81.
+        stream_options:
+          include_usage: true
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: save_order
+            description: Save an order.
+            parameters:
+              additionalProperties: false
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+                customer:
+                  type: string
+              required:
+              - item
+              - customer
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - text/event-stream; charset=utf-8
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+    body:
+      type: text
+      content: |+
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":"The"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":" order has been saved successfully"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":". **"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":"Order number:"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":" 81** —"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":" 3 mangoes for Ash"},"finish_reason":null,"logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[{"index":0,"delta":{"content":"a."},"finish_reason":"stop","logprobs":null}],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk"}
+        
+        data: {"id":"20261223_e1517528-6aff-4255-a73c-f850482dfe2b","choices":[],"created":1798045793,"model":"glm5.3-flash","object":"chat.completion.chunk","usage":{"prompt_tokens":267,"completion_tokens":25,"total_tokens":292,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+        
+        data: [DONE]
+        
+  recorded_at: 2026-12-23T17:09:53.703631+00:00

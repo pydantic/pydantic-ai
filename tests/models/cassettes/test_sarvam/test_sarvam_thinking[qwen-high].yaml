@@ -1,0 +1,83 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "149"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: qwen38-27b
+        stream: false
+        messages:
+        - role: user
+          content: What is 17 * 23? Reply with just the number.
+        reasoning_effort: high
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "737"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_38305245-942b-412c-bb43-8b7fa6a726b4
+        choices:
+        - index: 0
+          message:
+            content: |-
+              
+              
+              391
+            refusal: null
+            role: assistant
+            reasoning: |
+              We need answer user's request: "What is 17 * 23? Reply with just the number." Compute 17*23 = 391. Final just number.
+            reasoning_content: |
+              We need answer user's request: "What is 17 * 23? Reply with just the number." Compute 17*23 = 391. Final just number.
+          finish_reason: stop
+          logprobs: null
+        created: 1798045811
+        model: qwen38-27b
+        object: chat.completion
+        usage:
+          prompt_tokens: 68
+          completion_tokens: 48
+          total_tokens: 116
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 43
+  recorded_at: 2026-12-23T17:10:12.209573+00:00

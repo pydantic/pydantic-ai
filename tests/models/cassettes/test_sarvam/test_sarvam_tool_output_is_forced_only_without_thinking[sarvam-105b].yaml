@@ -1,0 +1,368 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "551"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+              required:
+              - item
+              type: object
+              additionalProperties: false
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "897"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_a894a68d-6755-4275-8722-f778a15959e7
+        choices:
+        - index: 0
+          message:
+            content: "\n"
+            refusal: null
+            tool_calls:
+            - id: call-66394996-4395-4855-9576-ec045c8e8fd1
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"
+            role: assistant
+            reasoning_content: |-
+              The user wants me to order 3 mangoes. I need to use the final_result function to provide the result. The function takes an item with name and quantity.
+              
+              So I should call final_result with name "mangoes" and quantity 3.
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798048261
+        model: sarvam-105b
+        object: chat.completion
+        usage:
+          prompt_tokens: 146
+          completion_tokens: 84
+          total_tokens: 230
+          prompt_tokens_details:
+            cached_tokens: 128
+          completion_tokens_details:
+            reasoning_tokens: 55
+  recorded_at: 2026-12-23T17:51:01.733555+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "577"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        reasoning_effort: high
+        tool_choice: auto
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+              required:
+              - item
+              type: object
+              additionalProperties: false
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "1703"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_d8ffb364-a264-45dc-82f7-02e994d585e7
+        choices:
+        - index: 0
+          message:
+            content: "\n"
+            refusal: null
+            tool_calls:
+            - id: call-ce7ed386-08ef-4959-8e8e-a60ef5bac863
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"item\":{\"name\":\"mangoes\",\"quantity\":3}}"
+            role: assistant
+            reasoning_content: |-
+              The user wants to order 3 mangoes. I need to use the final_result tool to return the order. Looking at the tool definition, it expects an object with "name" and "quantity" properties.
+              
+              So I should call final_result with:
+              - name: "mangoes"
+              - quantity: 3
+              
+              Wait, the user said "Order 3 mangoes." This is a straightforward request. I need to use the final_result tool.
+              
+              Let me check the schema:
+              {
+                "name": "final_result",
+                "parameters": {
+                  "properties": {
+                    "item": {
+                      "$ref": "#/$defs/Item"
+                    }
+                  },
+                  "required": ["item"],
+                  "type": "object"
+                }
+              }
+              
+              And Item is:
+              {
+                "properties": {
+                  "name": {"type": "string"},
+                  "quantity": {"type": "integer"}
+                },
+                "required": ["name", "quantity"],
+                "type": "object"
+              }
+              
+              So I need to pass:
+              {
+                "item": {
+                  "name": "mangoes",
+                  "quantity": 3
+                }
+              }
+              
+              Actually, looking at the strict parameter and the function call format. I should output the function call.
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798048261
+        model: sarvam-105b
+        object: chat.completion
+        usage:
+          prompt_tokens: 146
+          completion_tokens: 318
+          total_tokens: 464
+          prompt_tokens_details:
+            cached_tokens: 128
+          completion_tokens_details:
+            reasoning_tokens: 288
+  recorded_at: 2026-12-23T17:51:02.913187+00:00
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "581"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        reasoning_effort: none
+        tool_choice: required
+        tools:
+        - type: function
+          function:
+            name: final_result
+            description: The final response which ends this conversation
+            parameters:
+              properties:
+                item:
+                  $ref: "#/$defs/Item"
+              required:
+              - item
+              type: object
+              additionalProperties: false
+              $defs:
+                Item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  type: object
+                  additionalProperties: false
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "653"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_902146b2-5324-403e-b15c-a3f0e17e7a6b
+        choices:
+        - index: 0
+          message:
+            content: null
+            refusal: null
+            tool_calls:
+            - id: call-46ca4acc-d2a2-44c2-9024-49a72fcc64cf
+              type: function
+              function:
+                name: final_result
+                arguments: "{\"item\": {\"name\": \"mangoes\", \"quantity\": 3}}"
+            role: assistant
+          finish_reason: tool_calls
+          logprobs: null
+        created: 1798048262
+        model: sarvam-105b
+        object: chat.completion
+        usage:
+          prompt_tokens: 133
+          completion_tokens: 32
+          total_tokens: 165
+          prompt_tokens_details:
+            cached_tokens: 128
+          completion_tokens_details:
+            reasoning_tokens: 0
+  recorded_at: 2026-12-23T17:51:03.227266+00:00

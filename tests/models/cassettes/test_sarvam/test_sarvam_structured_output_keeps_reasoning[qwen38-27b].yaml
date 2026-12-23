@@ -1,0 +1,92 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "467"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: qwen38-27b
+        stream: false
+        messages:
+        - role: system
+          content: |
+            
+            Always respond with a JSON object that's compatible with this schema:
+            
+            {"properties": {"answer": {"type": "integer"}}, "required": ["answer"], "title": "Answer", "type": "object"}
+            
+            Don't include any text or Markdown fencing before or after.
+        - role: user
+          content: >-
+            I had 23 apples, used 20, bought 6 more, then doubled them and gave away 5. How
+            many now?
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "859"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_c8157b51-8422-4152-a73e-2ca56960b78d
+        choices:
+        - index: 0
+          message:
+            content: |-
+              
+              
+              {"answer": 13}
+            refusal: null
+            role: assistant
+            reasoning: |
+              We need answer user's arithmetic. Need JSON only. Compute: had 23, used 20 => 3. bought 6 => 9. doubled => 18. gave away 5 => 13. Output {"answer":13}. Ensure no markdown.
+            reasoning_content: |
+              We need answer user's arithmetic. Need JSON only. Compute: had 23, used 20 => 3. bought 6 => 9. doubled => 18. gave away 5 => 13. Output {"answer":13}. Ensure no markdown.
+          finish_reason: stop
+          logprobs: null
+        created: 1798045983
+        model: qwen38-27b
+        object: chat.completion
+        usage:
+          prompt_tokens: 141
+          completion_tokens: 70
+          total_tokens: 211
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 61
+  recorded_at: 2026-12-23T17:13:05.341043+00:00

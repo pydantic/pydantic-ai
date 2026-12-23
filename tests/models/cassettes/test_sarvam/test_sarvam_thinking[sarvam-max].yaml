@@ -1,0 +1,108 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "150"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: sarvam-105b
+        stream: false
+        messages:
+        - role: user
+          content: What is 17 * 23? Reply with just the number.
+        reasoning_effort: high
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "1231"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_ed54bddb-a12a-4ab6-b9f1-7b46297d3c4f
+        choices:
+        - index: 0
+          message:
+            content: |-
+              
+              391
+            refusal: null
+            role: assistant
+            reasoning_content: |-
+              The user wants me to calculate 17 * 23 and reply with just the number.
+              
+              17 * 23:
+              17 * 20 = 340
+              17 * 3 = 51
+              340 + 51 = 391
+              
+              Or:
+              23 * 17 = 23 * 10 + 23 * 7 = 230 + 161 = 391
+              
+              So the answer is 391.
+              
+              The user specifically says "Reply with just the number." So I should output only "391" without any other text, no explanation, no markdown formatting if possible, just the number.
+              
+              Wait, I need to make sure I follow the instruction exactly. "Reply with just the number."
+              
+              So the response should be:
+              391
+              
+              No period, no extra spaces, no "The answer is", nothing else.
+              
+              Let me double check: 17 * 23.
+              17 * 20 = 340
+              17 * 3 = 51
+              340 + 51 = 391. Yes.
+              
+              Also 17 * 23 = (20-3)(20+3) = 20^2 - 3^2 = 400 - 9 = 391. Yes.
+              
+              Output: 391
+          finish_reason: stop
+          logprobs: null
+        created: 1798045812
+        model: sarvam-105b
+        object: chat.completion
+        usage:
+          prompt_tokens: 26
+          completion_tokens: 316
+          total_tokens: 342
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 310
+  recorded_at: 2026-12-23T17:10:14.199287+00:00

@@ -1,0 +1,129 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.sarvam.ai/v2/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "396"
+      content-type:
+      - application/json
+      host:
+      - api.sarvam.ai
+    body:
+      type: json
+      content:
+        model: glm5.3
+        stream: false
+        messages:
+        - role: user
+          content: Order 3 mangoes.
+        response_format:
+          type: json_schema
+          json_schema:
+            name: Order
+            schema:
+              properties:
+                item:
+                  properties:
+                    name:
+                      type: string
+                    quantity:
+                      type: integer
+                  required:
+                  - name
+                  - quantity
+                  title: Item
+                  type: object
+              required:
+              - item
+              title: Order
+              type: object
+            strict: true
+  response:
+    status: 200
+    headers:
+      cache-control:
+      - no-store, no-cache, must-revalidate
+      connection:
+      - keep-alive
+      content-length:
+      - "3804"
+      content-security-policy:
+      - default-src 'none'; frame-ancestors 'none'
+      content-type:
+      - application/json
+      expires:
+      - "0"
+      permissions-policy:
+      - geolocation=(), camera=(), microphone=(), payment=()
+      pragma:
+      - no-cache
+      referrer-policy:
+      - strict-origin-when-cross-origin
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains
+      vary:
+      - Origin
+    body:
+      type: json
+      content:
+        id: 20261223_b09ed45c-3181-4c31-9404-173d204eb1b8
+        choices:
+        - index: 0
+          message:
+            content: "{\"item\": {\"name\": \"mango\", \"quantity\": 3}}"
+            refusal: null
+            role: assistant
+            reasoning_content: |-
+              The user says "Order 3 mangoes." This is a very short, seemingly simple request. But what's the context here? There's no prior conversation, no system prompt establishing that I'm a shopping assistant, no tools available to me in this conversation. The human is asking me to "order" mangoes, which implies some kind of e-commerce or food delivery action.
+              
+              The problem: I can't actually order anything. I don't have access to grocery delivery services, e-commerce platforms, payment systems, or any tools. I'm a text-based AI assistant. If I pretend to place an order, that would be deceptive and unhelpful. If I just say "I can't do that," that's accurate but not maximally helpful.
+              
+              What would a good response look like? I should:
+              1. Clarify that I can't place orders directly (I don't have access to shopping/delivery services or the ability to make purchases)
+              2. Offer helpful alternatives -- how they can order mangoes themselves, what to look for when buying mangoes, etc.
+              
+              Let me think about what's actually useful here. The person wants mangoes. Ways I could help:
+              - Explain how to order via common services (Instacart, Amazon Fresh, grocery delivery apps like DoorDash/Uber Eats, local grocery stores)
+              - Help them pick good mangoes (variety, ripeness indicators)
+              - Suggest quantities/what 3 mangoes might cost roughly
+              - If they're testing whether I can do tasks, being clear about my capabilities matters
+              
+              I shouldn't be overly apologetic or verbose. A short, clear response is appropriate. Something like: "I can't place orders -- I don't have access to shopping or delivery services. But here's how you can get mangoes quickly: [brief suggestions]. Happy to help you pick a variety or tell you how to choose ripe ones if useful."
+              
+              Should I ask a clarifying question instead? Like "Which service would you like to order through?" -- No, that would be misleading because even if they told me, I still couldn't do it. Better to be upfront.
+              
+              Format considerations: This should be brief. A sentence or two explaining the limitation, then a short list or sentence of practical options. No need for headers or long lists. Maybe a compact bulleted list of options for ordering mangoes, but even that might be overkill. Let me aim for something conversational and short -- 2-4 sentences plus maybe a brief mention of options.
+              
+              Let me draft:
+              
+              "I can't place orders directly -- I don't have access to shopping platforms, payment systems, or delivery services. To get mangoes, you could use a grocery delivery app (Instacart, Amazon Fresh, Walmart Grocery, or your local store's app) or a quick-delivery service like DoorDash or Uber Eats.
+              
+              If it'd help, I can assist with choosing a mango variety (Ataulfo, Tommy Atkins, Kent, etc.), tips for picking ripe ones, or how to store them once they arrive."
+              
+              That's decent. Maybe slightly trim. Also could mention rough price? 3 mangoes typically cost maybe $1-3 each depending on variety and location, so $3-9 total. That could be a nice touch but might be over-detailed. I could mention it briefly.
+              
+              Actually, keeping it concise is best. The key info: I can't order, here's what you can do, and here's what I *can* help with.
+              
+              Let me finalize a response that's short, honest, and offers real value.
+          finish_reason: stop
+          logprobs: null
+        created: 1798045823
+        model: glm5.3
+        object: chat.completion
+        usage:
+          prompt_tokens: 18
+          completion_tokens: 752
+          total_tokens: 770
+          prompt_tokens_details:
+            cached_tokens: 0
+          completion_tokens_details:
+            reasoning_tokens: 735
+  recorded_at: 2026-12-23T17:10:30.942298+00:00
