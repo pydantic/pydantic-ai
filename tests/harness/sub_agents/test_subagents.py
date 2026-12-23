@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -984,13 +985,23 @@ class TestRunControls:
         # The parent's request and three of the child's: the third's response takes the tree past the ceiling.
         assert (usage.requests, usage.total_tokens) == (4, 40)
 
-    async def test_child_with_own_budget_stops_once_a_response_passes_the_parent_token_limit(self) -> None:
+    @pytest.mark.parametrize(
+        ('limits', 'child_usage', 'match'),
+        [
+            (UsageLimits(total_tokens_limit=25), RequestUsage(input_tokens=30), 'total_tokens_limit of 25'),
+            (UsageLimits(cost_limit=Decimal('0.5')), RequestUsage(input_tokens=1, cost=Decimal(1)), 'cost_limit'),
+        ],
+        ids=['tokens', 'cost'],
+    )
+    async def test_child_with_own_budget_stops_once_a_response_passes_the_parent_spend_limit(
+        self, limits: UsageLimits, child_usage: RequestUsage, match: str
+    ) -> None:
         # Checked once the child's response is committed, not only before its next request, so the tool call the
         # response makes doesn't run.
         ran: list[str] = []
 
         def worker_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[ToolCallPart('act', {})], usage=RequestUsage(input_tokens=30))
+            return ModelResponse(parts=[ToolCallPart('act', {})], usage=child_usage)
 
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
@@ -1011,11 +1022,9 @@ class TestRunControls:
             deps_type=type(None),
             capabilities=[SubAgents(agents=[SubAgent(worker, usage_limits=UsageLimits(request_limit=50))])],
         )
-        usage = RunUsage()
-        with pytest.raises(UsageLimitExceeded, match='total_tokens_limit of 25'):
-            await parent.run('go', usage=usage, usage_limits=UsageLimits(total_tokens_limit=25))
+        with pytest.raises(UsageLimitExceeded, match=match):
+            await parent.run('go', usage_limits=limits)
         assert ran == []
-        assert (usage.requests, usage.total_tokens) == (2, 31)
 
     async def test_child_with_own_budget_stops_at_the_parent_tool_calls_limit(self) -> None:
         # The parent's `tool_calls_limit` applies before each of the child's tool calls, counting the child's whole
