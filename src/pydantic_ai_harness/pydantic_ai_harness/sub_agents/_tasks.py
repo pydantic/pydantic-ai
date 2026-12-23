@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
     FinalResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
+    ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
@@ -1636,6 +1637,33 @@ class DelegationTasks:
                     question.queued = False
             # Another run of the same parent may still be receiving: it gets what this one could not deliver.
             self.queue_reports(conversation_id=conversation_id, parent_id=parent_id)
+
+    async def held_in_history(self, messages: Sequence[ModelMessage]) -> None:
+        """Count the reports and questions `messages` already hold as delivered, so a run doesn't take them again.
+
+        A run that fails before acknowledging a report or question it took into a request leaves it in the request it
+        saved, while this owner still holds it undelivered. A run that continues from those messages would otherwise
+        get it a second time. A question stays counted as queued, as one a run acknowledged does, until it's answered.
+
+        `DelegationReports` no longer calls this: core skips enqueued content that the history a run starts from
+        already holds, and acknowledges it, which settles it as a delivery does.
+        """
+        for part in [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, TaskOutputPart | TaskQuestionPart)
+        ]:
+            if isinstance(part, TaskQuestionPart):
+                question = self._questions.get(part.task_id)
+                if question is not None and question.question_id == part.question_id:
+                    question.queued = True
+                continue
+            record = self.records.get(part.task_id)
+            if record is not None and record.generation == part.generation and not record.delivered:
+                record.delivered = True
+                await self.save(record)
 
     async def acknowledge(self, enqueue_id: str) -> None:
         """Persist delivery only after core confirms it entered message history."""
