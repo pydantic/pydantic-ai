@@ -679,13 +679,15 @@ def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
 
     A marker an earlier version recorded for an approval in this run does too, as it did then.
     """
-    if ctx.run_id is None:
-        return False
+    run_id = ctx.run_id
     capability_id = _registered_id(guard, ctx)
-    return _approved_in(ctx.messages, run_id=ctx.run_id) or any(
-        isinstance(part, _PlanApprovedForRunPart) and part.plan_mode_id == capability_id and part.run_id == ctx.run_id
-        for message in ctx.messages
-        for part in message.parts
+    return run_id is not None and (
+        _approved_in(ctx.messages, run_id=run_id)
+        or any(
+            isinstance(part, _PlanApprovedForRunPart) and part.plan_mode_id == capability_id and part.run_id == run_id
+            for message in ctx.messages
+            for part in message.parts
+        )
     )
 
 
