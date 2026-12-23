@@ -140,8 +140,9 @@ async def _recorded_steps(workflow_id: str) -> list[StepInfo]:
 class TestDBOS(BuiltInEngineSuite):
     support = engine_table('dbos').support
     recovery = engine_table('dbos').recovery
-    cases = suite_cases(DURABLE_DBOS, 'dbos')
+    cases = suite_cases(DURABLE_DBOS)
     durable_steps = 'dbos'
+    background_in_foreground = True
     model_request_units = ('model.request', 'model.request_stream')
 
     @pytest.fixture(scope='class')
