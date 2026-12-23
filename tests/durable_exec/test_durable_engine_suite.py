@@ -9,6 +9,7 @@ the `EngineRun`s and recoveries a test scripts, and the `support` and `recovery`
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -384,8 +385,11 @@ async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_f
     # A `limited` cell owns its model request count.
     limited = {'support': {'case': Support('limited', 'asks once', check=lambda run: None, issue=1)}}
     assert await breaks(1, foreground=False, overrides=limited) == []
+    # The case's own `limited` cell declares the limit the fixture needs, as a scenario's does.
+    assert await breaks(1, foreground=True, overrides=limited) == []
 
 
+@pytest.mark.parametrize('cell_name', ['case', 'case.scenario'])
 @pytest.mark.parametrize(
     ('foreground', 'cell', 'error'),
     [
@@ -398,7 +402,7 @@ async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_f
     ],
 )
 async def test_runs_background_in_foreground_agrees_with_the_cells(
-    foreground: bool, cell: Support, error: str, tmp_path: Path
+    foreground: bool, cell: Support, error: str, cell_name: str, tmp_path: Path
 ) -> None:
     """A case whose calls cause follow-ups fails while `runs_background_in_foreground` disagrees with its
     capability's cells, its own or its scenarios'.
@@ -406,8 +410,8 @@ async def test_runs_background_in_foreground_agrees_with_the_cells(
     It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
     """
     cases = {'case': Calls((), build=_builds_nothing, follow_ups=1), 'other': _script()}
-    support = {'case.scenario': cell, 'other.scenario': cell}
-    with pytest.raises(pytest.fail.Exception, match=rf'{error}: case\.scenario$'):
+    support = {cell_name: cell, 'other.scenario': cell}
+    with pytest.raises(pytest.fail.Exception, match=rf'{error}: {re.escape(cell_name)}$'):
         await _judge(_suite(support, cases=cases), _Engine([]), directory=tmp_path, foreground=foreground)
     if foreground:
         # A cell `support` leaves out is `supported`, so the fixture needs one declared `limited`.
