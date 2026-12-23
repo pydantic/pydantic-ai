@@ -87,7 +87,7 @@ async def test_xai_continues_after_a_generated_notice(
     )
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
 
-    def lookup(q: str) -> str:
+    def lookup(q: str) -> str:  # pragma: no cover
         return q
 
     tools = (

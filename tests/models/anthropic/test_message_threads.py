@@ -219,7 +219,7 @@ async def test_thread_continues_after_a_generated_notice(
     api = _Api()
     async with _model(api) as model:
 
-        def lookup(q: str) -> str:
+        def lookup(q: str) -> str:  # pragma: no cover
             return q
 
         tools = (

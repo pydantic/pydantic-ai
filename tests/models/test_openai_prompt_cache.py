@@ -2310,7 +2310,7 @@ async def test_openai_responses_auto_chain_continues_after_a_generated_notice(
     )
     model = OpenAIResponsesModel('gpt-6.2-sol', provider=provider)
 
-    def lookup(q: str) -> str:
+    def lookup(q: str) -> str:  # pragma: no cover
         return q
 
     tools = (
