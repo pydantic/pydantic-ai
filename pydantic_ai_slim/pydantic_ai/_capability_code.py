@@ -28,12 +28,13 @@ a later run couldn't be recognized as the same capability's, and would be sent d
 
 from __future__ import annotations
 
-import re
 import weakref
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
+
+from ._utils import _SYNTHETIC_CAPABILITY_ID  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from .messages import Authority
@@ -50,15 +51,15 @@ then taken to be the application's conversation, and every system prompt below `
 """
 
 
-_SYNTHETIC_CAPABILITY_ID = re.compile(r'<[a-z0-9_]+:[0-9a-f]{6}>')
-"""The key a run gives a capability with no `id`, which differs every run (`_utils.synthetic_capability_id`)."""
+_RENDERING: ContextVar[bool] = ContextVar('pydantic_ai.rendering_request', default=False)
+"""Whether `Model.prepare_messages` is rendering a request, whose parts are the framework's, not content to mark."""
 
 _CAPABILITY_CONTENT: dict[int, str] = {}
 """The id of the capability that passed each live user prompt part into its own conversation, by the part's `id()`."""
 
 
 def is_synthetic_capability_id(capability_id: str) -> bool:
-    """Whether `capability_id` is the key a run gave a capability with no `id`, rather than one the user chose."""
+    """Whether `capability_id` is the key a run gave a capability with no `id` (`_utils.synthetic_capability_id`)."""
     return _SYNTHETIC_CAPABILITY_ID.fullmatch(capability_id) is not None
 
 
@@ -84,8 +85,13 @@ def mark_capability_content(part: object) -> None:
     """Record `part`, a user prompt part being built, as what a capability at `'none'` passes into its conversation.
 
     That's the capability whose code is running, or, when the framework builds the part, the `'none'` owner of the
-    conversation, such as the task of an agent run the capability starts. Nothing else is marked.
+    conversation, such as the task of an agent run the capability starts. Nothing else is marked, and nothing
+    `Model.prepare_messages` builds as it renders a request: a history prepared in an owned conversation, such as the
+    one `InContextCompaction` sends again with `model_request`, is the framework's rendering of it, not content the
+    capability passed in.
     """
+    if _RENDERING.get():
+        return
     owner = running_capability() or CONVERSATION_OWNER_VAR.get()
     if owner is None or owner[1] != 'none':
         return
@@ -129,13 +135,17 @@ def operator_scope_in_own_conversation() -> Generator[None]:
     """`operator_scope()`, keeping whose conversation a request made inside belongs to (see `conversation_owner`).
 
     For the framework's own code that renders a request, such as `Model.prepare_messages`: the parts it builds are
-    the operator's, but a request a capability's code makes itself is still that capability's conversation.
+    the operator's, and none is content the capability passed in (`mark_capability_content`), but a request a
+    capability's code makes itself is still that capability's conversation.
     """
     owner = conversation_owner()
     previous = CONVERSATION_OWNER_VAR.get()
+    previous_rendering = _RENDERING.get()
     CONVERSATION_OWNER_VAR.set(owner)
+    _RENDERING.set(True)
     try:
         with operator_scope():
             yield
     finally:
         CONVERSATION_OWNER_VAR.set(previous)
+        _RENDERING.set(previous_rendering)

@@ -969,7 +969,7 @@ def _framed(text: str) -> list[TextContent]:
 
 def test_an_owned_conversation_loaded_outside_the_capabilitys_code_sends_its_task_as_the_users() -> None:
     """Which content the capability passed in isn't stored: a history loaded anywhere but in its own code sends that
-    content as the user's words, never with more authority than that."""
+    content as the user's words, moving it from `'none'` up to `'user'`, as it was before conversations had owners."""
     stored: list[bytes] = []
     loaded: list[ModelMessage] = []
     inner_received: list[list[ModelMessage]] = []
