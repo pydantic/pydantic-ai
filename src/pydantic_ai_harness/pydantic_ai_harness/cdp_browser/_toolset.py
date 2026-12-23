@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -335,6 +336,42 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
     )
 
 
+def _validate_user_data_dir(raw: object) -> Path:
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise UserError('`user_data_dir` callable must return a non-empty str or Path, got an empty string.')
+        return Path(raw)
+    if isinstance(raw, Path):
+        return raw
+    got = 'None' if raw is None else type(raw).__name__
+    raise UserError(f'`user_data_dir` callable must return a str or Path, got {got}.')
+
+
+async def _resolve_user_data_dir(
+    resolver: Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]],
+    ctx: RunContext[AgentDepsT],
+) -> Path:
+    result = resolver(ctx)
+    raw: object = await result if inspect.isawaitable(result) else result
+    return _validate_user_data_dir(raw)
+
+
+def _validate_policy(raw: object) -> EgressPolicy:
+    if not isinstance(raw, EgressPolicy):
+        got = 'None' if raw is None else type(raw).__name__
+        raise UserError(f'`policy` callable must return an EgressPolicy, got {got}.')
+    return raw
+
+
+async def _resolve_policy(
+    resolver: Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]],
+    ctx: RunContext[AgentDepsT],
+) -> EgressPolicy:
+    result = resolver(ctx)
+    raw: object = await result if inspect.isawaitable(result) else result
+    return _validate_policy(raw)
+
+
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
@@ -351,29 +388,56 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
-        user_data_dir: str | Path | None = None,
+        user_data_dir: str
+        | Path
+        | Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]]
+        | None = None,
         extra_args: Sequence[str] = (),
         allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS,
-        policy: EgressPolicy | None = None,
+        policy: EgressPolicy | Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None,
         overlay: bool = False,
         driver: CDPDriver | None = None,
         session_scope: Literal['run', 'agent'] = 'run',
         id: str | None = None,
     ):
-        self.policy = policy if policy is not None else EgressPolicy()
+        user_data_dir_resolver: Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]] | None = None
+        static_user_data_dir: str | Path | None = None
+        if user_data_dir is None or isinstance(user_data_dir, str | Path):
+            static_user_data_dir = user_data_dir
+        else:
+            user_data_dir_resolver = user_data_dir
+
+        policy_resolver: Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
+        static_policy: EgressPolicy | None = None
+        if policy is None:
+            static_policy = EgressPolicy()
+        elif isinstance(policy, EgressPolicy):
+            static_policy = policy
+        else:
+            policy_resolver = policy
+
+        if session_scope == 'agent' and (user_data_dir_resolver is not None or policy_resolver is not None):
+            raise UserError(
+                "session_scope='agent' shares one Chrome across runs and cannot be combined with per-run callable "
+                "configuration (user_data_dir, allowed_domains, or policy); use session_scope='run' instead."
+            )
+
+        self._user_data_dir_resolver = user_data_dir_resolver
+        self._policy_resolver = policy_resolver
+        self._policy: EgressPolicy | None = static_policy
+        self._user_data_dir: str | Path | None = static_user_data_dir
+        self._resolved: bool = user_data_dir_resolver is None and policy_resolver is None
+        self._run_ctx: RunContext[AgentDepsT] | None = None
         # CDP mistakes are common and cheap to correct, so allow a few in a row
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox
-        self.user_data_dir = user_data_dir
         self.extra_args = check_extra_args(extra_args)
         self.allowed_methods = frozenset(allowed_methods)
         # A kept profile's pages have `Network` enabled (see `_attached`), whose events carry request headers, cookies
         # included, so the model then waits only for events of the domains it may send commands to.
-        self._event_domains = (
-            None if user_data_dir is None else frozenset(method.split('.', 1)[0] for method in self.allowed_methods)
-        )
+        self._event_domains = self._compute_event_domains()
         self._lazy = False
         self.overlay = overlay
         self.driver = driver
@@ -396,11 +460,35 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._active_driver: PageDriver | None = None
         self._closed = False
 
+    @property
+    def policy(self) -> EgressPolicy:
+        """The resolved egress policy for this toolset."""
+        if self._policy is None:
+            raise RuntimeError('`CDPBrowserToolset` policy has not been resolved for this run yet')
+        return self._policy
+
+    @property
+    def user_data_dir(self) -> str | Path | None:
+        """The resolved profile directory for this toolset, or `None` for a throwaway profile."""
+        return self._user_data_dir
+
+    def _compute_event_domains(self) -> frozenset[str] | None:
+        return (
+            None
+            if self._user_data_dir is None
+            else frozenset(method.split('.', 1)[0] for method in self.allowed_methods)
+        )
+
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
-        default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
-        reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        instructions = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        if self._policy is None:
+            reach = 'Hosts the browser may reach'
+            hosts = 'determined by the per-run egress policy'
+        else:
+            default = self._policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
+            reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
+            hosts = self._policy.describe()
+        instructions = INSTRUCTIONS.format(reach=reach, hosts=hosts)
         return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
@@ -413,18 +501,50 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
-            user_data_dir=self.user_data_dir,
+            user_data_dir=(
+                self._user_data_dir_resolver if self._user_data_dir_resolver is not None else self._user_data_dir
+            ),
             extra_args=self.extra_args,
             allowed_methods=tuple(self.allowed_methods),
-            policy=self.policy,
+            policy=self._policy_resolver if self._policy_resolver is not None else self._policy,
             overlay=self.overlay,
             driver=self.driver,
             id=self.id,
         )
         toolset._lazy = self._lazy
+        toolset._run_ctx = ctx
         return toolset
 
+    async def _ensure_resolved(self) -> None:
+        """Resolve per-run callable configuration once under `_start_lock`."""
+        if self._resolved:
+            return
+        if self._entered == 0:
+            raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
+        async with self._start_lock:
+            await self._resolve_locked()
+
+    async def _resolve_locked(self) -> None:
+        """Resolve per-run callables; caller must hold `_start_lock`. Never caches failures."""
+        if self._resolved:
+            return
+        if self._run_ctx is None:
+            raise RuntimeError(
+                '`CDPBrowserToolset` with per-run callable configuration requires `for_run(ctx)` before use'
+            )
+        resolved_user_data_dir = self._user_data_dir
+        if self._user_data_dir_resolver is not None:
+            resolved_user_data_dir = await _resolve_user_data_dir(self._user_data_dir_resolver, self._run_ctx)
+        resolved_policy = self._policy
+        if self._policy_resolver is not None:
+            resolved_policy = await _resolve_policy(self._policy_resolver, self._run_ctx)
+        self._user_data_dir = resolved_user_data_dir
+        self._policy = resolved_policy
+        self._event_domains = self._compute_event_domains()
+        self._resolved = True
+
     async def _start(self) -> None:
+        await self._resolve_locked()
         stack = AsyncExitStack()
         try:
             socket_port = await stack.enter_async_context(socks_proxy(self.policy))
@@ -676,6 +796,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         params = params or {}
         if method not in self.allowed_methods:
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
+        await self._ensure_resolved()
         if (
             self._event_domains is not None
             and wait_for_event is not None
@@ -743,6 +864,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             max_steps: The most browser actions to take, up to the driver's configured limit, which is the default.
         """
         assert self.driver is not None
+        await self._ensure_resolved()
         if url is not None:
             await self._check_navigation(url)
         tab = await self._ensure_tab()

@@ -152,6 +152,9 @@ class FakeChrome:
     """Every DevTools connection opened, in order."""
     _ws: ServerConnection | None = None
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
+    _launches_by_path: dict[str, tuple[FakeProcess, Path]] = field(
+        default_factory=dict[str, tuple['FakeProcess', Path]]
+    )
     _verdict_events: dict[str, tuple[anyio.Event, list[str]]] = field(
         default_factory=dict[str, tuple[anyio.Event, list[str]]]
     )
@@ -171,8 +174,10 @@ class FakeChrome:
         file = anyio.Path(profile / 'Default' / 'Preferences')
         preferences: object = json.loads(await file.read_text()) if await file.exists() else None
         self.preferences.append(preferences)
+        path = f'/devtools/browser/fake-{process.pid}'
+        self._launches_by_path[path] = (process, profile)
         if self.write_port:
-            await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n/devtools/browser/fake\n')
+            await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n{path}\n')
         if self.exit_on_start:
             process.exit(21)
         return process
@@ -193,6 +198,13 @@ class FakeChrome:
         ws = CONNECTION.get(self._ws)
         assert ws is not None
         return ws
+
+    def _connection_launch(self) -> tuple[FakeProcess, Path]:
+        path = self.ws.request.path if self.ws.request is not None else None
+        if path in self._launches_by_path:
+            return self._launches_by_path[path]
+        profile = Path(next(arg for arg in self.launches[-1] if arg.startswith('--user-data-dir=')).split('=', 1)[1])
+        return self.process, profile
 
     async def handle(self, ws: ServerConnection) -> None:
         self._ws = ws
@@ -355,14 +367,15 @@ class FakeChrome:
             await answered.wait()
             await self._reply(message, {})
         elif method == 'SystemInfo.getProcessInfo':
-            browser_pid = self.process.pid if self.browser_pid is None else self.browser_pid
+            process, _ = self._connection_launch()
+            browser_pid = process.pid if self.browser_pid is None else self.browser_pid
             await self._reply(message, {'processInfo': [{'type': 'browser', 'id': browser_pid, 'cpuTime': 0}]})
         elif method == 'Browser.close':
             if not self.ignore_close:
-                self.process.exit(0)
+                process, profile = self._connection_launch()
+                process.exit(0)
                 # Chrome removes its port file as it exits, so a later run on the profile launches a new one.
-                profile = next(arg for arg in self.launches[-1] if arg.startswith('--user-data-dir=')).split('=', 1)[1]
-                (Path(profile) / 'DevToolsActivePort').unlink(missing_ok=True)
+                (profile / 'DevToolsActivePort').unlink(missing_ok=True)
                 await self.ws.close()
         else:
             await self._reply(message, {})

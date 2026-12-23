@@ -135,12 +135,12 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
-| `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
+| `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs, or a sync/async callable `(ctx: RunContext) -> str \| Path` for per-run isolation; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile) and [Multi-tenant configuration](#multi-tenant-configuration)). |
 | `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app`, `--incognito` or `--profile-directory`, and anything not starting with `--` raise `UserError`. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
-| `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
+| `allowed_domains` | `None` | Egress allowlist for navigation and data requests, or a sync/async callable `(ctx: RunContext) -> list[str]` for per-run policies; `None` allows every public host (see [Egress](#egress-and-ssrf) and [Multi-tenant configuration](#multi-tenant-configuration)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
-| `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `policy` | `None` | Full `EgressPolicy`, or a sync/async callable `(ctx: RunContext) -> EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
 | `overlay` | `False` | Draw a cursor and labelled box on each action for a viewer; requires `headless=False` (see [Overlay](#overlay)). |
 | `driver` | `None` | Decision model or `CDPDriver` that adds `browser_drive` (see [Driving toward a goal](#driving-toward-a-goal)). |
 | `session_scope` | `'run'` | `'agent'` keeps one Chrome across the agent's runs (see [Session reuse](#session-reuse)). |
@@ -243,6 +243,52 @@ outside the egress guard: stored service workers (with the sites' offline data a
 downloads, reports and attribution reports, learned preconnects, and device-bound session refreshes. A linked
 sub-profile such as `Default` fails the run. Tabs also skip service workers, which takes the `Network` domain, whose
 events can carry cookies, so `wait_for_event` then takes only events of a domain `allowed_methods` has commands for.
+
+## Multi-tenant configuration
+
+To serve multiple tenants from one shared `Agent`, pass sync or async callables taking `RunContext[Deps]` to
+`user_data_dir`, `allowed_domains`, or `policy`. Each run resolves its own profile directory and egress policy once
+before Chrome launches (or, with `defer_loading=True`, on the first browser tool call), so concurrent runs stay
+isolated:
+
+```python
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import CDPBrowser
+
+
+@dataclass
+class TenantDeps:
+    tenant_id: str
+    allowed_domains: list[str]
+
+
+def tenant_profile(ctx: RunContext[TenantDeps]) -> Path:
+    return Path(f'/var/lib/my-agent/profiles/{ctx.deps.tenant_id}')
+
+
+async def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
+    return ctx.deps.allowed_domains
+
+
+agent = Agent(
+    'anthropic:claude-sonnet-4-6',
+    deps_type=TenantDeps,
+    capabilities=[CDPBrowser(user_data_dir=tenant_profile, allowed_domains=tenant_domains)],
+)
+```
+
+Callables fail closed with `UserError` without launching Chrome if a lookup returns an invalid value:
+
+- `user_data_dir` must return a non-empty `str` or `Path` (`None` and empty or whitespace strings raise `UserError`).
+- `allowed_domains` must return a sequence of `str` (`[]` denies all hosts; `None` and bare `str`/`bytes` raise
+  `UserError`).
+- `policy` must return an `EgressPolicy` (`None` and other types raise `UserError`).
+
+Per-run callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise
+`UserError` at construction.
 
 ## Two of them
 

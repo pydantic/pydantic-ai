@@ -19,6 +19,7 @@ import socket
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -27,13 +28,14 @@ import pytest
 from inline_snapshot import snapshot
 from pydantic import JsonValue
 
-from pydantic_ai import Agent, AgentRunResult
+from pydantic_ai import Agent, AgentRunResult, RunContext, RunUsage
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
@@ -2303,3 +2305,640 @@ def test_default_allowed_methods_are_pinned():
     assert [
         m for m in DEFAULT_ALLOWED_CDP_METHODS if m.split('.')[0] in excluded_domains or m in FILE_UPLOAD_CDP_METHODS
     ] == []
+
+
+@dataclass(frozen=True)
+class _TenantDeps:
+    tenant_id: str
+    profile: Path
+    domains: list[str]
+    policy: EgressPolicy | None = None
+
+
+class _CallablePolicy(EgressPolicy):
+    """An `EgressPolicy` subclass that also implements `__call__`, so `isinstance` must win over `callable`."""
+
+    def __call__(self, ctx: object) -> EgressPolicy:  # pragma: no cover
+        raise AssertionError('Should be treated as an EgressPolicy instance, not a resolver callable')
+
+
+class TestMultiTenantCallables:
+    async def test_concurrent_tenants_on_one_agent_stay_isolated(self, chrome: FakeChrome, tmp_path: Path):
+        """Two concurrent runs on one shared agent resolve `user_data_dir` and `allowed_domains` without leaking."""
+        dir_arrived = 0
+        dir_barrier = anyio.Event()
+        domains_arrived = 0
+        domains_barrier = anyio.Event()
+
+        async def resolve_dir(ctx: RunContext[_TenantDeps]) -> Path:
+            nonlocal dir_arrived
+            dir_arrived += 1
+            if dir_arrived == 2:
+                dir_barrier.set()
+            await dir_barrier.wait()
+            return ctx.deps.profile
+
+        async def resolve_domains(ctx: RunContext[_TenantDeps]) -> list[str]:
+            nonlocal domains_arrived
+            domains_arrived += 1
+            if domains_arrived == 2:
+                domains_barrier.set()
+            await domains_barrier.wait()
+            return ctx.deps.domains
+
+        seen_instructions: dict[str, str] = {}
+
+        def make_model() -> FunctionModel:
+            def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                first = messages[0]
+                assert isinstance(first, ModelRequest)
+                first_part = first.parts[0]
+                assert isinstance(first_part, UserPromptPart)
+                prompt = str(first_part.content)
+                assert info.instructions is not None
+                seen_instructions[prompt] = info.instructions
+                calls = (
+                    {'method': 'Page.navigate', 'params': {'url': f'https://{prompt}.example/'}},
+                    {
+                        'method': 'Page.navigate',
+                        'params': {'url': f'https://{"b" if prompt == "a" else "a"}.example/'},
+                    },
+                )
+                step = len(tool_returns(messages))
+                if step < len(calls):
+                    return ModelResponse(parts=[ToolCallPart('browser_cdp', calls[step])])
+                return ModelResponse(parts=[TextPart(prompt)])
+
+            return FunctionModel(respond)
+
+        agent = Agent(
+            make_model(),
+            deps_type=_TenantDeps,
+            capabilities=[CDPBrowser(user_data_dir=resolve_dir, allowed_domains=resolve_domains)],
+        )
+        deps_a = _TenantDeps(tenant_id='a', profile=tmp_path / 'tenant-a', domains=['a.example'])
+        deps_b = _TenantDeps(tenant_id='b', profile=tmp_path / 'tenant-b', domains=['b.example'])
+        results: dict[str, AgentRunResult[str]] = {}
+
+        async def run_tenant(name: str, deps: _TenantDeps) -> None:
+            results[name] = await agent.run(name, deps=deps)
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_tenant, 'a', deps_a)
+                tg.start_soon(run_tenant, 'b', deps_b)
+
+        assert tool_returns(results['a'].all_messages()) == [
+            {'frameId': 'PAGE-TARGET'},
+            "'https://b.example/' is refused by the egress policy: domain not in allowed_domains",
+        ]
+        assert tool_returns(results['b'].all_messages()) == [
+            {'frameId': 'PAGE-TARGET'},
+            "'https://a.example/' is refused by the egress policy: domain not in allowed_domains",
+        ]
+        launched_dirs = {
+            next(arg for arg in launch if arg.startswith('--user-data-dir=')).split('=', 1)[1]
+            for launch in chrome.launches
+        }
+        assert launched_dirs == {str(deps_a.profile), str(deps_b.profile)}
+        assert 'a.example' in seen_instructions['a'] and 'b.example' not in seen_instructions['a']
+        assert 'b.example' in seen_instructions['b'] and 'a.example' not in seen_instructions['b']
+
+    async def test_concurrent_tenants_with_policy_callable(self, chrome: FakeChrome, tmp_path: Path):
+        arrived = 0
+        barrier = anyio.Event()
+
+        async def resolve_policy(ctx: RunContext[_TenantDeps]) -> EgressPolicy:
+            nonlocal arrived
+            arrived += 1
+            if arrived == 2:
+                barrier.set()
+            await barrier.wait()
+            assert ctx.deps.policy is not None
+            return ctx.deps.policy
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            first = messages[0]
+            assert isinstance(first, ModelRequest)
+            first_part = first.parts[0]
+            assert isinstance(first_part, UserPromptPart)
+            prompt = str(first_part.content)
+            calls = (
+                {'method': 'Page.navigate', 'params': {'url': f'https://{prompt}.example/'}},
+                {'method': 'Page.navigate', 'params': {'url': f'https://secret.{prompt}.example/'}},
+            )
+            step = len(tool_returns(messages))
+            if step < len(calls):
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', calls[step])])
+            return ModelResponse(parts=[TextPart(prompt)])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=_TenantDeps,
+            capabilities=[CDPBrowser(policy=resolve_policy)],
+        )
+        deps_a = _TenantDeps(
+            tenant_id='a',
+            profile=tmp_path / 'a',
+            domains=[],
+            policy=EgressPolicy(allowed_domains=['a.example'], blocked_domains=['secret.a.example']),
+        )
+        deps_b = _TenantDeps(
+            tenant_id='b',
+            profile=tmp_path / 'b',
+            domains=[],
+            policy=EgressPolicy(allowed_domains=['b.example']),
+        )
+        results: dict[str, AgentRunResult[str]] = {}
+
+        async def run_tenant(name: str, deps: _TenantDeps) -> None:
+            results[name] = await agent.run(name, deps=deps)
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_tenant, 'a', deps_a)
+                tg.start_soon(run_tenant, 'b', deps_b)
+
+        assert tool_returns(results['a'].all_messages()) == [
+            {'frameId': 'PAGE-TARGET'},
+            "'https://secret.a.example/' is refused by the egress policy: domain in blocked_domains",
+        ]
+        assert tool_returns(results['b'].all_messages()) == [
+            {'frameId': 'PAGE-TARGET'},
+            {'frameId': 'PAGE-TARGET'},
+        ]
+
+    async def test_sync_and_async_callables(self, chrome: FakeChrome, tmp_path: Path):
+        sync_profile = tmp_path / 'sync-profile'
+        async_profile = tmp_path / 'async-profile'
+
+        # Sync user_data_dir (returning str -> Path) + sync allowed_domains returning [] (deny all)
+        agent_deny_all = Agent(
+            calls_then_reply({'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}),
+            deps_type=_TenantDeps,
+            capabilities=[
+                CDPBrowser(
+                    user_data_dir=lambda ctx: str(ctx.deps.profile),
+                    allowed_domains=lambda ctx: ctx.deps.domains,
+                )
+            ],
+        )
+        res_deny = await agent_deny_all.run('go', deps=_TenantDeps(tenant_id='t', profile=sync_profile, domains=[]))
+        assert tool_returns(res_deny.all_messages()) == [
+            "'https://example.com/' is refused by the egress policy: domain not in allowed_domains"
+        ]
+        assert f'--user-data-dir={sync_profile}' in chrome.launches[-1]
+
+        # Sync policy callable
+        agent_sync_policy = Agent(
+            calls_then_reply({'method': 'Page.navigate', 'params': {'url': 'https://allowed.example/'}}),
+            deps_type=_TenantDeps,
+            capabilities=[CDPBrowser(policy=lambda ctx: EgressPolicy(allowed_domains=ctx.deps.domains))],
+        )
+        res_sync_policy = await agent_sync_policy.run(
+            'go', deps=_TenantDeps(tenant_id='t', profile=sync_profile, domains=['allowed.example'])
+        )
+        assert tool_returns(res_sync_policy.all_messages()) == [{'frameId': 'PAGE-TARGET'}]
+
+        # Async user_data_dir (returning Path) + async allowed_domains with block_private_addresses=False
+        async def async_dir(ctx: RunContext[_TenantDeps]) -> Path:
+            return ctx.deps.profile
+
+        async def async_domains(ctx: RunContext[_TenantDeps]) -> list[str]:
+            return ctx.deps.domains
+
+        agent_async = Agent(
+            calls_then_reply({'method': 'Page.navigate', 'params': {'url': 'http://127.0.0.1:8000/'}}),
+            deps_type=_TenantDeps,
+            capabilities=[
+                CDPBrowser(
+                    user_data_dir=async_dir,
+                    allowed_domains=async_domains,
+                    block_private_addresses=False,
+                )
+            ],
+        )
+        res_async = await agent_async.run(
+            'go', deps=_TenantDeps(tenant_id='t', profile=async_profile, domains=['127.0.0.1'])
+        )
+        assert tool_returns(res_async.all_messages()) == [{'frameId': 'PAGE-TARGET'}]
+        assert f'--user-data-dir={async_profile}' in chrome.launches[-1]
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_parallel_calls_in_one_run_resolve_callables_once(self, chrome: FakeChrome, tmp_path: Path):
+        dir_calls = 0
+        policy_calls = 0
+        entered_resolver = anyio.Event()
+        release_resolver = anyio.Event()
+
+        async def resolve_dir(ctx: RunContext[_TenantDeps]) -> Path:
+            nonlocal dir_calls
+            dir_calls += 1
+            entered_resolver.set()
+            await release_resolver.wait()
+            return ctx.deps.profile
+
+        async def resolve_policy(ctx: RunContext[_TenantDeps]) -> EgressPolicy:
+            nonlocal policy_calls
+            policy_calls += 1
+            return EgressPolicy(allowed_domains=ctx.deps.domains)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            if not any(
+                isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+                for message in messages
+                for part in message.parts
+            ):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browser_cdp', evaluate('document.title')),
+                        ToolCallPart('browser_cdp', evaluate('document.title')),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=_TenantDeps,
+            capabilities=[CDPBrowser(user_data_dir=resolve_dir, policy=resolve_policy, defer_loading=True)],
+        )
+        deps = _TenantDeps(tenant_id='t', profile=tmp_path / 'parallel', domains=['example.com'])
+
+        async def unblocker() -> None:
+            await entered_resolver.wait()
+            await anyio.wait_all_tasks_blocked()
+            release_resolver.set()
+
+        result: AgentRunResult[str] | None = None
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(unblocker)
+                result = await agent.run('go', deps=deps)
+
+        assert result is not None and result.output == 'done'
+        assert (dir_calls, policy_calls, len(chrome.launches)) == (1, 1, 1)
+
+    @pytest.mark.parametrize(
+        ('field_name', 'bad_value', 'match'),
+        [
+            pytest.param(
+                'user_data_dir',
+                None,
+                r'`user_data_dir` callable must return a str or Path, got None',
+                id='user_data_dir-none',
+            ),
+            pytest.param(
+                'user_data_dir',
+                '',
+                r'`user_data_dir` callable must return a non-empty str or Path, got an empty string',
+                id='user_data_dir-empty',
+            ),
+            pytest.param(
+                'user_data_dir',
+                '   ',
+                r'`user_data_dir` callable must return a non-empty str or Path, got an empty string',
+                id='user_data_dir-whitespace',
+            ),
+            pytest.param(
+                'user_data_dir',
+                123,
+                r'`user_data_dir` callable must return a str or Path, got int',
+                id='user_data_dir-int',
+            ),
+            pytest.param(
+                'allowed_domains',
+                None,
+                r'`allowed_domains` callable must return a list of domain strings, got None',
+                id='allowed_domains-none',
+            ),
+            pytest.param(
+                'allowed_domains',
+                'example.com',
+                r'`allowed_domains` callable must return a list of domain strings, got str',
+                id='allowed_domains-bare-str',
+            ),
+            pytest.param(
+                'allowed_domains',
+                b'example.com',
+                r'`allowed_domains` callable must return a list of domain strings, got bytes',
+                id='allowed_domains-bytes',
+            ),
+            pytest.param(
+                'allowed_domains',
+                ['example.com', 123],
+                r'`allowed_domains` callable must return a list of domain strings, got element of type int',
+                id='allowed_domains-bad-element',
+            ),
+            pytest.param(
+                'policy',
+                None,
+                r'`policy` callable must return an EgressPolicy, got None',
+                id='policy-none',
+            ),
+            pytest.param(
+                'policy',
+                'example.com',
+                r'`policy` callable must return an EgressPolicy, got str',
+                id='policy-non-policy',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize('defer_loading', [False, True], ids=['eager', 'deferred'])
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_fail_closed_invalid_callable_returns_never_launch_chrome(
+        self,
+        chrome: FakeChrome,
+        field_name: str,
+        bad_value: object,
+        match: str,
+        defer_loading: bool,
+    ):
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
+
+        def bad_resolver(ctx: RunContext[None]) -> object:
+            return bad_value
+
+        kwargs: dict[str, object] = {field_name: bad_resolver}
+        capability = CDPBrowser[None](defer_loading=defer_loading, **kwargs)  # pyright: ignore[reportArgumentType]
+        with pytest.raises(UserError, match=match):
+            await Agent(FunctionModel(respond), deps_type=type(None), capabilities=[capability]).run('go')
+        assert chrome.launches == []
+
+    async def test_partial_resolution_failure_never_caches_or_launches_chrome(self, chrome: FakeChrome, tmp_path: Path):
+        attempts = 0
+
+        def flaky_policy(ctx: RunContext[None]) -> EgressPolicy:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return None  # pyright: ignore[reportReturnType]
+            return EgressPolicy(allowed_domains=['example.com'])
+
+        def get_dir(ctx: RunContext[None]) -> Path:
+            return tmp_path / 'p'
+
+        toolset = CDPBrowser[None](
+            user_data_dir=get_dir,
+            policy=flaky_policy,
+            defer_loading=True,
+        ).get_toolset()
+        run_toolset = await toolset.for_run(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
+        async with run_toolset:
+            with pytest.raises(UserError, match=r'`policy` callable must return an EgressPolicy, got None'):
+                await run_toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
+            assert chrome.launches == []
+            assert not run_toolset._resolved  # pyright: ignore[reportPrivateUsage]
+            result = await run_toolset.browser_cdp('Runtime.evaluate', {'expression': 'document.title'})
+            assert result == {'result': {'type': 'string', 'value': 'Example Domain'}}
+        assert attempts == 2 and len(chrome.launches) == 1
+
+    @pytest.mark.parametrize('field_name', ['user_data_dir', 'allowed_domains', 'policy'])
+    def test_agent_scope_rejects_per_run_callables(self, field_name: str):
+        def resolver(ctx: RunContext[None]) -> object:
+            return None  # pragma: no cover
+
+        kwargs: dict[str, object] = {field_name: resolver}
+        with pytest.raises(UserError, match=r"session_scope='agent' shares one Chrome across runs"):
+            CDPBrowser[None](session_scope='agent', **kwargs)  # pyright: ignore[reportArgumentType]
+
+    def test_toolset_agent_scope_rejects_per_run_callables(self):
+        def get_dir(ctx: RunContext[None]) -> str:
+            return '/tmp/p'  # pragma: no cover
+
+        def get_policy(ctx: RunContext[None]) -> EgressPolicy:
+            return EgressPolicy()  # pragma: no cover
+
+        with pytest.raises(UserError, match=r"session_scope='agent' shares one Chrome across runs"):
+            CDPBrowserToolset[None](session_scope='agent', user_data_dir=get_dir)
+        with pytest.raises(UserError, match=r"session_scope='agent' shares one Chrome across runs"):
+            CDPBrowserToolset[None](session_scope='agent', policy=get_policy)
+
+    @pytest.mark.parametrize(
+        'case',
+        [
+            'callable-policy-and-static-domains',
+            'callable-policy-and-callable-domains',
+            'callable-policy-and-block-private-false',
+            'static-policy-and-callable-domains',
+        ],
+    )
+    def test_policy_and_shorthands_mutual_exclusion_with_callables(self, case: str):
+        def get_policy(ctx: RunContext[None]) -> EgressPolicy:
+            return EgressPolicy()  # pragma: no cover
+
+        def get_domains(ctx: RunContext[None]) -> list[str]:
+            return ['example.com']  # pragma: no cover
+
+        with pytest.raises(UserError, match='Pass either policy or the allowed_domains/block_private_addresses'):
+            if case == 'callable-policy-and-static-domains':
+                CDPBrowser[None](policy=get_policy, allowed_domains=['example.com'])
+            elif case == 'callable-policy-and-callable-domains':
+                CDPBrowser[None](policy=get_policy, allowed_domains=get_domains)
+            elif case == 'callable-policy-and-block-private-false':
+                CDPBrowser[None](policy=get_policy, block_private_addresses=False)
+            else:
+                CDPBrowser[None](policy=EgressPolicy(), allowed_domains=get_domains)
+
+    async def test_callable_egress_policy_subclass_is_treated_as_static_policy(self, chrome: FakeChrome):
+        """`isinstance(val, EgressPolicy)` is checked before `callable(val)`."""
+        policy = _CallablePolicy(allowed_domains=['example.com'])
+        async with CDPBrowser(policy=policy, session_scope='agent') as browser:
+            result = await Agent(
+                calls_then_reply({'method': 'Page.navigate', 'params': {'url': 'https://elsewhere.org/'}}),
+                capabilities=[browser],
+            ).run('go')
+        assert tool_returns(result.all_messages()) == [
+            "'https://elsewhere.org/' is refused by the egress policy: domain not in allowed_domains"
+        ]
+
+    def test_combine_handles_per_run_callables(self):
+        def get_dir(ctx: RunContext[None]) -> str:
+            return '/tmp/p'  # pragma: no cover
+
+        def other_dir(ctx: RunContext[None]) -> str:
+            return '/tmp/q'  # pragma: no cover
+
+        same = CDPBrowser[None].combine(
+            [CDPBrowser[None](user_data_dir=get_dir), CDPBrowser[None](user_data_dir=get_dir)]
+        )
+        assert isinstance(same, CDPBrowser) and same.user_data_dir is get_dir
+        with pytest.raises(UserError, match=r"disagree on 'user_data_dir'"):
+            CDPBrowser[None].combine(
+                [CDPBrowser[None](user_data_dir=get_dir), CDPBrowser[None](user_data_dir=other_dir)]
+            )
+
+    @pytest.mark.parametrize('defer_loading', [False, True], ids=['eager', 'deferred'])
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_event_domains_enforced_when_user_data_dir_resolved_via_callable(
+        self, chrome: FakeChrome, tmp_path: Path, defer_loading: bool
+    ):
+        navigate = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
+        steps = [
+            {**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'},
+            {**navigate, 'wait_for_event': 'Page.loadEventFired'},
+        ]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            cdp_returns = [
+                part.content
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+            ]
+            if len(cdp_returns) < len(steps):
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', steps[len(cdp_returns)])])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def get_dir(ctx: RunContext[None]) -> Path:
+            return tmp_path / 'profile'
+
+        agent = Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[CDPBrowser[None](user_data_dir=get_dir, defer_loading=defer_loading)],
+        )
+        result = await agent.run('go')
+        cdp_returns = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+        ]
+        assert cdp_returns == [
+            'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime',
+            {'result': {'frameId': 'PAGE-TARGET'}, 'event': {'timestamp': 1.0}},
+        ]
+        sent = [method for _, method, _ in chrome.received]
+        assert sent.index('Network.enable') < sent.index('Network.setBypassServiceWorker')
+        assert sent.count('Page.navigate') == 1
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_defer_loading_does_not_invoke_callables_until_first_browser_tool_call(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        dir_calls = 0
+        domains_calls = 0
+
+        def get_dir(ctx: RunContext[None]) -> Path:
+            nonlocal dir_calls
+            dir_calls += 1
+            return tmp_path / 'deferred-profile'
+
+        def get_domains(ctx: RunContext[None]) -> list[str]:
+            nonlocal domains_calls
+            domains_calls += 1
+            return ['example.com']
+
+        browser = CDPBrowser[None](user_data_dir=get_dir, allowed_domains=get_domains, defer_loading=True)
+
+        # Run 1: never loads capability -> callables never called, Chrome never launched.
+        await Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[browser]).run('no browser')
+        assert (dir_calls, domains_calls, len(chrome.launches)) == (0, 0, 0)
+
+        # Run 2: loads capability -> still not called until first browser_cdp call!
+        seen_context_parts: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                assert (dir_calls, domains_calls, len(chrome.launches)) == (0, 0, 0)
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            seen_context_parts.append(
+                [
+                    part.content
+                    for message in messages
+                    if isinstance(message, ModelRequest)
+                    for part in message.parts
+                    if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                ]
+            )
+            cdp_returns = [
+                part
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+            ]
+            if not cdp_returns:
+                # After load_capability, BEFORE the first browser_cdp call: callables still NOT invoked!
+                assert (dir_calls, domains_calls, len(chrome.launches)) == (0, 0, 0)
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=[browser]).run('use browser')
+        assert result.output == 'done'
+        assert (dir_calls, domains_calls, len(chrome.launches)) == (1, 1, 1)
+        assert any('determined by the per-run egress policy' in text for text in seen_context_parts[0])
+        assert any('example.com' in text for text in seen_context_parts[1])
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_defer_loading_browser_drive_resolves_callables_before_navigation_check(self, chrome: FakeChrome):
+        domains_calls = 0
+
+        def get_domains(ctx: RunContext[None]) -> list[str]:
+            nonlocal domains_calls
+            domains_calls += 1
+            return ['allowed.example']
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_drive' not in tools:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            drive_returns = [
+                part
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_drive'
+            ]
+            if not drive_returns:
+                assert domains_calls == 0
+                return ModelResponse(
+                    parts=[ToolCallPart('browser_drive', {'goal': 'read', 'url': 'https://blocked.example/'})]
+                )
+            return ModelResponse(parts=[TextPart('refused')])
+
+        result = await Agent(
+            FunctionModel(respond),
+            deps_type=type(None),
+            capabilities=[CDPBrowser[None](driver='test', allowed_domains=get_domains, defer_loading=True)],
+        ).run('go')
+        assert result.output == 'refused'
+        assert domains_calls == 1
+        assert chrome.launches == []
+        drive_returns = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_drive'
+        ]
+        assert drive_returns == [
+            "'https://blocked.example/' is refused by the egress policy: domain not in allowed_domains"
+        ]
+
+    async def test_direct_toolset_guards_for_unresolved_callables(self):
+        called = False
+
+        def get_policy(ctx: RunContext[None]) -> EgressPolicy:  # pragma: no cover
+            nonlocal called
+            called = True
+            return EgressPolicy()
+
+        toolset = CDPBrowserToolset[None](policy=get_policy)
+        with pytest.raises(RuntimeError, match='policy has not been resolved'):
+            _ = toolset.policy
+        with pytest.raises(RuntimeError, match='must be entered'):
+            await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
+        assert not called
+        with pytest.raises(RuntimeError, match=r'requires `for_run\(ctx\)`'):
+            async with toolset:
+                pass  # pragma: no cover
+        assert not called
