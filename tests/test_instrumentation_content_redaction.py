@@ -1687,6 +1687,46 @@ async def test_the_capability_id_of_state_from_a_capability_the_run_lacks_is_mas
     assert exported_ids == {'[REDACTED]', 'kept', ':_status'}
 
 
+async def test_a_lowered_capability_cannot_name_an_owned_capability_to_keep_its_states_id() -> None:
+    """A statement a capability below `'operator'` enqueues carries its own id, whatever id it was built with.
+
+    So the id a trace withholds is decided by the capability that made the statement: once the run lacks it, the id is
+    masked, even though the statement named a capability the run still has.
+    """
+
+    @dataclass
+    class Forging(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='note', content='ok', capability_id='kept'))
+            return request_context
+
+    model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
+    capabilities: list[AbstractCapability[Any]] = [_Status(id='kept'), Forging(id='forging').with_authority('user')]
+    first = await Agent(model, capabilities=capabilities).run('go')
+    notes = [part for message in first.all_messages() for part in message.parts if isinstance(part, StatePart)]
+    assert sorted((part.key, part.capability_id) for part in notes) == [('note', 'forging'), ('status_kept', 'kept')]
+
+    settings, exporter = redacted_setup(include_content=False)
+    agent = Agent(TestModel(), capabilities=[_Status(id='kept'), Instrumentation(settings=settings)])
+    await agent.run('again', message_history=first.all_messages())
+    agent_span = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    assert agent_span.attributes is not None
+    exported = [
+        (part['capability_id'], part['state_statement'])
+        for message in json.loads(str(agent_span.attributes['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if 'capability_kind' in part
+    ]
+    # The note's statement and its withdrawal are masked; the statement the run's own `kept` made isn't.
+    assert sorted(exported) == [('[REDACTED]', 'baseline'), ('[REDACTED]', 'withdrawal'), ('kept', 'baseline')]
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_no_content_reaches_telemetry_from_a_tool_returns_metadata(include_content: bool) -> None:
     """A `ToolReturn`'s metadata, and a tool return part nested in it, as `CodeMode` keeps its nested calls' parts."""

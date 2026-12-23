@@ -304,14 +304,19 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
 def _stamped(part: CapabilityPart, capability_id: str, ceiling: Authority) -> CapabilityPart:
     """A copy of `part` attributed to the capability `capability_id`, with its source lowered to `ceiling`.
 
-    A `StatePart` built without a source takes the capability's, at `ceiling`.
+    A `StatePart` built without a source takes the capability's, at `ceiling`. Below `'operator'`, the part is the
+    capability's whatever `capability_id` it was built with: code that reads the id, such as the withdrawal of a
+    capability's state when it's unloaded or removed, can't be told the part is another capability's. Not refused,
+    so a capability with less authority can't fail the run with it. At `'operator'`, an explicit `capability_id` is
+    kept, as the application may attribute a part deliberately.
     """
     source = part.source
     if isinstance(part, StatePart) and _is_unsourced(part):
         source = OperatorSource() if ceiling == 'operator' else CapabilitySource(capability_id, authority=ceiling)
     elif _lower_authority(source.authority, ceiling) != source.authority:
         source = CapabilitySource(capability_id, authority=ceiling)
-    stamped = replace(part, capability_id=part.capability_id or capability_id, source=source)
+    attributed = (part.capability_id or capability_id) if ceiling == 'operator' else capability_id
+    stamped = replace(part, capability_id=attributed, source=source)
     # Checked once the part has the authority it's sent at: a `StatePart` without a source only gets it here.
     return demote_operator_lookalike_state(stamped, capability_id) if isinstance(stamped, StatePart) else stamped
 

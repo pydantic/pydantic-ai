@@ -430,7 +430,7 @@ print(ReviewFeedbackPart.kind)
 ```
 
 1. A typed field that isn't one of the `attributes` is for your code only: the model never sees it.
-2. Code that needs a part again finds it by its type, never by its text. [`capability_id`][pydantic_ai.messages.CapabilityPart.capability_id], which `ctx.enqueue` stamps with the run id of the capability that enqueued it, tells apart parts of the same kind from several instances of a capability.
+2. Code that needs a part again finds it by its type, never by its text. [`capability_id`][pydantic_ai.messages.CapabilityPart.capability_id], which `ctx.enqueue` stamps with the run id of the capability that enqueued it (below operator authority, whatever `capability_id` the part was built with), tells apart parts of the same kind from several instances of a capability.
 3. System voice takes a string literal or an [`OperatorText`][pydantic_ai.messages.OperatorText], so text your code builds, like this f-string, says it's the operator's. A type checker rejects a plain `str`.
 4. A [request-scoped](../message-history.md#request-scoped-system-prompts) part: the model sees it only in the request it's part of.
 
