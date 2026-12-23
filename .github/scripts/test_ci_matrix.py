@@ -424,7 +424,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
         assert _render(env['SPLITS'], context) == splits
         assert _render(env['SHARD'], context) == leg['shard']
         assert _render(job['name'], context) == f'test on {version} (all-extras, shard {leg["shard"]}/{splits})'
-        assert _render(env['COLLECT_COVERAGE'], context) is (version in ('3.11', '3.14'))
+        assert _render(env['COLLECT_COVERAGE'], context) is (version == '3.14')
         test_paths = _render(env['TEST_PATHS'], context)
         assert test_paths == _all_extras_test_paths(route, leg['shard'])
         # A missing path fails the shard with pytest's 'file or directory not found'.
@@ -432,7 +432,7 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
         step_context = {**context, 'env': {'COLLECT_COVERAGE': _text(_render(env['COLLECT_COVERAGE'], context))}}
         for step in map(_mapping, _list(job['steps'])):
             if step.get('name') in ('combine coverage files', 'store coverage files'):
-                assert _Expression(str(step['if']), step_context).evaluate() is (version in ('3.11', '3.14'))
+                assert _Expression(str(step['if']), step_context).evaluate() is (version == '3.14')
 
 
 def test_every_dependency_resolution_runs_on_a_pull_request():

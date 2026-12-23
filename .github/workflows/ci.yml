@@ -1170,9 +1170,9 @@ jobs:
   # `all-extras` is the slowest install shape by a wide margin -- it alone pulls in every
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
-  # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
-  # the last jobs to finish, so it gets four shards. 3.14 gets three, because with two its 16 GB
-  # runner ran out of memory late in a shard (#19821). The other versions get two.
+  # 3.11 currently keeps four shards (a follow-up will rebalance shard counts once CTrace-free 3.11
+  # durations are recorded). 3.14 gets three, because with two its 16 GB runner ran out of memory
+  # late in a shard (#19821). The other versions get two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
@@ -1198,11 +1198,12 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         shard: [1, 2]
-        # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
-        # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
-        # Python on a pull request, but not for that route, where this leg is the only 3.15
-        # run of `tests/harness` and `tests/pax`. The merge queue runs every version here, as does a
-        # `main` push that doesn't reuse its results (see the `test` job's matrix).
+        # 3.11 is the oldest supported Python, 3.14 collects full-suite coverage, and 3.13 enforces the
+        # per-test budget, so a pull request skips 3.12, and 3.15 unless it changes only
+        # `pydantic-ai-harness`: the `test` job runs the newest Python on a pull request, but not for
+        # that route, where this leg is the only 3.15 run of `tests/harness` and `tests/pax`. The merge
+        # queue runs every version here, as does a `main` push that doesn't reuse its results (see the
+        # `test` job's matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
@@ -1215,10 +1216,10 @@ jobs:
             python-version: "3.15"
     env:
       CI: true
-      # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
-      # The 3.11 legacy tracer needs more shards than the other versions, and 3.14 needs a third for memory; see the
-      # comment above the job.
-      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
+      # Collect full-suite coverage only on 3.14 (`sys.monitoring`). Pre-3.14 branches and extras
+      # (`sentence-transformers`, `voyageai`) are covered by targeted 3.11 tests in `test-examples`,
+      # avoiding full-suite CTrace overhead on 3.11.
+      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' }}
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
       SPLITS: >-
@@ -1237,8 +1238,8 @@ jobs:
       # `tests/test_examples.py` type-checks the docs examples with pyright in `test-examples` on 3.14;
       # keep it off here because `_typecheck_enabled()` defaults to true when the variable is unset.
       TYPECHECK_EXAMPLES: false
-      # Every leg except 3.11 enforces the `FunctionModel` prefix check; skip its per-test
-      # overhead on 3.11's legacy coverage tracer.
+      # 3.13 and 3.14 enforce the `FunctionModel` prefix check; skip repeating its per-test
+      # overhead on 3.11.
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
       # Per-test time budget enforced by `tests/cost_guards.py` (see "Test cost" in `tests/AGENTS.md`). The 3.13
       # cells run nearly every test without coverage or blocking-call detection, so their timings carry the least
@@ -2046,8 +2047,10 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       # `tests/test_examples.py` type-checks the docs examples with pyright on 3.14 and collects coverage here
       # in parallel with `test-all-extras` instead of sequentially at the end of 3.14 shard 1.
+      # On 3.11, this job also runs targeted coverage for the pre-3.14 branches and extras
+      # (`sentence-transformers`, `voyageai`) so `test-all-extras` on 3.11 does not need full-suite CTrace.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
-      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' }}
+      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2072,19 +2075,39 @@ jobs:
           uv run --all-packages --all-extras coverage run -m pytest --durations=100 -n logical --dist=loadgroup \
             tests/test_examples.py
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.3.14-docs-examples
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.3.14-examples
+
+      # Covers the pre-3.14 branches (`pydantic_ai._utils`, version-gated tests) and pre-3.14 extras
+      # (`sentence-transformers`, `voyageai`) without running full-suite CTrace coverage in `test-all-extras`.
+      - name: run pre-3.14 coverage tests
+        if: matrix.python-version == '3.11'
+        shell: bash
+        run: |
+          mkdir -p .coverage
+          export COVERAGE_PROCESS_START="$PWD/pyproject.toml"
+          uv run --all-packages --all-extras coverage run -m pytest --durations=25 -n logical --dist=loadgroup \
+            tests/test_embeddings.py \
+            tests/test_embeddings_error_categories.py \
+            tests/providers/test_voyageai.py \
+            tests/test_utils.py \
+            tests/evals/test_utils.py \
+            tests/test_custom_events.py \
+            tests/test_typed_tool_parts.py \
+            tests/test_io_reinit_probe.py
+        env:
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.3.11-examples
 
       - name: combine coverage files
         if: env.COLLECT_COVERAGE == 'true'
         run: uv run --all-packages --all-extras coverage combine
         env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.3.14-docs-examples
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-examples
 
       - name: store coverage files
         if: env.COLLECT_COVERAGE == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-3.14-docs-examples
+          name: coverage-${{ matrix.python-version }}-examples
           path: .coverage
           include-hidden-files: true
 
