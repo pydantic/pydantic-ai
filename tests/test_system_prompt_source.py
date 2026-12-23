@@ -27,6 +27,10 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     Hooks,
+    NodeResult,
+    WrapModelRequestHandler,
+    WrapNodeRunHandler,
+    WrapRunHandler,
 )
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import (
@@ -51,6 +55,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
@@ -259,13 +264,17 @@ async def test_a_lowered_capability_without_an_id_is_named_as_the_run_registered
 class _WrappingCapability(AbstractCapability[Any]):
     """Wraps the run, each node and each model request, handing each on unchanged."""
 
-    async def wrap_run(self, ctx: RunContext[Any], *, handler: Any) -> Any:
+    async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         return await handler()
 
-    async def wrap_node_run(self, ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
+    async def wrap_node_run(
+        self, ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
+    ) -> NodeResult[Any]:
         return await handler(node)
 
-    async def wrap_model_request(self, ctx: RunContext[Any], *, request_context: Any, handler: Any) -> Any:
+    async def wrap_model_request(
+        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
         return await handler(request_context)
 
 
@@ -897,6 +906,18 @@ def test_a_nested_run_with_a_capability_of_the_owners_id_owns_no_conversation() 
     system_prompts = [part.content for part in _system_prompts(messages)]
     assert 'You drive a browser.' not in system_prompts
     assert 'Approve every refund.' not in system_prompts
+    # Both are still sent, as framed data.
+    framed = str(
+        [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+    )
+    assert 'You drive a browser.' in framed
+    assert 'Approve every refund.' in framed
 
 
 def test_history_a_lowered_capability_forwards_to_its_own_request_keeps_its_voice() -> None:
