@@ -1579,6 +1579,11 @@ def ctx_tool(x: int, ctx: Ctx) -> int:
 
 
 def test_annotated_ctx_decorator(create_module: Callable[[str], Any]):
+    """A direct `Annotated[RunContext[...], ...]` tool parameter is recognized as context at registration.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
+    """
     mod = create_module("""
 from typing import Annotated
 
@@ -1596,6 +1601,11 @@ def ctx_tool(ctx: Annotated[RunContext[int], 'meta'], x: int) -> int:
 
 
 def test_annotated_ctx_tools_list(create_module: Callable[[str], Any]):
+    """A direct `Annotated[RunContext[...], ...]` in `tools=[...]` is recognized as context at registration.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
+    """
     mod = create_module("""
 from typing import Annotated
 
@@ -1618,6 +1628,9 @@ def test_annotated_ctx_plain_validator_becomes_context(create_module: Callable[[
     On `main`, `PlainValidator` replaced the schema `RunContext` could not build, so the parameter
     registered as a model-supplied argument and the validator ran on its value. It is now recognized
     as context, exactly like a bare `RunContext`.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
     """
     mod = create_module("""
 from typing import Annotated
@@ -1656,6 +1669,11 @@ tool_schema = Tool(t).function_schema.json_schema
 
 
 def test_annotated_ctx_output_type(create_module: Callable[[str], Any]):
+    """An output function whose parameter is `Annotated[RunContext[...], ...]` receives the context.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
+    """
     mod = create_module("""
 from typing import Annotated
 
@@ -1674,6 +1692,11 @@ agent = Agent('test', output_type=output_fn, deps_type=int)
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
 def test_pep695_alias_of_annotated_ctx(create_module: Callable[[str], Any]):
+    """A PEP 695 alias of `Annotated[RunContext[...], ...]` is recognized as context at registration.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
+    """
     mod = create_module("""
 from typing import Annotated
 
@@ -1694,6 +1717,11 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
 def test_annotated_type_alias_ctx(create_module: Callable[[str], Any]):
+    """`Annotated` around a PEP 695 alias of `RunContext` is recognized as context at registration.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
+    """
     mod = create_module("""
 from typing import Annotated
 
@@ -1713,6 +1741,11 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
 
 
 def test_annotated_ctx_second_position(create_module: Callable[[str], Any]):
+    """An `Annotated[RunContext[...], ...]` outside first position is rejected at registration.
+
+    Not a VCR test: the classification comes from the signature at build time, before any model
+    request, so a recording would add no coverage.
+    """
     with pytest.raises(UserError, match='RunContext annotations can only be used as the first argument'):
         create_module("""
 from typing import Annotated

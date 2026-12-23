@@ -801,7 +801,11 @@ def context_processor(ctx: Ctx, messages: list[ModelMessage]) -> list[ModelMessa
 async def test_history_processor_with_annotated_context(
     function_model: FunctionModel, create_module: Callable[[str], Any]
 ):
-    """Test history processor whose context parameter is annotated `Annotated[RunContext[str], ...]`."""
+    """Test history processor whose context parameter is annotated `Annotated[RunContext[str], ...]`.
+
+    Recognition happens at processor build time, before any model request, so a recorded provider
+    exchange would add no coverage; this is not a VCR test.
+    """
     mod = create_module("""
 from typing import Annotated
 
@@ -827,7 +831,11 @@ def context_processor(ctx: Annotated[RunContext[str], 'meta'], messages: list[Mo
 async def test_history_processor_with_alias_of_annotated_context(
     function_model: FunctionModel, create_module: Callable[[str], Any]
 ):
-    """Test history processor whose context parameter uses a PEP 695 alias of `Annotated[RunContext[str], ...]`."""
+    """Test history processor whose context parameter uses a PEP 695 alias of `Annotated[RunContext[str], ...]`.
+
+    Recognition happens at processor build time, before any model request, so a recorded provider
+    exchange would add no coverage; this is not a VCR test.
+    """
     mod = create_module("""
 from typing import Annotated
 
