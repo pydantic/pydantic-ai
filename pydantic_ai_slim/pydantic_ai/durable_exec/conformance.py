@@ -371,9 +371,9 @@ class DurableEngineSuite:
         """Override to return `True` if the engine runs a backgrounded tool call in the foreground.
 
         An engine that runs tool calls one at a time does: a `BackgroundTools` call's result then comes back inline,
-        as its tool return, so a case whose calls cause follow-ups causes none. The suite then expects no follow-up
-        request, and fails the case while `support` declares any of its capability's cells `supported`, or none
-        `limited`. Declare the cells the limit affects `limited`, and document the limit.
+        as its tool return, so a case whose calls cause follow-ups causes none. Returning `True` declares that limit:
+        the suite then expects no follow-up request, and fails the case while `support` declares any of its
+        capability's cells `supported`. Declare nothing else for it, and document the limit for your users.
         """
         return False
 
@@ -541,9 +541,10 @@ class DurableEngineSuite:
     def _check_foreground_cells(self, name: str, engine: DurableEngine, foreground: bool) -> None:
         """Fail a follow-up case when its capability's cells disagree with `runs_background_in_foreground`.
 
-        A follow-up case is one whose calls cause follow-ups. The capability's cells are its case's and its scenarios', named `<owner>.<scenario>` after it. With the fixture,
-        none may be declared `supported`, and one must be `limited`, as a cell `support` doesn't list is `supported`;
-        without it, none may be `limited` by `ran_in_foreground`, the check of a call that ran in the foreground.
+        A follow-up case is one whose calls cause follow-ups. The capability's cells are its case's and its
+        scenarios', named `<owner>.<scenario>` after it. With the fixture, which itself declares the limit, none may be
+        declared `supported`; without it, none may be `limited` by `ran_in_foreground`, the check of a call that ran
+        in the foreground.
         """
         calls = self.cases.get(name)
         if calls is None or not calls.follow_ups:
@@ -554,12 +555,6 @@ class DurableEngineSuite:
             for cell_name, cell in cells.items()
             if (cell.level == 'supported' if foreground else cell.check is ran_in_foreground)
         )
-        if foreground and not disagreeing and not any(cell.level == 'limited' for cell in cells.values()):
-            pytest.fail(
-                f'`runs_background_in_foreground` returns `True` under {engine.name}, but `support` declares no '
-                f'{name} cell `limited`: declare the limit on the cells it affects',
-                pytrace=False,
-            )
         if disagreeing:
             says = 'returns `True`' if foreground else 'returns `False`'
             declared = 'declares them `supported`' if foreground else 'limits them by `ran_in_foreground`'

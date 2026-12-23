@@ -356,13 +356,8 @@ async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_f
     script = Calls((), build=_builds_nothing, follow_ups=1)
     run = EngineRun('', ANSWER)
 
-    # With the fixture, a cell of the case's capability declares the limit, as the suite requires.
-    declared = {'support': {'case.scenario': Support('limited', 'runs inline', check=lambda run: None, issue=1)}}
-
     async def breaks(asks: int, *, foreground: bool, overrides: Mapping[str, object] | None = None) -> list[str]:
         engine = _AsksTimes([run, run], asks=asks)
-        if overrides is None and foreground:
-            overrides = declared
         return await _breaks(
             engine, {}, {}, {}, directory=tmp_path, script=script, foreground=foreground, overrides=overrides
         )
@@ -385,7 +380,7 @@ async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_f
     # A `limited` cell owns its model request count.
     limited = {'support': {'case': Support('limited', 'asks once', check=lambda run: None, issue=1)}}
     assert await breaks(1, foreground=False, overrides=limited) == []
-    # The case's own `limited` cell declares the limit the fixture needs, as a scenario's does.
+    # It does with the fixture too.
     assert await breaks(1, foreground=True, overrides=limited) == []
 
 
@@ -413,12 +408,10 @@ async def test_runs_background_in_foreground_agrees_with_the_cells(
     support = {cell_name: cell, 'other.scenario': cell}
     with pytest.raises(pytest.fail.Exception, match=rf'{error}: {re.escape(cell_name)}$'):
         await _judge(_suite(support, cases=cases), _Engine([]), directory=tmp_path, foreground=foreground)
-    if foreground:
-        # A cell `support` leaves out is `supported`, so the fixture needs one declared `limited`.
-        with pytest.raises(pytest.fail.Exception, match=r'declares no case cell `limited`'):
-            await _judge(_suite(cases=cases), _Engine([]), directory=tmp_path, foreground=True)
-    # A case without follow-ups isn't judged by its cells.
     other = EngineRun('', ANSWER)
+    # The fixture itself declares the limit: a suite that lists no cell of the capability agrees with it either way.
+    await _judge(_suite(cases=cases), _Engine([other, other]), {}, {}, {}, directory=tmp_path, foreground=foreground)
+    # A case without follow-ups isn't judged by its cells.
     suite = _suite(support, cases=cases)
     await _judge(suite, _Engine([other, other]), {}, {}, {}, directory=tmp_path, name='other', foreground=foreground)
 
