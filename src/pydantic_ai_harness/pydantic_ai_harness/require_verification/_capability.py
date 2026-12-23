@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
+from pydantic_ai_harness._command_readings import GIT_GLOBAL_OPTIONS, command_readings
 from pydantic_ai_harness._output import TRUNCATED_METADATA_KEY, TRUNCATION_MARKER_START
 from pydantic_ai_harness._shell_command import (
     shell_command,
@@ -34,7 +35,6 @@ from pydantic_ai_harness._shell_command import (
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness._warn import warn_deferred_control
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
-from pydantic_ai_harness.permissions._capability import _GIT_GLOBAL_OPTIONS, _command_readings  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -300,7 +300,7 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
         # `git -C sub reset --hard` runs `git reset`, so the edit patterns also see the command without git's
         # options. Readings come first, quoted strings removed after, so a quoted option value keeps the
         # subcommand from being read as that value, as in `git -C "sub dir" reset --hard`.
-        readings = _command_readings(command, (('git', _GIT_GLOBAL_OPTIONS),))
+        readings = command_readings(command, (('git', GIT_GLOBAL_OPTIONS),))
         return any(pattern.search(_QUOTED.sub('', reading)) for reading in readings for pattern in self._edit)
 
     def _record_command(
