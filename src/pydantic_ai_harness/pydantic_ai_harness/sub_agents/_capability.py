@@ -123,6 +123,13 @@ def _without_user_definitions(definitions: list[DiskDefinition]) -> list[DiskDef
     return [d for d in definitions if d.source is None]
 
 
+def _delegate_line(name: str, sub_agent: SubAgent[Any]) -> str:
+    """One delegate's line for the prompt listing: its name, its description, and the models it may run on."""
+    description = sub_agent.description or sub_agent.agent.description
+    restriction = f' (models: {", ".join(sub_agent.models)})' if sub_agent.models else ''
+    return f'- {name}: {description}{restriction}' if description else f'- {name}{restriction}'
+
+
 def _option_line(key: str, option: ModelOption) -> str:
     """One model-menu line for the prompt listing: the key, its model, its hint."""
     label = f'- {key} ({model_label(option.model)})'
@@ -705,6 +712,16 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         definitions = sorted(definitions, key=lambda definition: _TIERS.index(_authority(definition)))
         delegates = self._disk_agents(definitions)
         self._build_roster(delegates)
+        self._list_lowered(definitions, delegates)
+        self._run_toolset = self._make_toolset()
+
+    def _list_lowered(
+        self, definitions: Sequence[DiskDefinition], delegates: Sequence[SubAgent[AgentDepsT]]
+    ) -> None:
+        """Keep the listings of the definitions below `'operator'` authority that made it into this run's roster.
+
+        One at `'user'` is listed in the conversation, and one at `'none'` by the `list_repository_agents` tool.
+        """
         # One a higher-precedence definition shadows isn't in the roster.
         rostered = [
             definition
@@ -732,7 +749,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             self._untrusted_toolset = RepositoryAgentsToolset[AgentDepsT](
                 untrusted, id=None if self.id is None else f'{self.id}_lowered'
             )
-        self._run_toolset = self._make_toolset()
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # `before_run` leaves user-level definitions out of a session, so only a subclass's own hooks need a warning.
@@ -914,12 +930,10 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if self._untrusted_names:
             # Nobody on the application's side wrote theirs, so only a tool lists them.
             lines.append(_UNTRUSTED_LISTING)
-        for name, sub_agent in self._by_name.items():
-            if name in user_listed or name in self._untrusted_names:
-                continue
-            description = sub_agent.description or sub_agent.agent.description
-            restriction = f' (models: {", ".join(sub_agent.models)})' if sub_agent.models else ''
-            lines.append(f'- {name}: {description}{restriction}' if description else f'- {name}{restriction}')
+        listed_elsewhere = user_listed | self._untrusted_names
+        lines.extend(
+            _delegate_line(name, sub_agent) for name, sub_agent in self._by_name.items() if name not in listed_elsewhere
+        )
         lines.extend(
             f'- {remote.name}: {remote.description}' if remote.description else f'- {remote.name}'
             for remote in self._remote_agents

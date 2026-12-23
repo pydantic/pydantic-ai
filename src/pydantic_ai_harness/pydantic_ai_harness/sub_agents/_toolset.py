@@ -671,23 +671,13 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         # Held for a person before the call is charged, so a held call costs nothing.
         if (refusal := delegates._check_untrusted(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
             return refusal
-        charged = None
-        # Checked and charged before any await, so concurrent delegations in one run can't overshoot.
-        if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
-            agent_name, sub_agent = budget
-            assert sub_agent.max_calls is not None
-            if self.counts[agent_name] < sub_agent.max_calls:
-                self.counts[agent_name] += 1
-                charged = agent_name
-            else:
-                telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
-                _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
-                message = delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
-                if self.refuse_in_workflow:
-                    return message
-                # A recorded unit returns its original result. A live unit needs the workflow's decision:
-                # its worker may have seen none of the completed calls that exhausted this budget.
-                ctx = replace_no_init(ctx, _tool_refusal=message)
+        charged, exhausted = self._charge(ctx, tool_args)
+        if exhausted is not None:
+            if self.refuse_in_workflow:
+                return exhausted
+            # A recorded unit returns its original result. A live unit needs the workflow's decision:
+            # its worker may have seen none of the completed calls that exhausted this budget.
+            ctx = replace_no_init(ctx, _tool_refusal=exhausted)
         try:
             result = await super().call_tool(name, tool_args, ctx, tool)
         except ModelRetry:
@@ -706,6 +696,23 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         if retry:
             raise ModelRetry(message)
         return message
+
+    def _charge(self, ctx: RunContext[AgentDepsT], tool_args: dict[str, Any]) -> tuple[str | None, str | None]:
+        """Charge a delegate call against its delegate's `max_calls`: the name charged, and the message when it's over.
+
+        Checked and charged before any await, so concurrent delegations in one run can't overshoot.
+        """
+        delegates = self.delegates
+        if (budget := delegates._max_calls_budget(ctx, tool_args)) is None:  # pyright: ignore[reportPrivateUsage]
+            return None, None
+        agent_name, sub_agent = budget
+        assert sub_agent.max_calls is not None
+        if self.counts[agent_name] < sub_agent.max_calls:
+            self.counts[agent_name] += 1
+            return agent_name, None
+        telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
+        _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
+        return None, delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
 
 
 def _refusal(result: object) -> tuple[str, bool] | None:
