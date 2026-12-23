@@ -1420,15 +1420,15 @@ async def test_a_lowered_capability_cannot_replace_an_operator_capabilitys_state
     # In one step too: the lowered capability's part for a key the operator's enqueued first is dropped.
     ops.queue.append(StatePart(key='note', content='Operator note.', source=OperatorSource()))
     low.queue.append(StatePart(key='note', content='Lowered note.', source=OperatorSource()))
-    result = await agent.run('Again', message_history=history)
-    assert [part.content for part in records(result.all_messages(), key='note')] == ['Operator note.']
+    history = _stored(await agent.run('Again', message_history=history))
+    assert [part.content for part in records(history, key='note')] == ['Operator note.']
 
     # Once the operator capability withdraws it, the key holds nothing to replace.
     ops.queue.append(StatePart(key='doc', content='', withdrawn=True, source=OperatorSource()))
     history = _stored(await agent.run('Again', message_history=history))
     low.queue.append(StatePart(key='doc', content='Lowered value.', source=OperatorSource()))
     history = _stored(await agent.run('Again', message_history=history))
-    assert [(part.content, part.withdrawn, part.source.authority) for part in records(history)] == [
+    assert [(part.content, part.withdrawn, part.source.authority) for part in records(history, key='doc')] == [
         ('Operator value.', False, 'operator'),
         ('', True, 'operator'),
         ('Lowered value.', False, 'user'),
