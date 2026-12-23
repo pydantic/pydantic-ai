@@ -1924,15 +1924,23 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
             if validated.args_valid:
-                if (refused := self._accept_deferred_call(validated)) is not None:
-                    yield _messages.FunctionToolResultEvent(refused)
-                continue
-            # Call execute_tool_call to raise the validation error inside a trace span;
-            # retry failures are already tracked by validate_tool_call() via failed_tools.
-            try:
-                await self.tool_manager.execute_tool_call(validated)
-            except (ToolRetryError, ToolFailedError) as e:
-                yield _messages.FunctionToolResultEvent(self._record_invalid_deferred_call(e))
+                refused = self._accept_deferred_call(validated)
+            else:
+                refused = await self._reject_invalid_deferred_call(validated)
+            if refused is not None:
+                yield _messages.FunctionToolResultEvent(refused)
+
+    async def _reject_invalid_deferred_call(
+        self, validated: ValidatedToolCall[DepsT]
+    ) -> _messages.ToolReturnPart | None:
+        """Raise the validation error of a deferred call with invalid arguments, and record and return its part."""
+        # Call execute_tool_call to raise the validation error inside a trace span;
+        # retry failures are already tracked by validate_tool_call() via failed_tools.
+        try:
+            await self.tool_manager.execute_tool_call(validated)
+        except (ToolRetryError, ToolFailedError) as e:
+            return self._record_invalid_deferred_call(e)
+        return None
 
     def _accept_deferred_call(self, validated: ValidatedToolCall[DepsT]) -> _messages.ToolReturnPart | None:
         """Collect a valid deferred call, or record and return its refusal if capabilities changed after it was made.
