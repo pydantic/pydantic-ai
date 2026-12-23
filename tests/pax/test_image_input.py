@@ -369,15 +369,18 @@ def test_windows_powershell_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 @pytest.mark.skipif(sys.platform == 'win32', reason='WSL interop runs on Linux')
 def test_windows_powershell_skips_a_relative_path_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A `PATH` entry such as `.` would pick up a `powershell.exe` the working directory planted (#19766)."""
-    planted = tmp_path / 'repo'
-    planted.mkdir()
-    program = planted / 'powershell.exe'
-    program.write_text('')
-    program.chmod(0o755)
+    planted, trusted = tmp_path / 'repo', tmp_path / 'bin'
+    for directory in (planted, trusted):
+        directory.mkdir()
+        program = directory / 'powershell.exe'
+        program.write_text('')
+        program.chmod(0o755)
     monkeypatch.chdir(planted)
     monkeypatch.setenv('PATH', os.pathsep.join(['.', '']))
     monkeypatch.setattr(image_input, 'WSL_POWERSHELL', str(tmp_path / 'missing.exe'))
     assert windows_powershell() is None
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(trusted)]))
+    assert windows_powershell() == str(trusted / 'powershell.exe')
 
 
 @pytest.mark.parametrize('system', ['darwin', 'win32'])
