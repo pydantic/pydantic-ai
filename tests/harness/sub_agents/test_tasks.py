@@ -24,7 +24,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import ReinjectSystemPrompt
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.framing import close_tag, open_tag, register_tag
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -2295,9 +2295,43 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
     assert {record.outcome for record in children} == {'cancelled'}
 
 
-async def test_child_budget_cannot_hide_parent_usage() -> None:
-    from pydantic_ai.exceptions import UsageLimitExceeded
+async def test_a_background_task_past_a_shared_limit_fails_as_its_report() -> None:
+    # Released to the background, the task's delegating call has already returned, so a shared limit the child reaches
+    # later settles the task as failed rather than reaching the delegating run.
+    release, finished = anyio.Event(), anyio.Event()
 
+    async def child_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        await release.wait()
+        yield {0: DeltaToolCall(name='noop', json_args='{}', tool_call_id=f'noop-{len(messages)}')}
+
+    child = Agent(FunctionModel(stream_function=child_stream), deps_type=object, name='worker')
+
+    @child.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    async def observe(update: DelegationTaskEvent) -> None:
+        if update.task.status == 'finished':
+            finished.set()
+
+    owner = DelegationTasks(observer=observe)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with owner.opened():
+            with owner.bind():
+                parent = Agent(
+                    parent_model(background=True),
+                    capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)],
+                )
+                result = await parent.run('go', conversation_id='parent', usage_limits=UsageLimits(request_limit=4))
+                assert result.output == 'parent finished'
+                release.set()
+                await finished.wait()
+            (record,) = owner.records.values()
+            assert record.outcome == 'failed'
+            assert 'request_limit of 4' in record.output
+
+
+async def test_child_budget_cannot_hide_parent_usage() -> None:
     owner = DelegationTasks()
     child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
     usage = RunUsage()
@@ -2475,11 +2509,13 @@ async def test_child_counts_inherited_tokens_before_its_request_when_its_model_c
                 CountingModel(parent_model()),
                 capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)],
             )
-            await parent.run(
-                'go',
-                conversation_id='root',
-                usage_limits=UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000),
-            )
+            # The child shares the parent's limits, so reaching one stops the parent run too, under an owner as without.
+            with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit'):
+                await parent.run(
+                    'go',
+                    conversation_id='root',
+                    usage_limits=UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000),
+                )
             (record,) = owner.records.values()
             assert record.outcome == 'failed'
             assert record.output.startswith('UsageLimitExceeded: ')

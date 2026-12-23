@@ -1256,6 +1256,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Set when the `!` line that `_line_terminal` granted the terminal gives it back; `None` while none holds it."""
     _run_ended: bool = field(default=False, init=False, repr=False)
     """Whether the running turn's run has ended while the turn still finishes."""
+    _run_began: bool = field(default=False, init=False, repr=False)
+    """Whether the running turn's run has started, so a session no longer running means it is over."""
     _closing: bool = field(default=False, init=False, repr=False)
     _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
@@ -1319,6 +1321,19 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def run_ending(self) -> bool:
         """Whether the active turn's run has no checkpoint left, so the next prompt is the earliest delivery."""
         return self._run_ended or self.session.steering_closed
+
+    @property
+    def _run_over(self) -> bool:
+        """Whether the active turn's run reads no more input: it is ending, or the session's prompt has returned.
+
+        The session clears `steering_closed` as its prompt returns, before the turn marks its run ended.
+        """
+        return self.run_ending or (self._run_began and not self.session.running)
+
+    def _begin_run(self) -> None:
+        """Note that the turn's run started, and clear the wake-ups it delivers (`_clear_delivered_wakes`)."""
+        self._run_began = True
+        self._clear_delivered_wakes()
 
     @property
     def queued(self) -> int:
@@ -1902,12 +1917,17 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """Hold `text` from the peer `sender` for this session's run, starting one when it is idle.
 
         Typed input, its queue, and an open question or approval are never touched: the run reads it as peer data.
+        A message that arrives once the turn's run reads no more input, or while the turn is being cancelled, starts
+        the next turn, as when idle, however that run ends (#19610, #19861), unless the user is interrupting the turn
+        to hold its wake-ups.
         """
         accepts = self.context.settings.session_accept_messages and self.can_wake and not self._closing
         if not (accepts and self.session.reads_peer_input):
             raise RuntimeError(NO_MESSAGES)
-        running = self.turning
-        held = self._wakes_held_by_interrupt
+        # The turn's own operation, not the newest one `interrupts` runs, which may be another started meanwhile.
+        interruption = self.interrupts.interruption(self) if self.turning else None
+        running = self.turning and not self._run_over and interruption is None
+        held = self._wakes_held_by_interrupt or bool(interruption)
         self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
         if not running:
             self._peer_wake_requested = True
@@ -2866,7 +2886,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if batch and editor is not None:
             editor.guard_queued_escape(count=1 + len(self._plain_followups()))
         try:
-            return await self.interrupts.run(run_turn())
+            return await self.interrupts.run(run_turn(), owner=self)
         finally:
             # The terminal shares its editor across sessions: leave a guard another one set alone.
             if editor is not None and self.editor is editor:
@@ -2968,7 +2988,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.loader.fire(ended or TurnEnd(text=start.text, outcome='cancelled')),
             visible=False,
         )
-        self._run_ended = False
+        self._run_ended = self._run_began = False
         self._finish_interrupted(completed=completed, hold=hold)
         return self.interrupts.exit_requested
 
@@ -3021,7 +3041,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     ) -> TurnEnd:
         """Apply turn hooks and settings, then run with optional terminal rendering."""
         self.status.restore_text_age(self.session.messages, keep_live=False)
-        self._run_ended = False
+        self._run_ended = self._run_began = False
         self.turning = True
         self.live_session.changed()
         try:
@@ -3029,7 +3049,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         finally:
             self.turning = False
             self.live_session.changed()
-        # Messages that came too late for a completed run start the next; after a failed or interrupted one they wait.
+        # Messages a completed run left unread start the next turn; after a failed or interrupted run, those that came
+        # while it could still read them wait (`send_message` wakes for those that came once it read no more).
         if ended.outcome == 'completed' and self.session.peer_input.pending and self.session.reads_peer_input:
             self.wake()
         return ended
@@ -3277,7 +3298,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                             spinner=self.spinners.active,
                             steering=(steering_send, steering_receive),
                             run_ended=self._end_run,
-                            run_started=self._clear_delivered_wakes,
+                            run_started=self._begin_run,
                             tasks=self.tasks if self.session.delegations is not None else None,
                             background_tools=self.tasks,
                         )
