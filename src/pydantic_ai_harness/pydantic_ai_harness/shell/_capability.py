@@ -10,7 +10,14 @@ from typing import Any, ClassVar
 import anyio
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, WrapRunHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    CombinedCapability,
+    DurableTraits,
+    WrapRunHandler,
+)
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
@@ -18,6 +25,18 @@ from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirect
 from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
 from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, ShellToolset
+
+_CLEAR_CWD_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
+"""The durable replay patch for removing a copy loaded mid-run's saved directory in `on_deactivate`, a new durable
+step at its deactivation: a run a durable engine recorded before it replays without the removal, as it ran then."""
+
+
+@dataclass
+class _RunWrap:
+    """A `Shell`'s state for one run: whether its `wrap_run` runs."""
+
+    wrapped: bool = False
+
 
 _DEFAULT_DENIED_COMMANDS: tuple[str, ...] = (
     'rm',
@@ -159,6 +178,11 @@ class Shell(AbstractCapability[AgentDepsT]):
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
+    # Whether `wrap_run` runs for this capability in the run, which then removes the saved directory itself. A copy
+    # loaded mid-run gets no `wrap_run`, so `on_deactivate` removes it instead. Only those two hooks read and change
+    # it, in the run's own code, so the default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _run_wrap: ClassVar[CapabilityState[_RunWrap]] = CapabilityState(_RunWrap)
+
     # A deferred one's working-directory line, worked out once per run. Only its instructions read and change it, in
     # the run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
     # durable unit's payload.
@@ -172,7 +196,14 @@ class Shell(AbstractCapability[AgentDepsT]):
         if self.denied_commands is _DEFAULT_DENIED_COMMANDS:
             self.denied_commands = [] if self.allowed_commands else list(_DEFAULT_DENIED_COMMANDS)
 
+    def durable_traits(self) -> DurableTraits:
+        # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
+        if not self.persist_cwd:
+            return DurableTraits()
+        return DurableTraits(deferred_replay_patches=(_CLEAR_CWD_ON_DEACTIVATE_PATCH,))
+
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        self._run_wrap(ctx).wrapped = True
         result = await handler()
         if self.persist_cwd and ctx.run_id is not None:
             # A cancelled worker may be replaced while the workflow is still active;
@@ -180,6 +211,25 @@ class Shell(AbstractCapability[AgentDepsT]):
             with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
                 await self.get_toolset().clear_run_cwd(ctx)
         return result
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Remove the saved directory of a copy loaded mid-run, which gets no `wrap_run`, once the run completes.
+
+        Like `wrap_run`, it keeps the directory when the run is ending with an error, which a replacement worker may
+        still need. It also keeps it when it's deactivated while the run goes on, so loading it again later in the run
+        carries on in the same directory: when the model unloads it, it's no longer active (`ctx.capability_active`),
+        and when a step's `DynamicCapability(per_run_step=True)` drops it, it's no longer one of the run's
+        `ctx.capabilities`. At the run's end it's both. A run a durable engine recorded before this removes nothing
+        here (see `_CLEAR_CWD_ON_DEACTIVATE_PATCH`), as it didn't then.
+        """
+        if not self.persist_cwd or ctx.run_id is None or ctx.run_error is not None or not ctx.capability_active:
+            return
+        if not any(capability is self for capability in ctx.capabilities.values()) or self._run_wrap(ctx).wrapped:
+            return
+        if not await replay_patched(ctx, _CLEAR_CWD_ON_DEACTIVATE_PATCH):
+            return
+        with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
+            await self.get_toolset().clear_run_cwd(ctx)
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> AbstractCapability[AgentDepsT]:
         """Bring the `working_dir` workspace along, if one was given."""

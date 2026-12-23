@@ -84,7 +84,15 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, import_writer_probe, io_reinit_probe, span_schema
+from . import (
+    cassette_hooks,
+    cost_guards,
+    gc_isolation,
+    import_writer_probe,
+    io_reinit_probe,
+    main_module_guard,
+    span_schema,
+)
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -171,6 +179,7 @@ os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
+    config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
@@ -235,6 +244,7 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.util.types import AttributeValue
     from pluggy import Result
+    from pytest_examples import EvalExample
 
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.xai import XaiProvider
@@ -1308,6 +1318,17 @@ def drop_root_log_handlers_on_closed_streams() -> None:
 def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
     yield
     drop_root_log_handlers_on_closed_streams()
+
+
+@pytest.fixture
+def eval_example(eval_example: EvalExample, monkeypatch: pytest.MonkeyPatch) -> EvalExample:
+    """pytest-examples' `eval_example`, with `sys.modules['__main__']` put back once the test ends.
+
+    Running an example installs it as a `__main__` module built from a spec named `__main__` and leaves it there, which
+    from Python 3.14 changes the program name argparse prints in every later test in the worker (#19805).
+    """
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    return eval_example
 
 
 @pytest.fixture

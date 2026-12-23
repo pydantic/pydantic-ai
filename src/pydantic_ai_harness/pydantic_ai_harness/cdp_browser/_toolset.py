@@ -6,7 +6,9 @@ import asyncio
 import base64
 import hashlib
 import json
+import ntpath
 import os
+import re
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, fields
@@ -22,6 +24,7 @@ from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import host_realpath
 from pydantic_ai_harness._browser_egress import (
     DEFAULT_ALLOWLIST_REACH,
     EgressPolicy,
@@ -111,14 +114,28 @@ class OutsideUpload:
     written: str
     """The path as the model wrote it."""
     resolved: Path | None
-    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
+    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved.
+
+    For a local path behind a Windows symlink to a network share, the share path joined with the rest of the path, which
+    is not resolved further.
+    """
+
+
+_LOCAL_DRIVE = re.compile(r'(\\\\[?.]\\)?([a-z]:|volume\{[0-9a-f-]+\})?', re.IGNORECASE)
+"""A Windows drive on the machine itself, the same allow-list as `host_realpath` follows links on."""
+
+
+def _on_share(path: str) -> bool:
+    """Whether `host_realpath` stopped at a Windows link to a network share, or to a device path that may reach one."""
+    return path.startswith('\\\\') and not _LOCAL_DRIVE.fullmatch(ntpath.splitdrive(path)[0])
 
 
 async def uploads_outside(method: str, params: object, *, root: Path | None) -> list[OutsideUpload]:
     """The files a `browser_cdp` call uploads from outside `root`, or every file it uploads when `root` is `None`.
 
     Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
-    resolving it would contact its server.
+    resolving it would contact its server. So does a local path behind a Windows symlink to a network share, which is
+    followed no further than the share.
 
     Raises:
         ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
@@ -135,11 +152,12 @@ async def uploads_outside(method: str, params: object, *, root: Path | None) -> 
         (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
     if relative := [file for file in local if not Path(file).is_absolute()]:
         raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
-    workspace = None if root is None else await anyio.Path(root).resolve()
+    workspace = None if root is None else Path(await anyio.to_thread.run_sync(host_realpath, root))
     outside = [OutsideUpload(file, None) for file in network]
     for file in local:
-        resolved = Path(await anyio.Path(file).resolve())
-        if workspace is None or not resolved.is_relative_to(workspace):
+        leads_to = await anyio.to_thread.run_sync(host_realpath, file)
+        resolved = Path(leads_to)
+        if workspace is None or _on_share(leads_to) or not resolved.is_relative_to(workspace):
             outside.append(OutsideUpload(file, resolved))
     return outside
 
