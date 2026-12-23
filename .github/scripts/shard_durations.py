@@ -103,12 +103,32 @@ def _read_durations_zip(content: bytes) -> Durations:
     return durations
 
 
+def _merge_artifacts(api: GhApi, repo: str, artifacts: Sequence[Mapping[str, Any]]) -> Durations:
+    durations: Durations = {}
+    for artifact in sorted(artifacts, key=lambda artifact: str(artifact['name'])):
+        durations.update(_read_durations_zip(api(f'repos/{repo}/actions/artifacts/{artifact["id"]}/zip')))
+    return durations
+
+
+def _contiguous_shard_count(artifacts: Sequence[Mapping[str, Any]], prefix: str) -> int:
+    """Return `k` when `artifacts` cover shards `1..k` contiguously for `prefix`, else `0`."""
+    numbers: set[int] = set()
+    for artifact in artifacts:
+        suffix = str(artifact['name']).removeprefix(prefix)
+        if not suffix.isdigit():
+            return 0
+        numbers.add(int(suffix))
+    return len(numbers) if numbers and numbers == set(range(1, len(numbers) + 1)) else 0
+
+
 def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api) -> tuple[int, Durations] | None:
     """The merged durations of the newest `main` push run created before `before` that uploaded all `shards`.
 
     A run created before this one has either uploaded its artifacts or is still running; requiring all
     `shards` of them skips the latter, so a re-run (which keeps the run's creation time) picks the same
-    baseline.
+    baseline. When a shard count increases before `main` has uploaded the new count, falls back to the
+    newest completed successful `main` run with the largest contiguous `1..k` shard set so shard
+    balancing keeps using measured durations through the transition.
     """
     runs: dict[str, list[dict[str, Any]]] = json.loads(
         api(
@@ -117,6 +137,7 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
         )
     )
     wanted = {f'{prefix}{shard}' for shard in range(1, shards + 1)}
+    best_fallback: tuple[int, int, list[dict[str, Any]]] | None = None
     for run in runs.get('workflow_runs', []):
         data: dict[str, list[dict[str, Any]]] = json.loads(
             api(f'repos/{repo}/actions/runs/{run["id"]}/artifacts?per_page=100')
@@ -126,12 +147,15 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
             for artifact in data.get('artifacts', [])
             if artifact['name'].startswith(prefix) and not artifact.get('expired')
         ]
-        if not wanted <= {artifact['name'] for artifact in artifacts}:
-            continue  # still running, a shard failed before uploading, or tests were skipped
-        durations: Durations = {}
-        for artifact in sorted(artifacts, key=lambda artifact: artifact['name']):
-            durations.update(_read_durations_zip(api(f'repos/{repo}/actions/artifacts/{artifact["id"]}/zip')))
-        return run['id'], durations
+        if wanted <= {artifact['name'] for artifact in artifacts}:
+            return run['id'], _merge_artifacts(api, repo, artifacts)
+        if run.get('status') == 'completed' and run.get('conclusion') == 'success':
+            count = _contiguous_shard_count(artifacts, prefix)
+            if count > 0 and (best_fallback is None or count > best_fallback[0]):
+                best_fallback = (count, run['id'], artifacts)
+    if best_fallback is not None:
+        _, run_id, artifacts = best_fallback
+        return run_id, _merge_artifacts(api, repo, artifacts)
     return None
 
 
