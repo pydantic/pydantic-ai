@@ -328,7 +328,7 @@ above](#what-counts-toward-the-fraction). It measures before the history is comp
 so a reading taken when compaction runs is the size that triggered it, until the next request. Pass
 `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the
 compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an
-event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -356,7 +356,7 @@ compacts, even when the history already fits its target. The strategy's `compact
 [span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
 `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts
 on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own
-agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span
+agent, which is instrumented as in a run. The span
 measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
@@ -593,7 +593,9 @@ and applied on a `'manual'` compaction. A `'context_overflow'` is always left to
 that holds a provider's compaction. The record request counts in `usage.requests` and against
 `request_limit`, like a summary's, and on an automatic compaction (any reason but `'manual'` or `'context_overflow'`) it isn't
 made when it would leave no request after the one it precedes (`'request_limit'`). While it is in flight it is
-reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. With
+reserved against the run's `RunUsage`, so runs sharing that usage can't send more requests than `request_limit` allows. It
+gets the settings the run's capabilities add with `resolve_model_settings`, such as a gateway credential, like the run's
+own requests. With
 `count_tokens_before_request`, its input tokens are counted ahead of it and checked against the run's
 token limits and, priced as core prices them, its `cost_limit`; over one, or when counting fails, an automatic compaction leaves
 the request to the next handler (`'usage_limit'`, or `'summary_failed'`) and a `'manual'` one raises. A record a
@@ -952,6 +954,22 @@ model knows results are missing. A later clear takes the latest compaction part'
 earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less
 than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
+A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
+the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt
+cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every
+`'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of
+the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can
+serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact`
+command or a context overflow, ignore the fraction.
+
+Past 90% of the serving model's context window, as `CompactionThreshold` measures it, the fraction
+no longer applies: the next request may overflow, so `ClearToolResults` clears whatever it can.
+When the window isn't known, the ceiling is 90% of 200,000 tokens, the window `CompactionThreshold` falls back to.
+
+`Coder` sets `min_clear_fraction=0.25`. Only its own `ClearToolResults` serves its 70% threshold,
+so a small clear waits until the old results add up to a quarter of the history or the history
+passes 90% of the window. A summarizer next to `Coder` keeps its own threshold.
+
 ## `WarnNearLimits` thresholds
 
 Warnings start at `warning_threshold` (default `0.7` of the limit) and turn CRITICAL for iterations
@@ -1046,7 +1064,9 @@ can fall back. `skip_on` was removed with the `'tier_failed'` skip it selected.
 
 Clearing, deduplicating, clamping, and summarizing rewrite message content, invalidating the
 provider's prompt cache from the edit onward, so the next request pays a cache write.
-`ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it. For
+`ClearToolResults`' `min_clear_tokens` skips a clear that reclaims too little to be worth it, and
+`min_clear_fraction` leaves a threshold's clear that reclaims too small a share of the history to
+the next compaction capability. For
 `ClampOversizedMessages` the bust is unavoidable: the alternative is a failed request.
 
 `ResetCompaction` keeps the standing system prompt as it was, so the cached prefix stays valid
@@ -1171,8 +1191,7 @@ conversation:` keeps them in the standing system prompt, which every request sti
 reset drops them; the next summary is written fresh, not as an update of them.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
-replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in
-a future release). `instructions` sets the internal agent's static instructions, sent in the system
+replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning
@@ -1415,8 +1434,11 @@ rest are harness-specific. Token counts use the strategy's `tokenizer`, else the
 described under Triggers. Raw message content is not recorded.
 
 `SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so
-under `Agent.instrument_all()` (or `logfire.instrument_pydantic_ai()`) filter on `agent_name =
-summarizing_compaction` to track summarization usage and cost separately.
+filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately. It's
+traced under the run's own instrumentation and `include_content` setting, whether that comes from
+`Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, since its prompt is
+the transcript being summarized. A compaction outside an instrumented run, such as
+`agent.compact_history()`, traces it under `Agent.instrument_all()`.
 
 `TieredCompaction` is one handler, so its tiers emit one pair, with handler `tiered`, and cancelling
 the start event skips every tier. `FallbackCompaction` emits one pair too, with the handler of the

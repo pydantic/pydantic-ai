@@ -76,6 +76,7 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/conversation_search/_toolset.py:format_message': 'search excerpt returned to the agent as its own tool output',
     'pydantic_ai_harness/planning/_capability.py:_nested_plan': "reads the agent's own plan from a tool return's metadata",
     'pydantic_ai_pax/runtime/session.py:_steering_text': 'steering text for the session, not a model prompt',
+    'pydantic_ai_pax/runtime/session.py:_steering_texts': 'held steering text for notices, not a model prompt',
     'pydantic_ai_pax/ui/menus/task_view.py:_part_block': 'rendering for the terminal UI',
     'pydantic_ai_pax/ui/menus/task_view.py:_settled_output_block': 'rendering for the terminal UI',
 }

@@ -440,6 +440,15 @@ model request. The same units follow, but the request carries a refusal in place
 with a patch primitive (Temporal, DBOS) refuse only where it is set. Probed only when the refusal would apply.
 """
 
+RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH = 'pydantic_ai:run_stream_text_waits_for_queued'
+"""Patch ID marking durable histories in which `run_stream()` doesn't commit a text output while content is queued.
+
+A history recorded before committed it and ended the run there, so its next recorded unit is the caller's, not the
+next model request's. Asked through `replay_patched`, only when content is queued as a text output streams in.
+That's mid-run, so on an engine that takes a patch only when first asked in a task's first attempt, such as pgtask,
+a task that suspended or was retried before that keeps committing the text.
+"""
+
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 
