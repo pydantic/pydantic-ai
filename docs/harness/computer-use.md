@@ -193,8 +193,11 @@ For the `zoom` and `cursor_position` actions, also implement
 - A drag must finish within one run, approvals included: when a run ends, or `ComputerUse` is unloaded, held mouse buttons are released.
 - A run that has a shell tool is told how to start programs from it, in an append-mode instruction block, so a
   shell that joins mid-run arrives as a change and the instructions the conversation started with stay the same.
-  Every `ComputerUse` run's history therefore holds an `InstructionBaselinePart`, as a `LabelCrossModelHistory` run's
-  does: code that calls `Model.compact_messages` directly should pass it `model.prepare_messages(...)` first.
+  Every `ComputerUse` run's history therefore holds an
+  [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart], as a
+  [`LabelCrossModelHistory`](label-cross-model-history.md) run's does: code that calls
+  [`Model.compact_messages`][pydantic_ai.models.Model.compact_messages] directly should pass it
+  [`model.prepare_messages(...)`][pydantic_ai.models.Model.prepare_messages] first.
 
 ## Telemetry
 
