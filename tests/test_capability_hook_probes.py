@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 import pytest
+from _pytest.mark import ParameterSet
 
 from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability
@@ -75,13 +76,13 @@ CANARIES = tuple(text for texts in WRITES.values() for text in texts)
 
 
 @dataclass
-class HookProbe(AbstractCapability[Any]):
+class HookProbe(AbstractCapability[None]):
     """Writes text through `action` from the one hook its subclass overrides, once."""
 
     action: ProbeAction = 'append_system_request'
     fired: bool = False
 
-    def write(self, ctx: RunContext[Any]) -> None:
+    def write(self, ctx: RunContext[None]) -> None:
         if self.fired:
             return
         self.fired = True
@@ -104,25 +105,25 @@ class HookProbe(AbstractCapability[Any]):
 
 
 class _BeforeRun(HookProbe):
-    async def before_run(self, ctx: RunContext[Any]) -> None:
+    async def before_run(self, ctx: RunContext[None]) -> None:
         self.write(ctx)
 
 
 class _WrapRun(HookProbe):
-    async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         self.write(ctx)
         return await handler()
 
 
 class _WrapRunAfterItsHandler(HookProbe):
-    async def wrap_run(self, ctx: RunContext[Any], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
         result = await handler()
         self.write(ctx)
         return result
 
 
 class _AfterRun(HookProbe):
-    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         self.write(ctx)
         return result
 
@@ -130,13 +131,13 @@ class _AfterRun(HookProbe):
 class _OnRunError(HookProbe):
     """Writes, then recovers from the run's error."""
 
-    async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+    async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
         self.write(ctx)
         return AgentRunResult(output='Recovered.')
 
 
 class _BeforeNodeRun(HookProbe):
-    async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+    async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
         if Agent.is_model_request_node(node):
             self.write(ctx)
         return node
@@ -144,8 +145,8 @@ class _BeforeNodeRun(HookProbe):
 
 class _AfterNodeRun(HookProbe):
     async def after_node_run(
-        self, ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]
-    ) -> NodeResult[Any]:
+        self, ctx: RunContext[None], *, node: AgentNode[None], result: NodeResult[None]
+    ) -> NodeResult[None]:
         if Agent.is_model_request_node(node):
             self.write(ctx)
         return result
@@ -153,8 +154,8 @@ class _AfterNodeRun(HookProbe):
 
 class _WrapNodeRun(HookProbe):
     async def wrap_node_run(
-        self, ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
-    ) -> NodeResult[Any]:
+        self, ctx: RunContext[None], *, node: AgentNode[None], handler: WrapNodeRunHandler[None]
+    ) -> NodeResult[None]:
         if Agent.is_model_request_node(node):
             self.write(ctx)
         return await handler(node)
@@ -162,8 +163,8 @@ class _WrapNodeRun(HookProbe):
 
 class _WrapNodeRunAfterItsHandler(HookProbe):
     async def wrap_node_run(
-        self, ctx: RunContext[Any], *, node: AgentNode[Any], handler: WrapNodeRunHandler[Any]
-    ) -> NodeResult[Any]:
+        self, ctx: RunContext[None], *, node: AgentNode[None], handler: WrapNodeRunHandler[None]
+    ) -> NodeResult[None]:
         result = await handler(node)
         if Agent.is_model_request_node(node):
             self.write(ctx)
@@ -174,15 +175,15 @@ class _OnNodeRunError(HookProbe):
     """Writes, then ends the run in the failed node's place."""
 
     async def on_node_run_error(
-        self, ctx: RunContext[Any], *, node: AgentNode[Any], error: Exception
-    ) -> NodeResult[Any]:
+        self, ctx: RunContext[None], *, node: AgentNode[None], error: Exception
+    ) -> NodeResult[None]:
         self.write(ctx)
         return End(FinalResult('Recovered.'))
 
 
 class _BeforeModelRequest(HookProbe):
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.write(ctx)
         return request_context
@@ -190,7 +191,7 @@ class _BeforeModelRequest(HookProbe):
 
 class _PrepareModelRequest(HookProbe):
     async def prepare_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         self.write(ctx)
         return request_context
@@ -199,7 +200,7 @@ class _PrepareModelRequest(HookProbe):
 class _WrapModelRequest(HookProbe):
     async def wrap_model_request(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[None],
         *,
         request_context: ModelRequestContext,
         handler: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
@@ -211,7 +212,7 @@ class _WrapModelRequest(HookProbe):
 class _WrapModelRequestAfterItsHandler(HookProbe):
     async def wrap_model_request(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[None],
         *,
         request_context: ModelRequestContext,
         handler: Callable[[ModelRequestContext], Awaitable[ModelResponse]],
@@ -223,7 +224,7 @@ class _WrapModelRequestAfterItsHandler(HookProbe):
 
 class _AfterModelRequest(HookProbe):
     async def after_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         self.write(ctx)
         return response
@@ -233,7 +234,7 @@ class _OnModelRequestError(HookProbe):
     """Writes, then asks for another attempt, unless its write already raised `ModelRetry`."""
 
     async def on_model_request_error(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
     ) -> ModelResponse:
         self.write(ctx)
         raise RetryModelRequest()
@@ -285,22 +286,22 @@ async def _captured(agent: Agent[None, str]) -> _Run:
     return _Run(messages)
 
 
-async def plain_run(probe: AbstractCapability[Any]) -> _Run:
+async def plain_run(probe: AbstractCapability[None]) -> _Run:
     """A run whose one model request is answered."""
     return await _captured(Agent(_answers(), capabilities=[probe]))
 
 
-async def model_fails_once(probe: AbstractCapability[Any]) -> _Run:
+async def model_fails_once(probe: AbstractCapability[None]) -> _Run:
     """A run whose model fails its first request, so the request and node error hooks run."""
     return await _captured(Agent(_fails_once(), capabilities=[probe]))
 
 
-class _FailsBeforeTheFirstNode(AbstractCapability[Any]):
-    async def before_node_run(self, ctx: RunContext[Any], *, node: AgentNode[Any]) -> AgentNode[Any]:
+class _FailsBeforeTheFirstNode(AbstractCapability[None]):
+    async def before_node_run(self, ctx: RunContext[None], *, node: AgentNode[None]) -> AgentNode[None]:
         raise UsageLimitExceeded('Out of budget.')
 
 
-async def fails_before_the_first_node(probe: AbstractCapability[Any]) -> _Run:
+async def fails_before_the_first_node(probe: AbstractCapability[None]) -> _Run:
     """A run that fails before its first node, while `on_run_error`'s `ctx.messages` is still the one it keeps."""
     agent = Agent(_answers(), capabilities=[probe, _FailsBeforeTheFirstNode()])
     history: list[ModelMessage] = []
@@ -315,7 +316,7 @@ async def fails_before_the_first_node(probe: AbstractCapability[Any]) -> _Run:
     return _Run(history)
 
 
-Driver = Callable[[AbstractCapability[Any]], Awaitable[_Run]]
+Driver = Callable[[AbstractCapability[None]], Awaitable[_Run]]
 
 
 @dataclass(frozen=True)
@@ -612,8 +613,8 @@ KNOWN: dict[str, str] = {
 """Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""
 
 
-def _cells() -> list[Any]:
-    cells: list[Any] = []
+def _cells() -> list[ParameterSet]:
+    cells: list[ParameterSet] = []
     for driver in HOOK_DRIVERS.values():
         for point in driver.points:
             for action in point.actions:
