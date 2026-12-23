@@ -138,7 +138,7 @@ async def compact_now(
     # The agent's run prepared the request it compacted for, stating its own capabilities' instructions and withdrawing
     # the history's others in the kept messages. The history's instruction state is the next run's to change, so the
     # kept messages go back as they were given: only what the compaction replaced changes.
-    compacted = [*compacted[:kept_from], *messages[len(messages) - (len(compacted) - kept_from) :]]
+    compacted = [*compacted[:kept_from], *messages[_kept_tail_start(messages, compacted[kept_from:]) :]]
     # The agent compacted on registers only `strategy`, so core recorded again only the loads of capabilities it
     # knows. The run the history is for is one this doesn't know, so a context without a registry stands for it:
     # every load the compaction removed is recorded again, and that run ignores one of a capability it doesn't have.
@@ -146,3 +146,22 @@ async def compact_now(
     return keep_loaded_state(
         messages, compacted, kept_from=kept_from, deferred_ids=deferred_capability_ids(unknown_run)
     )
+
+
+def _kept_tail_start(messages: list[ModelMessage], kept_tail: list[ModelMessage]) -> int:
+    """Where in *messages* the tail *kept_tail* keeps unchanged starts.
+
+    A strategy's compacted view can merge adjacent messages, so counting back from the end of *messages* by the
+    length of the kept tail lands inside the original history and drops a message the merge absorbed. Matching the
+    kept parts back to the messages that hold them keeps every original message whole.
+    """
+    if not kept_tail:
+        return len(messages)
+    kept_parts = {id(part) for message in kept_tail for part in message.parts}
+    start = len(messages)
+    while start and all(id(part) in kept_parts for part in messages[start - 1].parts):
+        start -= 1
+    if start == len(messages):
+        # The strategy rebuilt its kept parts rather than keeping them, so fall back to the kept tail's length.
+        return max(len(messages) - len(kept_tail), 0)
+    return start
