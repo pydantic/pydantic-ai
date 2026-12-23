@@ -13,7 +13,7 @@ import json
 import re
 import sys
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -137,7 +137,7 @@ def _assistant(text: str) -> dict[str, object]:
 
 
 def _run(
-    run_id: str, conversation_id: str | None, messages: list[dict[str, object]], *, as_text: bool = False
+    run_id: str, conversation_id: str | None, messages: Sequence[Mapping[str, object]], *, as_text: bool = False
 ) -> dict[str, object]:
     return {
         'run_id': run_id,
