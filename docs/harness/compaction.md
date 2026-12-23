@@ -118,6 +118,8 @@ The window is the model's [`context_window`](../models/overview.md#inspecting-a-
 
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it, the budget follows.
 
+Under durable execution, a model request records the window of the model that served it on its response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read the window the latest response from that model recorded ahead of the one it reports now, so a replay under another release or pricing data decides as the recorded run did.
+
 ### When the window does not resolve
 
 Local endpoints, bespoke deployments, registry models without a recorded window, and a `FallbackModel` with no windowed model resolve to nothing. `CompactionThreshold(fraction=...)` then doesn't compact, and warns once; a request that overflows the window is still compacted and retried. The harness capabilities that take a fraction take it of `fallback_context_window` instead, by default a conservative 200K (`DEFAULT_CONTEXT_WINDOW`): compacting early costs one summary, overestimating costs the request. Pass the window you know as `context_window=`:
@@ -202,7 +204,7 @@ async def show(ctx, event):
     print(f'{event.fraction:.0%}')
 ```
 
-Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request, so a reading taken when compaction runs is the size that triggered it, until the next request. Pass `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -225,7 +227,7 @@ async def compact_command(history: list[ModelMessage]) -> list[ModelMessage]:
     )
 ```
 
-It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span measures with the strategy's own `tokenizer`.
+It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one compacts, even when the history already fits its target. The strategy's `compact_messages` [span](#tracing) goes to the tracer of the instrumentation [`Agent.instrument_all()`][pydantic_ai.agent.Agent.instrument_all] set, or to `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own agent, which is instrumented as in a run. The span measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to: ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer. Strategies that drop or blank content ignore it. It reaches every tier of a `TieredCompaction` and every strategy of a `FallbackCompaction`. A `focus` passed to `compact=`, `ctx.request_compaction()` or `CompactOnRequest`'s tool works the same way.
 
@@ -450,7 +452,7 @@ agent = Agent(
 
 The function runs once per result, when it is cleared, and the history stores its output; a clear that `min_clear_tokens` drops calls it again later. It must be deterministic, or a history cleared again on a resumed or replayed run comes out different and the prompt cache misses. A result whose `metadata` is neither `None` nor a `dict` isn't cleared with a function, and an [agent spec](../agent-spec.md) only takes a string.
 
-Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+Each clear also leaves a [`CompactionPart`][pydantic_ai.messages.CompactionPart] right after the standing system prompt saying "N earlier tool results were cleared to save context. Call the tool again if you need its result.", so the model knows results are missing. A later clear takes the latest compaction part's place, keeping an earlier summary's text ahead of the note and adding up the counts. The note isn't part of the summary: an [incremental](#anchored-incremental-summarization-and-the-cross-model-bridge) summary update is sent the summary without it. With nothing to clear, or less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
 A history held at a [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) crosses it again after a few requests, and each time only the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt cache from the oldest of them on, for a few hundred tokens. `min_clear_fraction` applies to every `'threshold'` request. With `min_clear_fraction=0.25`, clearing must reclaim at least a quarter of the history's estimated tokens. Otherwise `ClearToolResults` declines. If another capability can serve the request, like a summarizer, it gets a turn. Requests with another reason, like a `/compact` command or a context overflow, ignore the fraction.
 
@@ -561,7 +563,7 @@ The summary is a [`CompactionPart`][pydantic_ai.messages.CompactionPart] in its 
 
 The strategy marks its own summaries, and their write time, in the part's model-invisible `metadata`, so a `CompactionPart` your application wrote is left alone. A history from an older release whose opening request holds summaries as system prompt parts starting `Summary of previous conversation:` keeps them in the standing system prompt, which every request still sends, until a reset drops them; the next summary is written fresh, not as an update of them.
 
-`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in a future release). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
+`summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless [`keep_user_messages`](#keeping-user-messages-keep_user_messages) or pinning keeps them, the summary is the only place older user instructions survive, so five sections ask for specific things:
 
@@ -841,7 +843,7 @@ The span name is always `compact_messages`, with the strategy as an attribute, t
 
 Only `gen_ai.conversation.compacted` comes from the OpenTelemetry GenAI semantic convention; the rest are harness-specific. Token counts use the strategy's `tokenizer`, else the [text estimate](#triggers). Raw message content is not recorded.
 
-`SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so under `Agent.instrument_all()` (or `logfire.instrument_pydantic_ai()`) filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately.
+`SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately. It's traced under the run's own instrumentation and `include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, since its prompt is the transcript being summarized. A compaction outside an instrumented run, such as `agent.compact_history()`, traces it under `Agent.instrument_all()`.
 
 `RelevanceCompaction` adds a `select compaction steps` span inside `compact_messages`, recording the step count and how many were judged rather than remembered (`relevance_compaction.steps`, `relevance_compaction.steps_judged`), each tier's steps and tokens (`relevance_compaction.keep.steps`, `relevance_compaction.keep.tokens`, and likewise for `reduce` and `drop`), and one `relevance_compaction.step` event per step with its position, size, both answers, whether it was remembered, and its tier. No message content is recorded. The judge's own runs are not instrumented, because their prompts carry the conversation.
 
@@ -1004,8 +1006,6 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.WarnNearLimits
 
 ::: pydantic_ai_harness.compaction.ReportContextUsage
-
-::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
 

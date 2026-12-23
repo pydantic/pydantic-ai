@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Mapping
+from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     InstructionPart,
     ModelResponse,
     ToolReturn,
+    ToolsetInstructionSource,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
@@ -180,7 +181,15 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
         tools = revealed_tool_names(prepared, capability_id, ctx)
-        return ToolReturn(return_value=result, tools=tools or None)
+        return ToolReturn(
+            return_value=result,
+            tools=tools or None,
+            _private_tools=[
+                name
+                for name in tools
+                if (tool_def := prepared.get(name)) is not None and tool_def.ui_visibility == 'private'
+            ],
+        )
 
     async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
@@ -321,6 +330,33 @@ def owned_toolsets(
 
     toolset.apply(collect)
     return owned
+
+
+def owned_instruction_sources(
+    toolset: AbstractToolset[AgentDepsT], capability_ids: Collection[str]
+) -> dict[str, set[ToolsetInstructionSource]]:
+    """The sources that key the instructions of the toolsets each capability in `capability_ids` owns in `toolset`.
+
+    Every toolset with an `id` an owned toolset passes instructions along from, whatever that `id` is: an `MCPToolset`
+    keys its server's instructions `toolset:<id>` by an `id` it may derive from its server's URL.
+    """
+    sources: dict[str, set[ToolsetInstructionSource]] = {capability_id: set() for capability_id in capability_ids}
+    if not sources:
+        # Called for every request: with no lowered capability, there's no toolset tree to walk.
+        return sources
+
+    def collect(ts: AbstractToolset[AgentDepsT]) -> None:
+        if not isinstance(ts, CapabilityOwnedToolset) or (owner := sources.get(ts.capability.id or '')) is None:
+            return
+        pending: list[AbstractToolset[AgentDepsT]] = [ts.live]
+        while pending:
+            node = pending.pop()
+            if node.id is not None:
+                owner.add(ToolsetInstructionSource(node.id))
+            pending.extend(node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+
+    toolset.apply(collect)
+    return sources
 
 
 def _describe_error(error: BaseException) -> str:

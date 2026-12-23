@@ -538,6 +538,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
+        '_run_error',  # set only on the context `on_deactivate` gets when the run ends, never inside a child task
     }
     carried_only_when_set = {
         '_tool_name_path',  # set while a name-changing wrapper lists a toolset; defaults to `()` otherwise

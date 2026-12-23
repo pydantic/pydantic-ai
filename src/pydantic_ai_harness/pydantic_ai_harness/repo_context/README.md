@@ -234,12 +234,6 @@ the workspace, so there is no nested context to surface. Each directory in the
 chain must itself resolve inside the working directory, so a symlinked directory
 in the path can't surface an instruction file from outside it.
 
-`traversal_tool_names` and `traversal_path_arg` are deprecated. Setting either
-to a non-default value emits `HarnessDeprecationWarning` and keeps the old
-tool-name and argument sniffing path active for hosts that do not emit events.
-With the defaults, sniffing is disabled, so a `FileSystem` event cannot deliver
-the same note twice.
-
 ## Trust
 
 Walk-up files become part of the agent's instructions, so the model gives them
@@ -260,7 +254,9 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
 - An ancestor's or extra source's file below `'operator'` is sent as a
   `ContextFilePart` with the run's first request: repository data on
   the user channel, with a note saying who wrote it. It's sent again when its
-  text changed, and put back on the next request when a compaction drops it.
+  text changed. A compaction during the run puts it back where the compaction
+  records what it dropped, and one in a later run, or a history processor that
+  drops it, has it sent again with the next request.
 - When the workspace or an `authority` mapping entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested
@@ -367,6 +363,10 @@ cache-relevant paths separate:
   note is enqueued in the message tail, never in the system prompt, and cannot
   invalidate the cached prefix.
 
+## Two of them
+
+`RepoContext` declares the default `id` `'repo_context'`, since two would read the same files from the run's workspace. Two on one agent, such as one of your own beside the one `Coder` bundles, combine into one: list options such as `filenames` are unioned, and any other option both set takes the later value. A `RepoContext` passed to a run replaces the agent's instead of combining with it. To keep two apart, give one its own `id`.
+
 ## Configuration
 
 ```python {test="skip"}
@@ -385,13 +385,9 @@ RepoContext(
     nested_inject='contents',       # 'contents' | 'pointer'
     nested_exclude=('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party'),  # fnmatch patterns Strategy 3 skips
     nested_max_chars=32_000,        # int | None: cap on inlined nested contents per conversation
-    traversal_tool_names=frozenset({'list_directory', 'read_file'}),  # deprecated fallback
-    traversal_path_arg='path',                                       # deprecated fallback
     asset_roots=('.claude', '.agents', '.codex', '.grok'),
 )
 ```
-
-`workspace_dir=` is deprecated and ignored: the working directory comes from the workspace.
 
 ## Scope
 
@@ -413,7 +409,7 @@ Nested traversal now also skips a directory the working directory's `.gitmodules
 
 ## Telemetry
 
-`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans). Setting the deprecated `traversal_tool_names` or `traversal_path_arg` emits a `HarnessDeprecationWarning`.
+`RepoContext` emits no spans, events, or callbacks of its own. Before the run it walks up from the working directory and reads instruction files through the run's workspace, which can be a remote sandbox, and the files it loads appear in the model's instructions and as context file parts in the message history. Nested instruction files are loaded as it follows `FileSystem` events for the directories the agent reads. Each read is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans).
 
 ## Further reading
 

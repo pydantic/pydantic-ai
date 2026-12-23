@@ -209,6 +209,11 @@ Nothing is cached, and only a window the model or registry states counts as real
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it,
 the budget follows.
 
+Under durable execution, a model request records the window of the model that served it on its
+response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read
+the window the latest response from that model recorded ahead of the one it reports now, so a
+replay under another release or pricing data decides as the recorded run did.
+
 ### When the window does not resolve
 
 Local endpoints, bespoke deployments, registry models without a recorded window, and a
@@ -328,7 +333,7 @@ above](#what-counts-toward-the-fraction). It measures before the history is comp
 so a reading taken when compaction runs is the size that triggered it, until the next request. Pass
 `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the
 compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an
-event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -356,7 +361,7 @@ compacts, even when the history already fits its target. The strategy's `compact
 [span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
 `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts
 on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own
-agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span
+agent, which is instrumented as in a run. The span
 measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
@@ -951,8 +956,9 @@ Clearing a Code Mode `run_code` result also replaces the content of each nested 
 Each clear also leaves a `CompactionPart` right after the standing system prompt saying "N earlier
 tool results were cleared to save context. Call the tool again if you need its result.", so the
 model knows results are missing. A later clear takes the latest compaction part's place, keeping an
-earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less
-than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+earlier summary's text ahead of the note and adding up the counts. The note isn't part of the
+summary: an incremental summary update is sent the summary without it. With nothing to clear, or
+less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
 A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
 the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt
@@ -1191,8 +1197,7 @@ conversation:` keeps them in the standing system prompt, which every request sti
 reset drops them; the next summary is written fresh, not as an update of them.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
-replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in
-a future release). `instructions` sets the internal agent's static instructions, sent in the system
+replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning
@@ -1435,8 +1440,11 @@ rest are harness-specific. Token counts use the strategy's `tokenizer`, else the
 described under Triggers. Raw message content is not recorded.
 
 `SummarizingCompaction` runs its summarizer as a nested `Agent` named `summarizing_compaction`, so
-under `Agent.instrument_all()` (or `logfire.instrument_pydantic_ai()`) filter on `agent_name =
-summarizing_compaction` to track summarization usage and cost separately.
+filter on `agent_name = summarizing_compaction` to track summarization usage and cost separately. It's
+traced under the run's own instrumentation and `include_content` setting, whether that comes from
+`Agent.instrument_all()`, `agent.instrument` or an `Instrumentation` capability, since its prompt is
+the transcript being summarized. A compaction outside an instrumented run, such as
+`agent.compact_history()`, traces it under `Agent.instrument_all()`.
 
 `TieredCompaction` is one handler, so its tiers emit one pair, with handler `tiered`, and cancelling
 the start event skips every tier. `FallbackCompaction` emits one pair too, with the handler of the

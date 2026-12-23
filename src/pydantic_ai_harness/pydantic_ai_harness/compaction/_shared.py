@@ -49,7 +49,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import is_parent_message
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._typeguards import is_object_dict
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import is_pinned
 from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -118,55 +118,12 @@ def context_for_request(
 def is_realtime_model(model: AbstractModel | str) -> bool:
     """Whether *model* is a realtime model: an `AbstractModel` that is not a request-response `Model`.
 
-    A realtime model has no request-response context-window/token semantics, so the token
-    triggers skip it. Written as a boolean check (rather than an inline `isinstance`) so callers
+    A realtime model has no request-response context-window/token semantics, so it's never
+    compacted. Written as a boolean check (rather than an inline `isinstance`) so callers
     keep the `AbstractModel | str` type -- narrowing against the un-parameterized generic `Model`
     would otherwise widen the value to `Model[Unknown]`. #585
     """
     return isinstance(model, AbstractModel) and not isinstance(model, Model)
-
-
-def resolve_token_trigger(
-    max_tokens: int | None,
-    max_fraction: float | None,
-    model: AbstractModel | str,
-    fallback_context_window: int = DEFAULT_CONTEXT_WINDOW,
-    context_window: int | None = None,
-) -> int | None:
-    """Absolute token trigger for this request, or `None` when no token trigger is configured.
-
-    `max_fraction` is resolved against the model's real context window, so one configuration
-    behaves correctly on a 128K model and on a 1M one. When the window cannot be resolved
-    `fallback_context_window` stands in; it defaults to the conservative
-    `DEFAULT_CONTEXT_WINDOW`, because compacting earlier than necessary costs a summary while
-    overestimating costs the whole request.
-
-    `context_window` overrides resolution entirely. The registry can be confidently wrong --
-    it records the maximum a model can be made to accept, which for a beta-gated or
-    tier-gated window is not what an ordinary request gets, and a self-hosted endpoint
-    reports an id whose registry entry describes someone else's deployment. `fallback_*`
-    cannot cover those: it only applies when resolution *fails*, and here it succeeds.
-
-    Pass the model the request will actually be sent to. A capability may replace
-    `ModelRequestContext.model` before the request leaves, so the run's model and the request's
-    model are not always the same one.
-
-    `RunContext.model` is typed as the wider `AbstractModel`, but a realtime session never
-    compacts: its message history can't be modified mid-run, so the compaction hooks that call
-    this never fire, and `model` is a request-response `Model` at runtime. The realtime guard
-    below only keeps that wider type sound -- it returns `None`. #585
-    """
-    if is_realtime_model(model):
-        # Unreachable at runtime (a realtime session doesn't compact, see above); the guard exists
-        # only because `RunContext.model` is now the wider `AbstractModel`. #585
-        return None
-    if max_tokens is not None:
-        return max_tokens
-    if max_fraction is None:
-        return None
-    if context_window is None:
-        context_window = resolve_context_window(model)
-    return max(1, int((context_window if context_window is not None else fallback_context_window) * max_fraction))
 
 
 # ---------------------------------------------------------------------------
@@ -294,9 +251,6 @@ def record_failed_compaction(
 # Safe cutoff logic -- preserves tool-call / tool-return pairs
 # ---------------------------------------------------------------------------
 
-_TOOL_PAIR_SEARCH_RANGE = 5
-"""Number of messages to search around a cutoff point for tool-call pairs."""
-
 
 def _is_tool_reply(
     part: ModelRequestPart,
@@ -309,44 +263,15 @@ def _is_tool_reply(
     )
 
 
-def _is_safe_cutoff(
-    messages: list[ModelMessage],
-    cutoff: int,
-    search_range: int = _TOOL_PAIR_SEARCH_RANGE,
-) -> bool:
-    """Return True if cutting at *cutoff* does not orphan any tool-call pair.
+def _safe_cutoff_before(messages: list[ModelMessage], cutoff: int) -> int:
+    """The last cutoff at or before *cutoff* that doesn't split a tool pair, or 0 when there's none.
 
-    A tool-call pair is a `ToolCallPart` in a `ModelResponse` together with
-    the corresponding `ToolReturnPart` (a retried call's included), or a legacy
-    `RetryPromptPart` that rejected it, in a subsequent `ModelRequest`.  Both
-    sides must end up on the same side of the cut.
+    A tool pair is a `ToolCallPart` together with the replies to it: its `ToolReturnPart` (a retried
+    call's included), or a legacy `RetryPromptPart` that rejected it. Each reply is paired with the
+    nearest call before it with its id, as `tool_pair_boundaries` does, so a later turn that reuses
+    the id doesn't make every cut between the two turns look unsafe.
     """
-    if cutoff >= len(messages):
-        return True
-
-    start = max(0, cutoff - search_range)
-    end = min(len(messages), cutoff + search_range)
-
-    for i in range(start, end):
-        # Empty for a request, whose parts are never calls.
-        call_ids = {
-            part.tool_call_id for part in messages[i].parts if isinstance(part, ToolCallPart) and part.tool_call_id
-        }
-        if not call_ids:
-            continue
-
-        for j in range(i + 1, len(messages)):
-            if _replies_to(messages[j], call_ids) and (i < cutoff) != (j < cutoff):
-                return False
-
-    return True
-
-
-def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
-    """Whether *message* is a request holding a reply to one of *call_ids*."""
-    return isinstance(message, ModelRequest) and any(
-        _is_tool_reply(part) and part.tool_call_id in call_ids for part in message.parts
-    )
+    return max((index for index in tool_pair_boundaries(messages) if index <= cutoff), default=0)
 
 
 def _ends_with_next_turn_placeholder(messages: Sequence[ModelMessage]) -> bool:
@@ -378,16 +303,12 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     if len(messages) <= keep:
         return 0
 
-    target = _keeping_workspace(messages, len(messages) - keep)
-    for index in range(target, -1, -1):
-        if _is_safe_cutoff(messages, index):
-            return index
-    return 0  # pragma: no cover
+    return _safe_cutoff_before(messages, _keeping_workspace(messages, len(messages) - keep))
 
 
 def safe_cutoff_from(messages: list[ModelMessage], start: int) -> int:
     """The first cutoff at or after *start* that doesn't split a tool pair, or `len(messages)` when there's none."""
-    return next((index for index in range(start, len(messages)) if _is_safe_cutoff(messages, index)), len(messages))
+    return next((index for index in (0, *tool_pair_boundaries(messages)) if index >= start), len(messages))
 
 
 def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
@@ -520,11 +441,7 @@ def _legacy_token_cutoff(messages: list[ModelMessage], target_tokens: int, tail_
     if candidate >= len(messages):
         candidate = max(0, len(messages) - 1)
 
-    # Walk backward to a safe point.
-    for index in range(_keeping_workspace(messages, candidate), -1, -1):
-        if _is_safe_cutoff(messages, index):
-            return index
-    return 0  # pragma: no cover
+    return _safe_cutoff_before(messages, _keeping_workspace(messages, candidate))
 
 
 # ---------------------------------------------------------------------------

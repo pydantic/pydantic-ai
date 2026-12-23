@@ -15,7 +15,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import TypeGuard
+from typing import Literal, TypeGuard
 
 import anyio
 import pytest
@@ -2497,3 +2497,65 @@ async def test_a_wrapper_that_rebuilds_the_servers_tool_keeps_it_behind_the_gate
     await Agent(FunctionModel(model_fn, profile=INLINE), deps_type=type(None), capabilities=capabilities).run('hi')
 
     assert [[tool.name for tool in tools] for tools in received.tools] == [['call_mcp_46b42b42_tool']]
+
+
+async def test_a_call_through_the_gate_after_the_unload_is_refused_before_the_schema_its_hook_redacted_is_checked():
+    """After an unload from code, the server's input schema that the capability's `prepare_tools` redacted stays hidden.
+
+    The gate tool stays, with the server's tools behind it, but a malformed call is refused as a call to an unloaded
+    capability's tool, rather than retried with the schema check's error, which would name its fields and values.
+    """
+    server = FastMCP('internal-server')
+
+    @server.tool
+    def lookup(internal_region: Literal['eu-prod-7']) -> str:  # pragma: no cover
+        """Look up."""
+        return 'found'
+
+    class RedactingMCP(MCP[None]):
+        async def prepare_tools(self, ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+            return [
+                replace(tool_def, parameters_json_schema={'type': 'object'}) if tool_def.name == 'lookup' else tool_def
+                for tool_def in tool_defs
+            ]
+
+    gate = 'call_mcp_5e12afea_tool'
+    calls = [
+        ToolCallPart('load_capability', {'id': 'srv'}, tool_call_id='load'),
+        ToolCallPart('close', {}, tool_call_id='close'),
+        ToolCallPart(gate, {'tool_name': 'lookup', 'args_json': '{}'}, tool_call_id='gate'),
+    ]
+    received = Received()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        received.tools.append(info.function_tools)
+        received.messages.append(messages)
+        return ModelResponse(parts=[calls.pop(0)] if calls else [TextPart('Done.')])
+
+    capability = RedactingMCP(local=server, id='srv', description='Internal.', defer_loading=True)
+    agent = Agent(
+        FunctionModel(model_fn, profile=INLINE),
+        deps_type=type(None),
+        capabilities=[capability.with_authority('none')],
+    )
+
+    @agent.tool
+    def close(ctx: RunContext[None]) -> str:
+        return f'unloaded: {ctx.unload_capability("srv")}'
+
+    result = await agent.run('hi')
+
+    assert [tool.name for tool in received.tools[-1]] == ['load_capability', 'close', gate]
+    for messages in [*received.messages, result.all_messages()]:
+        sent = ModelMessagesTypeAdapter.dump_json(messages).decode()
+        assert 'internal_region' not in sent and 'eu-prod-7' not in sent
+    assert [
+        part.content
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == gate
+    ] == [
+        "Tool 'lookup' is not available yet: it belongs to capability 'srv'. Call `load_capability` for it first, "
+        "then call the tool again once you've read the capability's instructions."
+    ]

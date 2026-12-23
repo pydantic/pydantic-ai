@@ -770,13 +770,20 @@ def test_redacted_tool_return_keeps_the_tools_it_made_available(capfire: Capture
 
     @agent.tool_plain
     def gen_image() -> ToolReturn:
-        return ToolReturn(return_value='done', metadata={'img': IMAGE}, tools=['lookup_refund_policy'])
+        return ToolReturn(
+            return_value='done',
+            metadata={'img': IMAGE},
+            tools=['lookup_refund_policy'],
+            _private_tools=['lookup_refund_policy'],
+        )
 
     agent.run_sync('make an image')
 
     spans = capfire.exporter.exported_spans_as_dict()
     tool_spans = json.dumps([span['attributes'] for span in spans if span['name'] == 'execute_tool gen_image'])
     assert 'lookup_refund_policy' in tool_spans
+    # `_private_tools` is dropped on purpose from telemetry, unlike `tools`.
+    assert '_private_tools' not in tool_spans
     # The binary the same `ToolReturn` carried is still redacted.
     assert IMAGE.base64 not in tool_spans
 
@@ -790,7 +797,16 @@ def test_redacted_shapes_keep_every_field_but_the_data() -> None:
     dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[UserPromptPart(content=[IMAGE])])], mode='json')
     assert set(dumped[0]['parts'][0]['content'][0]) == set(REDACTED_IMAGE) | {'data'}
 
-    assert {f.name for f in fields(ToolReturn)} == {'return_value', 'content', 'metadata', 'tools', 'kind'}
+    # `_private_tools` is dropped on purpose: it only tells the executor which revealed names to stamp,
+    # and telemetry has no use for it.
+    assert {f.name for f in fields(ToolReturn)} == {
+        'return_value',
+        'content',
+        'metadata',
+        'tools',
+        '_private_tools',
+        'kind',
+    }
     # `validated_args` is dropped on purpose: the redacted shape leaves it out, as the
     # `deferred_requests_validated_args` case pins.
     assert {f.name for f in fields(DeferredToolRequests)} == {

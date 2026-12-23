@@ -615,6 +615,9 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
     content: list[_ContentItem]
     metadata: Any = None
     tools: list[str] | None = None
+    _private_tools: Annotated[list[str], Field(exclude_if=lambda private: not private)] = field(
+        default_factory=lambda: [], repr=False
+    )
 
 
 @dataclass
@@ -646,6 +649,7 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
             content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
             metadata=result.metadata,
             tools=result.tools,
+            _private_tools=result._private_tools,  # pyright: ignore[reportPrivateUsage]
         )
     )
 
@@ -656,6 +660,7 @@ def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> To
         content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
         metadata=result.metadata,
         tools=result.tools,
+        _private_tools=result._private_tools,  # pyright: ignore[reportPrivateUsage]
     )
 
 

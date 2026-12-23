@@ -32,7 +32,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from difflib import get_close_matches
 from functools import cache, cached_property, partial, wraps
 from types import TracebackType
@@ -113,6 +113,8 @@ from .._instructions import (
     advance_instruction_window,
     instruction_window_start,
     is_lowered_statement,
+    named_capability_id,
+    superseded_at,
     window_boundary_index,
 )
 from .._json_schema import (
@@ -822,6 +824,12 @@ class ModelRequestContext:
 
     Typed parts, such as a capability part, are still themselves here, and anything a hook removed from `messages`
     is gone, so a reader that needs both, such as a judge model, reads this instead of `RunContext.messages`.
+    """
+    _attempt_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, compare=False)
+    """The messages every attempt at the request starts from, as `before_model_request` left them.
+
+    `messages` is this attempt's copy, merged and rendered for the model, but it shares their parts, so a part an
+    `on_model_request_error` hook changes in place there is sent again with the next attempt, and held here.
     """
 
     @property
@@ -5409,6 +5417,9 @@ def _convert_speech_parts(messages: list[ModelMessage], *, include_audio: bool) 
 _SUMMARIZER = ModelSource(SUMMARY_AUTHOR)
 """Who wrote a local summary: a model, so the summary has no authority whatever its history held."""
 
+_UNDATED_SUMMARY_TIME: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""The time a local summary renders with when its request has none, such as one a caller built: fixed, like the request's."""
+
 
 def _is_local_summary(part: ModelRequestPart) -> TypeGuard[CompactionPart]:
     """Whether `part` is a summary the application or a capability wrote, which no provider produced."""
@@ -5435,6 +5446,9 @@ def _summaries_as_data(messages: list[ModelMessage], *, render: bool) -> list[Mo
                 _ConversationSummaryPart(
                     content=part.content or '',
                     source=_SUMMARIZER,
+                    # The summary's own time, so the part renders the same on every request: a model that continues
+                    # server-side state compares a digest of the history it was sent.
+                    timestamp=message.timestamp or _UNDATED_SUMMARY_TIME,
                     rendering=_TRUNCATION_NOTE_RENDERING
                     if part.kind == 'truncation'
                     else _CONVERSATION_SUMMARY_RENDERING,
@@ -6570,7 +6584,9 @@ def _project_instruction_state(
 
     So is a statement of a block below `'operator'` authority, a lowered capability's instructions: it's rendered until
     the latest compaction as a capability part at its authority, framed data on the user channel that the lookalike
-    pass renders like any other (`lowered_instruction_statement`), never in the application's voice.
+    pass renders like any other (`lowered_instruction_statement`), never in the application's voice. When it replaces
+    the capability's text in the operator's voice, because its authority was lowered, a note says so: text a load
+    stated, or text the window before the one its request opened carried (`superseded_at`).
 
     The baseline parts themselves are dropped. Every request in the current window was sent the same prefix,
     `prefix` (the request's instruction parts), so those requests get their `instructions` rendered from it,
@@ -6587,9 +6603,11 @@ def _project_instruction_state(
     loads_start = _post_compaction_window_start(messages)
     projected: list[ModelMessage] = []
     for index, message in enumerate(messages):
+        superseded: set[str] = set()
         if (next_window := advance_instruction_window(window, message)) is not window:
             window = next_window
             values = InstructionValues.at(window)
+            superseded = superseded_at(messages, index)
         if isinstance(message, ModelResponse):
             for part_index, part in enumerate(message.parts):
                 if (index, part_index) >= loads_start:
@@ -6603,7 +6621,11 @@ def _project_instruction_state(
         for part_index, part in enumerate(message.parts):
             in_loads_window = (index, part_index) >= loads_start
             if is_lowered_statement(part):
-                parts.extend(_project_lowered_statement(part, lowered, in_window=in_loads_window, message=message))
+                parts.extend(
+                    _project_lowered_statement(
+                        part, lowered, loaded, superseded, in_window=in_loads_window, message=message
+                    )
+                )
             elif in_loads_window and loaded.tracks(part):
                 # A statement of a loaded capability's block, which no instruction window restates, so it stays in
                 # effect until the compaction that ends the load.
@@ -6637,17 +6659,30 @@ def _project_instruction_state(
 
 
 def _project_lowered_statement(
-    part: InstructionDeltaPart, lowered: LoweredInstructions, *, in_window: bool, message: ModelRequest
+    part: InstructionDeltaPart,
+    lowered: LoweredInstructions,
+    loaded: LoadedInstructionValues,
+    superseded: Collection[str],
+    *,
+    in_window: bool,
+    message: ModelRequest,
 ) -> list[SystemPromptPart | CapabilityPart]:
     """What a statement of a block below operator authority in `message` is projected as.
 
     No instruction window restates such a block, so its statements stay in effect until the latest compaction, before
-    which they're dropped (`in_window` is `False`). Each is a capability part at the block's authority.
+    which they're dropped (`in_window` is `False`). Each is a capability part at the block's authority. It supersedes
+    operator text when it states a loaded capability's block that a statement in the operator's voice last stated, or
+    names one of the `superseded` capabilities, whose text the window `message` opened left out.
     """
     if not in_window:
         return []
+    restated = lowered.apply(part)
+    supersedes_operator = loaded.supersede(part) if loaded.tracks(part) else False
     return lowered_instruction_statement(
-        part, restated=lowered.apply(part), timestamp=message.timestamp or _utils.now_utc()
+        part,
+        restated=restated,
+        timestamp=message.timestamp or _utils.now_utc(),
+        supersedes_operator=supersedes_operator or named_capability_id(part.id) in superseded,
     )
 
 
