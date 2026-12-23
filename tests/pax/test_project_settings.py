@@ -766,6 +766,10 @@ async def test_project_instructions_are_stated_once_whatever_the_run_starts_from
 
 
 async def test_project_instructions_are_stated_again_after_a_compaction() -> None:
+    """A compaction drops the statement, and the next request states the text again in full.
+
+    Not recorded: the state is decided locally from the history, with no provider exchange to record.
+    """
     agent = Agent(
         TestModel(call_tools=[]),
         deps_type=type(None),
@@ -785,6 +789,7 @@ async def test_project_instructions_are_decided_from_the_history_by_each_new_age
     """Each run is a fresh agent continuing the history, as after a restart or in a resumed session.
 
     Unchanged text states nothing, an edit goes as a diff, and a run without the capability withdraws the key.
+    Not recorded: the state is decided locally from the history, with no provider exchange to record.
     """
     path = write(tmp_path, {})
     rules = 'Use tabs.\nRun `make test` before committing.\nKeep commits small.\nWrite docstrings.'
@@ -814,7 +819,10 @@ async def test_project_instructions_are_decided_from_the_history_by_each_new_age
 
 
 async def test_project_instructions_under_an_earlier_part_are_stated_once() -> None:
-    """A history saved with a `ProjectInstructionsPart` loads, and the next run states the text once as state."""
+    """A history saved with a `ProjectInstructionsPart` loads, and the next run states the text once as state.
+
+    Not recorded: the state is decided locally from the history, with no provider exchange to record.
+    """
     old = ProjectInstructionsPart(content='Rule.', source=OperatorSource(), path='settings')
     saved = ModelMessagesTypeAdapter.dump_json(
         [ModelRequest(parts=[old, UserPromptPart('hi')]), ModelResponse(parts=[TextPart('ok')])]
@@ -831,7 +839,10 @@ async def test_project_instructions_under_an_earlier_part_are_stated_once() -> N
 
 
 async def test_project_instructions_under_a_path_no_key_holds_are_keyed_by_its_digest(tmp_path: Path) -> None:
-    """A space is no key character, so the key is the path's digest; the statement's source still names the file."""
+    """A space is no key character, so the key is the path's digest; the statement's source still names the file.
+
+    Not recorded: the key is derived locally, with no provider exchange to record.
+    """
     path = write(tmp_path / 'my repo', {})
     agent = Agent(
         TestModel(call_tools=[]),
