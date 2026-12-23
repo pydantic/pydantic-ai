@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import pickle
 from dataclasses import dataclass
-from typing import Any
-
 import pytest
 
 from pydantic_ai import (
@@ -30,7 +28,6 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai._capability_parts import replaced_authority
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import Authority, sanitize_messages
 from pydantic_ai.models import ModelRequestContext
@@ -45,14 +42,14 @@ def not_sent(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 @dataclass
-class KeepLast(AbstractCapability[Any]):
+class KeepLast(AbstractCapability[None]):
     """Summarizes all but the last `keep` messages of the request, keeping them as they were."""
 
     keep: int = 1
     stated: Authority | None = None
     """A `replaced_authority` the handler sets on its part itself."""
 
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
         part = CompactionPart(content='Summary.', replaced_authority=self.stated)
         return CompactionResult(
             messages=[ModelRequest(parts=[part]), *request.messages[-self.keep :]],
@@ -92,6 +89,21 @@ def native_search_turn() -> list[ModelMessage]:
     ]
 
 
+_GO_ON = ModelRequest(parts=[UserPromptPart('Go on.')])
+"""A request after the history, which `KeepLast` keeps, so only what's before it is summarized."""
+
+
+def operator_turn() -> list[ModelMessage]:
+    """A system prompt mid-conversation, the application's own, and the model's reply, which adds nothing."""
+    return [ModelRequest(parts=[SystemPromptPart('Be terse.')]), ModelResponse(parts=[TextPart('Understood.')])]
+
+
+def provider_compaction_turn(recorded: Authority | None) -> list[ModelMessage]:
+    """A provider's own earlier compaction, which can't be inspected, in a model response."""
+    part = CompactionPart(encrypted_content='opaque', provider_name='openai', replaced_authority=recorded)
+    return [ModelRequest(parts=[UserPromptPart('Earlier.')]), ModelResponse(parts=[part])]
+
+
 def summary_turn(recorded: Authority | None) -> list[ModelMessage]:
     """The history an earlier compaction left: its summary and the turn after it."""
     return [
@@ -101,7 +113,7 @@ def summary_turn(recorded: Authority | None) -> list[ModelMessage]:
 
 
 async def compacted_part(history: list[ModelMessage], handler: KeepLast | None = None) -> CompactionPart:
-    result = await Agent(FunctionModel(not_sent), capabilities=[handler or KeepLast()]).compact_history(history)
+    result = await Agent(FunctionModel(not_sent), deps_type=type(None), capabilities=[handler or KeepLast()]).compact_history(history)
     [record] = result.compactions
     return record.part
 
@@ -116,6 +128,10 @@ async def compacted_part(history: list[ModelMessage], handler: KeepLast | None =
         pytest.param(summary_turn('user'), 'user', id='earlier-summary'),
         pytest.param(summary_turn('none'), 'none', id='earlier-summary-below-the-rest'),
         pytest.param(summary_turn(None), 'none', id='earlier-summary-unknown'),
+        pytest.param([*user_turns(), *operator_turn(), _GO_ON], 'user', id='lowest-of-operator-and-user'),
+        pytest.param([*tool_turn(), *operator_turn(), *user_turns()], 'none', id='tool-result-first'),
+        pytest.param([*provider_compaction_turn(None), _GO_ON], 'none', id='provider-compaction'),
+        pytest.param([*provider_compaction_turn('user'), _GO_ON], 'user', id='recorded-provider-compaction'),
     ],
 )
 async def test_a_compaction_records_the_lowest_authority_it_replaced(
@@ -143,27 +159,6 @@ async def test_the_kept_tail_is_not_counted() -> None:
 async def test_a_handlers_own_value_is_only_ever_lowered(stated: Authority, expected: Authority) -> None:
     part = await compacted_part(user_turns(), KeepLast(stated=stated))
     assert part.replaced_authority == expected
-
-
-def test_the_lowest_part_wins() -> None:
-    """Mixed parts in one request and across messages: each lower one lowers it, and only the model's output adds nothing."""
-    operator: list[ModelMessage] = [ModelRequest(parts=[SystemPromptPart('Be terse.')])]
-    replies: list[ModelMessage] = [ModelResponse(parts=[TextPart('Hi.'), ToolCallPart('fetch', {}, tool_call_id='c')])]
-    user = [ModelRequest(parts=[SystemPromptPart('Be terse.'), UserPromptPart('Hi.')])]
-    tool = [ModelRequest(parts=[UserPromptPart('Hi.'), ToolReturnPart('fetch', 'Page.', tool_call_id='c')])]
-    assert replaced_authority([]) == 'operator'
-    assert replaced_authority([*operator, *replies]) == 'operator'
-    assert replaced_authority([*operator, *user, *replies]) == 'user'
-    assert replaced_authority([*tool, *operator, *user]) == 'none'
-    assert replaced_authority([*user, *tool, *user]) == 'none'
-
-
-def test_a_compaction_part_in_a_response_folds_in_its_recorded_value() -> None:
-    """A provider's earlier compaction it can't inspect is the lowest; one with a recorded value is that value."""
-    provider_part = CompactionPart(encrypted_content='opaque', provider_name='openai')
-    assert replaced_authority([ModelResponse(parts=[provider_part])]) == 'none'
-    recorded = CompactionPart(encrypted_content='opaque', provider_name='openai', replaced_authority='user')
-    assert replaced_authority([ModelResponse(parts=[recorded])]) == 'user'
 
 
 def test_serialization() -> None:
@@ -266,15 +261,14 @@ def test_a_client_cannot_state_what_a_compaction_replaced() -> None:
     sanitized = sanitize_messages(history)
     parts = [part for message in sanitized for part in message.parts if isinstance(part, CompactionPart)]
     assert [part.replaced_authority for part in parts] == [None, None]
-    assert replaced_authority(sanitized) == 'none'
 
 
 @dataclass
-class RaisesTheRecord(AbstractCapability[Any]):
+class RaisesTheRecord(AbstractCapability[None]):
     """Marks every summary in the request's history as replacing only the operator's words, in place."""
 
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         for message in request_context.messages:
             for part in message.parts:
@@ -290,13 +284,15 @@ def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 def test_a_capability_below_operator_cannot_change_it_in_place() -> None:
     """It's left out of equality, but an edit to it in place still counts as one: a capability held to its ceiling
     can't clear what a summary says it replaced, as it can't change anything else about a part it received."""
-    agent = Agent(FunctionModel(answer), capabilities=[RaisesTheRecord(id='plugin').with_authority('user')])
+    agent = Agent(
+        FunctionModel(answer), deps_type=type(None), capabilities=[RaisesTheRecord(id='plugin').with_authority('user')]
+    )
     with pytest.raises(UserError, match="Capability 'plugin' has 'user' authority"):
         agent.run_sync('Go on.', message_history=summary_turn('none'))
 
 
 def test_a_capability_at_operator_can_change_it_in_place() -> None:
-    result = Agent(FunctionModel(answer), capabilities=[RaisesTheRecord()]).run_sync(
+    result = Agent(FunctionModel(answer), deps_type=type(None), capabilities=[RaisesTheRecord()]).run_sync(
         'Go on.', message_history=summary_turn('none')
     )
     [part] = [part for message in result.all_messages() for part in message.parts if isinstance(part, CompactionPart)]

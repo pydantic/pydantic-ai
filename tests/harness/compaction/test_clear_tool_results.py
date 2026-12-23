@@ -28,7 +28,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness.compaction._compact import compacted
+from tests.harness.compaction._compact import compacted, handled
 
 CLEARED = '[tool result cleared]'
 SUPERSEDED = '[superseded file read]'
@@ -633,10 +633,10 @@ async def test_clears_a_pruned_summary_or_a_truncated_head(content: str):
     }
 
 
-async def test_a_note_added_to_a_summary_records_what_its_compaction_replaced():
-    """The cleared note joins the latest summary, carrying what it said it replaced, which the run then lowers.
+async def test_a_note_added_to_a_summary_keeps_what_the_summary_replaced():
+    """The cleared note joins the latest summary and keeps what it said it replaced.
 
-    The note's compaction replaced the cleared tool results too, so the run records their `'none'`.
+    The hook as core calls it: the run then lowers the value to what the note's compaction replaced, as for any.
     """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[CompactionPart('Earlier, the user asked for a grep.', replaced_authority='user')]),
@@ -646,11 +646,11 @@ async def test_a_note_added_to_a_summary_records_what_its_compaction_replaced():
         _return('grep', 'g2', 'g2 result'),
     ]
 
-    cleared = await compacted(ClearToolResults[None](keep_pairs=1), messages)
+    cleared = await handled(ClearToolResults[None](keep_pairs=1), messages)
 
     [summary] = [part for message in cleared for part in message.parts if isinstance(part, CompactionPart)]
     assert summary.content is not None and summary.content.startswith('Earlier, the user asked for a grep.')
-    assert summary.replaced_authority == 'none'
+    assert summary.replaced_authority == 'user'
 
 
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])

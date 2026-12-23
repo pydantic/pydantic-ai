@@ -1490,15 +1490,19 @@ async def _compacted_size(
     return last, estimate_token_count(committed)
 
 
-def _record_replaced_authority(record: _messages.CompactionRecord) -> None:
+def _record_replaced_authority(record: _messages.CompactionRecord, handed: Sequence[_messages.ModelMessage]) -> None:
     """Record on a compaction's part the lowest authority of the history it summarized, lowering any the handler set.
 
-    See [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority].
+    That's the lower of the persistent history it replaced and `handed`, the messages the handler summarized as this
+    request substituted them, which can hold less. See
+    [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority].
     """
     # Set when the compaction was made; only a record loaded from a serialized result lacks it.
     summarized = record.summarized
     assert summarized is not None
-    recorded = replaced_authority(summarized)
+    recorded = _messages._lower_authority(  # pyright: ignore[reportPrivateUsage]
+        replaced_authority(summarized), replaced_authority(handed)
+    )
     if (stated := record.part.replaced_authority) is not None:
         recorded = _messages._lower_authority(recorded, stated)  # pyright: ignore[reportPrivateUsage]
     record.part.replaced_authority = recorded
@@ -6691,7 +6695,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             replaced=history,
             metadata=result.metadata,
         )
-        _record_replaced_authority(record)
+        _record_replaced_authority(record, view.messages[:kept_from])
         # Committed at the provider boundary, like a response: billed whether or not the attempt is accepted.
         compaction.billed = _messages.ModelResponse(
             parts=[result.part],
