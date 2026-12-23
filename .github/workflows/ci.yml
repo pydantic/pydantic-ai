@@ -1170,7 +1170,8 @@ jobs:
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
   # 3.11's legacy coverage tracer makes it the slowest version, and in merge groups its shards were
-  # the last jobs to finish, so it gets four shards to the other versions' two.
+  # the last jobs to finish, so it gets four shards. 3.14 gets three, because with two its 16 GB
+  # runner ran out of memory late in a shard (#19821). The other versions get two.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, keeping
   # three shards on 3.11 and two on every other version: as one shard, the 3.14 leg took a median
   # 20 and up to 23 minutes, the slowest of such a pull request. Shard 1 also runs the tests in the
