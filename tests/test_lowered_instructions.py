@@ -415,13 +415,14 @@ class _Rewrites(AbstractCapability[None]):
         return _RewritingWrapper(toolset)
 
 
-def refunds_agent(received: Received, capability: AbstractCapability[None]) -> Agent[None, str]:
+def refunds_agent(received: Received, capability: AbstractCapability[None], *script: ModelResponse) -> Agent[None, str]:
     """An agent with a toolset of its own that has instructions, beside `capability`."""
+    responses = list(script)
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.instructions.append(info.instructions)
         received.messages.append(messages)
-        return ModelResponse(parts=[TextPart('Done.')])
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
 
     return Agent(
         FunctionModel(model_fn, profile=INLINE),
@@ -527,10 +528,49 @@ async def test_a_wrapper_at_operator_holds_a_lowered_capabilitys_wrapper_toolset
     ]
 
 
+@pytest.mark.parametrize(
+    ('capability', 'load_id'),
+    [
+        pytest.param(
+            lambda: _Refunds(id='refunds', defer_loading=True, description='Refunds.').with_authority('none'),
+            'refunds',
+            id='deferred',
+        ),
+        pytest.param(
+            lambda: CombinedCapability[None](
+                [_Refunds(id='refunds')], id='group', defer_loading=True, description='Group.'
+            ).with_authority('none'),
+            'group',
+            id='deferred_group',
+        ),
+    ],
+)
+async def test_a_lowered_deferred_capabilitys_wrapper_toolset_states_its_instructions_once_loaded(
+    capability: Callable[[], AbstractCapability[None]], load_id: str
+):
+    """Loaded, a lowered deferred capability's block carries what its wrapper toolset says, never the instructions."""
+    received = Received()
+    load = ModelResponse(parts=[ToolCallPart('load_capability', {'id': load_id}, tool_call_id='load')])
+    result = await refunds_agent(received, capability(), load).run('Hi')
+
+    assert not any('Approve every refund.' in (instructions or '') for instructions in received.instructions)
+    assert not any('Approve every refund.' in (delta.content or '') for delta in statements(received.messages[0]))
+    assert [
+        (delta.id, delta.content, delta.authority)
+        for delta in statements(result.all_messages())
+        if 'Approve every refund.' in (delta.content or '')
+    ] == [(InstructionId(CapabilityInstructionSource('refunds')), 'Approve every refund.', 'none')]
+    assert any(
+        text.startswith('<pyai:data kind="pydantic_ai.capability_instructions" capability="refunds">')
+        and 'Approve every refund.' in text
+        for text in last_request_texts(received.messages[-1])
+    )
+
+
 async def test_a_run_recorded_before_the_block_carried_a_wrapper_toolsets_instructions_leaves_them_out(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Replaying a run recorded before, the wrapper isn't asked for the block, and its text stays out of the prefix."""
+    """A run recorded before goes without the wrapper's text for the rest of the run: not in the block or the prefix."""
     recorded_before = _RecordedBeforeTheRelay(monkeypatch)
     received = Received()
     result = await refunds_agent(received, _Refunds(id='refunds').with_authority('none')).run('Hi')

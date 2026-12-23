@@ -34,8 +34,10 @@ WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH = 'pydantic_ai:wrapper_instructions_
 
 The toolset a capability's `get_wrapper_toolset()` returns once put its instructions in the prefix, at operator
 authority, whatever the capability's. Below `'operator'` they are now stated in the capability's block instead, and
-resolving them runs `get_instructions` again, in durable units a history recorded before doesn't have, so a run recorded
-before replays without them. Asked only for a capability below `'operator'` that has such a wrapper.
+resolving them runs `get_instructions` again, in durable units a history recorded before doesn't have. So a run recorded
+before goes without them for the rest of the run, not only while it replays, since the engine keeps answering that the
+patch wasn't taken, and the prefix leaves them out either way. Asked only for a capability below `'operator'` that has
+such a wrapper.
 """
 
 
