@@ -1457,6 +1457,39 @@ async def test_binding_another_owner_inside_a_child_leaves_the_child_behind() ->
     assert seen == [record.id, None, record.id]
 
 
+async def test_delegation_of_names_the_child_a_run_is() -> None:
+    """Inside a child, the child's own run is that delegation; a run under any other ID, or outside a child, isn't.
+
+    A unit test rather than a recorded run: it pins the owner's in-memory mapping from run ID to delegation, which no
+    model request or response shows.
+    """
+    owner = DelegationTasks()
+    seen: list[DelegationTask | None] = []
+
+    async def run(record: DelegationTask) -> str:
+        record.run_id = 'child-run'
+        seen.extend([owner.delegation_of('child-run'), owner.delegation_of('a-run-its-tool-started')])
+        return 'done'
+
+    async with owner.opened():
+        with owner.bind():
+            assert owner.delegation_of('child-run') is None
+            await owner.delegate(
+                agent_name='worker',
+                prompt='go',
+                conversation_id='root',
+                model=None,
+                background=False,
+                resume=None,
+                run=run,
+            )
+            # Outside the child, a matching record doesn't make the run that delegation.
+            (record,) = owner.records.values()
+            assert record.run_id == 'child-run'
+            assert owner.delegation_of('child-run') is None
+    assert seen == [record, None]
+
+
 async def test_owner_guards_and_resume_errors() -> None:
     with pytest.raises(ValueError, match='max_depth'):
         DelegationTasks(max_depth=0)
