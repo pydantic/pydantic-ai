@@ -3382,6 +3382,10 @@ def test_output_type_union_function_member_runtime_uncheckable_arg(
     assert result.output == expected
 
 
+def union_any_to_str(value: Any) -> str:
+    return f'any {value!r}'
+
+
 @pytest.mark.parametrize(
     'output_type_factory',
     [
@@ -3399,6 +3403,7 @@ def test_output_type_union_function_member_runtime_uncheckable_arg(
             id='typed-dict-or-none-arg',
         ),
         pytest.param(union_ints_alias_to_str, {'ids': [1, 2]}, 'ints alias [1, 2]', id='generic-list-alias-arg'),
+        pytest.param(union_any_to_str, {'value': {'x': 1}}, "any {'x': 1}", id='any-arg'),
     ],
 )
 async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
@@ -3423,10 +3428,8 @@ async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
         outputs = [output async for output in result.stream_output(debounce_by=None)]
     assert outputs[-1] == expected
     assert all(isinstance(output, str) for output in outputs)
-
-
-def union_any_to_str(value: Any) -> str:
-    return f'any {value!r}'
+    if output_function is union_any_to_str:
+        assert outputs == ['any {}', "any {'x': 1}", "any {'x': 1}"]
 
 
 @pytest.mark.parametrize(
