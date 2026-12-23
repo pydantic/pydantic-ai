@@ -126,6 +126,7 @@ from pydantic_ai_harness.sub_agents import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._rendering import sent_messages
+from tests.harness.conftest import CountingModel
 from tests.harness.sub_agents._delegation import PARENT_LIMITS, budgeted_children, delegate_in_parallel
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS, sent_texts
 
@@ -2672,6 +2673,21 @@ class TestInFlight:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             result = await parent.run('Go.')
         assert result.output.endswith('(failed):\nUserError: misconfigured')
+        assert len(recorder.of(TaskFailedEvent)) == 1
+
+    async def test_a_shared_usage_limit_in_a_foreground_task_stops_the_delegating_run(self) -> None:
+        # The child's request passes the limit it shares with the parent, which the parent's own next request wouldn't:
+        # `per_request_input_tokens_limit` is per request, so only the delegating call can stop the run.
+        child = Agent(CountingModel(scripted(text('done')), input_tokens=5_000))
+        recorder = Recorder()
+        parent = Agent(
+            CountingModel(scripted(call('delegate_task', agent_name='researcher', task='Go.'), echo_last_return)),
+            capabilities=[controlled(researcher(child)), recorder],
+        )
+        limits = UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UsageLimitExceeded, match='per_request_input'):
+            await parent.run('Go.', usage_limits=limits)
+        # The owner still records it as the task's failure.
         assert len(recorder.of(TaskFailedEvent)) == 1
 
     async def test_a_failing_task_cancels_its_own_background_task(self) -> None:
