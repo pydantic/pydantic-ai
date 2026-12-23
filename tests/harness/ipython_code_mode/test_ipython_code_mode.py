@@ -1591,9 +1591,11 @@ class TestIPythonCodeModeKernelLifecycle:
             '(os.getcwd(), open("README.md").read(), os.environ.get("IPYTHON_PARENT_ONLY"), '
             'os.environ.get("IPYTHON_WORKSPACE_ONLY"), os.environ.get("PATH"))'
         )
+        # `IPYTHONDIR` is passed on so the kernel keeps the `ipython_profile` fixture's profile, not `~/.ipython`.
+        workspace_env = {'IPYTHON_WORKSPACE_ONLY': 'from-workspace', 'IPYTHONDIR': os.environ['IPYTHONDIR']}
         agent = Agent(
             _scripted(code, {'code': code, 'restart': True}),
-            capabilities=[LocalWorkspace(repo, env={'IPYTHON_WORKSPACE_ONLY': 'from-workspace'}), IPythonCodeMode()],
+            capabilities=[LocalWorkspace(repo, env=workspace_env), IPythonCodeMode()],
         )
         expected = [str(repo.resolve()), 'workspace readme', None, 'from-workspace', os.environ.get('PATH')]
         # The restarted kernel starts the same way.
