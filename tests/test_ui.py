@@ -1259,7 +1259,10 @@ async def test_event_stream_response_boundary_hooks():
 async def test_event_stream_response_end_withholds_a_call_whose_grown_name_is_private(
     status: Literal['failed', 'interrupted'],
 ):
-    """A call whose name grew into a `'private'` tool's is closed by its final name and stamp: nothing of it is sent.
+    """A call whose name grew into a `'private'` tool's is closed by its final name and stamp: its end isn't sent.
+
+    Once the grown name turns out `'private'`, the call's closing end and result are withheld. Its start and the
+    argument deltas already streamed under the public name can't be recalled.
 
     The response's end carries the call as the parts manager stamped it after the name delta. A model can't be made
     to split a tool name across deltas on demand, so the events are built by hand.
