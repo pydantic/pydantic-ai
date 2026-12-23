@@ -331,14 +331,7 @@ async def test_google_stream_closes_provider_stream_on_early_exit():
 
     assert closed_count == 1
 
-    class ClosableStream:
-        def __init__(self) -> None:
-            self.closed = False
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    uniterated = ClosableStream()
+    uniterated = fake_stream()
     with patch.object(
         model._client.aio.models,  # pyright: ignore[reportPrivateUsage]
         'generate_content_stream',
@@ -347,7 +340,29 @@ async def test_google_stream_closes_provider_stream_on_early_exit():
         async with model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}):
             pass
 
-    assert uniterated.closed is True
+    with pytest.raises(StopAsyncIteration):
+        await uniterated.asend(None)
+
+    class PlainAsyncIterator:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> PlainAsyncIterator:
+            return self
+
+        async def __anext__(self) -> GenerateContentResponse:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return chunk
+
+    with patch.object(
+        model._client.aio.models,  # pyright: ignore[reportPrivateUsage]
+        'generate_content_stream',
+        new=AsyncMock(return_value=PlainAsyncIterator()),
+    ):
+        async with model.generate_stream('Say: Hi.', settings={'voice': 'Kore'}) as stream:
+            assert [event async for event in stream.stream_events()]
 
 
 async def test_google_profile_overrides_and_multi_speaker_payload():
@@ -372,7 +387,7 @@ async def test_google_profile_overrides_and_multi_speaker_payload():
         profile={
             'supported_output_formats': frozenset({'pcm'}),
             'supports_timestamps': True,
-            'supports_instructions': False,
+            'google_default_stream_output_format': 'wav',
         },
     )
     with pytest.raises(UserError, match="\\['pcm'\\]"):
@@ -383,11 +398,10 @@ async def test_google_profile_overrides_and_multi_speaker_payload():
         'google_instructions': 'calm',
         'timestamps': True,
     }
-    with pytest.warns(UnsupportedSettingWarning, match='google_instructions'):
-        await model.generate('Hello.', settings=ms_settings)
+    await model.generate('Hello.', settings=ms_settings)
 
     payload = json.loads(captured[0].content)
-    assert payload['contents'][0]['parts'][0]['text'] == 'Hello.'
+    assert payload['contents'][0]['parts'][0]['text'] == 'calm\n\nHello.'
     assert payload['generationConfig']['speechConfig'] == {
         'multi_speaker_voice_config': {
             'speaker_voice_configs': [

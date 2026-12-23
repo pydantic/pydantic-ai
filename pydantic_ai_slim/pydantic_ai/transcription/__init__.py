@@ -7,11 +7,12 @@ from typing import Any, ClassVar, Literal, get_args
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import _utils
+from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import OpenAIChatCompatibleProvider, OpenAIResponsesCompatibleProvider
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.providers import Provider, _require_provider, infer_provider  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.providers import Provider, infer_provider
 
 from .base import TranscriptionInput, TranscriptionModel
 from .instrumented import InstrumentedTranscriptionModel, instrument_transcription_model
@@ -108,7 +109,7 @@ def infer_transcription_model(
         from ..providers.elevenlabs import ElevenLabsProvider
         from .elevenlabs import ElevenLabsTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), ElevenLabsProvider, 'ElevenLabsTranscriptionModel', 'elevenlabs'
         )
         return ElevenLabsTranscriptionModel(model_name, provider=provider)
@@ -116,7 +117,7 @@ def infer_transcription_model(
         from ..providers.deepgram import DeepgramProvider
         from .deepgram import DeepgramTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), DeepgramProvider, 'DeepgramTranscriptionModel', 'deepgram'
         )
         return DeepgramTranscriptionModel(model_name, provider=provider)
@@ -124,7 +125,7 @@ def infer_transcription_model(
         from ..providers.cohere import CohereProvider
         from .cohere import CohereTranscriptionModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), CohereProvider, 'CohereTranscriptionModel', 'cohere'
         )
         return CohereTranscriptionModel(model_name, provider=provider)

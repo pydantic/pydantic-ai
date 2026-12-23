@@ -120,8 +120,7 @@ class GoogleSpeechModel(SpeechModel):
             'supports_streaming': True,
             'supports_timestamps': False,
             'supported_output_formats': _SUPPORTED_FORMATS,
-            'supports_instructions': True,
-            'default_stream_output_format': default_stream_format,
+            'google_default_stream_output_format': default_stream_format,
         }
 
     @property
@@ -170,9 +169,6 @@ class GoogleSpeechModel(SpeechModel):
             http_options=http_options or None,
         )
         instructions = settings.get('google_instructions')
-        if instructions and not self.profile.get('supports_instructions'):
-            warn_unsupported_setting(self.model_name, 'google_instructions', stacklevel=4)
-            instructions = None
         contents = f'{instructions}\n\n{text}' if instructions else text
         return contents, config, requested_format
 
@@ -248,7 +244,7 @@ class GoogleSpeechModel(SpeechModel):
         check_allow_model_requests()
         text, merged = self.prepare_generate(text, settings)
         contents, config, requested_format = self._prepare_request(text, cast(GoogleSpeechSettings, merged))
-        default_format: SpeechOutputFormat = self.profile.get('default_stream_output_format') or 'pcm'
+        default_format: SpeechOutputFormat = self.profile.get('google_default_stream_output_format') or 'pcm'
         stream_format: SpeechOutputFormat = requested_format or default_format
         try:
             with map_decode_errors(self.model_name, errors.UnknownApiResponseError):
@@ -279,9 +275,8 @@ class GoogleSpeechModel(SpeechModel):
         try:
             yield streamed_response
         finally:
-            aclose = getattr(stream, 'aclose', None)
-            if aclose is not None:  # pragma: no branch
-                await aclose()
+            if isinstance(stream, AsyncGenerator):
+                await cast(AsyncGenerator[GenerateContentResponse, None], stream).aclose()
 
     async def _iter_stream_events(
         self,

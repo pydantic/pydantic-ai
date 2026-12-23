@@ -8,10 +8,11 @@ from typing_extensions import TypeAliasType
 
 from pydantic_ai import _utils
 from pydantic_ai._sync_stream import SyncStreamBridge
+from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.providers import Provider, _require_provider, infer_provider  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.providers import Provider, infer_provider
 
 from .base import SpeechModel
 from .instrumented import InstrumentedSpeechModel, instrument_speech_model
@@ -118,7 +119,7 @@ def infer_speech_model(
         from ..providers.elevenlabs import ElevenLabsProvider
         from .elevenlabs import ElevenLabsSpeechModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), ElevenLabsProvider, 'ElevenLabsSpeechModel', 'elevenlabs'
         )
         return ElevenLabsSpeechModel(model_name, provider=provider)
@@ -130,7 +131,7 @@ def infer_speech_model(
         from ..providers.fishaudio import FishAudioProvider
         from .fishaudio import FishAudioSpeechModel
 
-        provider = _require_provider(
+        provider = require_provider(
             provider_factory(provider_name), FishAudioProvider, 'FishAudioSpeechModel', 'fishaudio'
         )
         return FishAudioSpeechModel(model_name, provider=provider)

@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
     from . import messages as _messages
     from .models import ModelRequestContext
+    from .providers import Provider
     from .tools import ObjectJsonSchema
 
 
@@ -1750,3 +1751,13 @@ def redact_url(url: str) -> str:
             value = f'REDACTED-{hashlib.sha256(hashed).hexdigest()[:8]}'
         params.append(f'{key}{separator}{value}')
     return urlunsplit(parts._replace(netloc=parts.netloc.rpartition('@')[2], query='&'.join(params)))
+
+
+_ProviderT = TypeVar('_ProviderT', bound='Provider[Any]')
+
+
+def require_provider(resolved: Provider[Any], expected: type[_ProviderT], model_cls: str, prefix: str) -> _ProviderT:
+    """Return `resolved` when it is an instance of `expected`, otherwise raise `UserError`."""
+    if not isinstance(resolved, expected):
+        raise UserError(f'`{model_cls}` requires a `{expected.__name__}` or `provider={prefix!r}`.')
+    return resolved

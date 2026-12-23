@@ -26,22 +26,20 @@ class SpeechModelProfile(TypedDict, total=False):
     supported_output_formats: frozenset[SpeechOutputFormat]
     """The normalized audio output formats this model supports. Default: empty `frozenset`."""
 
-    supports_instructions: bool
-    """Whether the model accepts voice-style instructions (e.g. `openai_instructions`). Default: `False`."""
+    openai_supports_instructions: bool
+    """Whether an OpenAI speech model accepts `openai_instructions` (e.g. `gpt-4o-mini-tts*`)."""
 
-    supports_sse_stream_format: bool
-    """Whether the model supports SSE streaming with usage reporting (e.g. OpenAI `openai_stream_format='sse'`). Default: `False`."""
+    openai_supports_sse_stream_format: bool
+    """Whether an OpenAI speech model supports `openai_stream_format='sse'` with usage reporting."""
 
-    default_stream_output_format: SpeechOutputFormat
-    """Default output format used by `generate_stream()` when `output_format` is omitted."""
+    google_default_stream_output_format: SpeechOutputFormat
+    """Default output format used by `GoogleSpeechModel.generate_stream()` when `output_format` is omitted."""
 
 
 DEFAULT_SPEECH_PROFILE: SpeechModelProfile = {
     'supports_streaming': False,
     'supports_timestamps': False,
     'supported_output_formats': frozenset(),
-    'supports_instructions': False,
-    'supports_sse_stream_format': False,
 }
 """Default speech model profile values."""
 

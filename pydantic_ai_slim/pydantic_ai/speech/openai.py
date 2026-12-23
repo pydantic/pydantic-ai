@@ -118,8 +118,8 @@ class OpenAISpeechModel(SpeechModel):
             'supports_streaming': True,
             'supports_timestamps': False,
             'supported_output_formats': _SUPPORTED_FORMATS,
-            'supports_instructions': supports_mini_tts,
-            'supports_sse_stream_format': supports_mini_tts,
+            'openai_supports_instructions': supports_mini_tts,
+            'openai_supports_sse_stream_format': supports_mini_tts,
         }
 
     @property
@@ -163,8 +163,8 @@ class OpenAISpeechModel(SpeechModel):
         if settings.get('timestamps') and not self.profile.get('supports_timestamps'):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 
-        supports_instructions = bool(self.profile.get('supports_instructions'))
-        supports_sse = bool(self.profile.get('supports_sse_stream_format'))
+        supports_instructions = bool(self.profile.get('openai_supports_instructions'))
+        supports_sse = bool(self.profile.get('openai_supports_sse_stream_format'))
         instructions_param = _resolve_openai_instructions(
             self.model_name, settings.get('openai_instructions'), supports_instructions=supports_instructions
         )
@@ -221,7 +221,7 @@ class OpenAISpeechModel(SpeechModel):
 
     def _default_usage(self, text: str) -> RequestUsage:
         # OpenAI's `gpt-4o-mini-tts*` models are token-billed (`stream_format='audio'` omits usage);
-        # `tts-1` and `tts-1-hd` are character-billed. Keep billing independent of `supports_sse_stream_format`.
+        # `tts-1` and `tts-1-hd` are character-billed. Keep billing independent of `openai_supports_sse_stream_format`.
         if self._model_name.startswith('gpt-4o-mini-tts'):
             return RequestUsage(unmeasured_requests=1)
         return RequestUsage(input_characters=len(text))

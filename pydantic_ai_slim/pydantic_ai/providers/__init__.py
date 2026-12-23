@@ -521,14 +521,3 @@ def infer_provider(provider: str) -> Provider[Any]:
 
     provider_class = infer_provider_class(provider)
     return provider_class()
-
-
-_ProviderT = TypeVar('_ProviderT', bound=Provider[Any])
-
-
-def _require_provider(  # pyright: ignore[reportUnusedFunction]
-    resolved: Provider[Any], expected: type[_ProviderT], model_cls: str, prefix: str
-) -> _ProviderT:
-    if not isinstance(resolved, expected):
-        raise UserError(f'`{model_cls}` requires a `{expected.__name__}` or `provider={prefix!r}`.')
-    return resolved
