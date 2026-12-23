@@ -30,7 +30,7 @@ class _Reporter(AbstractCapability[None]):
     id = 'reporter'
 
 
-def _unit_context(**carried: Any) -> RunContext[None]:
+def _unit_context(**carried: object) -> RunContext[None]:
     """A unit's run context rebuilt from a serialized one, as a worker rebuilds it, with `carried` added."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     dumped = JSON_CODEC.dump(dict[str, Any], DurableRunContext.serialize_run_context(ctx))
@@ -64,7 +64,7 @@ def test_a_capability_operations_context_enqueues_a_statement():
 def test_an_application_tools_context_needs_a_source_for_a_statement():
     """A tool the dispatch names as no capability's is the application's: as in-process, no capability's authority
     stands behind its statement, so it must say where the value came from."""
-    with pytest.raises(UserError, match="has no `source`, and no capability is enqueueing it"):
+    with pytest.raises(UserError, match='has no `source`, and no capability is enqueueing it'):
         _recorded_statements(_unit_context(_tool_capability_id=None))
 
 
