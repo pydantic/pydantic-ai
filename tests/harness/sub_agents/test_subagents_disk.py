@@ -39,7 +39,7 @@ from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ThinkingLevel
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import RunContext, ToolApproved, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
@@ -1286,6 +1286,36 @@ class TestUntrustedDiskAgents:
         skipping: SubAgents[object] = SubAgents(agent_folders='agents', tool_name='list_repository_agents')
         no_folders: SubAgents[object] = SubAgents(untrusted_agents='ask', tool_name='list_repository_agents')
         assert skipping.tool_name == no_folders.tool_name == 'list_repository_agents'
+
+    async def test_a_handler_following_the_documented_recipe_runs_it_in_a_plain_run(self, tmp_path: Path) -> None:
+        # The handler `untrusted_agents` documents: find the delegation by its `person_only` flag, ask a person, and
+        # approve it recorded as theirs. A run with `str` output then needs no `DeferredToolRequests` output.
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        asked: list[str] = []
+
+        def approve_as_a_person(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
+            metadata = requests.metadata
+            held = [call for call in requests.approvals if person_only_request(metadata.get(call.tool_call_id))]
+            asked.extend(call.tool_name for call in held)
+            return DeferredToolResults(
+                approvals={call.tool_call_id: ToolApproved() for call in held},
+                metadata={call.tool_call_id: approval_metadata('person') for call in held},
+            )
+
+        seen = _Seen()
+        agent: Agent[object, str] = Agent(
+            _untrusted_model(seen),
+            capabilities=[
+                SubAgents(agent_folders='agents', untrusted_agents='ask'),
+                HandleDeferredToolCalls(handler=approve_as_a_person),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
+        )
+        result = await agent.run('go')
+
+        assert result.output == 'all done'
+        assert asked == ['delegate_task']
+        assert len(seen.child) == 1
 
     @pytest.mark.parametrize(
         ('cap', 'listing_id'),

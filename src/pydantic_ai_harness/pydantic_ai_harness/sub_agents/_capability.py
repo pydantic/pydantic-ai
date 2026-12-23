@@ -322,8 +322,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     - `'skip'` (the default): leave it out unread, with a warning.
     - `'ask'`: offer it through a `list_repository_agents` tool, and hold each delegation to it for a person's
       approval (see `agent_folders`). The run must surface that approval: include `DeferredToolRequests` in the
-      agent's `output_type`, or add a capability that handles deferred tool calls, such as `HandleDeferredToolCalls`
-      with `approval_ask`. Otherwise the first delegation to one ends the run with a `UserError`."""
+      agent's `output_type`, or add a `HandleDeferredToolCalls` handler that finds the delegation with
+      `person_only_request(requests.metadata.get(call.tool_call_id))`, asks a person, and approves it with
+      `ToolApproved()` and `approval_metadata('person')` in `DeferredToolResults.metadata`. `approval_ask` doesn't
+      answer it, as it answers only the calls `Permissions` holds. Otherwise the first delegation to one ends the run
+      with a `UserError`."""
 
     agent_overrides: Mapping[str, AgentOverride] = field(default_factory=dict[str, AgentOverride])
     """Per-disk-agent overrides keyed by the agent's name. An entry can set the

@@ -195,7 +195,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   delegated task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never
   reach `tool_resolver` (a warning when it names any), so the child has no tools of its own. One at `'none'` is
   skipped unread with a warning by default; with `untrusted_agents='ask'` (only for a run that surfaces approvals:
-  `DeferredToolRequests` in `output_type` or a deferred-call handler, else the first delegation raises `UserError`)
+  `DeferredToolRequests` in `output_type`, or a `HandleDeferredToolCalls` handler that finds the call with
+  `person_only_request(...)` and approves it with `approval_metadata('person')`, not `approval_ask`, which answers
+  only `Permissions`' calls; else the first delegation raises `UserError`)
   it is listed only by a `list_repository_agents` tool (tool output), and every `delegate_task` to it raises
   `ApprovalRequired` with `{'reason': ..., 'permissions': {'person_only': True}}`: it runs only on an approval
   recorded with `approval_metadata('person')` (an agent's approval re-holds it; one recording no one is refused;
