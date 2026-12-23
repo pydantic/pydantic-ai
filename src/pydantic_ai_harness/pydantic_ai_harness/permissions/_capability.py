@@ -118,7 +118,9 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
 ignoring case, and again with the options `git` takes before its subcommand removed, so `git -C repo push` asks.
-A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
+A command in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can
+still hide the subcommand. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in
+`git.exe push`."""
 
 _GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
 """The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
