@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -29,6 +29,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
+    InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
@@ -314,6 +315,7 @@ async def test_task_control_loaded_mid_run_is_guarded(tmp_path: Path) -> None:
 async def test_inactive_plan_mode_allows_tools_and_offers_no_exit_plan_mode(tmp_path: Path) -> None:
     ran_commands: list[str] = []
     seen_tools: list[set[str]] = []
+    seen_instructions: list[str | None] = []
     queue: list[tuple[str, dict[str, object]]] = [
         ('write_file', {'path': 'a.txt', 'content': 'ok'}),
         ('shell', {'command': 'echo ok'}),
@@ -322,6 +324,7 @@ async def test_inactive_plan_mode_allows_tools_and_offers_no_exit_plan_mode(tmp_
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages
         seen_tools.append({tool.name for tool in info.function_tools})
+        seen_instructions.append(info.instructions)
         if queue:
             name, args = queue.pop(0)
             return ModelResponse(parts=[ToolCallPart(name, args)])
@@ -341,8 +344,45 @@ async def test_inactive_plan_mode_allows_tools_and_offers_no_exit_plan_mode(tmp_
     # Plan mode is never loaded, so neither its tool nor its instructions reach the model, and nothing is recorded.
     assert all(EXIT_PLAN_MODE_TOOL_NAME not in tools for tools in seen_tools)
     assert all('load_capability' not in tools for tools in seen_tools)
+    assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (instructions or '') for instructions in seen_instructions)
+    requests = [message for message in result.all_messages() if isinstance(message, ModelRequest)]
+    assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (request.instructions or '') for request in requests)
+    assert [
+        block
+        for request in requests
+        for part in request.parts
+        if isinstance(part, InstructionBaselinePart)
+        for block in part.instructions
+        if str(block.id).startswith('capability:plan_mode')
+    ] == []
     assert _plan_instructions(result.all_messages()) == []
     assert _plan_mode_records(result.all_messages()) == []
+
+
+async def test_run_level_plan_mode_replaces_the_agent_level_one(tmp_path: Path) -> None:
+    """A run-level `PlanMode` decides plan mode, not the agent-level one whose guard it replaces.
+
+    The agent-level `PlanMode`'s starter has no `id`, so it isn't replaced with its guard: it follows the run-level
+    guard's `active`, rather than its own, so it neither unloads nor loads plan mode against the run's `PlanMode`.
+    """
+
+    def build(active: bool | Callable[[RunContext[None]], bool]) -> Agent[None, str]:
+        return Agent(
+            _calls(('write_file', {'path': 'a.txt', 'content': 'written'})),
+            deps_type=type(None),
+            capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(active, planning=False)],
+        )
+
+    on = await build(lambda _ctx: False).run('go', capabilities=[PlanMode(planning=False)])
+    assert [part.outcome for part in _returns(on.all_messages())] == ['denied']
+    assert not (tmp_path / 'a.txt').exists()
+    assert _plan_mode_records(on.all_messages()) == [_LOADED]
+    assert _plan_instructions(on.all_messages()) == [DEFAULT_PLAN_MODE_INSTRUCTIONS]
+
+    off = await build(True).run('go', capabilities=[PlanMode(False, planning=False)])
+    assert [part.outcome for part in _returns(off.all_messages())] == ['success']
+    assert (tmp_path / 'a.txt').read_text() == 'written'
+    assert _plan_mode_records(off.all_messages()) == []
 
 
 async def test_exit_plan_mode_pauses_without_handler_and_resumes_in_same_flow(tmp_path: Path) -> None:

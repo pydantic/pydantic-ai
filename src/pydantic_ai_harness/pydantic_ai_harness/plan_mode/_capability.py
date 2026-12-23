@@ -314,7 +314,8 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
     `PlanModeGuard` is deferred, so its own hooks don't run until it's loaded: this always-on part of `PlanMode` loads
     it, and denies what it would for a call made while an `active` function wants it but it isn't loaded yet.
     Everything it decides is read from the run: which capabilities are active, which the application unloaded, and
-    the approvals in history.
+    the approvals in history. It follows the guard the run registers under `guard`'s id, which is another one when a
+    run-level `PlanMode` replaces an agent-level one's guard: this starter, having no `id`, isn't replaced with it.
     """
 
     guard: PlanModeGuard[AgentDepsT]
@@ -334,24 +335,26 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Load plan mode for a new conversation, or as `active` says."""
-        active = self.guard.active
+        guard = _run_guard(self.guard, ctx)
+        active = guard.active
         if callable(active):
-            self._follow(ctx, active(ctx), ctx.messages)
+            self._follow(ctx, guard, active(ctx), ctx.messages)
         elif (
             active
-            and not plan_mode_loaded(self.guard, ctx)
-            and (self.guard.id or '') not in ctx.unloaded_capability_ids
+            and not plan_mode_loaded(guard, ctx)
+            and (guard.id or '') not in ctx.unloaded_capability_ids
             and not _approved_in(ctx.messages)
         ):
-            ctx.load_capability(self.guard)
+            ctx.load_capability(guard)
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Follow an `active` function before each model request."""
-        active = self.guard.active
+        guard = _run_guard(self.guard, ctx)
+        active = guard.active
         if callable(active):
-            self._follow(ctx, active(ctx), request_context.messages)
+            self._follow(ctx, guard, active(ctx), request_context.messages)
         return request_context
 
     async def before_tool_execute(
@@ -369,24 +372,26 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
         while it isn't loaded.
         """
         del call
-        active = self.guard.active
-        if (
-            callable(active)
-            and not plan_mode_loaded(self.guard, ctx)
-            and active(ctx)
-            and not _approval_latched(self.guard, ctx)
-        ):
+        guard = _run_guard(self.guard, ctx)
+        active = guard.active
+        if callable(active) and not plan_mode_loaded(guard, ctx) and active(ctx) and not _approval_latched(guard, ctx):
             _deny_as_plan_mode(ctx, tool_def, args)
         return args
 
-    def _follow(self, ctx: RunContext[AgentDepsT], wanted: bool, messages: Sequence[ModelMessage]) -> None:
+    def _follow(
+        self,
+        ctx: RunContext[AgentDepsT],
+        guard: PlanModeGuard[AgentDepsT],
+        wanted: bool,
+        messages: Sequence[ModelMessage],
+    ) -> None:
         """Load or unload `guard` as `wanted` says, with `messages` the history the next model request is made from."""
-        loaded = plan_mode_loaded(self.guard, ctx)
-        if wanted and not loaded and not _approval_latched(self.guard, ctx):
-            ctx.load_capability(self.guard)
+        loaded = plan_mode_loaded(guard, ctx)
+        if wanted and not loaded and not _approval_latched(guard, ctx):
+            ctx.load_capability(guard)
         elif not wanted and loaded and not _continues_suspended(messages):
             # An unload can't reach the calls of a suspended response being continued, so it waits for the next request.
-            ctx.unload_capability(self.guard)
+            ctx.unload_capability(guard)
 
 
 @dataclass(init=False)
@@ -625,6 +630,18 @@ def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str | Non
             if capability is guard:
                 return capability_id
     return guard.id
+
+
+def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) -> PlanModeGuard[AgentDepsT]:
+    """The guard `ctx` registers in `guard`'s place: a run-level namesake that replaced it, else `guard` itself.
+
+    A run-level capability replaces an agent-level one with the same `id`, so a run-level `PlanMode` replaces an
+    agent-level one's guard, but not its `_PlanModeStart`, which has no `id`. Following its own guard's `active`, that
+    starter would load or unload the guard that replaced it against the run's configuration.
+    """
+    registered = ctx.capabilities.get(_registered_id(guard, ctx) or '')
+    found = plan_mode_guards((registered,)) if registered is not None else ()
+    return found[0] if found else guard
 
 
 def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
