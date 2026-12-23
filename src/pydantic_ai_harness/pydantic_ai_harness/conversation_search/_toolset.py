@@ -219,6 +219,10 @@ def _format_request_part(part: ModelRequestPart) -> str | None:
             # `SnapshotHistorySource` already excludes them from the corpus.
             if part.content.startswith(SUMMARY_PREFIX):
                 return '[Compaction summary]'
+            # A request-scoped prompt applied to its own request only, so it isn't conversation, and the excerpt
+            # leaves it out: indexing it would rank a message on text its excerpt never shows.
+            if part.scope == 'request':
+                return None
             return f'System: {part.content}'
         case InstructionDeltaPart():
             return f'System: {part.render()}'
