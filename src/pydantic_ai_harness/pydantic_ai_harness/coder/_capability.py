@@ -8,7 +8,13 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    ValidatedToolArgs,
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -59,6 +65,21 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     def get_toolset(self) -> None:
         """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
+
+
+class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
+    """`ClearToolResults` that compacts only for `Coder`'s own threshold, and when the request overflowed the window.
+
+    Core gives a request any capability may serve, like another `CompactionThreshold`'s, a `/compact` command's or
+    one the model asked for, to the first `compact_history` hook in capability order. Answering those would make the
+    strategies bound next to `Coder` run only when it's listed before them, or when there's nothing left to clear.
+    """
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        scoped = request.capabilities is not None and any(self is capability for capability in request.capabilities)
+        if not scoped and request.reason != 'context_overflow':
+            return None
+        return await super().compact_history(ctx, request)
 
 
 @dataclass
@@ -432,10 +453,11 @@ class Coder(CombinedCapability[AgentDepsT]):
         # Clearing a few results rewrites the cached prompt only to cross the threshold again soon. Wait until
         # clearing frees a quarter of the history: at Anthropic's 1h cache-write price, reading a quarter less from
         # cache repays a whole-prompt rewrite in about 76 requests. Past 90% of the window, clear whatever we can.
-        clear_tool_results = ClearToolResults[AgentDepsT](min_clear_fraction=0.25)
+        clear_tool_results = _CoderClearToolResults[AgentDepsT](min_clear_fraction=0.25)
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
-            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold.
+            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold,
+            # and the other requests go to the strategies next to `Coder`, wherever they're listed.
             _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](

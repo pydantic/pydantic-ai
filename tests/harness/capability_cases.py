@@ -1455,6 +1455,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per capability given `working_dir`; the same directory is shared, another fails the run')
     ),
     '_BoundToolOutputs': CapabilityCase(Anonymous('Coder-local truncation composes with standalone output policies')),
+    '_CoderClearToolResults': CapabilityCase(
+        Anonymous("Coder-local clearing for Coder's own threshold; it coexists with a standalone `ClearToolResults`")
+    ),
     '_CoderGuidance': CapabilityCase(
         Rejected(
             'Coder-local guidance; its `coder_instructions` id is set per instance, so a second copy raises rather '

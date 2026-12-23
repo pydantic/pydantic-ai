@@ -60,7 +60,13 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai_harness import ArtifactScanner, coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
-from pydantic_ai_harness.compaction import ClearToolResults, CompactOnRequest, SummarizingCompaction
+from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    CompactOnRequest,
+    FallbackCompaction,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+)
 from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
@@ -670,7 +676,7 @@ def test_coder_members_and_parameters() -> None:
         'Skills',
         'SubAgents',
         '_FallbackWindowThreshold',
-        'ClearToolResults',
+        '_CoderClearToolResults',
         '_BoundToolOutputs',
         'RepairToolArguments',
         '_ReportExhaustedRetries',
@@ -1207,7 +1213,8 @@ async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_pa
 def cleared_for(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The model of each attempt Coder's `ClearToolResults` was asked to compact for, which Coder's threshold is for."""
     models: list[str] = []
-    compact_history = ClearToolResults.compact_history
+    coders = type(next(item for item in Coder[object]().capabilities if isinstance(item, ClearToolResults)))
+    compact_history = coders.compact_history
 
     async def recording(
         self: ClearToolResults[object], ctx: RunContext[object], request: CompactionRequest
@@ -1215,7 +1222,7 @@ def cleared_for(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         models.append(request.conversation_request.model.model_name)
         return await compact_history(self, ctx, request)
 
-    monkeypatch.setattr(ClearToolResults, 'compact_history', recording)
+    monkeypatch.setattr(coders, 'compact_history', recording)
     return models
 
 
@@ -1324,8 +1331,8 @@ _COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
             True,
             60_000,
             'found ' * 10_000,
-            'clear_tool_results',
-            id='open-threshold-large-clear',
+            'summarizing',
+            id='open-threshold-large-clear-still-hands-over',
             marks=_COMPACTS,
         ),
         pytest.param(None, False, 145_000, 'found', None, id='coders-own-threshold-alone-small-clear-skipped'),
@@ -1369,26 +1376,12 @@ _COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
         ),
         pytest.param('tokens', False, 60_000, 'found', None, id='open-threshold-alone-under-ceiling'),
         pytest.param('tokens', False, 145_000, 'found', None, id='open-threshold-alone-merged-under-ceiling'),
-        pytest.param(
-            'tokens',
-            False,
-            185_000,
-            'found',
-            'clear_tool_results',
-            id='open-threshold-alone-past-ceiling',
-            marks=_COMPACTS,
-        ),
+        pytest.param('tokens', False, 185_000, 'found', None, id='open-threshold-alone-past-ceiling'),
         pytest.param(
             'default', True, 175_000, 'found', 'summarizing', id='default-threshold-under-ceiling', marks=_COMPACTS
         ),
         pytest.param(
-            'default',
-            True,
-            185_000,
-            'found',
-            'clear_tool_results',
-            id='default-threshold-past-ceiling',
-            marks=_COMPACTS,
+            'default', True, 185_000, 'found', 'summarizing', id='default-threshold-past-ceiling', marks=_COMPACTS
         ),
     ],
 )
@@ -1400,10 +1393,12 @@ async def test_coder_clears_past_a_threshold_only_in_large_batches(
     oldest_result: str,
     handler: str | None,
 ) -> None:
-    """Past Coder's own threshold or one any capability may serve, its `ClearToolResults` clears only in large batches.
+    """Past Coder's own threshold, its `ClearToolResults` clears only in large batches, and past others not at all.
 
     Coder waits until clearing frees a quarter of the history or the history passes 90% of the window.
-    A summarizer can serve an open request or one merged with its own, but not Coder's request alone.
+    A summarizer can serve an open request or one merged with its own, but not Coder's request alone. An open
+    request, also one Coder's own was merged into, goes to the strategies next to Coder, so with none it compacts
+    nothing.
     """
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1420,7 +1415,7 @@ async def test_coder_clears_past_a_threshold_only_in_large_batches(
             )
         return ModelResponse(parts=[TextPart('done')])
 
-    # The summarizer is listed after `Coder`, so it only runs where Coder's `ClearToolResults` declines.
+    # The summarizer is listed after `Coder`: it still serves the open requests, which Coder's `ClearToolResults` skips.
     summarizing = SummarizingCompaction[object](FunctionModel(summarize), keep_messages=1)
     thresholds = {
         None: [],
@@ -1538,3 +1533,74 @@ async def test_coder_threshold_compacts_only_with_its_own_clear_tool_results(
     assert result.output == 'done'
     assert summaries == (['called'] if summarizes else [])
     assert [record.handler for record in result.compactions] == (['summarizing'] if summarizes else [])
+
+
+def _big_tool_loop() -> FunctionModel:
+    """A model that calls `big` eight times, then answers."""
+    calls = 0
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls <= 8:
+            return ModelResponse(parts=[ToolCallPart('big', {'i': calls})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond)
+
+
+def _coder_and_chain_agent(workspace: Path, *, coder_first: bool, keep_messages: int) -> Agent[object]:
+    """`Coder` and a 3,000-token threshold over a `SlidingWindowCompaction` chain, in either order."""
+    coder = Coder[object](working_dir=workspace, skills=False, sub_agents=False, repo_context=False)
+    chain: list[AbstractCapability[object]] = [
+        CompactionThreshold(tokens=3_000),
+        FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=keep_messages)]),
+    ]
+    agent = Agent[object](_big_tool_loop(), capabilities=[coder, *chain] if coder_first else [*chain, coder])
+
+    @agent.tool_plain
+    def big(i: int) -> str:
+        return f'result {i} ' + 'x ' * 800
+
+    return agent
+
+
+@pytest.mark.parametrize('coder_first', [pytest.param(True, id='coder-first'), pytest.param(False, id='coder-last')])
+@_COMPACTS
+async def test_coder_leaves_another_thresholds_request_to_its_strategy(tmp_path: Path, coder_first: bool) -> None:
+    """Past a threshold next to Coder, the strategy next to it compacts, wherever Coder is listed.
+
+    Coder's `ClearToolResults` serves only its own threshold, so it doesn't take the request while it has old tool
+    results to clear.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    result = await _coder_and_chain_agent(tmp_path, coder_first=coder_first, keep_messages=4).run('go')
+
+    assert result.output == 'done'
+    handlers = [record.handler for record in result.compactions]
+    assert handlers
+    assert set(handlers) == {'sliding_window'}
+
+
+async def test_coder_clears_only_for_its_own_threshold_and_a_context_overflow(tmp_path: Path) -> None:
+    """Coder's `ClearToolResults` doesn't rescue a strategy that declines, or answer another reason's request.
+
+    It still clears when the request overflowed the context window, so an agent with only `Coder` recovers.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    # The window keeps every message, so the chain declines each request.
+    agent = _coder_and_chain_agent(tmp_path, coder_first=True, keep_messages=100)
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert result.compactions == []
+    history = result.all_messages()
+    for reason in ('threshold', 'manual', 'model_requested'):
+        assert (await agent.compact_history(history, reason=reason)).compactions == []
+    overflow = await agent.compact_history(history, reason='context_overflow')
+    assert [record.handler for record in overflow.compactions] == ['clear_tool_results']
