@@ -295,10 +295,9 @@ nothing to handle it, which an owner reports as the task's failure."""
 
 
 def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
-    """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, which the owner still records as the
-    task's failure.
+    """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, for the delegating call to raise.
 
-    Not one raised once the task is released to the background: `owner.delegate` returns its receipt then, and may
+    The owner still records it as the task's failure. Not one raised once the task is released to the background: `owner.delegate` returns its receipt then, and may
     still be cleaning up when the task fails, so the error is the task report's, not the delegating call's.
     """
     raised: list[Exception] = []
@@ -307,8 +306,7 @@ def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
         try:
             return await run(record)
         except _RUN_STOPPERS as exc:
-            # A task released to the background fails as its report; which side of the release it fails on is timing.
-            if not record.background:  # pragma: no branch
+            if not record.background:
                 raised.append(exc)
             raise
 
