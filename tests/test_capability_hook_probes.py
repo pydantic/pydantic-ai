@@ -288,12 +288,12 @@ async def _captured(agent: Agent[None, str]) -> _Run:
 
 async def plain_run(probe: AbstractCapability[None]) -> _Run:
     """A run whose one model request is answered."""
-    return await _captured(Agent(_answers(), capabilities=[probe]))
+    return await _captured(Agent(_answers(), deps_type=type(None), capabilities=[probe]))
 
 
 async def model_fails_once(probe: AbstractCapability[None]) -> _Run:
     """A run whose model fails its first request, so the request and node error hooks run."""
-    return await _captured(Agent(_fails_once(), capabilities=[probe]))
+    return await _captured(Agent(_fails_once(), deps_type=type(None), capabilities=[probe]))
 
 
 class _FailsBeforeTheFirstNode(AbstractCapability[None]):
@@ -303,7 +303,7 @@ class _FailsBeforeTheFirstNode(AbstractCapability[None]):
 
 async def fails_before_the_first_node(probe: AbstractCapability[None]) -> _Run:
     """A run that fails before its first node, while `on_run_error`'s `ctx.messages` is still the one it keeps."""
-    agent = Agent(_answers(), capabilities=[probe, _FailsBeforeTheFirstNode()])
+    agent = Agent(_answers(), deps_type=type(None), capabilities=[probe, _FailsBeforeTheFirstNode()])
     history: list[ModelMessage] = []
     try:
         async with agent.iter('Run the tests.', message_history=_earlier()) as run:
@@ -596,7 +596,8 @@ async def _sent_after(
 
     restored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(list(stored)))
     probe = point.probe(action, fired=True, id=PROBE_ID).with_authority(ceiling)
-    await Agent(FunctionModel(respond), capabilities=[probe]).run('And the docs?', message_history=restored)
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[probe])
+    await agent.run('And the docs?', message_history=restored)
     return received
 
 
