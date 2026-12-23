@@ -3857,7 +3857,7 @@ async def test_a_lowered_capabilitys_statement_is_its_own_whatever_capability_id
 
 
 async def test_a_lowered_capabilitys_statement_has_its_own_source_whatever_capability_source_it_names():
-    """A `CapabilitySource` naming another capability names the enqueuer below `'operator'`, keeping the lower authority.
+    """Below `'operator'`, a `CapabilitySource` naming another capability names the enqueuer, at the lower authority.
 
     The notes and frames name the author from the source, so the text isn't attributed to the capability it named.
     """
