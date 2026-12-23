@@ -81,22 +81,22 @@ class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
     one the model asked for, to the first `compact_history` hook in capability order. Answering those while another
     strategy is bound would make it run only when it's listed before `Coder`, or when there's nothing left to clear.
     Without another strategy, it answers them as a plain `ClearToolResults` does. A request scoped to it, like
-    `Coder`'s own threshold's, and one after the model rejected a request as too long, it always answers.
+    `Coder`'s own threshold's, and one after the model rejected a request as too long, it always answers. A request
+    scoped to other capabilities only reaches it on their `fallback`, after they declined, and then it steps aside only
+    for a strategy outside that scope.
     """
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason != 'context_overflow':
             # A scoped request is matched by core's own rule: one for this capability, a wrapper around it, or the
-            # `Coder` that bundles it.
-            if request.capabilities is None:
-                if self._another_strategy(ctx):
-                    return None
-            elif not _serves_compaction_for(self, request.capabilities):
+            # `Coder` that bundles it. One scoped elsewhere is a fallback whose scoped capabilities already declined.
+            scope = request.capabilities
+            if (scope is None or not _serves_compaction_for(self, scope)) and self._another_strategy(ctx, scope or ()):
                 return None
         return await super().compact_history(ctx, request)
 
-    def _another_strategy(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether core would ask a capability of the run other than this one, or a wrapper around it, to compact.
+    def _another_strategy(self, ctx: RunContext[AgentDepsT], declined: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether core would ask a capability of the run besides this one, a wrapper of it or `declined`, to compact.
 
         It walks the run's root capability the way core's dispatch does, so a deferred strategy counts once it's
         loaded, including one in a deferred group or behind a deferred wrapper, whose hook core skips until the group
@@ -105,21 +105,30 @@ class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
         root = ctx.root_capability
         if root is None:  # pragma: lax no cover
             return False
-        return self._serving_besides_self(root, ctx)
+        return self._serving_besides_self(root, ctx, declined)
 
-    def _serving_besides_self(self, capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether `capability`, or what it holds other than this one, would be asked to compact in `ctx`."""
+    def _serving_besides_self(
+        self,
+        capability: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        declined: Sequence[AbstractCapability[Any]],
+    ) -> bool:
+        """Whether `capability`, or what it holds other than this one and `declined`, would be asked to compact."""
         if capability is self or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
             return False
         if not _serves_compaction_for(capability, (self,)):
-            return capability._has_compact_history and capability._handles_compact_history(cap_ctx)
+            return (
+                capability._has_compact_history
+                and not _serves_compaction_for(capability, declined)
+                and capability._handles_compact_history(cap_ctx)
+            )
         # It holds this one, like the run's root, a group or a wrapper around `Coder`: look at what else it holds, in
         # dispatch order. A `ClearToolResults` holds nothing, so only a wrapper or a combined capability gets here.
         if isinstance(capability, WrapperCapability):
-            return self._serving_besides_self(capability.wrapped, cap_ctx)
+            return self._serving_besides_self(capability.wrapped, cap_ctx, declined)
         assert isinstance(capability, CombinedCapability)
         return any(
-            self._serving_besides_self(child, cap_ctx)
+            self._serving_besides_self(child, cap_ctx, declined)
             for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
         )
 

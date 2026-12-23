@@ -1740,11 +1740,12 @@ async def test_coder_clears_for_a_threshold_scoped_to_coder(tmp_path: Path) -> N
     assert set(handlers) == {'clear_tool_results'}
 
 
-async def test_coder_doesnt_clear_on_the_fallback_of_a_threshold_scoped_to_another_strategy(tmp_path: Path) -> None:
-    """A threshold scoped to another strategy, with `fallback=True`, doesn't reach Coder's `ClearToolResults`.
+@pytest.mark.parametrize('other', [pytest.param(False, id='alone'), pytest.param(True, id='with-another-strategy')])
+@_COMPACTS
+async def test_coder_on_the_fallback_of_a_threshold_scoped_to_another_strategy(tmp_path: Path, other: bool) -> None:
+    """On the fallback of a threshold scoped to a strategy that declined, Coder's `ClearToolResults` serves it.
 
-    The strategy declines, so core offers the request to the other capabilities, Coder's `ClearToolResults` among
-    them, which isn't one the request is for.
+    It steps aside only for another strategy outside that threshold's scope, which then compacts.
 
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
@@ -1752,8 +1753,13 @@ async def test_coder_doesnt_clear_on_the_fallback_of_a_threshold_scoped_to_anoth
     # The window keeps every message, so it declines each request.
     sliding = SlidingWindowCompaction[object](keep_messages=100)
     threshold = CompactionThreshold(tokens=3_000, capability=sliding, fallback=True)
+    others: list[AbstractCapability[object]] = (
+        [FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=4)])] if other else []
+    )
 
-    result = await _big_tool_agent(_small_coder(tmp_path), threshold, sliding).run('go')
+    result = await _big_tool_agent(_small_coder(tmp_path), threshold, sliding, *others).run('go')
 
     assert result.output == 'done'
-    assert result.compactions == []
+    handlers = [record.handler for record in result.compactions]
+    assert handlers
+    assert set(handlers) == {'sliding_window' if other else 'clear_tool_results'}
