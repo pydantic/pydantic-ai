@@ -967,7 +967,8 @@ class TestStreamGuardrail:
         """A copy with a part replaced keeps neither the digest of the parts as sent nor the provider details.
 
         The digest would let a reader check a guess at what was redacted, and provider details can quote the parts,
-        like the logprobs of an OpenAI Chat model.
+        like the logprobs of an OpenAI Chat model. An end the guard leaves alone loses its digest too, as it covers
+        earlier responses the guard may have redacted, but keeps its provider details.
         """
         origin = ModelResponseOrigin(run_id='run', run_step=1)
         secret = TextPart(content='SSN 123')
@@ -997,4 +998,4 @@ class TestStreamGuardrail:
         redacted = await screened_end(ModelResponse(parts=[secret], history_digest='digest', provider_details=details))
         assert (redacted.history_digest, redacted.provider_details) == (None, None)
         untouched = await screened_end(ModelResponse(parts=[kept], history_digest='digest', provider_details=details))
-        assert (untouched.history_digest, untouched.provider_details) == ('digest', details)
+        assert (untouched.history_digest, untouched.provider_details) == (None, details)
