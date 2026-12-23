@@ -1516,3 +1516,16 @@ class TestCreatedAgentInstructionsAcrossCompaction:
         await agent.run(TASK)
 
         assert seen == [True, False]
+    async def test_the_note_for_blocked_instructions_is_compacted_like_a_message(self) -> None:
+        """A blocked part holding the instructions becomes the blocked-task note, which keeps none of their policy."""
+
+        def block(prompt: str) -> GuardrailResult:
+            return GuardrailResult.block('Refused.')
+
+        agent = Agent(scripted(text('child done')), name='cleaner', capabilities=[InputGuardrail(guard=block)])
+        delegated = DelegatedTask(TASK, task_authority='none', instructions=CREATED_INSTRUCTIONS)
+        messages = (await agent.run(TASK, capabilities=[delegated])).all_messages()
+        parts = [part for message in messages if isinstance(message, ModelRequest) for part in message.parts]
+        assert len(parts) == 1 and isinstance(parts[0], ParentMessagePart)
+        assert parts[0].content == snapshot('An earlier task I sent you was blocked by a guardrail, so it is left out.')
+        assert parts[0].compaction_survival is None
