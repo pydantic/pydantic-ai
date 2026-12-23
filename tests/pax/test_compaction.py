@@ -28,7 +28,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     ResolveModelId,
 )
-from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CompactionPart,
@@ -2079,6 +2079,96 @@ async def test_a_decision_model_leaves_the_reset_strategy_alone() -> None:
     compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
     assert isinstance(compaction, CompactionPlugin)
     assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [ResetCompaction]
+
+
+def summarization_host(
+    name: str,
+    resolved: Model | str | UserError,
+    *,
+    calls: list[str],
+    console: Console | None = None,
+    conversation: Transcript | None = None,
+) -> PluginHost[None]:
+    """A host whose resolver records calls and returns (or raises) `resolved` for the summarization model."""
+
+    async def resolve(model: str) -> Model | str:
+        calls.append(model)
+        if isinstance(resolved, UserError):
+            raise resolved
+        return resolved
+
+    return PluginHost[None](
+        name='compaction',
+        console=console or Console(file=io.StringIO()),
+        settings={'summarization_model': name, 'protected_tokens': 0},
+        conversation=conversation,
+        setting=lambda key: {'run.decision_model': None}[key],
+        resolve_model=resolve,
+    )
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The sentinel summary model sends nothing.
+async def test_a_claude_agent_summarization_model_resolves_for_both_chains() -> None:
+    sentinel = TestModel(custom_output_text='the gist')
+    calls: list[str] = []
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    host = summarization_host('claude-agent:claude-opus-5-5', sentinel, calls=calls, conversation=transcript)
+    loaded = await load_prepared(CompactionPlugin, host)
+    compaction = loaded.plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert summarizer.model is sentinel
+    assert calls == ['claude-agent:claude-opus-5-5']
+    notice = await loaded.commands.execute_async('/compact')
+    assert notice is not None and notice.startswith('Compacted 4 messages down to 2')
+    assert any(isinstance(part, CompactionPart) for message in transcript.messages for part in message.parts)
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        'openai:gpt-5-mini',
+        'claude-agent@work:claude-opus-5-5',
+        'claude-agent@bad profile:claude-opus-5-5',
+        'chain:deep',
+    ],
+)
+async def test_other_summarization_names_stay_raw_strings(name: str) -> None:
+    """Only a plain `claude-agent:NAME` resolves; every other name keeps today's raw-string path."""
+    calls: list[str] = []
+    host = summarization_host(name, TestModel(), calls=calls)
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert summarizer.model == name
+    assert calls == []
+
+
+async def test_a_summarization_model_the_resolver_leaves_as_a_string_stays_a_string() -> None:
+    calls: list[str] = []
+    host = summarization_host('claude-agent:claude-opus-5-5', 'claude-agent:claude-opus-5-5', calls=calls)
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    summarizer = next(s for s in compaction.chain.fallback_chain if isinstance(s, SummarizingCompaction))
+    assert summarizer.model == 'claude-agent:claude-opus-5-5'
+    assert calls == ['claude-agent:claude-opus-5-5']
+
+
+async def test_an_unresolvable_claude_agent_summarization_model_drops_the_summarizer() -> None:
+    output = io.StringIO()
+    host = summarization_host(
+        'claude-agent:claude-opus-5-5',
+        UserError('Claude Code is not installed.'),
+        calls=[],
+        console=Console(file=output, width=500),
+    )
+    compaction = (await load_prepared(CompactionPlugin, host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+        NativeFirst,
+        SlidingWindowCompaction,
+    ]
+    assert 'Summarization is off: Claude Code is not installed.' in output.getvalue()
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'sliding_window'])
