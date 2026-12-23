@@ -442,7 +442,10 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
         # capability is given them too: what it changed there in place, or added, is held as if it had compacted.
         hold_added_messages(request.messages, snapshot, *held)
     else:
-        allowed = [result.part, *emptied_standing_statements(result.messages, snapshot)]
+        from pydantic_ai.models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
+
+        standing = _leading_standing_system_prompt(result.messages)
+        allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
         hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
     return result
 

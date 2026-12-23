@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1474,8 +1474,13 @@ def hold_added_messages(
             _hold_added_parts(message, added, capability_id, ceiling, allowed)
 
 
-def emptied_standing_statements(messages: Sequence[ModelMessage], snapshot: MessagesSnapshot) -> list[SystemPromptPart]:
-    """The new statements in the standing system prompt of `messages` that empty one the hook received.
+def emptied_standing_statements(
+    standing: Sequence[SystemPromptPart], snapshot: MessagesSnapshot
+) -> list[SystemPromptPart]:
+    """The new statements in `standing`, a compacted history's standing system prompt, that empty one the hook received.
+
+    `standing` is the standing system prompt as core counts it, from `models._leading_standing_system_prompt`, so the
+    copies this lets through are exactly the parts core's compaction check counts as standing.
 
     A compaction keeps every part of the standing system prompt, and a dynamic prompt appended to as it changes (one
     with a `context_id`) can have a later statement the compaction keeps or another opening statement: Pydantic AI
@@ -1484,7 +1489,7 @@ def emptied_standing_statements(messages: Sequence[ModelMessage], snapshot: Mess
     the standing prompt short. It says nothing, and it only carries over what a statement the hook received said, its
     `context_id` and the function that refills it among them, so a capability at any authority may put it back.
 
-    Only such a copy counts: one with empty `content`, in the standing system prompt, that says the same as a received
+    Only such a copy counts: one with empty `content`, in `standing`, that says the same as a received
     appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
     a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
     """
@@ -1493,7 +1498,7 @@ def emptied_standing_statements(messages: Sequence[ModelMessage], snapshot: Mess
         for item in snapshot.received
         if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
     ]
-    return [part for part in _standing_system_prompt(messages) if _empties_one_of(part, received, snapshot)]
+    return [part for part in standing if _empties_one_of(part, received, snapshot)]
 
 
 def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
@@ -1503,17 +1508,6 @@ def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart]
         and id(part) not in snapshot.said
         and any(says_the_same(part, replace(said, content='')) for said in received)
     )
-
-
-def _standing_system_prompt(messages: Sequence[ModelMessage]) -> Iterator[SystemPromptPart]:
-    """The `SystemPromptPart`s the leading requests of `messages` open with, up to a request-scoped one."""
-    for message in messages:
-        if not isinstance(message, ModelRequest):
-            return
-        for part in message.parts:
-            if not isinstance(part, SystemPromptPart) or part.scope == 'request':
-                return
-            yield part
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
