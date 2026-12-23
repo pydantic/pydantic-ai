@@ -20,6 +20,7 @@ from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
     Authority,
     CompactionPart,
+    CompactionSurvival,
     DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -114,6 +115,9 @@ _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 _NESTED_NOTE_ORIGIN = 'pydantic-ai-harness.repo_context.nested_note.v1'
 """The `origin` in the `metadata` of the user-channel text an earlier version enqueued as a nested note, next to the
 surfaced `directory`; still recognized in a saved history, so a note in it isn't surfaced again."""
+_AUTOLOAD_SURVIVAL = CompactionSurvival(keep_latest_by=('directory', 'path'), lifetime='run')
+"""How an autoloaded `ContextFilePart` survives a compaction: its latest text per file is put back for the run that
+loaded it, which loads it again in each run. A nested note has no policy, as the next traversal surfaces it again."""
 
 
 @dataclass(kw_only=True)
@@ -127,6 +131,10 @@ class ContextFilePart(
     application's voice can't carry), and the walk-up sends an ancestor's file this way when it's below `'operator'`.
     Repository data on the user channel, in a `<pyai:data kind="repo_context.context_file">` frame naming the file. Find
     them in history by this type, and a nested file at `'operator'` authority by `ContextFileInstructionPart`.
+
+    The kind declares no survival policy: the autoload sets one on each ancestor's or extra source's part, a `'run'`
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival] keyed by `directory` and `path`,
+    so a compaction in the run that loaded the file puts it back. A nested file's part carries none.
     """
 
     path: str
@@ -507,6 +515,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                         ),
                         path=item.label,
                         directory=str(context_file.directory),
+                        compaction_survival=_AUTOLOAD_SURVIVAL,
                     )
                 )
         self._loaded_file_labels = tuple(loaded_labels)
@@ -644,9 +653,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Send autoloaded ancestor and extra-source files below `'operator'` authority as repository data.
 
         Each goes in unless the history the model sees already holds it with the same text, checked on every request:
-        a conversation records a file again when it changed, and a run puts back one a compaction dropped, at the end
-        of the request being sent. A run that resumes from tool results sends a changed file after them too: unlike
-        user text, the part's frame and note say it's the repository's file, not a new message from the user.
+        a conversation records a file again when it changed. A compaction in the run puts the file back where it
+        records what it dropped; one a history processor dropped goes back at the end of the request being sent. A run
+        that resumes from tool results sends a changed file after them too: unlike user text, the part's frame and note
+        say it's the repository's file, not a new message from the user.
         """
         if not self._data_parts:
             return request_context

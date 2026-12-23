@@ -1784,7 +1784,9 @@ class ToolManager(Generic[AgentDepsT]):
             # The `args_validator` requested approval or deferred the call, so the tool must not run.
             # Raising here (instead of at validation time) means a validate-stage deferral takes the
             # same path as one raised by the tool function: callers collect it into the run's
-            # `DeferredToolRequests` or resolve it inline via a `HandleDeferredToolCalls` handler.
+            # `DeferredToolRequests` or resolve it inline via a `HandleDeferredToolCalls` handler. A call the
+            # application changed capabilities after is refused first, as it would be if the tool raised the deferral.
+            self._refuse_if_capabilities_changed(validated, wrap_validation_errors=wrap_validation_errors)
             raise validated.deferral
 
         # Asserts narrow types for pyright; invariants guaranteed by ValidatedToolCall construction

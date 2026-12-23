@@ -616,7 +616,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         if isinstance(result, End):
             # An ending run records the unloads still queued at the end of its history.
             await _agent_graph.record_queued_unload_tools(self.ctx)
-        result = drain_pending_messages_at_end(run_context, result)
+        result = await drain_pending_messages_at_end(run_context, result)
 
         # If a capability hook or the pending-message drain changed the result, sync the graph
         # runner state so agent_run.result correctly reflects whether the run is finished.
@@ -728,7 +728,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             if isinstance(result, End):
                 # An ending run records the unloads still queued at the end of its history.
                 await _agent_graph.record_queued_unload_tools(self.ctx)
-            result = drain_pending_messages_at_end(run_context, result, can_continue=can_continue)
+            result = await drain_pending_messages_at_end(run_context, result, can_continue=can_continue)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)
             await self._deliver_leftover_events(result, events_handler)
@@ -828,15 +828,18 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result: _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]],
         events_handler: EventStreamHandler[AgentDepsT] | None,
     ) -> None:
-        """When a deferred-tool pause recorded queued content, deliver the events emitted after the last node stream.
+        """When the run ends with queued content settled, deliver the events emitted after the last node stream.
 
-        The `EnqueuedMessagesEvent` for the recorded content is one. A run that ends any other way, or pauses with
-        nothing queued, leaves the buffer as it always has.
+        That's the `EnqueuedMessagesEvent` for content a deferred-tool pause recorded, and the one for content the
+        final drain skipped as already in history (`already_in_history`), whose owner settles it on that event. A run
+        that ends any other way leaves the buffer as it always has.
         """
-        if (
-            isinstance(result, End)
-            and isinstance(result.data.output, DeferredToolRequests)
-            and any(isinstance(event, _messages.EnqueuedMessagesEvent) for event in self.ctx.state.event_stream_buffer)
+        if not isinstance(result, End):
+            return
+        pause = isinstance(result.data.output, DeferredToolRequests)
+        if any(
+            isinstance(event, _messages.EnqueuedMessagesEvent) and (pause or event.already_in_history)
+            for event in self.ctx.state.event_stream_buffer
         ):
             await self._deliver_buffered_events(events_handler)
 
