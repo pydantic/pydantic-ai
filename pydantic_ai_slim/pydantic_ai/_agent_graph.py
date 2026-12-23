@@ -202,7 +202,6 @@ from ._state_parts import (
     record_state,
     record_state_after_compaction,
     restate_state_hooks_dropped,
-    statement_may_replace,
     withdraw_state_of,
 )
 from ._telemetry import current_run_span
@@ -2818,11 +2817,10 @@ async def _get_state(
     authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
     `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
     run knows whose a key was. The ids are those of the capabilities asked, and of every capability in a deferred tree
-    that isn't loaded, which states nothing: `record_state` withdraws a key of theirs this request doesn't state. When
-    two capabilities state a key, the later one's statement is taken only if it may replace the earlier one
-    (`statement_may_replace`).
+    that isn't loaded, which states nothing: `record_state` withdraws a key of theirs this request doesn't state.
+    The statements are in composition order, two capabilities' of one key included: `record_state` picks one per key.
     """
-    statements: dict[StateKey, StateStatement] = {}
+    statements: list[StateStatement] = []
     producers = _unloaded_capability_ids(ctx.deps.root_capability, run_context)
     for source in await ctx.deps.root_capability._collect_state(run_context):  # pyright: ignore[reportPrivateUsage]
         capability = source.capability
@@ -2835,10 +2833,8 @@ async def _get_state(
             capability_id=capability_id,
             on_change=source.on_change or capability._state_on_change,  # pyright: ignore[reportPrivateUsage]
         ):
-            earlier = statements.get(statement.state_key)
-            if earlier is None or statement_may_replace(statement, earlier):
-                statements[statement.state_key] = statement
-    return list(statements.values()), producers
+            statements.append(statement)
+    return statements, producers
 
 
 def _unloaded_capability_ids(root: AbstractCapability[Any], run_context: RunContext[DepsT]) -> set[str]:

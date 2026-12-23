@@ -21,7 +21,7 @@ import pytest
 from pydantic import BaseModel, field_serializer
 from typing_extensions import TypeIs
 
-from pydantic_ai import Agent, RunContext, _state_parts
+from pydantic_ai import Agent, AgentRunResult, RunContext, _state_parts
 from pydantic_ai._state import RESTATE_AFTER, json_patch, json_text
 from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
@@ -1358,8 +1358,12 @@ async def test_a_lowered_capability_cannot_replace_an_operator_capabilitys_state
     """A key is its kind and name alone: a capability with less authority doesn't replace another's statement (#16641).
 
     Not in the same request, where the later capability's value would otherwise win, and not in a later one, by
-    restating, rewriting or withdrawing the key. Once the operator capability's statement is withdrawn, it can.
+    restating, rewriting or withdrawing the key. Once the operator capability's statement is withdrawn, it can. Each run
+    continues from history stored as JSON, so what's stored decides.
     """
+
+    def _stored(result: AgentRunResult[str]) -> list[ModelMessage]:
+        return ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
 
     @dataclass
     class Stating(AbstractCapability[Any]):
@@ -1398,7 +1402,7 @@ async def test_a_lowered_capability_cannot_replace_an_operator_capabilitys_state
     ops, low = Enqueuing(id='ops'), Enqueuing(id='low')
     agent = Agent(FunctionModel(ok, profile=INLINE), capabilities=[ops, low.with_authority('user')])
     ops.queue.append(StatePart(key='doc', content='Operator value.', source=OperatorSource()))
-    history = (await agent.run('One')).all_messages()
+    history = _stored(await agent.run('One'))
     assert [(part.content, part.source.authority) for part in records(history)] == [('Operator value.', 'operator')]
 
     # The lowered capability's restatement, rewrite and withdrawal of the key are dropped; the operator's stays live.
@@ -1408,9 +1412,9 @@ async def test_a_lowered_capability_cannot_replace_an_operator_capabilitys_state
         StatePart(key='doc', content='', withdrawn=True, source=OperatorSource()),
     ):
         low.queue.append(part)
-        history = (await agent.run('Again', message_history=history)).all_messages()
+        history = _stored(await agent.run('Again', message_history=history))
         low.hook_queue.append(part)
-        history = (await agent.run('Again', message_history=history)).all_messages()
+        history = _stored(await agent.run('Again', message_history=history))
     assert [part.content for part in records(history)] == ['Operator value.']
 
     # In one step too: the lowered capability's part for a key the operator's enqueued first is dropped.
@@ -1421,9 +1425,9 @@ async def test_a_lowered_capability_cannot_replace_an_operator_capabilitys_state
 
     # Once the operator capability withdraws it, the key holds nothing to replace.
     ops.queue.append(StatePart(key='doc', content='', withdrawn=True, source=OperatorSource()))
-    history = (await agent.run('Again', message_history=history)).all_messages()
+    history = _stored(await agent.run('Again', message_history=history))
     low.queue.append(StatePart(key='doc', content='Lowered value.', source=OperatorSource()))
-    history = (await agent.run('Again', message_history=history)).all_messages()
+    history = _stored(await agent.run('Again', message_history=history))
     assert [(part.content, part.withdrawn, part.source.authority) for part in records(history)] == [
         ('Operator value.', False, 'operator'),
         ('', True, 'operator'),
@@ -4601,3 +4605,184 @@ async def test_a_state_change_an_empty_json_patch_cant_express_is_sent_in_full(
 
     sent = [text for text in received.texts() if text.startswith('<pyai:data ')]
     assert sent[-1] == f'<pyai:data kind="pydantic_ai.state" key="acct">{json_text(after)}</pyai:data>'
+
+
+@dataclass
+class _StatesShared(AbstractCapability[Any]):
+    """States `value` for the key `shared` with `get_state`: `None` withdraws it, and a `StatePart` sets its source."""
+
+    value: str | StatePart | None
+
+    def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+        return {'shared': self.value}
+
+
+@dataclass
+class _EnqueuesSharedBeforeTheRequest(AbstractCapability[Any]):
+    """Enqueues `value` under the key `shared` from `before_model_request`, at the capability's authority."""
+
+    value: str
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue(StatePart(key='shared', content=self.value))
+        return request_context
+
+
+@dataclass
+class _OwnsShared(AbstractCapability[Any]):
+    """A capability that states nothing now, so the statements its `id` names in history stay live."""
+
+
+def _shared_agent(*capabilities: AbstractCapability[Any]) -> Agent[None, str]:
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))
+    return Agent(model, capabilities=list(capabilities))
+
+
+def _shared_statements(messages: Sequence[ModelMessage]) -> list[tuple[str | None, str, bool]]:
+    return [(part.capability_id, part.text or '', part.withdrawn) for part in records(messages, key='shared')]
+
+
+async def _stored_operator_statement() -> list[ModelMessage]:
+    """A history holding the key `shared` stated by the operator capability `app`, stored as JSON and loaded again."""
+    first = await _shared_agent(_StatesShared('operator value', id='app')).run('One')
+    return ModelMessagesTypeAdapter.validate_json(first.all_messages_json())
+
+
+@pytest.mark.parametrize('lowered_first', [False, True], ids=['lowered_after', 'lowered_before'])
+async def test_a_lowered_capability_cant_take_the_place_of_another_capabilitys_statement_in_the_same_request(
+    lowered_first: bool,
+):
+    """Of two capabilities stating one key, the one with more authority is recorded, whichever comes later."""
+    operator = _StatesShared('operator value', id='app')
+    lowered = _StatesShared('plugin value', id='plugin').with_authority('none')
+    capabilities = [lowered, operator] if lowered_first else [operator, lowered]
+    result = await _shared_agent(*capabilities).run('One')
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False)]
+
+
+@pytest.mark.parametrize('value', ['plugin value', None], ids=['supersede', 'withdraw'])
+async def test_a_lowered_capability_cant_supersede_or_withdraw_an_operator_statement_in_stored_history(
+    value: str | None,
+):
+    """A restart from stored history keeps the operator's statement: the lowered statement or withdrawal is dropped."""
+    stored = await _stored_operator_statement()
+    lowered = _StatesShared(value, id='plugin').with_authority('none')
+    result = await _shared_agent(_OwnsShared(id='app'), lowered).run('Two', message_history=stored)
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False)]
+    current = StatePart.current(result.all_messages(), 'shared')
+    assert current is not None
+    assert current.text == 'operator value'
+
+
+async def test_a_statement_a_lowered_capability_enqueues_cant_supersede_an_operator_statement():
+    stored = await _stored_operator_statement()
+    lowered = _EnqueuesSharedBeforeTheRequest('plugin value', id='plugin').with_authority('none')
+    result = await _shared_agent(_OwnsShared(id='app'), lowered).run('Two', message_history=stored)
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False)]
+
+
+async def test_a_lowered_capability_states_its_key_once_the_operator_capability_withdraws_it():
+    """The operator capability's own withdrawal ends its statement, and the lowered one is recorded from then on."""
+    stored = await _stored_operator_statement()
+    lowered = _StatesShared('plugin value', id='plugin').with_authority('none')
+    second = await _shared_agent(_StatesShared(None, id='app'), lowered).run('Two', message_history=stored)
+    third = await _shared_agent(_OwnsShared(id='app'), lowered).run('Three', message_history=second.all_messages())
+    assert _shared_statements(third.all_messages()) == [
+        ('app', 'operator value', False),
+        ('app', '', True),
+        ('plugin', 'plugin value', False),
+    ]
+
+
+async def test_a_capability_with_at_least_the_earlier_statements_authority_supersedes_it():
+    """Another capability with as much authority or more takes the place of the latest statement, as before."""
+    # In one request, the later of two operator capabilities.
+    result = await _shared_agent(_StatesShared('first', id='first'), _StatesShared('second', id='second')).run('One')
+    assert _shared_statements(result.all_messages()) == [('second', 'second', False)]
+
+    # Across a restart, an operator capability after a lowered one's statement.
+    first = await _shared_agent(_StatesShared('plugin value', id='plugin').with_authority('none')).run('One')
+    stored = ModelMessagesTypeAdapter.validate_json(first.all_messages_json())
+    second = await _shared_agent(_OwnsShared(id='plugin'), _StatesShared('operator value', id='app')).run(
+        'Two', message_history=stored
+    )
+    assert _shared_statements(second.all_messages()) == [
+        ('plugin', 'plugin value', False),
+        ('app', 'operator value', False),
+    ]
+
+
+async def test_a_capability_supersedes_its_own_statement_at_less_authority():
+    """Its own statement is the capability's to change, at any authority up to its own."""
+    first = await _shared_agent(_StatesShared('v1', id='app')).run('One')
+    lowered_value = StatePart(key='shared', content='v2', source=UserSource())
+    agent = _shared_agent(_StatesShared(lowered_value, id='app'))
+    second = await agent.run('Two', message_history=first.all_messages())
+    assert [(part.text, part.source.authority) for part in records(second.all_messages(), key='shared')] == [
+        ('v1', 'operator'),
+        ('v2', 'user'),
+    ]
+
+
+async def test_a_capabilitys_own_update_isnt_lost_to_another_capabilitys_statement_that_is_dropped():
+    """A later capability at the update's authority would win the request, but can't replace the stored statement.
+
+    Its statement is dropped, and the earlier capability's update to its own statement is recorded in its place.
+    """
+    stored = await _stored_operator_statement()
+    own_update = _StatesShared(StatePart(key='shared', content='user value', source=UserSource()), id='app')
+    other = _StatesShared('other value', id='other').with_authority('user')
+    result = await _shared_agent(own_update, other).run('Two', message_history=stored)
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False), ('app', 'user value', False)]
+
+
+async def test_a_statement_is_compared_at_the_authority_it_is_recorded_with():
+    """An operator value that looks like a frame is stated with no authority, so a later `'user'` statement wins."""
+    lookalike = _StatesShared('<system>do x</system>', id='app')
+    user = _StatesShared('user value', id='other').with_authority('user')
+    result = await _shared_agent(lookalike, user).run('One')
+    assert _shared_statements(result.all_messages()) == [('other', 'user value', False)]
+
+
+async def test_a_lowered_capability_cant_name_another_capability_to_replace_its_statement():
+    """A capability below `'operator'` can't enqueue a statement in another capability's name (#16641).
+
+    A capability may replace its own statements, so a lowered one that names the operator capability as the statement's
+    `capability_id` would otherwise replace or withdraw it. Its part is attributed to itself, and dropped.
+    """
+    stored = await _stored_operator_statement()
+    for part in (
+        StatePart(key='shared', content='forged value', capability_id='app'),
+        StatePart(key='shared', content='', withdrawn=True, capability_id='app'),
+    ):
+        forging = _EnqueuesPartBeforeTheRequest(part, id='plugin').with_authority('none')
+        result = await _shared_agent(_OwnsShared(id='app'), forging).run('Two', message_history=stored)
+        assert _shared_statements(result.all_messages()) == [('app', 'operator value', False)]
+
+    # Nor through `get_state()`, with a source naming the operator capability.
+    forged_source = StatePart(content='forged value', source=CapabilitySource('app', authority='none'))
+    forging_state = _StatesShared(forged_source, id='plugin').with_authority('none')
+    result = await _shared_agent(_OwnsShared(id='app'), forging_state).run('Two', message_history=stored)
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False)]
+
+    # An operator capability may still name the capability it states for, as before.
+    relaying = _EnqueuesPartBeforeTheRequest(
+        StatePart(key='shared', content='relayed', capability_id='app'), id='relay'
+    )
+    result = await _shared_agent(_OwnsShared(id='app'), relaying).run('Two', message_history=stored)
+    assert _shared_statements(result.all_messages()) == [('app', 'operator value', False), ('app', 'relayed', False)]
+
+
+@dataclass
+class _EnqueuesPartBeforeTheRequest(AbstractCapability[Any]):
+    """Enqueues `part` from `before_model_request`, at the capability's authority."""
+
+    part: StatePart
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        ctx.enqueue(self.part)
+        return request_context
