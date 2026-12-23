@@ -33,7 +33,8 @@ class BackgroundToolResultPart(
 
     _delivers_tool_return: ClassVar[bool] = True
     """The body is a tool's return as the tool returned it, which can hold the tool's own registered frames, such as
-    `Planning`'s `<plan_reminder>`, so core doesn't note those as lookalikes, as it doesn't in a `ToolReturnPart`."""
+    the `<plan_reminder>` an earlier version of `Planning` returned, so core doesn't note those as lookalikes, as it
+    doesn't in a `ToolReturnPart`."""
 
     tool_name: str
     """The name of the tool that ran in the background."""
