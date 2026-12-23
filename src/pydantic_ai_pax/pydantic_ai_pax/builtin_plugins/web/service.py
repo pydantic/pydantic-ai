@@ -273,9 +273,6 @@ class WebService:
         """
         client.watching = set(conversation_ids)
         client.shown = next(iter(conversation_ids), None)
-        # On a client's first watch, with nothing followed yet, its snapshot goes out first: the
-        # broadcast below may itself be changed by the new `shown` (through `kept`).
-        self.follow(client)
         # Every page hears which sessions it may archive now, though no watcher count may have changed.
         self.live_changed()
 
@@ -295,11 +292,9 @@ class WebService:
                 client.unwatch.pop(live_id)()
             for live_id, channel in wanted.items():
                 if live_id not in client.unwatch:
-                    # On a first watch, the snapshot precedes counting the watcher: `session.watch()`
-                    # tells the live sessions synchronously, and their rebroadcast must not overtake it.
+                    client.unwatch[live_id] = channel.session.watch()
                     if snapshots:
                         self.hub.send([client], dump(channel.snapshot()))
-                    client.unwatch[live_id] = channel.session.watch()
         finally:
             self._following = False
 

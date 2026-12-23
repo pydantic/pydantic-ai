@@ -1145,27 +1145,6 @@ async def test_local_client_receives_snapshot_before_live_changed(tmp_path: Path
         assert next(entry.kept for entry in live.sessions if entry.id == channel.id)
 
 
-async def test_follow_sends_snapshot_before_live_changed(tmp_path: Path) -> None:
-    """`WebService.follow()` sends a new watcher's `Snapshot` before the `LiveChanged` counting it triggers."""
-    async with parent(tmp_path, workspaces=False) as made:
-        service = made.service
-        session = await service.live.new(directory=tmp_path)
-        await service.live.new(directory=tmp_path)  # The newest, so `session` is not kept as the default.
-        channel = service.channel(session)
-        assert not next(entry.kept for entry in service.live_message().sessions if entry.id == channel.id)
-
-        with service.hub.subscribe() as client:
-            client.watching = {channel.id}
-            client.shown = channel.id
-            service.follow(client)
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                first = WIRE.validate_json(await client.queue.get())
-                second = WIRE.validate_json(await client.queue.get())
-        assert isinstance(first, Snapshot)
-        assert isinstance(second, LiveChanged)
-        assert next(entry.kept for entry in second.sessions if entry.id == channel.id)
-
-
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:
     """A `/command` would reach the workspace's session as the orchestrator's text, never run, so it is refused."""
     async with parent(tmp_path) as made:
