@@ -535,7 +535,7 @@ def test_a_schema_built_before_a_class_was_redefined_loads_its_kind_as_the_new_c
     """A payload loads as the class registered now, not the one registered when the schema was built (#19866).
 
     That's the usual reload case: a process saves or loads a history, which builds `ModelMessagesTypeAdapter`'s
-    schema, then a plugin or module defining a part kind is reloaded with other fields. A live instance of the earlier
+    schema, then a plugin or module defining a part kind is reloaded with other fields. A live instance of either
     class is left as it is. Not a VCR test: it's about class registration and schema building, and makes no model
     request.
     """
@@ -552,8 +552,11 @@ def test_a_schema_built_before_a_class_was_redefined_loads_its_kind_as_the_new_c
         assert (getattr(reloaded, 'note'), getattr(reloaded, 'count')) == ('kept', 0)
         assert not hasattr(reloaded, 'gone')
 
-        [live_request] = adapter.validate_python([ModelRequest(parts=[old])])
-        assert live_request.parts == [old]
+        # Live instances, of either class, are left as they are.
+        new = _report_part(new_cls, note='new')
+        [live_request] = adapter.validate_python([{**saved[0], 'parts': [old, new]}])
+        assert live_request.parts[0] is old
+        assert live_request.parts[1] is new
     finally:
         CAPABILITY_PART_TYPES.pop('test_redefined.report', None)
 

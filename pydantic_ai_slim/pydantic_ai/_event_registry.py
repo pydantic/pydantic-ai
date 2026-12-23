@@ -36,7 +36,7 @@ RESERVED_EVENT_TAGS = frozenset({_UNKNOWN_TAG})
 _registry_version = 0
 
 _host_modules: weakref.WeakValueDictionary[str, ModuleType] = weakref.WeakValueDictionary()
-"""The modules that classes registered on the host, and their bases, were defined in: see `_canonicalizing_schema`.
+"""The modules that classes registered on the host, and their bases, were defined in: see `_schema_with_host_modules`.
 
 Held weakly, so a module whose classes are registered and then dropped, as capability creation does, isn't kept alive.
 """
@@ -502,8 +502,11 @@ def _loading_as_current(
         info: pydantic_core.core_schema.ValidationInfo,
     ) -> Any:
         current = current_class()
-        redefined = current is not None and current is not event_cls and is_redefinition(event_cls, current)
-        if current is None or not redefined or not is_str_dict(value):
+        if current is None or current is event_cls or not is_redefinition(event_cls, current):
+            return validate_built(value)
+        if isinstance(value, current):
+            return value
+        if not is_str_dict(value):
             return validate_built(value)
         adapter = _late_adapter(current, config)
         if info.mode == 'json':
