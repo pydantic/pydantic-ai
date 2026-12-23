@@ -48,6 +48,7 @@ from pydantic_ai import (
     ImageGenerator,
     InstructionDeltaPart,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelRequestTimeout,
     ModelResponse,
@@ -154,7 +155,7 @@ from pydantic_ai.images import (
     ImageGenerationSettings,
     TestImageGenerationModel,
 )
-from pydantic_ai.messages import CapabilityLoadDeltaPart, ModelRequestAttempt, UploadedFile
+from pydantic_ai.messages import CapabilityLoadDeltaPart, ModelRequestAttempt, StatePart, UploadedFile
 from pydantic_ai.models import (
     Model,
     ModelRequestContext,
@@ -4159,6 +4160,73 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
             task_queue=TASK_QUEUE,
         )
     assert output == 'agent__operation_from_tool__toolset__operation_from_tool__call_tool'
+
+
+# --- What a durable operation enqueues, in its activity ---
+
+
+class _StatusReport(AbstractCapability[None]):
+    """States the run's status from a durable operation, which runs in an activity."""
+
+    id = 'status_report'
+
+    @durable_operation('report_status')
+    async def report_status(self, ctx: RunContext[None]) -> None:
+        # No `source`, so the run checks who's stating the key, in the activity.
+        ctx.enqueue(StatePart(key='status', content='Ready.'))
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        await self.report_status(ctx)
+
+
+def _status_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_status_report_agent = Agent(
+    FunctionModel(_status_model_fn),
+    name='status_report_agent',
+    capabilities=[_StatusReport(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+    deps_type=type(None),
+)
+
+
+@workflow.defn
+class StatusReportWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _status_report_agent.run(prompt)).all_messages_json().decode()
+
+
+def _stated(messages: list[ModelMessage]) -> list[tuple[str, object, str | None]]:
+    return [
+        (part.key, part.content, part.capability_id)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+
+
+async def test_durability_operation_enqueues_a_statement_without_a_source_in_its_activity(client: Client):
+    """A `StatePart` without a `source` that a durable operation enqueues is recorded as in-process.
+
+    The activity's run context doesn't carry the run's `capabilities`, which the check of who's stating the key reads.
+    Not a VCR test: it pins what the run records; the model is a `FunctionModel`.
+    """
+    in_process = _stated((await _status_report_agent.run('Hi')).all_messages())
+    assert in_process == [('status', 'Ready.', 'status_report')]
+
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StatusReportWorkflow],
+        plugins=[AgentPlugin(_status_report_agent)],
+    ):
+        messages_json = await client.execute_workflow(
+            StatusReportWorkflow.run, args=['Hi'], id=StatusReportWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert _stated(ModelMessagesTypeAdapter.validate_json(messages_json)) == in_process
 
 
 # --- Activation hooks decided from history, in workflow code ---
