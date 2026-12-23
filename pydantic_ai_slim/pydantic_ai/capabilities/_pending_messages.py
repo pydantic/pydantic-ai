@@ -158,6 +158,8 @@ def _record_capability_unloads_at_end(
 def drain_pending_messages_at_end(
     ctx: RunContext[Any],
     result: _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]],
+    *,
+    can_continue: bool = True,
 ) -> _agent_graph.AgentNode[Any, Any] | End[FinalResult[Any]]:
     """Drain pending messages after all capability hooks if the agent would terminate.
 
@@ -176,6 +178,9 @@ def drain_pending_messages_at_end(
     interrupted `ModelRequest`;
     then, and at a [`PendingModelResponse`][pydantic_ai.output.PendingModelResponse] pause, the
     messages stay queued, readable on [`AgentRun.pending_messages`][pydantic_ai.run.AgentRun.pending_messages].
+    They stay queued too when the run can't continue (not `can_continue`), as when `run_stream()` already handed
+    its output to the caller: they aren't delivered or recorded in history, and `run_stream()` doesn't expose them
+    yet (#19683).
     Emits one [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] per drained
     [`enqueue`][pydantic_ai.tools.RunContext.enqueue] call, in enqueue order.
     """
@@ -199,11 +204,17 @@ def drain_pending_messages_at_end(
         _record_at_pause(ctx, recorded)
         return result
 
+    queue = run_queue(ctx)
+    if not can_continue:
+        # The redirect would never run, so the messages stay queued rather than being lost. The run ends.
+        queue.close()
+        _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
+        return result
+
     # Pi-mono parity: drain `'asap'` first so anything that arrived during the
     # final step (e.g. a background task completing while the model produced
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
-    queue = run_queue(ctx)
     leftover_asap, when_idle = queue.drain_at_end()
     if not leftover_asap and not when_idle:
         # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.

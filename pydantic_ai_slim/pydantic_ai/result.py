@@ -369,6 +369,16 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if final_result_event is None:
             raise exceptions.UnexpectedModelBehavior('Invalid response, unable to find output')  # pragma: no cover
 
+        if not allow_partial and message.finish_reason == 'error' and not message.parts:
+            # The adapter discarded the streamed output (e.g. Anthropic's `schema_enforcement_failed`); the
+            # events already yielded it, and run_stream() can't retry, so say so instead of failing opaquely.
+            raw_finish_reason = (message.provider_details or {}).get('finish_reason', 'error')
+            raise exceptions.UnexpectedModelBehavior(
+                f'The model ended the response with provider finish reason `{raw_finish_reason}`, so its '
+                'streamed output was discarded and there is no output to validate. '
+                '`run_stream()` cannot retry a discarded response; use `run()` instead.'
+            )
+
         output_tool_name = final_result_event.tool_name
 
         try:
