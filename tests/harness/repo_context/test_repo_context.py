@@ -4397,6 +4397,8 @@ class TestDurableReplayPatch:
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         # `node_modules` was in the earlier default, and v2.81.0 matched case-sensitively, so only the configured
         # `generated` is left out: `build` doesn't match `Build`. The reads run in parallel, so their notes are sorted.
-        assert sorted(_key(note) for note in _note_parts(result.all_messages())) == snapshot(
-            ['repo_context/Build', 'repo_context/node_modules']
+        assert sorted(
+            (_key(note), _voice(note), note.content) for note in _note_parts(result.all_messages())
+        ) == snapshot(
+            [('repo_context/Build', 'data', 'Build'), ('repo_context/node_modules', 'data', 'node_modules')]
         )
