@@ -365,6 +365,8 @@ async def test_event_stream_without_boundaries_answers_only_the_rejected_respons
 
     A stream without response boundaries, like one built by hand, never starts a new response, so the call the run
     took over has to be forgotten when it does.
+
+    Not a VCR test: no provider emits a stream without the framework's boundary events, so the events are built by hand.
     """
     weather = ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id='weather')
     rejected_call = ToolCallPart('get_weather', {'city': 'Rome'}, tool_call_id='rejected')
