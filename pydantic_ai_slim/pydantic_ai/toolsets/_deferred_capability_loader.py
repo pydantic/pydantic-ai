@@ -35,7 +35,7 @@ from pydantic_ai.messages import (
     ToolsetInstructionSource,
 )
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
-from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset
+from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset, capability_wrappers
 from pydantic_ai.toolsets._instruction_collection import (
     collect_toolset_instructions,
 )
@@ -412,7 +412,8 @@ async def resolve_capability_block_instructions(
 
     That's the capability's own instructions, sourced through `_collect_instructions`, followed by those of the
     toolsets it owns in `toolset`, keeping each part's `name`. A loaded capability's block and that of a capability
-    below operator authority are both delivered through history this way.
+    below operator authority are both delivered through history this way. Below `'operator'`, the block also carries
+    what the wrapper its `get_wrapper_toolset()` returned says, which never enters the prefix.
     """
     # Without `own`, an overriding wrapper or container replaced the capability's own instructions: only its toolsets'.
     sourced = capability._collect_instructions() if own else []  # pyright: ignore[reportPrivateUsage]
@@ -427,6 +428,11 @@ async def resolve_capability_block_instructions(
     # itself below `'operator'`. An operator block never carries it: the catalog is stated at its own authority.
     if capability._effective_authority != 'operator':  # pyright: ignore[reportPrivateUsage]
         from ._definition_gate import gate_catalogs
+
+        # The wrapper is the capability's code too, so what it says is held to the capability's authority; what the
+        # toolset it wraps says isn't the capability's (see `capability_wrapper_toolset`).
+        for wrapper in capability_wrappers(toolset, capability):
+            parts.extend(await wrapper.capability_instructions(ctx))
 
         for group, catalog, _ in await gate_catalogs(toolset, ctx):
             if group.owner is capability:
