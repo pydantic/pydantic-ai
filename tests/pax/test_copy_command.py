@@ -77,10 +77,12 @@ def test_copies_the_latest_response_with_text_without_thinking_or_tool_calls() -
     assert copied([]) == ('Copied the last response (21 characters).', ['Done: `a.py` is fine.'])
 
 
-def test_copies_control_characters_inert_as_the_transcript_shows_them() -> None:
-    reply, clipboard = copied([], [ModelResponse(parts=[TextPart('run `ls`\x1b[201~\r\n')])])
-    assert clipboard == ['run `ls`\\x1b[201~\\x0d\n']
-    assert reply == 'Copied the last response (22 characters).'
+def test_copies_control_characters_escaped_and_other_text_as_it_is() -> None:
+    reply, clipboard = copied([], [ModelResponse(parts=[TextPart('run `ls`\x1b[201~\r\n\u202eabc')])])
+    assert clipboard == ['run `ls`\\x1b[201~\\x0d\n\\x202eabc']
+    assert reply == 'Copied the last response (31 characters).'
+    prose = '100\u00a0%\u3000\u202fdone\tnow\u200d'
+    assert copied([], [ModelResponse(parts=[TextPart(prose)])])[1] == [prose]
 
 
 def test_copies_the_nth_latest_response() -> None:

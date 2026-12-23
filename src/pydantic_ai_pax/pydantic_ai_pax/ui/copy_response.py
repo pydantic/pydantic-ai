@@ -1,11 +1,28 @@
 """`/copy`: the Markdown source of a model response, put on the clipboard."""
 
+import unicodedata
 from collections.abc import Callable, Sequence
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
-from pydantic_ai_pax.ui.rendering.tool_output import PROSE, terminal_text
 
 USAGE = 'Usage: /copy [N]'
+
+_BIDI_CONTROLS = frozenset('\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069')
+"""The bidi embeddings, overrides and isolates, which reorder whole spans of pasted text out of sight."""
+
+
+def clipboard_text(text: str) -> str:
+    """`text` with control characters other than newline and tab, and bidi controls, shown as `\\xNN` escapes.
+
+    These could end a bracketed paste or hide what a paste runs. Every other character, separators like a no-break
+    space included, is copied as it is.
+    """
+    return ''.join(
+        f'\\x{ord(char):02x}'
+        if (unicodedata.category(char) == 'Cc' and char not in '\n\t') or char in _BIDI_CONTROLS
+        else char
+        for char in text
+    )
 
 
 def response_texts(messages: Sequence[ModelMessage]) -> list[str]:
@@ -23,8 +40,8 @@ NO_CLIPBOARD = 'Pax found no clipboard command here, and no terminal to ask to c
 def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Callable[[str], bool]) -> str:
     """`/copy [N]`: copy the `N`th-latest response's text, by default the last one, and say what was copied.
 
-    Control characters are made inert as the transcript shows them, so pasting the copy can't end a bracketed paste
-    or hide text. `copy` returns whether anything could take the text.
+    Control characters are escaped (`clipboard_text`), so pasting the copy can't end a bracketed paste or hide text.
+    `copy` returns whether anything could take the text.
     """
     if len(args) > 1 or (args and not (args[0].isdecimal() and int(args[0]) > 0)):
         raise ValueError(USAGE)
@@ -34,7 +51,7 @@ def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Cal
         return 'No response to copy yet.'
     if nth > len(texts):
         return f'There {"is" if len(texts) == 1 else "are"} only {_count(len(texts), "response")} to copy.'
-    text = terminal_text(texts[nth - 1], keep=PROSE)
+    text = clipboard_text(texts[nth - 1])
     which = 'the last response' if nth == 1 else f'response {nth} from the end'
     if not copy(text):
         return f"Couldn't copy {which}: {NO_CLIPBOARD}."
