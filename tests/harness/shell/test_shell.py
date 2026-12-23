@@ -955,6 +955,8 @@ class TestCompletedRunCwd:
                     ('load_capability', {'id': 'shell'}),
                     ('run_command', {'command': 'cd subdir'}),
                     ('count_saved', {}),
+                    # Left out for a step, it's unloaded, so the model loads it again.
+                    ('load_capability', {'id': 'shell'}),
                     ('run_command', {'command': 'pwd'}),
                 ]
             ),

@@ -216,7 +216,7 @@ class Shell(AbstractCapability[AgentDepsT]):
         """Remove the saved directory of a copy loaded mid-run, which gets no `wrap_run`, once the run completes.
 
         Like `wrap_run`, it keeps the directory when the run is ending with an error, which a replacement worker may
-        still need. It also keeps it when it's deactivated while the run goes on, so a later step that has it again
+        still need. It also keeps it when it's deactivated while the run goes on, so loading it again later in the run
         carries on in the same directory: when the model unloads it, it's no longer active (`ctx.capability_active`),
         and when a step's `DynamicCapability(per_run_step=True)` drops it, it's no longer one of the run's
         `ctx.capabilities`. At the run's end it's both. A run a durable engine recorded before this removes nothing

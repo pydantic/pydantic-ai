@@ -493,8 +493,8 @@ to stdout) so command output can't change the tracked directory, and the paths i
 can still write the record itself, which only changes its own run's directory, as `cd` would.
 The record is removed when the run completes and kept when it ends with an error, for a worker that takes the run
 over. This holds for a `Shell` loaded mid-run with `defer_loading=True` too. Unloading it, or a step whose
-`DynamicCapability(per_run_step=True)` leaves it out, keeps the record, so a later step that has it again carries on
-in the directory it was in; if no later step has it, the record is left behind.
+`DynamicCapability(per_run_step=True)` leaves it out, keeps the record, so loading it again later in the run carries
+on in the directory it was in; if it isn't loaded again, the record is left behind.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which states it once however
 many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the
