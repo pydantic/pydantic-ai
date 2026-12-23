@@ -46,6 +46,7 @@ class _Mailbox:
     info: PeerInfo
     inbox: InMemoryInbox
     registered: bool = True
+    auto_send_only: bool = False
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     owner_run_id: str | None = None
     owner_epoch: int = 0
@@ -193,6 +194,7 @@ class InMemoryPeerNetwork:
         waiting_for: str = '',
         status_since: datetime | None = None,
         accepting: bool = True,
+        auto_send_only: bool = False,
     ) -> PeerEndpoint:
         resolved_handle = address if handle is None else handle
         existing = self._members.get(address)
@@ -214,9 +216,15 @@ class InMemoryPeerNetwork:
         if existing is not None:
             existing.info = info
             existing.registered = True
+            existing.auto_send_only = auto_send_only
             existing.inbox.accepting = accepting
         else:
-            self._members[address] = _Mailbox(info=info, inbox=self._new_inbox(accepting=accepting), registered=True)
+            self._members[address] = _Mailbox(
+                info=info,
+                inbox=self._new_inbox(accepting=accepting),
+                registered=True,
+                auto_send_only=auto_send_only,
+            )
         self._by_handle[resolved_handle] = address
         return _InMemoryEndpoint(network=self, address=address)
 
@@ -285,6 +293,8 @@ class InMemoryPeerNetwork:
                 self._by_handle.pop(member.info.handle, None)
                 self._by_handle[new_handle] = address
             new_accepting = member.inbox.accepting if isinstance(accepts_messages, _UnsetType) else accepts_messages
+            if not isinstance(accepts_messages, _UnsetType):
+                member.auto_send_only = False
             member.inbox.accepting = new_accepting
             member.info = replace(
                 member.info,
@@ -306,6 +316,7 @@ class InMemoryPeerNetwork:
             if member.registered:
                 self._by_handle.pop(member.info.handle, None)
                 member.registered = False
+            member.auto_send_only = False
             member.owner_run_id = None
             member.claimed_at = None
             member.taken_by.clear()

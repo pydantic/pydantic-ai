@@ -484,13 +484,20 @@ async def test_send_only_lookup_records_search_resolve_send_and_no_inbox_ops() -
         async def search(self, query: str, *, limit: int) -> list[PeerInfo]:
             return [PeerInfo(id='bob', handle='bob')]
 
-        async def resolve(self, to: str) -> list[PeerInfo]:
-            return [PeerInfo(id='bob', handle='bob')]
+        async def resolve(self, to: str, *, limit: int) -> list[PeerInfo]:
+            return [PeerInfo(id='bob', handle='bob')][:limit]
 
         async def send(
             self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
         ) -> PeerDelivery:
             return PeerDelivery(message_id='m1', status='queued', pending=1)
+
+        async def send_expecting_reply(
+            self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+        ) -> PeerDelivery:
+            if text == 'gone':
+                raise LookupError(recipient)
+            return PeerDelivery(message_id='m2', status='queued', pending=2)
 
     class _LookupNet:
         def endpoint(self, address: str) -> PeerOutbox:
@@ -499,6 +506,8 @@ async def test_send_only_lookup_records_search_resolve_send_and_no_inbox_ops() -
     calls = [
         ToolCallPart('list_peers', {'query': 'b'}, tool_call_id='tc1'),
         ToolCallPart('send_message', {'to': 'bob', 'text': 'hi'}, tool_call_id='tc2'),
+        ToolCallPart('send_message', {'to': 'bob', 'text': 'answer me', 'expect_reply': True}, tool_call_id='tc3'),
+        ToolCallPart('send_message', {'to': 'bob', 'text': 'gone', 'expect_reply': True}, tool_call_id='tc4'),
     ]
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -509,13 +518,58 @@ async def test_send_only_lookup_records_search_resolve_send_and_no_inbox_ops() -
     agent = Agent(
         FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
         name='alice',
-        capabilities=[Peers(_LookupNet(), address='alice', receive=False), durability],
+        retries=2,
+        capabilities=[Peers(_LookupNet(), address='alice', receive=False, expect_reply=True), durability],
     )
-    assert (await agent.run('go')).output == 'done'
+    res = await agent.run('go')
+    assert res.output == 'done'
     op_names = [name for name, _ in durability.calls]
     assert any('peers.search_peers' in name for name in op_names)
-    assert any('peers.resolve_peer' in name for name in op_names)
-    assert any('peers.send' in name for name in op_names)
+    resolve_args = [args[1] for name, args in durability.calls if name.endswith('.resolve_peer')]
+    assert resolve_args == [
+        {'address': 'alice', 'to': 'bob', 'limit': 31},
+        {'address': 'alice', 'to': 'bob', 'limit': 31},
+        {'address': 'alice', 'to': 'bob', 'limit': 31},
+    ]
+    send_calls = [
+        (name.rsplit('.', 1)[-1], args[1])
+        for name, args in durability.calls
+        if name.endswith(('.send', '.send_expecting_reply'))
+    ]
+    # Pin both durable ops: default `expect_reply=False` records `peers.send` with its exact v1.0.0 5-key payload,
+    # while `expect_reply=True` records a separate `peers.send_expecting_reply` operation.
+    assert send_calls == [
+        (
+            'send',
+            {
+                'address': 'alice',
+                'recipient': 'bob',
+                'text': 'hi',
+                'key': f'{res.run_id}:2:tc2',
+                'reply_to': None,
+            },
+        ),
+        (
+            'send_expecting_reply',
+            {
+                'address': 'alice',
+                'recipient': 'bob',
+                'text': 'answer me',
+                'key': f'{res.run_id}:3:tc3',
+                'reply_to': None,
+            },
+        ),
+        (
+            'send_expecting_reply',
+            {
+                'address': 'alice',
+                'recipient': 'bob',
+                'text': 'gone',
+                'key': f'{res.run_id}:4:tc4',
+                'reply_to': None,
+            },
+        ),
+    ]
     assert not any(
         any(op in name for op in ('peers.list_peers', 'peers.take', 'peers.acknowledge', 'peers.release'))
         for name in op_names

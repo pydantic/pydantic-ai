@@ -158,15 +158,16 @@ class PeerLookup(Protocol):
     """
 
     async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
-        """Return up to `limit` reachable peers matching `query` (or the most relevant when empty)."""
+        """Return up to `limit` other reachable peers (never this address) matching `query`."""
         ...
 
-    async def resolve(self, to: str) -> Sequence[PeerInfo]:
-        """Resolve a model-supplied target `to` (handle, id, or host-defined alias) to matching peers.
+    async def resolve(self, to: str, *, limit: int) -> Sequence[PeerInfo]:
+        """Resolve a model-supplied target `to` (handle, id, or host-defined alias) to up to `limit` other peers.
 
-        Return an empty sequence if no reachable peer matches, a single-element sequence if resolved
-        unambiguously, or multiple matches to ask the model to disambiguate. An exact `PeerInfo.id`
-        match must be returned alone so the model can always disambiguate by id.
+        Never return this address. Return an empty sequence if no reachable peer matches, a single-element
+        sequence if resolved unambiguously, or multiple matches (up to `limit`) to ask the model to
+        disambiguate. Prioritize an exact `PeerInfo.id` match and return it alone so the model can always
+        disambiguate by id.
         """
         ...
 
@@ -215,7 +216,11 @@ class PeerOutboxNetwork(Protocol):
     """
 
     def endpoint(self, address: str) -> PeerOutbox:
-        """Return a `PeerOutbox` bound to `address` (sender identity, discovery, and send)."""
+        """Return a `PeerOutbox` bound to `address` (sender identity, discovery, and send).
+
+        Called in workflow/container code during runs; implementations must be pure, deterministic,
+        and non-blocking.
+        """
         ...
 
 
@@ -228,5 +233,9 @@ class PeerNetwork(PeerOutboxNetwork, Protocol):
     """
 
     def endpoint(self, address: str) -> PeerEndpoint:
-        """Return a `PeerEndpoint` bound to `address` (sender identity, discovery, send, and inbox)."""
+        """Return a `PeerEndpoint` bound to `address` (sender identity, discovery, send, and inbox).
+
+        Called in workflow/container code during runs; implementations must be pure, deterministic,
+        and non-blocking.
+        """
         ...  # pragma: no cover

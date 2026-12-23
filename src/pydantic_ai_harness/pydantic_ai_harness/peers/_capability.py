@@ -75,8 +75,9 @@ _INSTRUCTIONS_SEND_ONLY = (
 )
 
 _EXPECT_REPLY_INSTRUCTION = (
-    ' Set `expect_reply=True` when you want a peer to reply asynchronously with `reply_to`, '
-    'and answer incoming messages marked `expect_reply="true"` with `send_message(..., reply_to=<id>)`.'
+    ' Set `expect_reply=True` when you want a peer to reply asynchronously with `reply_to`. '
+    'Answer incoming messages marked `expect_reply="true"` with `send_message(..., reply_to=<id>)`, '
+    'and leave `expect_reply=False` on plain replies or acknowledgments.'
 )
 
 _memberships: WeakKeyDictionary[InMemoryPeerNetwork, dict[str, ReferenceType[object]]] = WeakKeyDictionary()
@@ -86,9 +87,10 @@ A new `Peers(network)` bound to the same agent, as a run capability or from a ca
 member instead of registering again. A collected agent's entry stays, as its address stays taken on the network.
 """
 
-_send_only_registrations: WeakKeyDictionary[InMemoryPeerNetwork, set[str]] = WeakKeyDictionary()
-"""Addresses a static `Peers(..., receive=False)` auto-registered with `accepting=False`, eligible to upgrade if a
-receiving `Peers` later binds the same agent (without overriding an explicit host `accepts_messages=False`)."""
+
+def _one_line(value: str) -> str:
+    """Collapse internal newlines and whitespace so peer metadata cannot forge extra rows in tool output."""
+    return ' '.join(value.split())
 
 
 @dataclass
@@ -96,8 +98,11 @@ class _SendState:
     address: str | None = None
     count: int = 0
     sent: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
-    sent_expecting_reply: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
-    uses_lookup: bool | None = None
+
+
+@dataclass
+class _ReplySendState:
+    sent: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
 
 
 @dataclass
@@ -174,6 +179,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     _enabled_tools: frozenset[str] = field(default=_ALL_TOOLS, init=False, repr=False, compare=False)
 
     _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
+    _reply_send_state: ClassVar[CapabilityState[_ReplySendState]] = CapabilityState(_ReplySendState, tool_access='copy')
     _read_state: ClassVar[CapabilityState[_ReadState]] = CapabilityState(_ReadState)
 
     def _resolve_tools(self) -> frozenset[str]:
@@ -194,6 +200,8 @@ class Peers(AbstractCapability[AgentDepsT]):
         self._enabled_tools = self._resolve_tools()
         if not self.receive and not self._enabled_tools:
             raise UserError('`Peers(receive=False)` requires at least one tool in `tools`.')
+        if self.expect_reply and 'send_message' not in self._enabled_tools:
+            raise UserError("`Peers(expect_reply=True)` requires `'send_message'` in `tools`.")
         if not isinstance(self.network, PeerOutboxNetwork):
             raise UserError(
                 '`Peers` requires a `PeerNetwork` or `PeerOutboxNetwork`, which implements `endpoint(address)`.'
@@ -231,7 +239,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         self,
         network: InMemoryPeerNetwork,
         memberships: dict[str, ReferenceType[object]],
-        send_only: set[str],
         address: str,
         agent: AbstractAgent[AgentDepsT, object],
     ) -> bool:
@@ -239,7 +246,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         net_member = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if member is not None and (net_member is None or not net_member.registered):
             memberships.pop(address, None)
-            send_only.discard(address)
             member = None
         if member is None:
             return False
@@ -251,48 +257,47 @@ class Peers(AbstractCapability[AgentDepsT]):
         self, network: InMemoryPeerNetwork, address: str, agent: AbstractAgent[AgentDepsT, object]
     ) -> None:
         memberships = _memberships.setdefault(network, {})
-        send_only = _send_only_registrations.setdefault(network, set())
-        if self._check_existing_membership(network, memberships, send_only, address, agent):
-            if self.receive and address in send_only:
-                send_only.discard(address)
-                existing = network._members[address]  # pyright: ignore[reportPrivateUsage]
+        if self._check_existing_membership(network, memberships, address, agent):
+            existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
+            if self.receive and existing is not None and existing.auto_send_only:
+                existing.auto_send_only = False
                 existing.inbox.accepting = True
                 existing.info = replace(existing.info, accepts_messages=True)
             return
         existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if existing is None:
-            network._register_sync(address, handle=address, accepting=self.receive)  # pyright: ignore[reportPrivateUsage]
-            if not self.receive:
-                send_only.add(address)
+            network._register_sync(  # pyright: ignore[reportPrivateUsage]
+                address, handle=address, accepting=self.receive, auto_send_only=not self.receive
+            )
         elif not existing.registered:
             # An unregistered mailbox keeps its messages; if a lone send-only `Peers(receive=False)` binds it,
             # disable incoming messages so peers get `refused` rather than queueing into an undrained mailbox.
             accepting = existing.inbox.accepting if self.receive else False
-            network._register_sync(address, handle=address, accepting=accepting)  # pyright: ignore[reportPrivateUsage]
-            if not self.receive:
-                send_only.add(address)
+            network._register_sync(  # pyright: ignore[reportPrivateUsage]
+                address, handle=address, accepting=accepting, auto_send_only=not self.receive
+            )
         memberships[address] = ref[object](agent)
 
-    def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
-        state = self._send_state(ctx)
-        if state.address is not None:
-            return state.address
+    def _compute_address(self, ctx: RunContext[AgentDepsT]) -> str:
         if callable(self.address):
             resolved = self.address(ctx)
             if not resolved:
                 raise UserError('`Peers(address=...)` resolver returned an empty address.')
-            state.address = resolved
             return resolved
         addr = self._bound_static_address or self.address or self._agent_name
         assert addr is not None
-        state.address = addr
         return addr
+
+    def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
+        address = self._send_state(ctx).address
+        assert address is not None
+        return address
 
     def _get_outbox(self, address: str) -> PeerOutbox:
         return self.network.endpoint(address)
 
-    def _uses_lookup(self, ctx: RunContext[AgentDepsT]) -> bool:
-        return bool(self._send_state(ctx).uses_lookup)
+    def _uses_lookup(self, address: str) -> bool:
+        return isinstance(self._get_outbox(address), PeerLookup)
 
     def _get_endpoint(self, address: str) -> PeerEndpoint:
         endpoint = self.network.endpoint(address)
@@ -317,6 +322,8 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     def durable_traits(self) -> DurableTraits:
         # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
+        if not self.receive:
+            return DurableTraits()
         return DurableTraits(deferred_replay_patches=(_RELEASE_ON_DEACTIVATE_PATCH,))
 
     @durable_operation(name='list_peers')
@@ -330,10 +337,10 @@ class Peers(AbstractCapability[AgentDepsT]):
         return list(await outbox.search(query, limit=limit))
 
     @durable_operation(name='resolve_peer')
-    async def _resolve_peer(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> list[PeerInfo]:
+    async def _resolve_peer(self, ctx: RunContext[AgentDepsT], address: str, to: str, limit: int) -> list[PeerInfo]:
         outbox = self._get_outbox(address)
         assert isinstance(outbox, PeerLookup)
-        return list(await outbox.resolve(to))
+        return list(await outbox.resolve(to, limit=limit))
 
     @durable_operation(name='send')
     async def _send_peer(
@@ -344,14 +351,26 @@ class Peers(AbstractCapability[AgentDepsT]):
         text: str,
         key: str,
         reply_to: str | None,
-        expect_reply: bool = False,
+    ) -> PeerDelivery | None:
+        try:
+            return await self._get_outbox(address).send(recipient, text, idempotency_key=key, reply_to=reply_to)
+        except LookupError:
+            return None
+
+    @durable_operation(name='send_expecting_reply')
+    async def _send_peer_expecting_reply(
+        self,
+        ctx: RunContext[AgentDepsT],
+        address: str,
+        recipient: str,
+        text: str,
+        key: str,
+        reply_to: str | None,
     ) -> PeerDelivery | None:
         outbox = self._get_outbox(address)
+        assert isinstance(outbox, PeerReplyOutbox)
         try:
-            if expect_reply:
-                assert isinstance(outbox, PeerReplyOutbox)
-                return await outbox.send_expecting_reply(recipient, text, idempotency_key=key, reply_to=reply_to)
-            return await outbox.send(recipient, text, idempotency_key=key, reply_to=reply_to)
+            return await outbox.send_expecting_reply(recipient, text, idempotency_key=key, reply_to=reply_to)
         except LookupError:
             return None
 
@@ -387,20 +406,22 @@ class Peers(AbstractCapability[AgentDepsT]):
             await self._acknowledge_batch(ctx, address, ctx.run_id, to_ack, state.claim_token)
 
     def _init_run_context(self, ctx: RunContext[AgentDepsT]) -> str:
-        address = self._resolve_address(ctx)
+        state = self._send_state(ctx)
+        address = state.address if state.address is not None else self._compute_address(ctx)
         outbox = self._get_outbox(address)
         if self.receive and not isinstance(outbox, PeerEndpoint):
             raise UserError(
                 '`Peers(receive=True)` requires a `PeerEndpoint` implementing `take`, `acknowledge`, and `release`; '
                 'pass `receive=False` for a send-only `PeerOutbox` network.'
             )
-        if self._enabled_tools:
-            self._send_state(ctx).uses_lookup = isinstance(outbox, PeerLookup)
-            if self.expect_reply and 'send_message' in self._enabled_tools and not isinstance(outbox, PeerReplyOutbox):
-                raise UserError(
-                    '`Peers(expect_reply=True)` requires an endpoint implementing `PeerReplyOutbox` '
-                    '(`send_expecting_reply`).'
-                )
+        if not isinstance(outbox, PeerOutbox):
+            raise UserError('`Peers` requires `network.endpoint(address)` to return a `PeerOutbox`.')
+        if self.expect_reply and not isinstance(outbox, PeerReplyOutbox):
+            raise UserError(
+                '`Peers(expect_reply=True)` requires an endpoint implementing `PeerReplyOutbox` '
+                '(`send_expecting_reply`).'
+            )
+        state.address = address
         return address
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
@@ -566,7 +587,7 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         Each entry includes its id, handle, status, and count of messages it has not read yet.
         """
         address = self.capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
-        if self.capability._uses_lookup(ctx):  # pyright: ignore[reportPrivateUsage]
+        if self.capability._uses_lookup(address):  # pyright: ignore[reportPrivateUsage]
             matches = await self.capability._search_peers(ctx, address, query, self.capability.max_listed + 1)  # pyright: ignore[reportPrivateUsage]
             rows = [self._describe_peer(peer) for peer in matches[: self.capability.max_listed]]
             if len(matches) > self.capability.max_listed:
@@ -587,12 +608,13 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
     def _describe_peer(peer: PeerInfo) -> str:
         status = peer.status
         if peer.status == 'waiting' and peer.waiting_for:
-            status += f': {peer.waiting_for}'
+            status += f': {_one_line(peer.waiting_for)}'
         if peer.status_since is not None:
             status += f' since {peer.status_since.isoformat()}'
         receiving = 'accepts messages' if peer.accepts_messages else 'messages disabled'
-        summary = f'{peer.handle} [{peer.id}] {status} ({peer.pending} pending; {receiving})'
-        return ' '.join(part for part in (summary, peer.title, peer.workspace, peer.branch) if part)
+        summary = f'{_one_line(peer.handle)} [{_one_line(peer.id)}] {status} ({peer.pending} pending; {receiving})'
+        extra = (_one_line(part) for part in (peer.title, peer.workspace, peer.branch))
+        return ' '.join(part for part in (summary, *extra) if part)
 
     @staticmethod
     def _resolve_recipient(peers: Sequence[PeerInfo], to: str) -> PeerInfo:
@@ -606,15 +628,26 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
             raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')
         return handle_matches[0]
 
+    @staticmethod
+    def _format_candidate(peer: PeerInfo) -> str:
+        label = f'{_one_line(peer.handle)} [{_one_line(peer.id)}]'
+        title = _one_line(peer.title)
+        return f'{label} ({title})' if title else label
+
     async def _resolve_target(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> PeerInfo:
         capability = self.capability
-        if capability._uses_lookup(ctx):  # pyright: ignore[reportPrivateUsage]
-            matches = await capability._resolve_peer(ctx, address, to)  # pyright: ignore[reportPrivateUsage]
+        if capability._uses_lookup(address):  # pyright: ignore[reportPrivateUsage]
+            matches = await capability._resolve_peer(ctx, address, to, capability.max_listed + 1)  # pyright: ignore[reportPrivateUsage]
             if not matches:
                 raise ModelRetry(f'No peer {to!r}. Call `list_peers` for current names.')
+            if (exact := next((peer for peer in matches if peer.id == to), None)) is not None:
+                return exact
             if len(matches) > 1:
-                candidates = ', '.join(f'{peer.handle} [{peer.id}]' for peer in matches[: capability.max_listed])
-                raise ModelRetry(f'Multiple peers match {to!r}: {candidates}. Call `list_peers` and address by id.')
+                candidates = ', '.join(self._format_candidate(peer) for peer in matches[: capability.max_listed])
+                more = ' (more match)' if len(matches) > capability.max_listed else ''
+                raise ModelRetry(
+                    f'Multiple peers match {to!r}: {candidates}{more}. Call `list_peers` and address by id.'
+                )
             return matches[0]
         peers = await capability._list_peers(ctx, address)  # pyright: ignore[reportPrivateUsage]
         return self._resolve_recipient(peers, to)
@@ -637,16 +670,18 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         address = capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
         recipient = await self._resolve_target(ctx, address, to)
         identity = (recipient.id, text)
-        sent_bucket = send_state.sent_expecting_reply if expect_reply else send_state.sent
+        sent_bucket = (
+            capability._reply_send_state(ctx).sent if expect_reply else send_state.sent  # pyright: ignore[reportPrivateUsage]
+        )
         if capability.deduplicate_in_run and identity in sent_bucket:
             return 'That message was already sent to this peer in this run.'
         if send_state.count >= capability.max_messages_per_run:
             return 'Peer message limit reached for this run.'
         key = f'{ctx.run_id}:{ctx.run_step}:{ctx.tool_call_id}'
-        # Keep the 6-argument call shape when `expect_reply=False` so pre-upgrade durable runs replay identically.
+        # Keep `peers.send` on its v1.0.0 signature for replay compatibility; use `peers.send_expecting_reply` when asked.
         if expect_reply:
-            result = await capability._send_peer(  # pyright: ignore[reportPrivateUsage]
-                ctx, address, recipient.id, text, key, reply_to, True
+            result = await capability._send_peer_expecting_reply(  # pyright: ignore[reportPrivateUsage]
+                ctx, address, recipient.id, text, key, reply_to
             )
         else:
             result = await capability._send_peer(ctx, address, recipient.id, text, key, reply_to)  # pyright: ignore[reportPrivateUsage]
