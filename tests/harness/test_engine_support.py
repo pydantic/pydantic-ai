@@ -10,7 +10,7 @@ import ast
 import importlib.util
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -324,11 +324,13 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
 
 def _assigns_true(node: ast.stmt, name: str) -> bool:
     """Whether `node` sets the class attribute `name` to `True`, annotated or not."""
-    targets: list[ast.expr]
+    targets: Sequence[ast.expr]
     if isinstance(node, ast.Assign):
-        targets, value = node.targets, node.value
+        targets = node.targets
+        value = node.value
     elif isinstance(node, ast.AnnAssign) and node.value is not None:
-        targets, value = [node.target], node.value
+        targets = [node.target]
+        value = node.value
     else:
         return False
     named = any(isinstance(target, ast.Name) and target.id == name for target in targets)
