@@ -654,8 +654,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
         Each goes in unless the history the model sees already holds it with the same text, checked on every request:
         a conversation records a file again when it changed. A compaction in the run puts the file back where it
-        records what it dropped; one a history processor dropped goes back at the end of the request being sent. A run that resumes from tool results sends a changed file after them too: unlike
-        user text, the part's frame and note say it's the repository's file, not a new message from the user.
+        records what it dropped; one a history processor dropped goes back at the end of the request being sent. A run
+        that resumes from tool results sends a changed file after them too: unlike user text, the part's frame and note
+        say it's the repository's file, not a new message from the user.
         """
         if not self._data_parts:
             return request_context
