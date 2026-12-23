@@ -224,13 +224,19 @@ def _record_voice_resets(monkeypatch: pytest.MonkeyPatch) -> None:  # pragma: no
     original = _capability_code.capability_code
     original_carried = _capability_code.carried_capability_voice
 
+    import sys
+
+    from temporalio import activity
+
     def recording(running: Any) -> Any:
-        if running is None and _capability_code.running_capability() is not None:
-            _voice_resets.append('reset at:\n' + ''.join(traceback.format_stack(limit=12)[:-1]))
+        # Only in an activity: the workflow's own framework code runs as the operator's by design.
+        if activity.in_activity():
+            stack = ''.join(traceback.format_stack(limit=14)[:-1])
+            print(f'VOICE-DIAG capability_code({running!r}) while {_capability_code.running_capability()!r}:\n{stack}', file=sys.stderr)
         return original(running)
 
     def recording_carried(voice: Any) -> Any:
-        _voice_resets.append(f'carried: {voice!r}')
+        print(f'VOICE-DIAG carried {voice!r} in_activity={activity.in_activity()}', file=sys.stderr)
         return original_carried(voice)
 
     for module in (_capability_code, _run_context, _capability_owned):
@@ -282,7 +288,7 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
     assert [name for name, data in inputs.items() if b'_capability_voice' in data] == [
         name for name in inputs if name.endswith('__call_tool')
     ], list(inputs)
-    assert _tool_voice == in_process, _voice_resets
+    assert _tool_voice == in_process
 
     replay = await Replayer(
         workflows=[LookupWorkflow],
