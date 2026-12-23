@@ -546,7 +546,7 @@ A system prompt the application builds, including in a [`Hooks`](../hooks.md) fu
 
 ##### A capability's own conversation {#a-capabilitys-own-conversation}
 
-In a conversation the capability holds with a model of its own, through an agent run its code starts or a request it makes with [`model_request`][pydantic_ai.direct.model_request], a system prompt it built goes out as that conversation's system prompt, while one another capability built is still framed data, and so is its own in any other conversation it's added to, such as the run that called its tool. The user content it passes into that conversation, such as a task or a page it read, goes out as given for now.
+In a conversation the capability holds with a model of its own, through an agent run its code starts or a request it makes with [`model_request`][pydantic_ai.direct.model_request], a system prompt it built goes out as that conversation's system prompt, while one another capability built is still framed data, and so is its own in any other conversation it's added to, such as the run that called its tool. The user content it passes into that conversation, such as a task or a page it read, goes out as given for now ([#19945](https://github.com/pydantic/pydantic-ai/issues/19945)).
 
 ##### Limits
 

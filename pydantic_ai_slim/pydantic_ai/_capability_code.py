@@ -15,10 +15,12 @@ A conversation a capability holds with a model of its own, through an agent run 
 makes, belongs to that capability (`conversation_owner`): there, a system prompt its own code built is the
 conversation's system prompt, and goes out as one. The part keeps its source, so the same part spliced into a
 conversation the capability doesn't own is framed data there. The user content the capability passes into its
-conversation, such as a task, goes out as given: holding it to the capability's authority is a follow-up.
+conversation, such as a task, goes out as given: holding it to the capability's authority is a follow-up (#19945).
 
 A capability with no `id` owns no conversation: the key a run gives it differs every run, so a conversation resumed in
-a later run couldn't be recognized as the same capability's, and would be sent differently.
+a later run couldn't be recognized as the same capability's, and would be sent differently. Where the run's key for it
+isn't known, such as during model resolution or in a durable unit without the run's registry, it's named by its class
+with an `UnownedCapabilityId`, which owns nothing either.
 """
 
 from __future__ import annotations
@@ -45,9 +47,28 @@ payload, with the running capability (see `capability_voice`).
 """
 
 
+class UnownedCapabilityId(str):
+    """The class name a capability with no `id` is named by where the run's key for it isn't known.
+
+    That's in model resolution, which runs before the run has registered its capabilities, and in a durable unit whose
+    context doesn't carry the registry. Like the run's key, it isn't stable, so it owns no conversation, and a part
+    stamped with it is no conversation's own, even one held by a capability whose `id` is that same name.
+
+    It's the name, so a note names the capability by its class as before; the marker is the type, which only lasts in
+    memory: a stored part loads with a plain `str`.
+    """
+
+    __slots__ = ()
+
+
 def is_synthetic_capability_id(capability_id: str) -> bool:
     """Whether `capability_id` is the key a run gave a capability with no `id` (`_utils.synthetic_capability_id`)."""
     return _SYNTHETIC_CAPABILITY_ID.fullmatch(capability_id) is not None
+
+
+def owns_no_conversation(capability_id: str) -> bool:
+    """Whether `capability_id` names a capability with no `id`, which holds no conversation of its own."""
+    return isinstance(capability_id, UnownedCapabilityId) or is_synthetic_capability_id(capability_id)
 
 
 def running_capability() -> tuple[str, Authority] | None:
@@ -64,7 +85,7 @@ def conversation_owner() -> tuple[str, Authority] | None:
     capability. One the framework makes for an agent run belongs to the capability whose code started the run, if any.
     """
     if (running := _RUNNING.get()) is not None:
-        return None if is_synthetic_capability_id(running[0]) else running
+        return None if owns_no_conversation(running[0]) else running
     return CONVERSATION_OWNER_VAR.get()
 
 
