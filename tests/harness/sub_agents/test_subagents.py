@@ -484,6 +484,42 @@ class TestDelegation:
         result = await parent.run('go')
         assert str(tmp_path) in _delegate_returns(result)[0]
 
+    async def test_read_only_delegate_keeps_own_workspace_read_only_without_parent_workspace(
+        self, tmp_path: Path
+    ) -> None:
+        # With no parent workspace to hand it, a read-only delegate keeps its own, read-only, rather than a read-only
+        # wrapper around nothing.
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_working_dir']), name='worker', capabilities=[LocalWorkspace(tmp_path)]
+        )
+
+        @worker.tool
+        async def workspace_working_dir(ctx: RunContext[object]) -> str:
+            assert ctx.workspace.read_only
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return await ctx.workspace.working_dir()
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert str(tmp_path) in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_read_only_delegate_without_any_workspace_stays_unattached(self) -> None:
+        worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_attached']), name='worker')
+
+        @worker.tool
+        async def workspace_attached(ctx: RunContext[object]) -> str:
+            return f'attached={ctx.workspace.attached}'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert 'attached=False' in _delegate_returns(result)[0]
+
     async def test_unavailable_parent_workspace_is_forwarded(self) -> None:
         worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_working_dir']), name='worker')
 
