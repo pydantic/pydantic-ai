@@ -735,7 +735,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """
         if not self.nested_traversal:
             return None
-        return {**self._stated_files, **self._read_files}
+        return self._files()
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """The asset-inventory toolset, or `None` when the tool is disabled."""
