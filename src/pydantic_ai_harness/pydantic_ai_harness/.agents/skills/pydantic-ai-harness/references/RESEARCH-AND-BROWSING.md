@@ -499,6 +499,10 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   sending one command at a time, relaunching one that exited between runs, until `aclose()` or the end of `async with
   CDPBrowser(...)`. `aclose()` closes the capability for good: a later run raises, and runs in progress keep Chrome
   until the last ends. A lost DevTools connection kills Chrome at once in either scope.
+- For multi-tenant apps sharing one `Agent`, `user_data_dir`, `allowed_domains`, and `policy` accept sync or async
+  `RunContext` callables (requires `session_scope='run'`; with `defer_loading=True`, callables resolve lazily on the
+  first browser tool call). Callables fail closed with `UserError` on `None` or invalid values without launching Chrome;
+  make I/O callables `async` since sync callables run inline on the event loop.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`

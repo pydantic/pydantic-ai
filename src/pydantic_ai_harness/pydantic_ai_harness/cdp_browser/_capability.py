@@ -126,8 +126,9 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     May also be a sync or async callable taking [`RunContext`][pydantic_ai.tools.RunContext] and returning a non-empty
     `str` or `Path` per run (e.g. a tenant-specific profile directory). Returning `None`, an empty or whitespace string,
-    or another type fails closed with `UserError` without launching Chrome. Cannot be combined with
-    `session_scope='agent'`.
+    an empty `Path` (`Path('')` / `Path('.')`), or another type fails closed with `UserError` without launching Chrome.
+    Sync callables run inline on the event loop and should not block; use an `async` callable for I/O lookups. Cannot
+    be combined with `session_scope='agent'`.
     """
 
     extra_args: Sequence[str] = ()
@@ -149,7 +150,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     May also be a sync or async callable taking [`RunContext`][pydantic_ai.tools.RunContext] and returning a `list[str]`
     per run (`[]` denies all hosts). Returning `None`, a bare `str`/`bytes`, or a non-sequence of `str` fails closed
-    with `UserError` without launching Chrome. Mutually exclusive with `policy`, and cannot be combined with
+    with `UserError` without launching Chrome. Sync callables run inline on the event loop and should not block; use an
+    `async` callable for I/O lookups. Mutually exclusive with `policy`, and cannot be combined with
     `session_scope='agent'`.
     """
 
@@ -170,7 +172,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     May also be a sync or async callable taking [`RunContext`][pydantic_ai.tools.RunContext] and returning an
     `EgressPolicy` per run. Returning `None` or a non-`EgressPolicy` fails closed with `UserError` without launching
-    Chrome. Cannot be combined with `session_scope='agent'`.
+    Chrome. Sync callables run inline on the event loop and should not block; use an `async` callable for I/O lookups.
+    Cannot be combined with `session_scope='agent'`.
     """
 
     overlay: bool = False

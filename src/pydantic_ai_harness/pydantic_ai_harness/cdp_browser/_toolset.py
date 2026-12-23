@@ -340,8 +340,13 @@ def _validate_user_data_dir(raw: object) -> Path:
     if isinstance(raw, str):
         if not raw.strip():
             raise UserError('`user_data_dir` callable must return a non-empty str or Path, got an empty string.')
-        return Path(raw)
+        path = Path(raw)
+        if path == Path():
+            raise UserError('`user_data_dir` callable must return a non-empty str or Path, got current directory.')
+        return path
     if isinstance(raw, Path):
+        if raw == Path():
+            raise UserError('`user_data_dir` callable must return a non-empty str or Path, got an empty Path.')
         return raw
     got = 'None' if raw is None else type(raw).__name__
     raise UserError(f'`user_data_dir` callable must return a str or Path, got {got}.')
@@ -462,15 +467,36 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     @property
     def policy(self) -> EgressPolicy:
-        """The resolved egress policy for this toolset."""
+        """The resolved egress policy for this toolset.
+
+        Raises `RuntimeError` if a per-run callable policy has not been resolved yet.
+        """
         if self._policy is None:
             raise RuntimeError('`CDPBrowserToolset` policy has not been resolved for this run yet')
         return self._policy
 
+    @policy.setter
+    def policy(self, value: EgressPolicy) -> None:
+        self._policy = value
+        self._policy_resolver = None
+        self._resolved = self._user_data_dir_resolver is None or self._resolved
+
     @property
     def user_data_dir(self) -> str | Path | None:
-        """The resolved profile directory for this toolset, or `None` for a throwaway profile."""
+        """The resolved profile directory for this toolset, or `None` for a throwaway profile.
+
+        Raises `RuntimeError` if a per-run callable `user_data_dir` has not been resolved yet.
+        """
+        if self._user_data_dir_resolver is not None and not self._resolved:
+            raise RuntimeError('`CDPBrowserToolset` user_data_dir has not been resolved for this run yet')
         return self._user_data_dir
+
+    @user_data_dir.setter
+    def user_data_dir(self, value: str | Path | None) -> None:
+        self._user_data_dir = value
+        self._user_data_dir_resolver = None
+        self._event_domains = self._compute_event_domains()
+        self._resolved = self._policy_resolver is None or self._resolved
 
     def _compute_event_domains(self) -> frozenset[str] | None:
         return (
@@ -480,8 +506,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         )
 
     def _describe_tool(self) -> str:
-        """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
-        if self._policy is None:
+        """The tool's instructions, read from the policy on each request so they name the hosts the guard allows.
+
+        Deferred toolsets with a callable policy keep the fixed generic notice across the entire run so resolving the
+        policy on the first browser tool call does not invalidate the prompt cache mid-run.
+        """
+        if self._policy is None or (self._lazy and self._policy_resolver is not None):
             reach = 'Hosts the browser may reach'
             hosts = 'determined by the per-run egress policy'
         else:

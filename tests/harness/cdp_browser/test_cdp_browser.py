@@ -2604,6 +2604,24 @@ class TestMultiTenantCallables:
             ),
             pytest.param(
                 'user_data_dir',
+                '.',
+                r'`user_data_dir` callable must return a non-empty str or Path, got current directory',
+                id='user_data_dir-dot-str',
+            ),
+            pytest.param(
+                'user_data_dir',
+                Path(''),
+                r'`user_data_dir` callable must return a non-empty str or Path, got an empty Path',
+                id='user_data_dir-empty-path',
+            ),
+            pytest.param(
+                'user_data_dir',
+                Path('.'),
+                r'`user_data_dir` callable must return a non-empty str or Path, got an empty Path',
+                id='user_data_dir-dot-path',
+            ),
+            pytest.param(
+                'user_data_dir',
                 123,
                 r'`user_data_dir` callable must return a str or Path, got int',
                 id='user_data_dir-int',
@@ -2877,8 +2895,9 @@ class TestMultiTenantCallables:
         result = await Agent(FunctionModel(respond), deps_type=type(None), capabilities=[browser]).run('use browser')
         assert result.output == 'done'
         assert (dir_calls, domains_calls, len(chrome.launches)) == (1, 1, 1)
+        # Keep the generic notice across the deferred run so resolving on the first browser call does not bust the prompt cache.
         assert any('determined by the per-run egress policy' in text for text in seen_context_parts[0])
-        assert any('example.com' in text for text in seen_context_parts[1])
+        assert any('determined by the per-run egress policy' in text for text in seen_context_parts[1])
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_defer_loading_browser_drive_resolves_callables_before_navigation_check(self, chrome: FakeChrome):
@@ -2932,9 +2951,16 @@ class TestMultiTenantCallables:
             called = True
             return EgressPolicy()
 
-        toolset = CDPBrowserToolset[None](policy=get_policy)
+        def get_dir(ctx: RunContext[None]) -> Path:  # pragma: no cover
+            nonlocal called
+            called = True
+            return Path('/tmp/unused')
+
+        toolset = CDPBrowserToolset[None](policy=get_policy, user_data_dir=get_dir)
         with pytest.raises(RuntimeError, match='policy has not been resolved'):
             _ = toolset.policy
+        with pytest.raises(RuntimeError, match='user_data_dir has not been resolved'):
+            _ = toolset.user_data_dir
         with pytest.raises(RuntimeError, match='must be entered'):
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
         assert not called
@@ -2942,3 +2968,11 @@ class TestMultiTenantCallables:
             async with toolset:
                 pass  # pragma: no cover
         assert not called
+
+        # Both properties remain assignable for backwards compatibility and clear pending resolvers.
+        replacement_policy = EgressPolicy(allowed_domains=['static.example'])
+        replacement_dir = Path('/tmp/static-profile')
+        toolset.policy = replacement_policy
+        toolset.user_data_dir = replacement_dir
+        assert toolset.policy is replacement_policy
+        assert toolset.user_data_dir == replacement_dir

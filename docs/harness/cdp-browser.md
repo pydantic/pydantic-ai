@@ -279,13 +279,17 @@ agent = Agent(
 
 Callables fail closed with `UserError` without launching Chrome if a lookup returns an invalid value:
 
-- `user_data_dir` must return a non-empty `str` or `Path` (`None` and empty or whitespace strings raise `UserError`).
+- `user_data_dir` must return a non-empty `str` or `Path` (`None`, empty or whitespace strings, and `Path('')` /
+  `Path('.')` raise `UserError`). Ensure any tenant identifier interpolated into a profile path comes from authenticated
+  application state and is validated as a single path component (never from model or unvalidated request input) so a
+  value such as `../other` cannot select another tenant's profile.
 - `allowed_domains` must return a sequence of `str` (`[]` denies all hosts; `None` and bare `str`/`bytes` raise
   `UserError`).
 - `policy` must return an `EgressPolicy` (`None` and other types raise `UserError`).
 
-Per-run callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise
-`UserError` at construction.
+Sync callables run inline on the event loop and should not block; make a callable `async` if it performs I/O. Per-run
+callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise `UserError` at
+construction.
 
 ## Two of them
 
