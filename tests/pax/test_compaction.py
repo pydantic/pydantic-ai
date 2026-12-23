@@ -2205,6 +2205,7 @@ async def test_a_claude_agent_summarization_model_resolves_through_the_real_reso
     monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', models_mod)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.providers.claude_agent', providers_mod)
     monkeypatch.setattr(claude_code, 'claude_command', lambda: ['/trusted/claude'])
+    monkeypatch.setattr(claude_code, 'add_sdk_path', lambda: None)
     resolver = ModelResolver(console=Console(file=io.StringIO()))
     host = PluginHost[None](
         name='compaction',
