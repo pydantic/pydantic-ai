@@ -1,6 +1,6 @@
 ---
 title: Transcription
-description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Groq, ElevenLabs, Deepgram, Cohere, and OpenAI-compatible providers."
+description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Groq, ElevenLabs, Deepgram, Cohere, Fish Audio, and OpenAI-compatible providers."
 ---
 
 # Transcription
@@ -53,10 +53,10 @@ the audio is encoded, so `BinaryContent` must carry an audio type, or a video ty
 whose audio track is transcribed.
 
 Providers on their canonical hosted cloud endpoints (Groq, ElevenLabs, and Deepgram) receive `AudioUrl` and `VideoUrl` URLs without downloading them locally unless `force_download=True` is set (custom/self-hosted `base_url`s default to local download unless overridden with `profile={'supports_url_passthrough': True}`).
-OpenAI, Cohere, and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
+OpenAI, Cohere, Fish Audio, and any `force_download=True` URL are downloaded within Pydantic AI's per-request download budget (50 MiB per
 file).
 
-OpenAI and Groq accept FLAC, MP3, MP4, MPEG, MPGA, M4A, Ogg, WAV, and WebM; Cohere accepts FLAC, MP3, MPEG, MPGA, Ogg, and WAV; any other media type raises
+OpenAI and Groq accept FLAC, MP3, MP4, MPEG, MPGA, M4A, Ogg, WAV, and WebM; Cohere accepts FLAC, MP3, MPEG, MPGA, Ogg, and WAV; Fish Audio Pro accepts WAV, MP3, AAC, M4A, MP4, FLAC, Ogg, Opus, WebM, Matroska, and MOV (`transcribe-1` excludes WebM, Matroska, and MOV); any other media type raises
 [`UserError`][pydantic_ai.exceptions.UserError] before a request is made.
 
 ## Using Transcription with an Agent
@@ -89,6 +89,7 @@ recognizes for autocompletion; any other name is passed through unchanged.
 | [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
 | [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
 | [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
+| [Fish Audio](#fish-audio) | `fishaudio:` | _(core)_ | `FISH_API_KEY` | No | Pro | `word`, `segment` (Pro) | `transcribe-2-pro` | `transcribe-2-pro` / `transcribe-1-pro` |
 
 ### OpenAI
 
@@ -204,6 +205,27 @@ transcriber = Transcriber('cohere:cohere-transcribe-2.0')
 `cohere_transcript_mode` (`'clean'` or `'verbatim'`) via
 [`CohereTranscriptionSettings`][pydantic_ai.transcription.cohere.CohereTranscriptionSettings]. `cohere-transcribe-03-2026`
 requires an explicit ISO-639-1 language in `languages`.
+
+### Fish Audio
+
+[`FishAudioTranscriptionModel`][pydantic_ai.transcription.fishaudio.FishAudioTranscriptionModel] calls Fish Audio's
+`/v1/asr` API directly over HTTP via [`FishAudioProvider`][pydantic_ai.providers.fishaudio.FishAudioProvider] (no extra
+dependency required; set `FISH_API_KEY`):
+
+```python {title="fishaudio_transcription.py" test="skip - requires FISH_API_KEY"}
+from pydantic_ai import Transcriber
+
+transcriber = Transcriber('fishaudio:transcribe-2-pro')
+```
+
+`transcribe-2-pro` supports word timestamps (`segments`, no speaker labels), speaker diarization (turn-level
+`speaker_turns`, mapped into `result.timestamps` when `timestamps='segment'`, when `timestamps=True` with
+`diarize=True`, or when `diarize=True` is set without `timestamps`), `keyterms`, `fishaudio_tag_audio_events`,
+`fishaudio_num_speakers` / `fishaudio_min_speakers` / `fishaudio_max_speakers`, `fishaudio_text_format`
+(`'written'` or `'spoken'`), and `fishaudio_verbatim` via
+[`FishAudioTranscriptionSettings`][pydantic_ai.transcription.fishaudio.FishAudioTranscriptionSettings].
+`transcribe-1-pro` supports diarization, word and turn timestamps, `fishaudio_tag_audio_events`, and speaker counts,
+but warns about and omits `keyterms`, `fishaudio_text_format`, and `fishaudio_verbatim`.
 
 ## Settings
 

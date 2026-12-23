@@ -88,8 +88,11 @@ Compaction keeps the live history inside the context window, so an exact detail 
 - Over a `HistorySource`, the tool reads the store when called, so it sees everything persisted so far, including earlier steps of the current run.
 - Over a `HistorySource`, history a run inherits through `message_history` is indexed under the run that first persisted it, so threaded runs do not return the same message once per run, even after a compaction (with the exceptions under [Limitations](#limitations)).
 - Over a `HistorySource`, instruction changes recorded in history (`on_change='append'`) are searchable as system text; the initial instructions are not indexed.
+- Over a `HistorySource`, system prompts in history are searchable as system text, except a prompt scoped to a single request (`scope='request'`), which the model saw for that request only. A system prompt that a later one with the same `context_id` replaced is still indexed, but an excerpt that also holds the replacement leaves it out, so a match on its text alone can show `[no text content]`.
 - Over a `HistorySource`, what a capability added to the conversation, such as a sub-agent's report or a background tool's result, is searchable, labeled with the part's `kind` rather than as user text. A part scoped to a single request (`scope='request'`) is not indexed.
-- Long messages are clipped to 500 characters for display (200 for system text and tool-call arguments). When the matched term lies past the cutoff, the excerpt shows the text around it instead of the start. Over a `HistorySource`, the index always holds the full text.
+- Over a `HistorySource`, a `StatePart` value that a later statement of its key replaced under `on_change='rewrite'` is never shown, as the agent's own requests leave it off. Which values are replaced is decided against the whole conversation, so a later run's statement counts too. `SqliteIndexedHistorySource` doesn't leave such values out yet: it indexed them before they were replaced, and can still return them ([#19635](https://github.com/pydantic/pydantic-ai/issues/19635)).
+- Each match is shown as one `<recalled_entry>` element per part, rendered by [`render_history_as_data`](../capabilities/custom.md#handing-a-conversation-to-another-model), with its `role` and, where it speaks for someone, its `authority`, so a recalled "approve" reads as what was said then, not as the user speaking now. The tool description tells the model how to read them. The line above each match names its run or conversation, its score over a `HistorySource`, and the positions of its messages in that run when known. An element's `step` only orders the parts within one match, so it starts again in each match and is not a position in the run. System text and instruction changes are shown too, as `role="system"` elements, since the index holds them.
+- Long parts are cut to 500 characters for display (200 for system text and tool-call arguments), with a `truncated` attribute saying which end is missing. When the matched term lies past the cutoff, the excerpt shows the text around it instead of the start. Over a `HistorySource`, the index always holds the full text.
 
 ## Conversation Search or Work Log
 
@@ -264,22 +267,14 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 
 ### Migrating from the `scope='all'` default
 
-`scope` used to default to `'all'` and now defaults to `'conversation'`. Leaving it unset emits one `HarnessDeprecationWarning` per instance; the warning will be removed in the next breaking release. Pass `scope='all'` to keep store-wide search or `scope='conversation'` to accept the new default. To silence every harness deprecation at once:
-
-```python
-import warnings
-
-from pydantic_ai_harness import HarnessDeprecationWarning
-
-warnings.filterwarnings('ignore', category=HarnessDeprecationWarning)
-```
+`scope` used to default to `'all'` and now defaults to `'conversation'`. Pass `scope='all'` to keep store-wide search.
 
 ## Key options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
-| `scope` | `'conversation'` (unset warns) | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
+| `scope` | `'conversation'` | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |
 | `bm25_k1` | `1.5` | `HistorySource` only. BM25 term-frequency saturation. Lucene's `BM25Similarity` uses `1.2`. |

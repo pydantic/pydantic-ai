@@ -138,7 +138,7 @@ If the judge raises, or doesn't answer within `timeout` (default `5.0`) seconds,
 
 Pass `agent=` instead of `model=` to use your own judge agent, with its own instructions, settings or fallback models. It runs with the judge's instructions added and its own output type, so it can't have output validators.
 
-The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic.
+The judge's usage is added to the run's usage and counts toward the run's [`UsageLimits`](../agent.md#usage-limits). A judge request that would exceed them, or leave no room for the run's pending request, raises `UsageLimitExceeded` and ends the run, instead of falling back to the heuristic. With `count_tokens_before_request=True`, a judge model that can't count tokens, such as an `openai-codex:` or `openai-chatgpt:` model, is asked without the up-front count, and the token and cost limits are checked against its response instead.
 
 ### Your own detector
 
@@ -264,7 +264,7 @@ A `DetectedLoop` has:
 
 ## Durable execution
 
-What a run recorded lives in memory, in the instance `for_run` creates for that run. Under [durable execution](../durable_execution/overview.md) the recording and detection hooks (`after_model_request` and `before_model_request`) run in workflow code, so when Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same decisions. A handler runs there too, so keep it deterministic and free of I/O: log through the engine's workflow logger, or move I/O into a [durable capability operation](../capabilities/custom.md#durable-capability-operations). `LoopDetectedError` is an `AgentRunError`, so under Temporal it fails the workflow rather than the workflow task.
+What a run recorded lives on the run, in a run-scoped [`CapabilityState`](../capabilities/custom.md#per-run-state-isolation). Under [durable execution](../durable_execution/overview.md) the recording and detection hooks (`after_model_request` and `before_model_request`) run in workflow code, so when Temporal, DBOS, or Prefect replays a run, they run again in the same order over the journaled responses and reach the same decisions. A handler runs there too, so keep it deterministic and free of I/O: log through the engine's workflow logger, or move I/O into a [durable capability operation](../capabilities/custom.md#durable-capability-operations). `LoopDetectedError` is an `AgentRunError`, so under Temporal it fails the workflow rather than the workflow task.
 
 A response streams inside the durable model request unit (activity, step or task), and the workflow only sees it whole, so the checks within a response run on the whole response, in workflow code, and the stream isn't stopped early. `LoopJudge` never asks its model in workflow code, where that model call wouldn't be checkpointed and could be repeated on replay: only its heuristic runs there, which is deterministic. A `LoopDetector` of your own runs in workflow code too, so keep it deterministic and free of I/O, like a handler.
 

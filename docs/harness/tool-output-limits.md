@@ -132,7 +132,7 @@ the fallback runs.
 ### Per-tool overrides and filtering
 
 `per_tool` replaces the global band list for named tools (file reads to `head`, logs to
-`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all. `tool_filter` is its deprecated name and still works, with a warning.
+`tail`); `tools` (a `ToolSelector`) scopes which tools the capability touches at all.
 
 ```python
 from pydantic_ai import Agent
@@ -442,7 +442,10 @@ class OverflowStore(Protocol):
 A built-in `Summarize` call is a real request to the model, so its full usage (tokens and the
 request itself) folds into the run's `ctx.usage`, exactly like `SummarizingCompaction`. Its nested
 run receives the parent limits unchanged except that a finite request limit reserves one request for
-the pending parent request, and is filed under the parent run's `conversation_id`.
+the pending parent request, and is filed under the parent run's `conversation_id`. With
+`count_tokens_before_request=True`, a summary model that can't count tokens, such as an
+`openai-codex:` or `openai-chatgpt:` model, writes the summary without the up-front count, and the
+token and cost limits are checked against its response instead.
 
 By default `Summarize` inherits the running agent's model (`ctx.model`). Pass a model id or
 instance to `Summarize(model=...)` to override, or a `summarize` callable to bypass the
@@ -484,9 +487,9 @@ A fallback is recorded even when it cut nothing; the failed action's error is lo
 When no fallback produces a result, the return is unchanged and only `fallback_from` is recorded.
 
 A `Summarize` action without its own `summarize` callable makes an extra model call through a
-nested agent named `tool_output_limits`. It has its own `invoke_agent` and model spans only when agents
-are instrumented globally, with `Agent.instrument_all()`; an `Instrumentation` capability on your
-agent does not reach it.
+nested agent named `tool_output_limits`. It's traced under your run's instrumentation and
+`include_content` setting, whether that comes from `Agent.instrument_all()`, `agent.instrument` or an
+`Instrumentation` capability, since its prompt is the whole tool output.
 
 ## Edge cases
 
