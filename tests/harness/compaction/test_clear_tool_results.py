@@ -25,11 +25,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import CodeMode
-from pydantic_ai_harness.compaction import ClearToolResults, pin
+from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import compacted
 
 CLEARED = '[tool result cleared]'
+SUPERSEDED = '[superseded file read]'
 _BLOBS_CODE = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
 
 
@@ -518,6 +519,30 @@ class TestClearToolResultsTargeting:
         ]['properties']
         assert params['placeholder'] == snapshot({'title': 'Placeholder', 'type': 'string'})
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
+
+
+async def test_leaves_results_deduplicate_file_reads_cleared_and_the_other_way_round():
+    """Neither strategy clears a result the other cleared again, so a pass with nothing new to clear declines."""
+
+    def file_key(call: ToolCallPart) -> str | None:
+        return call.args_as_dict().get('path') if call.tool_name == 'read_file' else None
+
+    def read(tool_call_id: str, path: str) -> list[ModelMessage]:
+        return [_call('read_file', tool_call_id, f'{{"path": "{path}"}}'), _return('read_file', tool_call_id, path)]
+
+    clear = ClearToolResults[None](keep_pairs=2)
+    dedupe = DeduplicateFileReads[None](file_key=file_key)
+    messages: list[ModelMessage] = [_user('go'), *read('r1', 'a.py'), *read('r2', 'b.py'), *read('r3', 'a.py')]
+
+    cleared = await compacted(clear, messages)
+    assert _contents(cleared) == {'r1': CLEARED, 'r2': 'b.py', 'r3': 'a.py'}
+    # `r1` is superseded by `r3`, but `ClearToolResults` already cleared it.
+    assert await compacted(dedupe, cleared) is cleared
+
+    deduped = await compacted(dedupe, [*cleared, *read('r4', 'b.py')])
+    assert _contents(deduped) == {'r1': CLEARED, 'r2': SUPERSEDED, 'r3': 'a.py', 'r4': 'b.py'}
+    # `r1` and `r2` fall outside the two kept pairs, and both are already cleared.
+    assert await compacted(clear, deduped) is deduped
 
 
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])

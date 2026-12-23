@@ -11,7 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness.compaction._shared import cleared_return, compact_with_span, replace_returns
+from pydantic_ai_harness.compaction._shared import cleared_return, compact_with_span, has_cleared_mark, replace_returns
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import ValidatedToolArgs
@@ -109,6 +109,8 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
         )
         if target is None:
             return f'Not pruned: {tool_call_id!r} is not a result from your previous step.'
+        if has_cleared_mark(target):
+            return f'Not pruned: the result of {tool_call_id!r} was already cleared.'
         if cleared_return(target, content) is None:
             return f'Not pruned: the result of {tool_call_id!r} is structured data that cannot be replaced.'
         if len(content) >= len(str(target.content)):

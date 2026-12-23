@@ -908,14 +908,16 @@ per result, so this key tells a result `ClearToolResults` cleared with one apart
 def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:
     """*part* cleared with *placeholder*, or `None` if it is already cleared or can't be cleared.
 
-    A string placeholder recognizes its own clears by their content, as it always has. A function's
-    output differs per part, so its clears are recognized by their metadata marks instead, and a part
-    whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
+    A part carrying the cleared mark is already cleared, whichever strategy cleared it and with whatever
+    placeholder, so `ClearToolResults` and `DeduplicateFileReads` don't clear each other's results again.
+    A string placeholder also recognizes its own unmarked clears by their content, as it always has. A
+    function's output differs per part, so its clears are recognized by their metadata marks only, and a
+    part whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
     own output. An already cleared `run_code` result whose nested returns an older version left in place
     only gets those cleared.
     """
     if isinstance(placeholder, str):
-        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        done = has_cleared_mark(part) or (str(part.content) == placeholder and not _is_code_mode_result(part))
         return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
     metadata: object = {} if part.metadata is None else part.metadata
     if not is_str_dict(metadata) or not _has_clearable_type(part):

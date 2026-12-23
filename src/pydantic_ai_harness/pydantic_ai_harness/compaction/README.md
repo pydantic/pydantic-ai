@@ -493,7 +493,7 @@ agent = Agent(
 )
 ```
 
-The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, or a summary that is not shorter than the result.
+The replacement happens as soon as the call is accepted, in a hook after the tool runs, so it holds even when the run then ends or pauses for an approval. It persists in the run's message history as a cleared result does, and the tool call stays paired with it. Only results the model's latest response answered can be pruned, so the edit lands at the end of the history and the cached prefix before it is kept. The tool return tells the model when a call is refused: for an ID that is not one of those results, a typed result that `ClearToolResults` would also leave intact, a result that is already cleared, or a summary that is not shorter than the result.
 
 A prune isn't a compaction request: it edits the one result, and compaction on a later request works on the pruned history. `CompactionThreshold` and `ReportContextUsage` anchor their estimates on the [usage of the latest response](#what-counts-toward-the-fraction), which still counts the pruned result, so a prune lowers those estimates from the following response on. A prune emits a `compact_messages` [span](#tracing) with `compaction.strategy` set to `prune_tool_results` and `compaction.model_requested` set. The original result is not kept in the history; a [`TrajectoryJudge`](../trajectory_judge/) still reviews it, and with instrumentation that includes content, the tool's execution span still records it. A pruned Code Mode `run_code` result loses its nested returns too, as with `ClearToolResults`. A prune isn't a compaction, so it emits no `CompactionStartEvent` to cancel: to hold one back, skip the `prune_tool_result` call from a `before_tool_execute` hook by raising `SkipToolExecution` with the answer for the model, or require approval for it.
 
@@ -895,9 +895,11 @@ agent = Agent(
 `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest
 `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model
 to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and
-`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. `clear_tool_inputs=True`
-also blanks the cleared calls' arguments, and those calls lose their item ID (`ToolCallPart.id`) as
-a clamped part does. A `load_capability` call keeps its argument, which Pydantic AI reads to know
+`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A result another strategy
+already cleared, such as a read `DeduplicateFileReads` blanked as superseded, keeps its placeholder:
+the two strategies don't clear each other's results again, which would rewrite old messages and bust
+the prompt cache for nothing. `clear_tool_inputs=True` also blanks the cleared calls' arguments,
+and those calls lose their item ID (`ToolCallPart.id`) as a clamped part does. A `load_capability` call keeps its argument, which Pydantic AI reads to know
 which capability is loaded.
 
 `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are,

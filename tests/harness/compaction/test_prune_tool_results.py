@@ -260,6 +260,26 @@ class TestPruneToolResults:
         # The result is kept as it was; this agent has no deferred tools, so the run records `search_tools` as withdrawn.
         assert result.all_messages()[2].parts == [search, ToolAvailabilityDeltaPart(tools_removed=['search_tools'])]
 
+    async def test_refuses_a_result_already_cleared(self) -> None:
+        """A result a compaction strategy already cleared stays as it is, and the model is told why."""
+        content = 'id=doc-1 title=First line a placeholder function kept'
+        marks = {
+            'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+            'pydantic-ai-harness.compaction.cleared-by-placeholder-function.v1': True,
+        }
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('find the TODOs')]),
+            GREP,
+            ModelRequest(parts=[ToolReturnPart('grep', content, tool_call_id='g1', metadata=marks)]),
+        ]
+        script = Script([_prune('g1', 'doc-1'), DONE])
+
+        result = await _agent(script, PruneToolResults()).run(message_history=history)
+
+        returns = _returns(result.all_messages())
+        assert returns['g1'] == content
+        assert returns['p1'] == "Not pruned: the result of 'g1' was already cleared."
+
     async def test_refuses_a_summary_not_shorter_than_the_result(self) -> None:
         script = Script([GREP, _prune('g1', JUNK), DONE])
 
