@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import count
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
@@ -32,11 +33,15 @@ pytest.importorskip('psycopg')
 import anyio
 from pgtask import Client, JSONValue, Task, TaskDefinition, TaskRegistry, Worker
 from psycopg import AsyncConnection
+from psycopg.rows import TupleRow
 
 from pydantic_ai_harness.pgtask import PGTaskDurability
 
 from .pgtask._task import StepKey
 from .pgtask.conftest import pgtask_dsn  # noqa: F401  # pyright: ignore[reportUnusedImport]
+
+if TYPE_CHECKING:
+    AsyncConn = AsyncConnection[TupleRow]
 
 # A sequential engine runs `BackgroundTools`' calls in the foreground, which it warns about; its cell says so.
 pytestmark = pytest.mark.filterwarnings('ignore:`BackgroundTools` runs .* in the foreground:UserWarning')
@@ -118,6 +123,8 @@ class PGTaskEngine:
 
     dsn: str = field(repr=False)
     """Kept out of the repr, so a password in it never reaches a failing test's traceback."""
+    conn: AsyncConn = field(repr=False)
+    """One persistent autocommit connection shared across the suite's runs."""
     client: Client = field(repr=False)
     """Kept out of the repr too, as it holds the same DSN."""
     registry: TaskRegistry
@@ -165,26 +172,24 @@ class PGTaskEngine:
         there, so the later steps run live.
         """
         started = self.runs[run.id]
-        async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
-            if after is not None:
-                for name, occurrence in started.record[after:]:
-                    await conn.execute(
-                        'DELETE FROM pgtask.checkpoints WHERE task_id = %s AND step_name = %s AND occurrence = %s',
-                        (started.task_id, name, occurrence),
-                    )
-                    # The retry runs it again, after the steps kept.
-                    _STARTED[started.task_id].pop((name, occurrence))
+        if after is not None:
+            for name, occurrence in started.record[after:]:
+                await self.conn.execute(
+                    'DELETE FROM pgtask.checkpoints WHERE task_id = %s AND step_name = %s AND occurrence = %s',
+                    (started.task_id, name, occurrence),
+                )
+                # The retry runs it again, after the steps kept.
+                _STARTED[started.task_id].pop((name, occurrence))
         retained = set(await self._checkpoints(started))
         await self._attempt(started)
         return await self._engine_run(started, retained=retained)
 
     async def _make_due(self, run: _Run) -> None:
         """Make the task's pending attempt due now, so the worker claims it."""
-        async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
-            await conn.execute(
-                "UPDATE pgtask.tasks SET run_at = statement_timestamp() WHERE id = %s AND state = 'pending'",
-                (run.task_id,),
-            )
+        await self.conn.execute(
+            "UPDATE pgtask.tasks SET run_at = statement_timestamp() WHERE id = %s AND state = 'pending'",
+            (run.task_id,),
+        )
 
     async def _attempt(self, run: _Run) -> None:
         """Make the task's pending attempt due, and wait for the worker to claim it and for that attempt to fail.
@@ -196,24 +201,22 @@ class PGTaskEngine:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # real-wait: the worker is a native thread pool, so the task's state in Postgres is all there is to await
             while not await self._failed_attempt(run, attempts + 1):  # real-wait: see above
-                await anyio.sleep(0.05)  # real-wait: see above
+                await anyio.sleep(0.01)  # real-wait: see above
         assert len(run.outputs) == attempts + 1, 'pgtask did not claim an attempt of the task'
 
     async def _failed_attempt(self, run: _Run, attempt: int) -> bool:
         """Whether the task's attempt `attempt` has ended in a failure that pgtask will retry."""
-        async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
-            cursor = await conn.execute('SELECT attempt, state FROM pgtask.tasks WHERE id = %s', (run.task_id,))
-            row = await cursor.fetchone()
+        cursor = await self.conn.execute('SELECT attempt, state FROM pgtask.tasks WHERE id = %s', (run.task_id,))
+        row = await cursor.fetchone()
         assert row is not None
         return row == (attempt, 'pending')
 
     async def _checkpoints(self, run: _Run) -> list[StepKey]:
         """The task's stored checkpoints, in the order their steps started."""
-        async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
-            cursor = await conn.execute(
-                'SELECT step_name, occurrence FROM pgtask.checkpoints WHERE task_id = %s', (run.task_id,)
-            )
-            stored = [(name, occurrence) for name, occurrence in await cursor.fetchall()]
+        cursor = await self.conn.execute(
+            'SELECT step_name, occurrence FROM pgtask.checkpoints WHERE task_id = %s', (run.task_id,)
+        )
+        stored = [(name, occurrence) for name, occurrence in await cursor.fetchall()]
         return sorted(stored, key=_STARTED.get(run.task_id, {}).__getitem__)
 
     async def _engine_run(self, run: _Run, *, retained: set[StepKey]) -> EngineRun:
@@ -237,6 +240,7 @@ class PGTaskEngine:
         )
 
 
+@pytest.mark.xdist_group(name='harness-pgtask-suite')
 class TestPGTask(BuiltInEngineSuite):
     support = engine_table('pgtask').support
     recovery = engine_table('pgtask').recovery
@@ -250,14 +254,15 @@ class TestPGTask(BuiltInEngineSuite):
     async def engine(cls, pgtask_dsn: str) -> AsyncIterator[PGTaskEngine]:  # noqa: F811
         # pgtask's `Client` cannot be closed, so the class holds one for all of its runs.
         client = await Client.connect(pgtask_dsn, max_query_connections=1)
-        engine = PGTaskEngine(pgtask_dsn, client, TaskRegistry(queue_name=f'suite_{uuid4().hex[:12]}'))
-        worker = Worker(pgtask_dsn, engine.registry, concurrency=1, poll_interval=0.05, max_query_connections=4)
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(worker.run)
-            try:
-                yield engine
-            finally:
-                worker.shutdown()
+        async with await AsyncConnection.connect(pgtask_dsn, autocommit=True) as conn:
+            engine = PGTaskEngine(pgtask_dsn, conn, client, TaskRegistry(queue_name=f'suite_{uuid4().hex[:12]}'))
+            worker = Worker(pgtask_dsn, engine.registry, concurrency=1, poll_interval=0.01, max_query_connections=4)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(worker.run)
+                try:
+                    yield engine
+                finally:
+                    worker.shutdown()
 
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:

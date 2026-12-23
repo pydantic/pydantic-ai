@@ -550,41 +550,54 @@ def test_every_table_entry_names_a_capability():
     assert not stale, f'entries for capabilities that no longer exist: {sorted(stale)}'
 
 
-@pytest.mark.parametrize('provider', PROVIDERS)
-@pytest.mark.parametrize(
-    'name',
+_ALL_CASE_NAMES: list[str] = (
     sorted(CAPABILITIES.keys() - UNBUILDABLE)
     + sorted(AGENT_FEATURES)
     + sorted(RETRY_CASES)
     + sorted(VARIANTS)
-    + sorted(LOADED_CAPABILITY_CASES),
+    + sorted(LOADED_CAPABILITY_CASES)
 )
+
+
+@pytest.mark.parametrize('name', _ALL_CASE_NAMES)
 async def test_conversation_only_appends(
-    name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
 ):
-    if reason := UNSUPPORTED.get((name, provider)):
-        pytest.skip(reason)
     if name.startswith('ui:') and not ui_imports_successful():  # pragma: lax no cover
         pytest.skip('ag-ui-protocol not installed')
-    if name in AGENT_FEATURES:
-        capabilities, scenario = [], AGENT_FEATURES[name]
-    elif name in LOADED_CAPABILITY_CASES:
-        build, scenario = LOADED_CAPABILITY_CASES[name]
-        capabilities = build()
-    elif name in RETRY_CASES:
-        scenario, nudged = RETRY_CASES[name]
-        capabilities = [_RequestScopedNudge()] if nudged else []
-    elif name in VARIANTS:
-        fixture, scenario = VARIANTS[name]
-        capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, tmp_path)
-    else:
-        case = CASES[name]
-        skip_unless_installed(name, case.requires)
-        capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, tmp_path)
-        scenario = Scenario()
-    clock = inject_clock(monkeypatch)
-    result = await run_conversation(provider, capabilities, scenario, clock)
-    check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids)
+    if (
+        name not in AGENT_FEATURES
+        and name not in LOADED_CAPABILITY_CASES
+        and name not in RETRY_CASES
+        and name not in VARIANTS
+    ):
+        skip_unless_installed(name, CASES[name].requires)
+    for provider in PROVIDERS:
+        if UNSUPPORTED.get((name, provider)):
+            continue
+        provider_dir = tmp_path / provider
+        provider_dir.mkdir()
+        if name in AGENT_FEATURES:
+            capabilities, scenario = [], AGENT_FEATURES[name]
+        elif name in LOADED_CAPABILITY_CASES:
+            build, scenario = LOADED_CAPABILITY_CASES[name]
+            capabilities = build()
+        elif name in RETRY_CASES:
+            scenario, nudged = RETRY_CASES[name]
+            capabilities = [_RequestScopedNudge()] if nudged else []
+        elif name in VARIANTS:
+            fixture, scenario = VARIANTS[name]
+            capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
+        else:
+            case = CASES[name]
+            capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, provider_dir)
+            scenario = Scenario()
+        with monkeypatch.context() as mp:
+            clock = inject_clock(mp)
+            result = await run_conversation(provider, capabilities, scenario, clock)
+        check_conversation(
+            name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids
+        )
 
 
 def _chat_tool(name: str) -> dict[str, Any]:

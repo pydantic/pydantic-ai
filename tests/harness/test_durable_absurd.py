@@ -13,8 +13,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -108,17 +107,21 @@ class AbsurdEngine:
 
     dsn: str = field(repr=False)
     """Kept out of the repr, so a password in it never reaches a failing test's traceback."""
+    conn: AsyncConn = field(repr=False)
+    """One persistent autocommit connection shared across the suite's runs."""
+    queue: str
+    """One shared queue per suite run; each case's task has its own `task_id`."""
     name: str = 'absurd'
     runs: dict[str, _Run] = field(default_factory=dict[str, _Run])
     """The tasks the suite started, by task id."""
+    _client_instance: AsyncAbsurd = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._client_instance = AsyncAbsurd(self.conn, queue_name=self.queue)
+        self._client_instance.register_task(name=_TASK)(self._handle)
 
     def durability(self) -> AbsurdDurability[None]:
         return AbsurdDurability[None]()
-
-    @asynccontextmanager
-    async def _connect(self) -> AsyncGenerator[AsyncConn]:
-        async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
-            yield conn
 
     async def _handle(self, params: JsonValue, ctx: AsyncTaskContext) -> JsonValue:
         """The task's handler, which every attempt runs: the agent, then a failure that makes Absurd retry the task."""
@@ -133,25 +136,22 @@ class AbsurdEngine:
         run.outputs.append(output)
         raise _Recover
 
-    def _client(self, conn: AsyncConn, queue: str) -> AsyncAbsurd:
-        client = AsyncAbsurd(conn, queue_name=queue)
-        client.register_task(name=_TASK)(self._handle)
-        return client
-
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
-        queue = f'suite_{uuid.uuid4().hex[:12]}'
-        async with self._connect() as conn:
-            client = self._client(conn, queue)
-            await client.create_queue()
-            # No delay between attempts, and enough of them for the suite to recover the run more than once.
-            spawned = await client.spawn(
-                _TASK, None, max_attempts=10, retry_strategy={'kind': 'fixed', 'base_seconds': 0}
-            )
-            run = self.runs[spawned['task_id']] = _Run(queue, spawned['task_id'], agent, prompt)
-            await self._attempt(client, run)
-            engine_run = await self._engine_run(conn, run, ran_again=False)
-            run.record = [name for name, _ in await self._checkpoints(conn, run)]
-            return engine_run
+        # No delay between attempts, and enough of them for the suite to recover the run more than once.
+        spawned = await self._client_instance.spawn(
+            _TASK, None, max_attempts=10, retry_strategy={'kind': 'fixed', 'base_seconds': 0}
+        )
+        run = self.runs[spawned['task_id']] = _Run(self.queue, spawned['task_id'], agent, prompt)
+        await self._attempt(self._client_instance, run)
+        engine_run = await self._engine_run(self.conn, run, ran_again=False)
+        run.record = [name for name, _ in await self._checkpoints(self.conn, run)]
+        return engine_run
+
+    async def cancel_all_runs(self) -> None:
+        """Cancel all active retryable tasks in the shared queue during per-test teardown."""
+        for task_id in list(self.runs):
+            await self._client_instance.cancel_task(task_id)
+            self.runs.pop(task_id, None)
 
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         """Let Absurd retry the task, which runs the handler again from the checkpoints stored in PostgreSQL.
@@ -160,22 +160,19 @@ class AbsurdEngine:
         there, so the later steps run live.
         """
         started = self.runs[run.id]
-        async with self._connect() as conn:
-            if after is not None:
-                await conn.execute(
-                    sql.SQL('DELETE FROM absurd.{} WHERE task_id = %s AND NOT checkpoint_name = ANY(%s)').format(
-                        sql.Identifier(f'c_{started.queue}')
-                    ),
-                    (started.task_id, started.record[:after]),
-                )
-            await self._attempt(self._client(conn, started.queue), started)
-            return await self._engine_run(conn, started, ran_again=after is None)
+        if after is not None:
+            await self.conn.execute(
+                sql.SQL('DELETE FROM absurd.{} WHERE task_id = %s AND NOT checkpoint_name = ANY(%s)').format(
+                    sql.Identifier(f'c_{started.queue}')
+                ),
+                (started.task_id, started.record[:after]),
+            )
+        await self._attempt(self._client_instance, started)
+        return await self._engine_run(self.conn, started, ran_again=after is None)
 
     async def close(self) -> None:
-        """Drop the queue of every task the suite started."""
-        async with self._connect() as conn:
-            for queue in {run.queue for run in self.runs.values()}:
-                await AsyncAbsurd(conn, queue_name=queue).drop_queue()
+        """Drop the suite's shared queue and clear its state."""
+        await self._client_instance.drop_queue()
         self.runs.clear()
 
     async def _attempt(self, client: AsyncAbsurd, run: _Run) -> None:
@@ -224,6 +221,7 @@ class AbsurdEngine:
         )
 
 
+@pytest.mark.xdist_group(name='harness-absurd-suite')
 class TestAbsurd(BuiltInEngineSuite):
     support = engine_table('absurd').support
     recovery = engine_table('absurd').recovery
@@ -235,9 +233,19 @@ class TestAbsurd(BuiltInEngineSuite):
     @pytest.fixture(scope='class')
     @classmethod
     async def engine(cls, db_dsn: str) -> AsyncIterator[AbsurdEngine]:  # noqa: F811
-        engine = AbsurdEngine(db_dsn)
-        yield engine
-        await engine.close()
+        queue = f'suite_{uuid.uuid4().hex[:12]}'
+        async with await AsyncConnection.connect(db_dsn, autocommit=True) as conn:
+            engine = AbsurdEngine(db_dsn, conn, queue)
+            await engine._client_instance.create_queue()  # pyright: ignore[reportPrivateUsage]
+            try:
+                yield engine
+            finally:
+                await engine.close()
+
+    @pytest.fixture(autouse=True)
+    async def _cleanup_tasks(self, engine: AbsurdEngine) -> AsyncIterator[None]:
+        yield
+        await engine.cancel_all_runs()
 
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:

@@ -30,7 +30,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.ui.copy_response import copy_command, response_texts
+from pydantic_ai_pax.ui.copy_response import response_texts, run_copy_command
 from pydantic_ai_pax.ui.prompt import text_clipboard
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.text_clipboard import ClipboardCommand
@@ -62,7 +62,7 @@ def copied(args: list[str], messages: list[ModelMessage] = HISTORY) -> tuple[str
         clipboard.append(text)
         return True
 
-    return copy_command(args, messages=messages, copy=copy), clipboard
+    return run_copy_command(args, messages=messages, copy=copy), clipboard
 
 
 class _Terminal(io.StringIO):
@@ -79,7 +79,7 @@ def test_copies_the_latest_response_with_text_without_thinking_or_tool_calls() -
 
 def test_copies_control_characters_escaped_and_other_text_as_it_is() -> None:
     reply, clipboard = copied([], [ModelResponse(parts=[TextPart('run `ls`\x1b[201~\r\n\u202eabc')])])
-    assert clipboard == ['run `ls`\\x1b[201~\\x0d\n\\x202eabc']
+    assert clipboard == ['run `ls`\\x1b[201~\\x0d\n\\u202eabc']
     assert reply == 'Copied the last response (31 characters).'
     prose = '100\u00a0%\u3000\u202fdone\tnow\u200d'
     assert copied([], [ModelResponse(parts=[TextPart(prose)])])[1] == [prose]
@@ -98,7 +98,7 @@ def test_empty_conversation_copies_nothing() -> None:
 
 
 def test_says_so_when_nothing_could_take_the_text() -> None:
-    reply = copy_command(['2'], messages=HISTORY, copy=lambda text: False)
+    reply = run_copy_command(['2'], messages=HISTORY, copy=lambda text: False)
     assert reply == (
         "Couldn't copy response 2 from the end: "
         'Pax found no clipboard command here, and no terminal to ask to copy over OSC 52.'
