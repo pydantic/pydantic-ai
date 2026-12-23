@@ -890,6 +890,10 @@ class TestToolset:
         await agent.run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         assert offered == [{'load_capability'}]
 
+
+class TestDeferredLoad:
+    """A `RepoContext` with `defer_loading=True` that the model loads mid-run prepares the run in `on_activate`."""
+
     async def test_a_copy_loaded_mid_run_loads_its_files_when_it_is_loaded(self, tmp_path: Path) -> None:
         """A deferred `RepoContext` misses `before_run`, so it loads the autoloaded files in `on_activate`."""
         _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
