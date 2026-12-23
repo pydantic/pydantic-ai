@@ -1008,7 +1008,7 @@ class TestRunControls:
 
         worker = Agent(FunctionModel(worker_fn), name='worker')
 
-        # The parent's token limit stops the child before this runs.
+        # The parent's spend limit, on tokens or cost, stops the child before this runs.
         @worker.tool_plain
         def act() -> str:  # pragma: no cover
             ran.append('act')
