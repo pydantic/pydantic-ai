@@ -227,8 +227,8 @@ class SessionTelemetry:
 
     def pytest_fixture_post_finalizer(self, fixturedef: pytest.FixtureDef[object]) -> None:
         """Fixtures are torn down one after another, so each took the time since the one before it was done."""
-        # A parametrized shared fixture is torn down in the setup of the test that needs its next value. No hook marks the
-        # start of that teardown, so it only counts towards the setup phase.
+        # A parametrized shared fixture is torn down in the setup of the test that needs its next value. No hook marks
+        # the start of that teardown, so it only counts towards the setup phase.
         if self._teardown_mark is None:
             return
         now = perf_counter()
@@ -261,15 +261,19 @@ class SessionTelemetry:
             flush=True,
         )
 
+    def _start_phase(self) -> _Snapshot:
+        now = _snapshot()
+        if now.wall - self._previous.wall >= _SHOWN_GAP_SECONDS:
+            self._announce(self._add_phase('other work before the next step', self._previous, now))
+        self._previous = now
+        return now
+
     def _on_collection(self, phase: Literal['start', 'stop'], info: dict[str, int]) -> None:
         """A `gc.callbacks` entry, there only from the last test on."""
         if info['generation'] != 2:
             return
         if phase == 'start':
-            now = _snapshot()
-            if now.wall - self._previous.wall >= _SHOWN_GAP_SECONDS:
-                self._announce(self._add_phase('other work before a collection', self._previous, now))
-            self._previous = now
+            self._start_phase()
         else:
             name = f'full collection of {info["collected"]} objects'
             self._announce(self._add_phase(name, self._previous, _snapshot()))
@@ -277,7 +281,7 @@ class SessionTelemetry:
     @pytest.hookimpl(wrapper=True, trylast=True)
     def pytest_sessionfinish(self) -> Generator[None, object, object]:
         """Innermost, so a worker's report is ready when `pytest-xdist` sends it, and the summary has the controller's."""
-        start = _snapshot()
+        start = self._start_phase()
         try:
             return (yield)
         finally:

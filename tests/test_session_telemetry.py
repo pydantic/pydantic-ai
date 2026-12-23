@@ -203,14 +203,31 @@ def test_every_shutdown_step_is_logged_as_it_ends(run: RunPytest, pytester: pyte
     assert gc.callbacks == callbacks
 
 
-def test_shutdown_work_before_a_collection_is_reported(run: RunPytest, pytester: pytest.Pytester):
+def test_shutdown_work_between_the_steps_is_reported_once(run: RunPytest, pytester: pytest.Pytester):
     conftest = pytester.path / 'conftest.py'
-    unconfigure = 'def pytest_unconfigure():\n    advance(7)\n    __import__("gc").collect()\n    advance(2)\n'
-    conftest.write_text(f'{conftest.read_text(encoding="utf-8")}\n{CLOCK}\n{unconfigure}', encoding='utf-8')
+    hooks = """
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop():
+    try:
+        return (yield)
+    finally:
+        advance(5)
+
+def pytest_sessionfinish():
+    advance(3)
+
+def pytest_unconfigure():
+    advance(7)
+    __import__('gc').collect()
+    advance(2)
+"""
+    conftest.write_text(f'{conftest.read_text(encoding="utf-8")}\n{CLOCK}\n{hooks}', encoding='utf-8')
     result = run('def test_nothing():\n    pass\n')
-    steps = re.findall(r'main: (.+?)(?: of \d+ objects)? took (\S+)s', result.stderr.str())
-    assert steps[-3:] == [
-        ('other work before a collection', '7.0'),
+    assert re.findall(r'main: (.+?)(?: of \d+ objects)? took (\S+)s', result.stderr.str()) == [
+        ('teardown of the last test and the shared fixtures', '0.0'),
+        ('other work before the next step', '5.0'),
+        ('session finish hooks', '3.0'),
+        ('other work before the next step', '7.0'),
         ('full collection', '0.0'),
         ('rest of the unconfigure step', '2.0'),
     ]
