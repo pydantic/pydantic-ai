@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from pydantic_ai._capability_state import outside_for_run
 from pydantic_ai._run_context import AgentDepsT, RunContext, running_capability_code
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
@@ -153,7 +154,8 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
         # the wrapper's, as in the rest of this capability's code.
         if ctx._own_capability() is None:  # pyright: ignore[reportPrivateUsage]
             ctx = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
-        with running_capability_code(ctx):
+        # The factory isn't this capability's `for_run`, so it may use state on every step, the first one included.
+        with outside_for_run(), running_capability_code(ctx):
             capability = self.capability_func(ctx)
             if inspect.isawaitable(capability):
                 capability = await capability
