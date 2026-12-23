@@ -151,6 +151,13 @@ async def test_the_kept_tail_is_not_counted() -> None:
     assert part.replaced_authority == 'user'
 
 
+@pytest.mark.parametrize('ceiling', ['user', 'none'])
+async def test_a_lowered_handler_caps_it_at_its_own_authority(ceiling: Authority) -> None:
+    """The capability wrote the summary, so a summary of the user's turns stands for no more than the capability."""
+    part = await compacted_part(user_turns(), KeepLast().with_authority(ceiling))
+    assert part.replaced_authority == ceiling
+
+
 @pytest.mark.parametrize(
     'stated, expected',
     [

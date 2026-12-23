@@ -446,7 +446,8 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
     `CompactionResult.part`, the summary standing in for the history it replaced, is the one `CompactionPart` it can
     add: core checks that part as a compaction's, and a request-side one is sent as data with no authority. It may
     also put back an emptied copy of a dynamic system prompt's statement it was given (see
-    `emptied_standing_statements`), which says nothing.
+    `emptied_standing_statements`), which says nothing. The part's `replaced_authority` is capped at the capability's
+    authority, since it wrote the summary.
     """
     held = _held_to_ceiling(ctx, 'compact_history')
     if held is None:
@@ -463,6 +464,9 @@ async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
         standing = _leading_standing_system_prompt(result.messages)
         allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
         hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
+        # The capability wrote the summary, so it stands for no more than the capability's authority.
+        stated = result.part.replaced_authority
+        result.part.replaced_authority = held[1] if stated is None else _lower_authority(stated, held[1])
     return result
 
 

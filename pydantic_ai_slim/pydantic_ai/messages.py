@@ -4866,7 +4866,8 @@ class CompactionPart:
     with, `'none'` for each provider-native tool result in the responses it replaced, and this field of each earlier
     compaction part it replaced. The model's own output, such as its text
     and tool calls, adds nothing: it was written from parts that are counted, in the replaced history or before it.
-    A value the hook set itself is only ever lowered.
+    A value the hook set itself is only ever lowered, and a capability below `'operator'` that compacted caps it at
+    its own authority, since it wrote the summary.
 
     Never sent to the model, and left out of the serialized part when `None`. Equality leaves it out too: it says
     where the replaced history came from rather than what the part is, so a compacted history compares as it did
