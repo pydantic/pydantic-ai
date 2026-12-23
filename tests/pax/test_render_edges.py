@@ -30,7 +30,6 @@ from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
 from pydantic_ai_pax.ui.rendering.rendering import render_markdown
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 from tests.conftest import no_leaked_tasks
 
 
@@ -363,15 +362,11 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
 
 
 # Joined emoji, Persian with a non-joiner, and Hebrew and Arabic with direction marks show as written. The bidi
-# override and isolate that could reorder a span, and a real control, stay escaped.
+# override and isolate that could reorder a span, a real control, and an invisible tag beyond U+FFFF stay escaped,
+# each at its full width, so `\u202e` can't read as the escape `\x20` and the text `2e`.
 _JOINED = '👨\u200d👩\u200d👧 می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا'
-_HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07'
-_HOSTILE_ESCAPED = '\\u202eevil\\u202c \\u2066x\\u2069 \\x07'
-
-
-def test_an_escape_reads_the_same_at_any_width() -> None:
-    r"""A code point above U+00FF is escaped at its full width, so U+202E can't read as `\x20` and the text `2e`."""
-    assert terminal_text('\x07\u202e\U000e0001') == '\\x07\\u202e\\U000e0001'
+_HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07 \U000e0001'
+_HOSTILE_ESCAPED = '\\u202eevil\\u202c \\u2066x\\u2069 \\x07 \\U000e0001'
 
 
 @pytest.mark.parametrize('path', ['streamed answer', 'replayed answer'])
