@@ -1113,7 +1113,7 @@ class ReportCaseRenderer:
 
     def build_base_table(self, title: str) -> Table:
         """Build and return a Rich Table for the diff output."""
-        table = Table(title=Text(title), show_lines=True)
+        table = Table(title=Text(title, style='table.title'), show_lines=True)
         table.add_column('Case ID', style='bold')
         if self.include_input:
             table.add_column('Inputs', overflow='fold')
@@ -1822,7 +1822,7 @@ def _render_analysis(
 
 
 def _render_confusion_matrix(analysis: ConfusionMatrix) -> RenderableType:
-    table = Table(title=Text(analysis.title), show_lines=True)
+    table = Table(title=Text(analysis.title, style='table.title'), show_lines=True)
     table.add_column(Text('Expected \\ Predicted'), style='bold')
     for label in analysis.class_labels:
         table.add_column(Text(label), justify='right')
@@ -1855,7 +1855,7 @@ def _render_line_plot(analysis: LinePlot) -> RenderableType:
 
 
 def _render_table_result(analysis: TableResult) -> RenderableType:
-    table = Table(title=Text(analysis.title), show_lines=True)
+    table = Table(title=Text(analysis.title, style='table.title'), show_lines=True)
     for col in analysis.columns:
         table.add_column(Text(col))
     for row in analysis.rows:

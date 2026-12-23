@@ -1,7 +1,7 @@
 from __future__ import annotations as _annotations
 
 from dataclasses import dataclass, replace
-from io import BytesIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
 
 import pytest
 from pydantic import BaseModel
@@ -1588,6 +1588,37 @@ async def test_render_metadata_panel_shows_bracketed_report_name_verbatim():
 ┃ Case ID ┃ Duration ┃
 ┡━━━━━━━━━╇━━━━━━━━━━┩
 └─────────┴──────────┘
+""")
+
+
+async def test_print_styles_plain_table_titles():
+    """Plain summary and `TableResult` titles keep Rich's italic `table.title` style on a terminal.
+
+    Rich applies that style only to string titles, so `Text` titles must carry `style='table.title'`
+    explicitly or plain titles lose their italics.
+    """
+    report = EvaluationReport(
+        name='plain_report',
+        cases=[],
+        analyses=[TableResult(title='Summary', columns=['Metric'], rows=[['accuracy']])],
+    )
+    console = Console(file=StringIO(), width=120, force_terminal=True, color_system='standard')
+
+    report.print(console=console)
+
+    assert trim_trailing_whitespace(console.file.getvalue()) == snapshot("""\
+\x1b[3m Evaluation Summary:  \x1b[0m
+\x1b[3m     plain_report     \x1b[0m
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃\x1b[1m \x1b[0m\x1b[1mCase ID\x1b[0m\x1b[1m \x1b[0m┃\x1b[1m \x1b[0m\x1b[1mDuration\x1b[0m\x1b[1m \x1b[0m┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+\x1b[3m  Summary   \x1b[0m
+┏━━━━━━━━━━┓
+┃\x1b[1m \x1b[0m\x1b[1mMetric  \x1b[0m\x1b[1m \x1b[0m┃
+┡━━━━━━━━━━┩
+│ accuracy │
+└──────────┘
 """)
 
 
