@@ -41,6 +41,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ThinkingLevel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     FileEntry,
@@ -58,6 +59,13 @@ from pydantic_ai_harness.sub_agents import (
     TaskControl,
 )
 from pydantic_ai_harness.sub_agents._disk import ParsedAgent, parse_agent_markdown
+# The run-ID binding of the resume exemption is a second defense behind clearing it in each sub-agent's run, so no
+# public surface isolates it: only these tests reach into it (see `TestResumingUntrustedTasks`).
+from pydantic_ai_harness.sub_agents._toolset import (
+    _approved_resume,  # pyright: ignore[reportPrivateUsage]
+    _check_untrusted_run,  # pyright: ignore[reportPrivateUsage]
+    _resume_exemption,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.harness.conftest import Instrumented
 from tests.harness.sub_agents._sent import AGENT_TASK_INSTRUCTIONS
 from tests.harness.sub_agents.test_task_control import call, scripted, task_id_in, text as reply, tool_returns
@@ -1589,10 +1597,11 @@ def _answering(
     return handle
 
 
-def _resuming(child_answers: list[int]) -> FunctionModel:
+def _resuming(child_answers: list[int], child_exemptions: list[tuple[str, str] | None] | None = None) -> FunctionModel:
     """As the parent, delegates to `researcher`, messages the finished task, then repeats what that returned.
 
-    As the sub-agent, which inherits it, answers with how many times it has run.
+    As the sub-agent, which inherits it, answers with how many times it has run, recording in `child_exemptions` the
+    resume exemption each of its runs sees.
     """
 
     def respond(messages: list[ModelMessage]) -> ModelResponse:
@@ -1600,6 +1609,8 @@ def _resuming(child_answers: list[int]) -> FunctionModel:
         assert isinstance(first, ModelRequest)
         if not any(isinstance(part, UserPromptPart) and part.content == 'Go.' for part in first.parts):
             child_answers.append(len(messages))
+            if child_exemptions is not None:
+                child_exemptions.append(_approved_resume.get())
             return reply(f'answer {len(child_answers)}')
         returns = tool_returns(messages)
         if not returns:
@@ -1688,10 +1699,11 @@ class TestResumingUntrustedTasks:
     async def test_the_resume_an_approved_message_makes_is_not_asked_about_again(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
         child_answers: list[int] = []
+        child_exemptions: list[tuple[str, str] | None] = []
         asked: list[tuple[str, object]] = []
         delegations = _DelegateCalls()
         agent = Agent(
-            _resuming(child_answers),
+            _resuming(child_answers, child_exemptions),
             output_type=[str, DeferredToolRequests],
             capabilities=[
                 SubAgents(agent_folders='agents', untrusted_agents='ask', task_control=TaskControl()),
@@ -1709,6 +1721,8 @@ class TestResumingUntrustedTasks:
         assert resumes == [delegations.call_ids[-1]]
         assert [tool_name for tool_name, _ in asked] == ['delegate_task', 'message_task']
         assert len(child_answers) == 2
+        # Neither run of the sub-agent inherits the exemption, so no delegation it makes could use it.
+        assert child_exemptions == [None, None]
 
     async def test_resuming_a_trusted_task_asks_no_one(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
@@ -1727,3 +1741,22 @@ class TestResumingUntrustedTasks:
         # A plain `str` run can't surface an approval, so it finishing shows no call was held.
         assert result.output.endswith('answer 2')
         assert len(delegations.call_ids) == 2 and delegations.call_ids[-1].endswith('-resume')
+
+    def test_an_exemption_applies_only_in_the_run_that_made_it(self) -> None:
+        """The resume exemption lets through only the call it names, in the run that made it.
+
+        This calls the private helpers because the run-ID binding is a second defense behind clearing the exemption in
+        each sub-agent's run, and the public surface can't isolate it: a run that could reuse the call ID is a
+        sub-agent's, which never sees the exemption.
+        """
+
+        def call_in(run_id: str) -> RunContext[object]:
+            return RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id=run_id, tool_call_id='c1-resume')
+
+        with _resume_exemption(('parent', 'c1-resume')):
+            # Another run that reproduces the call ID is asked, as for any call.
+            with pytest.raises(ApprovalRequired):
+                _check_untrusted_run(call_in('child'), 'researcher')
+            assert _check_untrusted_run(call_in('parent'), 'researcher') is None
+        with pytest.raises(ApprovalRequired):
+            _check_untrusted_run(call_in('parent'), 'researcher')
