@@ -1,4 +1,7 @@
-"""`fake_home()` hands tests the isolated home directory and refuses any other (#19854)."""
+"""`fake_home()` hands tests the isolated home directory and refuses any other (#19854).
+
+Not VCR tests: `fake_home()` is local test infrastructure and makes no model request.
+"""
 
 from pathlib import Path
 
@@ -17,7 +20,7 @@ def test_fake_home_refuses_a_home_outside_the_suites_temporary_directory(
 ) -> None:
     real = tmp_path_factory.getbasetemp().parent / 'real-home'
     monkeypatch.setenv('HOME', str(real))
-    with pytest.raises(RuntimeError, match='Refusing to use .* as the test home directory'):
+    with pytest.raises(RuntimeError, match=r'Refusing to use .* as the test home directory'):
         fake_home()
 
 
