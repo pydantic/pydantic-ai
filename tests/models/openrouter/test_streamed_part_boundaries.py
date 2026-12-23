@@ -7,8 +7,6 @@ on an ended part (#19869). Mock-based rather than VCR — no recorded OpenRouter
 
 from __future__ import annotations as _annotations
 
-from typing import Any
-
 import pytest
 
 from pydantic_ai import ModelRequest, PartDeltaEvent, PartEndEvent, TextPart, ThinkingPart
@@ -67,7 +65,7 @@ async def test_openrouter_reasoning_details_interleaved_with_text(
     """Resumed text or reasoning after the other kind starts a new part, never a delta on an ended part (#19869)."""
 
     def chunk(kind: str, content: str, *, finish_reason: str | None = None) -> ChatCompletionChunk:
-        delta: dict[str, Any] = {'role': 'assistant', 'content': '' if kind == 'reasoning' else content}
+        delta: dict[str, object] = {'role': 'assistant', 'content': '' if kind == 'reasoning' else content}
         if kind == 'reasoning':
             delta['reasoning_details'] = [{'type': 'reasoning.text', 'text': content, 'format': 'unknown', 'index': 0}]
         return _OpenRouterChatCompletionChunk.model_validate(
