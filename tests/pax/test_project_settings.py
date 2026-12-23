@@ -61,7 +61,7 @@ from pydantic_ai_pax.runtime.project_instructions import (
 )
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
-from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY, INSTRUCTIONS_CHANGE_MID_RUN
 from tests.pax.test_headless import untrusted_notice
 
 
@@ -767,6 +767,7 @@ async def test_project_instructions_are_stated_once_whatever_the_run_starts_from
     assert len(project_states(result.all_messages())) == 1
 
 
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_project_instructions_are_stated_again_after_a_compaction() -> None:
     """A compaction drops the statement, and the next request states the text again in full.
 
