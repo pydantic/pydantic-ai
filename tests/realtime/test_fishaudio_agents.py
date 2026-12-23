@@ -355,6 +355,7 @@ async def test_profile_flags_are_honest() -> None:
             'async_tool_call_mode': 'never',
             'audio_input_sample_rate': 24000,
             'audio_output_sample_rate': 24000,
+            'context_reaches_tool_result_reply': True,
             'context_window': None,
             'emits_input_speech_events': False,
             'image_input_requires_response': False,
@@ -379,6 +380,7 @@ async def test_profile_flags_are_honest() -> None:
             'supports_tool_updates': False,
             'supports_webrtc': False,
             'synthesizes_turn_boundary': True,
+            'webrtc_attach_applies_instructions': True,
         }
     )
 
