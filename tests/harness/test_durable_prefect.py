@@ -14,11 +14,13 @@ import asyncio
 import itertools
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID
 
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import now_utc, override_now_utc
 from pydantic_ai.durable_exec.conformance import EngineRun
 
 from ..capability_cases import DURABLE_PREFECT, engine_table
@@ -108,14 +110,22 @@ class PrefectEngine:
         first: asyncio.Future[tuple[UUID, str | BaseException]] = asyncio.Future()
         attempts = 0
         started: _Flow | None = None
+        # The clock this run stamps with, fixed on the first attempt: a retry in a later hour would otherwise
+        # stamp `LogfireMCP`'s current-hour instruction differently, miss the model-request cache key, and
+        # re-run every unit from the first model request on (#18364). The product fix is tracked separately.
+        pinned_now: datetime | None = None
 
         # The flow returns nothing to persist: its output, which may be an error, goes to the suite directly.
         @flow(name=f'{agent.name}_suite', retries=1, retry_delay_seconds=0)
         async def run_agent() -> None:
-            nonlocal attempts
+            nonlocal attempts, pinned_now
             attempts += 1
+            if pinned_now is None:
+                pinned_now = now_utc()
+            fixed_now = pinned_now
             try:
-                output: str | BaseException = (await agent.run(prompt)).output
+                with override_now_utc(lambda: fixed_now):
+                    output: str | BaseException = (await agent.run(prompt)).output
             # No case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623).
             except Exception as error:  # pragma: lax no cover
                 output = error
