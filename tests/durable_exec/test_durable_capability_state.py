@@ -595,12 +595,14 @@ class _Picks(AbstractCapability[None]):
         return CombinedCapability([run]) if self.in_container else run
 
     async def before_run(self, ctx: RunContext[None]) -> None:
-        if self.origin is not None and self.seed:
+        # Only the run copy's hooks run, and it always has an `origin`.
+        assert self.origin is not None
+        if self.seed:
             self.origin.names(ctx).items.append('seeded')
 
     async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
-        if self.origin is not None:
-            self.origin.reports.append(list(self.origin.names(ctx).items))
+        assert self.origin is not None
+        self.origin.reports.append(list(self.origin.names(ctx).items))
         return result
 
 
