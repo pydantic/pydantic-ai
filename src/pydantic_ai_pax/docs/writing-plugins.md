@@ -1257,9 +1257,7 @@ depend on deps, such as an inline `NativeCompaction()`, or construct a deps-type
 one stored from `get_capabilities`, so it infers as `object` here),
 `model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
 recorded as `ConversationSummary.model`, for comparing against saved summaries), and `await resolved_model()`
-is what the next prompt actually runs on. `coder`'s tool-result clearing doesn't answer the manual
-request `compact_history` makes, so with the `compaction` plugin off, pass a strategy in `capabilities`
-or bind one. A capability that selects a model, such as
+is what the next prompt actually runs on. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,

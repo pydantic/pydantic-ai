@@ -1376,7 +1376,15 @@ _COMPACTS = pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
         ),
         pytest.param('tokens', False, 60_000, 'found', None, id='open-threshold-alone-under-ceiling'),
         pytest.param('tokens', False, 145_000, 'found', None, id='open-threshold-alone-merged-under-ceiling'),
-        pytest.param('tokens', False, 185_000, 'found', None, id='open-threshold-alone-past-ceiling'),
+        pytest.param(
+            'tokens',
+            False,
+            185_000,
+            'found',
+            'clear_tool_results',
+            id='open-threshold-alone-past-ceiling',
+            marks=_COMPACTS,
+        ),
         pytest.param(
             'default', True, 175_000, 'found', 'summarizing', id='default-threshold-under-ceiling', marks=_COMPACTS
         ),
@@ -1393,12 +1401,11 @@ async def test_coder_clears_past_a_threshold_only_in_large_batches(
     oldest_result: str,
     handler: str | None,
 ) -> None:
-    """Past Coder's own threshold, its `ClearToolResults` clears only in large batches, and past others not at all.
+    """Past a threshold, Coder's `ClearToolResults` clears only in large batches, or leaves an open one to a summarizer.
 
     Coder waits until clearing frees a quarter of the history or the history passes 90% of the window.
-    A summarizer can serve an open request or one merged with its own, but not Coder's request alone. An open
-    request, also one Coder's own was merged into, goes to the strategies next to Coder, so with none it compacts
-    nothing.
+    A summarizer can serve an open request or one merged with its own, but not Coder's request alone. With a
+    summarizer bound, an open request, also one Coder's own was merged into, goes to it; without one, Coder serves it.
     """
 
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1578,8 +1585,8 @@ def _sliding_chain(keep_messages: int) -> list[AbstractCapability[object]]:
 async def test_coder_leaves_another_thresholds_request_to_its_strategy(tmp_path: Path, coder_first: bool) -> None:
     """Past a threshold next to Coder, the strategy next to it compacts, wherever Coder is listed.
 
-    Coder's `ClearToolResults` serves only its own threshold, so it doesn't take the request while it has old tool
-    results to clear.
+    Coder's `ClearToolResults` leaves a request any capability may serve to the other strategy, so it doesn't take
+    the request while it has old tool results to clear.
 
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
@@ -1593,10 +1600,11 @@ async def test_coder_leaves_another_thresholds_request_to_its_strategy(tmp_path:
     assert set(handlers) == {'sliding_window'}
 
 
-async def test_coder_clears_only_for_its_own_threshold_and_a_context_overflow(tmp_path: Path) -> None:
-    """Coder's `ClearToolResults` doesn't rescue a strategy that declines, or answer another reason's request.
+async def test_coder_doesnt_rescue_a_declining_strategy_but_clears_on_a_context_overflow(tmp_path: Path) -> None:
+    """With another strategy bound, Coder's `ClearToolResults` leaves it the requests any capability may serve.
 
-    It still clears when the request overflowed the context window, so an agent with only `Coder` recovers.
+    It doesn't step in when that strategy declines, whatever the reason, except after the model rejected a request
+    as too long: then it clears.
 
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
@@ -1613,6 +1621,27 @@ async def test_coder_clears_only_for_its_own_threshold_and_a_context_overflow(tm
         assert (await agent.compact_history(history, reason=reason)).compactions == []
     overflow = await agent.compact_history(history, reason='context_overflow')
     assert [record.handler for record in overflow.compactions] == ['clear_tool_results']
+
+
+@_COMPACTS
+async def test_coder_alone_clears_for_any_request(tmp_path: Path) -> None:
+    """Without another strategy, Coder's `ClearToolResults` serves a threshold next to it and a manual compaction.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    result = await _big_tool_agent(_small_coder(tmp_path), CompactionThreshold(tokens=3_000)).run('go')
+
+    assert result.output == 'done'
+    handlers = [record.handler for record in result.compactions]
+    assert handlers
+    assert set(handlers) == {'clear_tool_results'}
+
+    agent = _big_tool_agent(_small_coder(tmp_path))
+    history = (await agent.run('go')).all_messages()
+    for reason in ('manual', 'model_requested'):
+        compacted = await agent.compact_history(history, reason=reason)
+        assert [record.handler for record in compacted.compactions] == ['clear_tool_results']
 
 
 @_COMPACTS

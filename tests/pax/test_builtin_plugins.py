@@ -652,9 +652,9 @@ class _RecordCompactions(AbstractCapability[None]):
 async def test_default_plugins_summarize_in_a_long_tool_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The summarizer runs in a tool loop, and `coder`'s small clears don't rewrite the cache before it.
 
-    `coder`'s `ClearToolResults` answers only `coder`'s own threshold and context overflows, so the chain's threshold
-    reaches the summarizer wherever `coder` is listed. Between `coder`'s 70% and the chain's threshold,
-    clearing one result at a time frees less than a quarter of the history, so `ClearToolResults` is asked and declines,
+    Next to the chain, `coder`'s `ClearToolResults` answers only its own threshold and context overflows, so the
+    chain's threshold reaches the summarizer wherever `coder` is listed. Between `coder`'s 70% and the chain's
+    threshold, clearing one result at a time frees less than a quarter of the history, so `ClearToolResults` is asked and declines,
     and nothing compacts until the summarizer's threshold.
     """
     asked: list[tuple[str, bool]] = []

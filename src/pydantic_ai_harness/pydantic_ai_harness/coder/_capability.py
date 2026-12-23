@@ -71,19 +71,37 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
 
 
 class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
-    """`ClearToolResults` that compacts only for `Coder`'s own threshold, and when the request overflowed the window.
+    """`ClearToolResults` that leaves the requests any capability may serve to the other strategies in the run.
 
     Core gives a request any capability may serve, like another `CompactionThreshold`'s, a `/compact` command's or
-    one the model asked for, to the first `compact_history` hook in capability order. Answering those would make the
-    strategies bound next to `Coder` run only when it's listed before them, or when there's nothing left to clear.
+    one the model asked for, to the first `compact_history` hook in capability order. Answering those while another
+    strategy is bound would make it run only when it's listed before `Coder`, or when there's nothing left to clear.
+    Without another strategy, it answers them as a plain `ClearToolResults` does. A request scoped to it, like
+    `Coder`'s own threshold's, and one after the model rejected a request as too long, it always answers.
     """
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
-        # Core's own rule: a request for this capability, a wrapper around it, or the `Coder` that bundles it.
-        scoped = request.capabilities is not None and _serves_compaction_for(self, request.capabilities)
-        if not scoped and request.reason != 'context_overflow':
-            return None
+        if request.reason != 'context_overflow':
+            # A scoped request is matched by core's own rule: one for this capability, a wrapper around it, or the
+            # `Coder` that bundles it.
+            if request.capabilities is None:
+                if self._another_strategy(ctx):
+                    return None
+            elif not _serves_compaction_for(self, request.capabilities):
+                return None
         return await super().compact_history(ctx, request)
+
+    def _another_strategy(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a capability of the run other than this one, or a wrapper around it, has a `compact_history` hook.
+
+        `ctx.capabilities` holds the leaves of the run's capability tree, so a strategy bound next to `Coder`, on the
+        agent or the run, is one of them, while `Coder` itself and other containers are flattened away.
+        """
+        return any(
+            capability._has_compact_history  # pyright: ignore[reportPrivateUsage]
+            and not _serves_compaction_for(capability, (self,))
+            for capability in ctx.capabilities.values()
+        )
 
 
 @dataclass
@@ -463,7 +481,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         capabilities += [
             # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
             # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold,
-            # and the other requests go to the strategies next to `Coder`, wherever they're listed.
+            # and the other requests go to the strategies next to `Coder`, if any, wherever they're listed.
             _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
             clear_tool_results,
             _BoundToolOutputs[AgentDepsT](

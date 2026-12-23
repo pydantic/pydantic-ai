@@ -62,9 +62,9 @@ Most are integrated with the shell; other harness capabilities are added on purp
 module unless Pax ships them as curated built-ins.
 
 `coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
-`compaction` runs alongside `coder` and is listed first. `coder`'s `ClearToolResults` serves only `coder`'s own
-threshold and a context overflow, so the `compaction` chain (native compaction, then the summarizer) serves its threshold and
-`/compact` in either order; see `plugins.compatibility`.
+`compaction` runs alongside `coder` and is listed first. With another strategy bound, `coder`'s `ClearToolResults`
+serves only `coder`'s own threshold and a context overflow, so the `compaction` chain (native compaction, then the
+summarizer) serves its threshold and `/compact` in either order; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """
 
