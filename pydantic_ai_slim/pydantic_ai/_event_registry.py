@@ -451,6 +451,33 @@ def _late_adapter(cls: type[Any], config: tuple[tuple[str, Any], ...]) -> pydant
     return pydantic.TypeAdapter(items, config=cast(pydantic.ConfigDict, dict(config)))
 
 
+def _schema_with_host_modules(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) -> Any:
+    """The event class's own schema, built again with the host's modules when its annotations don't resolve.
+
+    See `_canonicalizing_schema`.
+    """
+    try:
+        return handler.generate_schema(event_cls)
+    except pydantic.PydanticUndefinedAnnotation:
+        if not keeps_canonical_registration():
+            raise
+        missing = {
+            base.__module__: host_module
+            for base in event_cls.__mro__
+            if base.__module__ not in sys.modules and (host_module := _host_modules.get(base.__module__))
+        }
+        if not missing:
+            raise
+        sys.modules.update(missing)
+        try:
+            return handler.generate_schema(event_cls)
+        finally:
+            for name, module in missing.items():
+                # Defensive: leave an entry something else put there during the build.
+                if sys.modules.get(name) is module:  # pragma: no branch
+                    del sys.modules[name]
+
+
 def _canonicalizing_schema(
     handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any], config: pydantic.ConfigDict
 ) -> Any:
@@ -481,29 +508,9 @@ def _canonicalizing_schema(
             return _dump_as(type(value), frozen, value, info)
         return serializer(_canonicalize(value, event_cls))
 
-    try:
-        schema = handler.generate_schema(event_cls)
-    except pydantic.PydanticUndefinedAnnotation:
-        if not keeps_canonical_registration():
-            raise
-        missing = {
-            base.__module__: host_module
-            for base in event_cls.__mro__
-            if base.__module__ not in sys.modules and (host_module := _host_modules.get(base.__module__))
-        }
-        if not missing:
-            raise
-        sys.modules.update(missing)
-        try:
-            schema = handler.generate_schema(event_cls)
-        finally:
-            for name, module in missing.items():
-                # Defensive: leave an entry something else put there during the build.
-                if sys.modules.get(name) is module:  # pragma: no branch
-                    del sys.modules[name]
     return pydantic_core.core_schema.no_info_before_validator_function(
         lambda value: value,
-        schema,
+        _schema_with_host_modules(handler, event_cls),
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize, info_arg=True),
     )
 
