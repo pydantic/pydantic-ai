@@ -1480,11 +1480,9 @@ _Answer = Literal['person', 'agent', 'nobody']
 def _answering(
     answers: list[_Answer], asked: list[tuple[str, Any]]
 ) -> Callable[[RunContext[object], DeferredToolRequests], DeferredToolResults | None]:
-    """A handler answering each approval in turn, recording it as given by `answers`' next, then declining."""
+    """A handler approving each request in turn, recording each approval as given by `answers`' next."""
 
     def handle(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults | None:
-        if len(answers) < len(requests.approvals):
-            return None
         results = DeferredToolResults()
         for part in requests.approvals:
             asked.append((part.tool_name, requests.metadata.get(part.tool_call_id)))
