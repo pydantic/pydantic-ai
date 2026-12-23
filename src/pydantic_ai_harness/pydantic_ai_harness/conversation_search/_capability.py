@@ -254,10 +254,6 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
         else:
             assert_never(self.search_when)
         source = self.source
-        if (
-            self.scope == 'all'
-            and isinstance(source, SqliteIndexedHistorySource)
-            and source._keeps_whole_history  # pyright: ignore[reportPrivateUsage]
-        ):
+        if self.scope == 'all' and isinstance(source, SqliteIndexedHistorySource) and source._keeps_whole_history:  # pyright: ignore[reportPrivateUsage]
             text = f'{text} {_WHOLE_HISTORY_NOTE}'
         return text
