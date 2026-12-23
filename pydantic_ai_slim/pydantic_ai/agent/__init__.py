@@ -7080,9 +7080,11 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """A key for a capability the user never named, shaped so nobody mistakes it for a name.
 
     Every capability in a run needs a key, including the ones with no `id`, or `ctx.capabilities`
-    could not list them. Nothing carries such a key out of the run: the paths that persist one --
+    could not list them. Nothing relies on such a key outside the run: the paths that persist one --
     the load records progressive disclosure reads back out of message history -- all require
-    `defer_loading=True`, which in turn requires an explicit `id`. So this is a run-local handle,
+    `defer_loading=True`, which in turn requires an explicit `id`. A capability part it enqueues does
+    carry the key in history, and the drain that recognizes such a part from an earlier run compares
+    it without the suffix (`_utils.stable_capability_id`). So this is a run-local handle,
     and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
     exactly like an `id` somebody chose.
 
@@ -7098,7 +7100,7 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """
     base_id = to_snake(cls.__name__)
     while True:
-        candidate = f'<{base_id}:{uuid4().hex[:6]}>'
+        candidate = _utils.synthetic_capability_id(base_id, uuid4().hex)
         if candidate not in taken:
             return candidate
 

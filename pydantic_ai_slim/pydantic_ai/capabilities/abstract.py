@@ -1824,11 +1824,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A shield protects cleanup from enclosing AnyIO cancel scopes, but a direct `asyncio.Task.cancel()` can
         interrupt an awaiting hook and skip subsequent hooks. Put cleanup here rather than in
         [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run], which a failed or cancelled run may skip.
-        When the run ends, [`ctx.run_error`][pydantic_ai.tools.RunContext.run_error] is the exception its body failed
-        or was cancelled with, or `None` if it succeeded, so cleanup can tell the two apart as `wrap_run` can: for
-        instance, to drop an error closing a resource when the run already failed, so the run's own error is the one
-        reported. This runs before [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] and the
-        rest of `wrap_run`, which can still recover the run from that error.
+        When the run ends, [`ctx.run_error`][pydantic_ai.tools.RunContext.run_error] is the exception it is ending
+        with, the one its body failed or was cancelled with or one raised while ending it, or `None` if it succeeded,
+        so cleanup can tell the two apart as `wrap_run` can: for instance, to drop an error closing a resource when the
+        run already failed, so the run's own error is the one reported. This runs before
+        [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] and the rest of `wrap_run`, which can
+        still recover the run from that error.
 
         A capability that a [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops
         returning stops being active at the step that drops it: this fires for it as that step is prepared, before the
