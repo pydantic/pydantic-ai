@@ -230,6 +230,8 @@ def _check_effort_override(
             {
                 **{key: value for key, value in saved_settings.items() if key in ModelSettingsForm.model_fields},
                 effort_key: effort,
+                # The turn's effort replaces persistent reasoning, as `ModelDefaults` drops the deadline beside it.
+                'openai_persistent_reasoning': None,
             },
             extra='ignore',
         )

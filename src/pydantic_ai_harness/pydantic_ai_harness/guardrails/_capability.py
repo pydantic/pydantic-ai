@@ -79,7 +79,6 @@ from pydantic_ai_harness._background_completion import get_background_completion
 from pydantic_ai_harness._message_text import capability_part_text
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._shared import harness_data_origin
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import (
@@ -734,7 +733,6 @@ def _own_record(message: ModelRequest) -> dict[str, Any]:
     return own if is_str_dict(own) else {}
 
 
-@positional_args_deprecated('guard', 'parallel')
 @dataclass
 class InputGuardrail(AbstractCapability[AgentDepsT]):
     """Validate the user prompt before it reaches the model.
@@ -823,7 +821,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
 
     _parallel_verdict: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _screened: set[_ScreeningKey] = field(default_factory=set[_ScreeningKey], init=False, repr=False)
-    _prompt_texts: set[tuple[datetime, str]] = field(default_factory=set[tuple[datetime, str]], init=False, repr=False)
+    _prompt_timestamps: set[datetime] = field(default_factory=set[datetime], init=False, repr=False)
     _seen_history: _SeenHistory | None = field(default=None, init=False, repr=False)
     _replacements: dict[_ScreeningKey, str] = field(default_factory=dict[_ScreeningKey, str], init=False, repr=False)
 
@@ -981,7 +979,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             prompt_parts.extend(_latest_request_prompt_parts(ctx.messages))
         self._screened.update(_screening_key(part) for part in prompt_parts)
         # A copy an outer capability made of the prompt for this request keeps its timestamp, and is not a new input.
-        self._prompt_texts.update((part.timestamp, _screened_text(part)) for part in prompt_parts)
+        self._prompt_timestamps.update(part.timestamp for part in prompt_parts)
 
     def _is_prompt_copy(self, part: _Screened, held: set[int]) -> bool:
         """Whether `part` is a copy of the prompt an outer capability made for this request only.
@@ -990,11 +988,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         its parts), which is where a message queued for the run is: one that merely shares the timestamp, with other
         text, is a new input.
         """
-        return (
-            isinstance(part, UserPromptPart)
-            and id(part) not in held
-            and any(part.timestamp == stamp for stamp, _ in self._prompt_texts)
-        )
+        return isinstance(part, UserPromptPart) and id(part) not in held and part.timestamp in self._prompt_timestamps
 
     async def _screen_entering_parts(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> None:
         """Screen each part at `'user'` authority in this request that the guard has not screened yet.

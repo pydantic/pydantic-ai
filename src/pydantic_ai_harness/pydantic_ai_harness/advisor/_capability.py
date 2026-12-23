@@ -8,11 +8,17 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Self, TypeVar, get_args
 
-from typing_extensions import TypeIs, deprecated
+from typing_extensions import TypeIs
 
 from pydantic_ai import Agent
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, ModelSelection, NativeOrLocalTool, durable_operation
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    ModelSelection,
+    NativeOrLocalTool,
+    durable_operation,
+)
 from pydantic_ai.capabilities._internal_agent import parent_instrumentation
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse
@@ -24,9 +30,16 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
 
 _LIMIT_REACHED = 'Advisor consultation limit reached for this model request. Continue without further advice.'
+
+
+@dataclass
+class _Consultations:
+    """The local consultations of the current executor request, and their limit."""
+
+    uses: int = 0
+    max_uses: int | None = None
 
 
 @dataclass
@@ -41,19 +54,20 @@ class _CountedConsultations(WrapperToolset[AgentDepsT]):
     advisor: Advisor[AgentDepsT]
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        advisor = self.advisor
         # Fixed once per request, so parallel calls share it.
-        self.advisor._local_max_uses = self.advisor._max_uses_for(ctx)  # pyright: ignore[reportPrivateUsage]
+        advisor._consultations(ctx).max_uses = advisor._max_uses_for(ctx)  # pyright: ignore[reportPrivateUsage]
         return await super().get_tools(ctx)
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
     ) -> Any:
-        advisor = self.advisor
+        consultations = self.advisor._consultations(ctx)  # pyright: ignore[reportPrivateUsage]
         # Checked and counted before any await, so parallel calls can't overshoot.
-        if (limit := advisor._local_max_uses) is not None:  # pyright: ignore[reportPrivateUsage]
-            if advisor._local_uses >= limit:  # pyright: ignore[reportPrivateUsage]
+        if (limit := consultations.max_uses) is not None:
+            if consultations.uses >= limit:
                 return _LIMIT_REACHED
-            advisor._local_uses += 1  # pyright: ignore[reportPrivateUsage]
+            consultations.uses += 1
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
@@ -97,10 +111,6 @@ def _executor_service(model: AbstractModel) -> str:
     provider = model.provider if _is_request_response_model(model) else None
     return provider.canonical_system if provider is not None else model.system
 
-
-# TODO(harness 1.0, #12997): remove `_Mode` along with the deprecated `Advisor.mode`.
-_Mode = Literal['auto', 'native', 'local']
-"""The deprecated `Advisor.mode` values."""
 
 _RETENTIONS: tuple[CacheRetention, ...] = get_args(CacheRetention)
 
@@ -206,26 +216,14 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     built tools conflict, since both are named `advisor`.
     """
 
-    _local_uses: int = field(init=False, repr=False, compare=False, default=0)
-    """This executor request's local consultations, on the instance `for_run` returns."""
-    _local_max_uses: int | None = field(init=False, repr=False, compare=False, default=None)
-    """This executor request's local consultation limit, on the instance `for_run` returns."""
     _toolset: AbstractToolset[AgentDepsT] | None = field(init=False, repr=False, compare=False, default=None)
-    """The local toolset, built on first use so every per-run copy returns the instance durable execution registered."""
+    """The local toolset, built on first use so every call returns the instance durable execution registered."""
 
-    # TODO(harness 1.0, #12997): remove `_MODE_DECLARATIONS` and `_MODE_REPLACEMENTS` along with `mode`.
-    _MODE_DECLARATIONS: ClassVar[dict[_Mode, tuple[bool, bool]]] = {
-        'auto': (True, True),
-        'native': (True, False),
-        'local': (False, True),
-    }
-    """The `(native, local)` pair each deprecated `mode` stands for."""
-
-    _MODE_REPLACEMENTS: ClassVar[dict[_Mode, str]] = {
-        'auto': 'omit `mode`; the defaults use the native advisor where it applies and the local tool otherwise',
-        'native': 'pass `local=False`',
-        'local': 'pass `native=False`',
-    }
+    # Only `_CountedConsultations`, which wraps the tool outside its durable unit, and `after_model_request` read and
+    # change it, in the run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it
+    # out of every durable unit's payload.
+    _consultations: ClassVar[CapabilityState[_Consultations]] = CapabilityState(_Consultations)
+    """The current executor request's local consultations and their limit, held by the run."""
 
     def __init__(
         self,
@@ -243,9 +241,6 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         id: str | None = None,
         defer_loading: bool = False,
         description: str | None = None,
-        # TODO(harness 1.0, #12997): remove the deprecated `mode` parameter, its docstring entry and the block
-        # that maps it below, and drop the `mode='auto'` comparison from the `local` docstring.
-        mode: _Mode | None = None,
     ) -> None:
         """Create an advisor capability.
 
@@ -262,9 +257,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
                 built tool, so they are rejected with a replacement, as is `max_uses` on OpenRouter,
                 where it would leave only the unlimited replacement. Otherwise `max_uses`,
                 `max_tokens` and `caching` still shape the native advisor. `None` is stored as
-                `True`, so that, as with the earlier `mode='auto'`, a later default `Advisor` in a
-                merge restores the built local fallback, replacing an earlier `False` or replacement
-                tool.
+                `True`, so that a later default `Advisor` in a merge restores the built local
+                fallback, replacing an earlier `False` or replacement tool.
             output_type: Output specification for local consultations.
             max_uses: Maximum consultations in one executor model request.
             max_tokens: Maximum output tokens for each consultation.
@@ -274,8 +268,6 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             id: The capability id. Defaults to the class-level `id`: `'advisor'`, or a subclass's own.
             defer_loading: Whether to make this an on-demand capability, whose tools the model loads by `id`.
             description: The capability description.
-            mode: Deprecated: use `native` and `local`. Combined with a non-default `native` or
-                `local`, it raises `UserError`; a default value is overridden by `mode`.
         """
         if local is None:
             # `None` and `True` build the same tool; stating `True` makes them merge the same way too.
@@ -283,18 +275,6 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         if id is None:
             # A subclass that sets its own class-level `id` kept it before `id` was a parameter.
             id = type(self).id
-        # TODO(harness 1.0, #12997): remove this deprecated `mode` mapping.
-        if mode is not None:
-            self._check_mode(mode)
-            if native is not True or local is not True:
-                raise UserError('`Advisor`: pass either the deprecated `mode` or `native`/`local`, not both')
-            warnings.warn(
-                f'`Advisor(mode={mode!r})` is deprecated: {self._MODE_REPLACEMENTS[mode]}. '
-                '`mode` will be removed in pydantic-ai-harness 1.0.',
-                HarnessDeprecationWarning,
-                stacklevel=_caller_stacklevel(),
-            )
-            native, local = self._MODE_DECLARATIONS[mode]
         caching = _cache_ttl(caching)
         self.model = model
         self.output_type = output_type
@@ -302,51 +282,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         self.max_tokens = max_tokens
         self.caching = caching
         self.forward_history = forward_history
-        self._local_uses = 0
         super().__init__(native=native, local=local, id=id, defer_loading=defer_loading, description=description)
-
-    # TODO(harness 1.0, #12997): remove the deprecated `mode` property, its setter and `_check_mode`.
-    # `category=None` only marks it for type checkers; the body warns at runtime, naming the exact replacement.
-    @property
-    @deprecated('`Advisor.mode` is deprecated; use `native` and `local` instead.', category=None)
-    def mode(self) -> _Mode:
-        """Deprecated: read the `native` and `local` declarations instead.
-
-        `'native'` when the local fallback is disabled, `'local'` when the native advisor is, and
-        `'auto'` otherwise.
-        """
-        warnings.warn(
-            '`Advisor.mode` is deprecated: `native=False` means local only, and `local=False` means native only. '
-            '`mode` will be removed in pydantic-ai-harness 1.0.',
-            HarnessDeprecationWarning,
-            stacklevel=2,
-        )
-        if self._declared_native is False:
-            return 'local'
-        return 'native' if self._declared_local is False else 'auto'
-
-    @mode.setter
-    @deprecated('`Advisor.mode` is deprecated; use `native` and `local` instead.', category=None)
-    def mode(self, mode: _Mode) -> None:
-        self._check_mode(mode)
-        warnings.warn(
-            f'`Advisor.mode` is deprecated: {self._MODE_REPLACEMENTS[mode]}. '
-            '`mode` will be removed in pydantic-ai-harness 1.0.',
-            HarnessDeprecationWarning,
-            stacklevel=2,
-        )
-        previous = self.native, self.local
-        self.native, self.local = self._MODE_DECLARATIONS[mode]
-        try:
-            self.__post_init__()
-        except Exception:
-            self.native, self.local = previous
-            raise
-
-    @classmethod
-    def _check_mode(cls, mode: str) -> None:
-        if mode not in cls._MODE_DECLARATIONS:
-            raise ValueError("Advisor.mode must be 'auto', 'native', or 'local'")
 
     @classmethod
     def from_spec(
@@ -362,9 +298,6 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         id: str | None = None,
         defer_loading: bool = False,
         description: str | None = None,
-        # TODO(harness 1.0, #12997): remove the deprecated `mode` spec field, its docstring mention
-        # and `mode=mode` below.
-        mode: _Mode | None = None,
         **kwargs: Any,
     ) -> Advisor[Any]:
         """Build from an agent spec, covering the fields a spec can express.
@@ -372,7 +305,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         Every JSON-expressible parameter is named because that signature is what core reads to
         generate the spec's JSON schema. A spec names the model by string and can only switch the
         native and local halves on or off. `output_type` has no JSON form, so it is passed through
-        `**kwargs`, which the schema omits. `mode` is deprecated, as on the constructor.
+        `**kwargs`, which the schema omits.
         """
         return cls(
             model,
@@ -385,14 +318,13 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
             id=id,
             defer_loading=defer_loading,
             description=description,
-            mode=mode,
             **kwargs,
         )
 
     def __post_init__(self) -> None:
         """Validate the declared configuration, then resolve `native` and `local`.
 
-        Runs on construction and again on every merged or per-run copy, so a merge can't reach a
+        Runs on construction and again on every merged copy, so a merge can't reach a
         combination no constructor accepts.
         """
         if isinstance(self.max_uses, int) and self.max_uses < 1:
@@ -409,7 +341,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         super().__post_init__()
         if self.output_type is not str and self._declared_native is True:
             # The native advisor returns text, so a typed advisor consults locally. Resolving it off
-            # rather than declaring it off keeps merges and `mode` reading the stated default.
+            # rather than declaring it off keeps merges reading the stated default.
             self.native = False
 
     def _check_typed_output(self) -> None:
@@ -545,7 +477,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
         """The local `advisor` toolset, counting consultations against `max_uses` for this run.
 
-        Every per-run copy wraps the toolset built when the agent was, which durable execution registered.
+        Every call wraps the toolset built when the agent was, which durable execution registered.
         """
         if self._toolset is None:
             self._toolset = super().get_toolset()
@@ -554,10 +486,8 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         return _CountedConsultations(self._toolset, advisor=self)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        """Return a copy that counts this run's local consultations against `max_uses`."""
-        if self.max_uses is None or self._declared_local is not True:
-            return self
-        return replace_no_init(self, _local_uses=0, _local_max_uses=None)
+        """Return this instance: the run's local consultation count is per-run capability state, so it needs no copy."""
+        return self
 
     async def after_model_request(
         self,
@@ -567,7 +497,7 @@ class Advisor(NativeOrLocalTool[AgentDepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         """Reset the local consultation allowance for each executor response."""
-        self._local_uses = 0
+        self._consultations(ctx).uses = 0
         return response
 
     def _native_unique_id(self) -> str:

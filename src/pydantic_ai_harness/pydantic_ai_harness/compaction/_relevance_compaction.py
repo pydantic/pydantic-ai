@@ -22,6 +22,8 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
+from pydantic_ai._history_data import drop_replaced_context_prompts
+from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
@@ -46,6 +48,8 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text,
 from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
+    CLEARED_NOTE_METADATA,
+    NOTE_METADATA,
     check_uncounted_usage,
     context_for_compaction,
     count_failed_nested_usage,
@@ -59,6 +63,7 @@ from pydantic_ai_harness.compaction._handler import (
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
+    split_note,
     split_standing_prompt,
     sum_usage,
     traced_compaction,
@@ -421,11 +426,15 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         tail_start: int,
     ) -> _Judged:
         """The judgements of *steps*, with what judging cost checked against the run's limits."""
+        # A replaced value of an `on_change='rewrite'` key was never sent to the model, even when what replaced it is in
+        # a later step, and a dynamic system prompt that a later step replaced or withdrew no longer applies, so the
+        # judge is shown neither. One message for each of *messages*, so the steps index it too.
+        shown = drop_replaced_context_prompts(drop_rewritten_state(list(messages)), history=messages)
         judged = await self._judge_steps(
             ctx,
             _clamp_middle(self._task(messages, focus), self.judge_context_tokens),
-            format_transcript(messages[tail_start:], max_chars=self.judge_context_tokens * CHARS_PER_TOKEN),
-            [self._render(messages[step.start : step.end]) for step in steps],
+            format_transcript(shown[tail_start:], max_chars=self.judge_context_tokens * CHARS_PER_TOKEN),
+            [self._render(shown[step.start : step.end]) for step in steps],
         )
         if isinstance(judged, list):
             # Recorded by a release that counted the judge requests in the run's usage itself.
@@ -572,8 +581,11 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # Only the standing system prompt goes ahead of a summary, so the head's requests are summarized too:
             # the summary carries the user's original request.
             summarized = [*_without_compaction_records(head), *summarized]
+            # As the judge isn't, the summarizer isn't shown a replaced value of an `on_change='rewrite'` key, or a
+            # dynamic system prompt that no longer applies.
+            shown = drop_replaced_context_prompts(drop_rewritten_state(summarized, history=messages), history=messages)
             summary_message, summary_usage = await self._summary_request(
-                self.summarizer, messages, ctx, head, summarized, request.focus, judge_usage
+                self.summarizer, messages, ctx, head, shown, request.focus, judge_usage
             )
             head = []
             if summary_usage is not None:
@@ -632,15 +644,17 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 notes.append(f'The tool results of {truncated} earlier steps were cut short.')
             note = ' '.join(notes)
         # Every model is sent the history from the new part on, so an earlier summary in the head goes into it. An
-        # earlier note is replaced: what it said was left out is before this point too.
+        # earlier note is replaced, its count too: what it said was left out is before this point too.
         earlier = [
             part
             for message in head
             for part in message.parts
             if isinstance(part, CompactionPart) and is_summary_part(part)
         ]
-        texts = [part.content for part in earlier if part.content]
-        metadata = earlier[-1].metadata if earlier else None
+        texts = [text for part in earlier if (text := split_note(part)[0])]
+        kept = earlier[-1].metadata if texts else None
+        metadata = {**(kept or {}), NOTE_METADATA: note}
+        metadata.pop(CLEARED_NOTE_METADATA, None)
         return CompactionPart(
             content='\n\n'.join([*texts, note]), kind='summary' if texts else 'truncation', metadata=metadata
         )

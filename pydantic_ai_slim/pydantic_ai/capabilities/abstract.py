@@ -15,7 +15,8 @@ from typing_extensions import TypedDict, deprecated
 
 from pydantic_ai import _utils
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_revocations_after_processing
-from pydantic_ai._enqueue import hold_added_messages, snapshot_messages
+from pydantic_ai._capability_state import refusing_state_in_for_run
+from pydantic_ai._enqueue import emptied_standing_statements, hold_added_messages, snapshot_messages
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._instructions import (
     AgentInstruction,
@@ -254,6 +255,16 @@ class DurableTraits:
     recorded before it.
     """
 
+    deferred_replay_patches: tuple[str, ...] = ()
+    """IDs of replay patches the run asks as it starts only when the capability is deferred, after `replay_patches`.
+
+    For a patch the capability first asks when it's loaded mid-run, such as in `on_activate` doing what `before_run`
+    does for a copy that missed it. The run asks it at its start instead, so an engine that resumes a run in a later
+    attempt finds the answer the first attempt recorded. Deferred means loaded on demand: with the capability's own
+    [`defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading], a wrapper's, or as a member of a
+    deferred group, whose own `defer_loading` is `False`. A capability that's always on doesn't ask them up front.
+    """
+
     runs_concurrent_work: bool = False
     """Whether the capability runs durable work alongside the run's own, such as a parallel guard or sub-agents.
 
@@ -357,8 +368,11 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
-    # Not a model request hook, but it shapes the request's tool definitions.
+    # Runs for each attempt at a request, and replaces the history it's sent with.
+    'compact_history',
+    # Not model request hooks, but they shape the request's tool definitions.
     'prepare_tools',
+    'prepare_output_tools',
 ]
 _RunHook: TypeAlias = Literal[
     'before_run',
@@ -368,8 +382,19 @@ _RunHook: TypeAlias = Literal[
     'wrap_node_run',
     'on_node_run_error',
 ]
-_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
-"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
+_OutputHook: TypeAlias = Literal[
+    'before_output_validate',
+    'after_output_validate',
+    'wrap_output_validate',
+    'on_output_validate_error',
+    'before_output_process',
+    'after_output_process',
+    'wrap_output_process',
+    'on_output_process_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook
+"""A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
+its authority."""
 
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
@@ -403,6 +428,37 @@ async def _process_history_held(
     processed = await capability.process_history(ctx, messages)
     hold_added_messages(processed, snapshot, *held)
     return processed
+
+
+async def _compact_history_held(  # pyright: ignore[reportUnusedFunction]
+    compact: Callable[[RunContext[AgentDepsT], CompactionRequest], Awaitable[CompactionResult | None]],
+    ctx: RunContext[AgentDepsT],
+    request: CompactionRequest,
+) -> CompactionResult | None:
+    """A capability's `compact_history`, run as `compact`, with what it adds held to its authority below `'operator'`.
+
+    The history it returns replaces the run's, so it's held as what `process_history` returns is. Its own
+    `CompactionResult.part`, the summary standing in for the history it replaced, is the one `CompactionPart` it can
+    add: core checks that part as a compaction's, and a request-side one is sent as data with no authority. It may
+    also put back an emptied copy of a dynamic system prompt's statement it was given (see
+    `emptied_standing_statements`), which says nothing.
+    """
+    held = _held_to_ceiling(ctx, 'compact_history')
+    if held is None:
+        return await compact(ctx, request)
+    snapshot = snapshot_messages(request.messages)
+    result = await compact(ctx, request)
+    if result is None:
+        # Declining commits nothing, but the messages it was given are the run's history objects, and the next
+        # capability is given them too: what it changed there in place, or added, is held as if it had compacted.
+        hold_added_messages(request.messages, snapshot, *held)
+    else:
+        from pydantic_ai.models import _leading_standing_system_prompt  # pyright: ignore[reportPrivateUsage]
+
+        standing = _leading_standing_system_prompt(result.messages)
+        allowed = [result.part, *emptied_standing_statements(standing, snapshot)]
+        hold_added_messages(result.messages, snapshot, *held, allowed=allowed)
+    return result
 
 
 _warned_replaced_instructions: set[str] = set()
@@ -1087,7 +1143,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority. With
         `attribute=False` it gets `ctx` as given, for a capability whose code runs as the wrapper the run knows it by.
         """
-        resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
+        with refusing_state_in_for_run(ctx._run_state):  # pyright: ignore[reportPrivateUsage]
+            resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
         kept = self._keep_authority(resolved)
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.
@@ -1100,7 +1157,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         Called once per run, before `get_*()` re-extraction and before any hooks fire.
         Keep state the run changes in a [`CapabilityState`][pydantic_ai.capabilities.CapabilityState], which needs no
-        copy; override this for per-run configuration, such as a value resolved from `ctx`.
+        copy; override this for per-run configuration, such as a value resolved from `ctx`, kept as fields on the
+        instance it returns.
+        Don't read or change a `CapabilityState` here, which emits a `PydanticAIDeprecationWarning` and will raise a
+        [`UserError`][pydantic_ai.exceptions.UserError] in the next major version: the run holds a value for each
+        capability instance and can copy the one this returns, so the copy the hooks run on wouldn't see it. Set state
+        up in `before_run` or `on_activate` instead.
         Under durable execution, worker processes call this again on the deserialized run context, so the per-run
         configuration it returns must be derivable from `ctx`.
         Default: return `self` (shared across runs).
@@ -1767,7 +1829,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
 
         The toolsets the capability contributes are entered before this runs, so the hook can use them. If it raises
         for a capability the model loads, the load fails like a toolset that can't be entered: the model reads why in
-        the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it.
+        the `load_capability` result, the capability stays unloaded, and `on_deactivate` isn't called for it. A
+        [`UserError`][pydantic_ai.exceptions.UserError] or [`AgentRunError`][pydantic_ai.exceptions.AgentRunError],
+        which the model can't fix, is raised as it is instead, as it would be for a capability that's always on.
         If it raises at the run's first model request, or for a load from code, the exception is raised from that step's
         node, like any other error there: [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error]
         and [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] see it and can recover the run.
@@ -1800,6 +1864,12 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         A shield protects cleanup from enclosing AnyIO cancel scopes, but a direct `asyncio.Task.cancel()` can
         interrupt an awaiting hook and skip subsequent hooks. Put cleanup here rather than in
         [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run], which a failed or cancelled run may skip.
+        When the run ends, [`ctx.run_error`][pydantic_ai.tools.RunContext.run_error] is the exception it is ending
+        with, the one its body failed or was cancelled with or one raised while ending it, or `None` if it succeeded,
+        so cleanup can tell the two apart as `wrap_run` can: for instance, to drop an error closing a resource when the
+        run already failed, so the run's own error is the one reported. This runs before
+        [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] and the rest of `wrap_run`, which can
+        still recover the run from that error.
 
         A capability that a [`DynamicCapability(per_run_step=True)`][pydantic_ai.capabilities.DynamicCapability] stops
         returning stops being active at the step that drops it: this fires for it as that step is prepared, before the

@@ -13,13 +13,14 @@ from typing import Any, Literal
 from pydantic_ai._framing import resembles_frame
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, WrapperCapability, on_event
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
     Authority,
     CompactionPart,
+    CompactionSurvival,
     DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -27,13 +28,12 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     OperatorText,
     TextContent,
-    ToolCallPart,
     UserPromptPart,
     WorkspaceSource,
     post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
@@ -42,14 +42,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
-from pydantic_ai_harness._warn import (
-    NO_TOOLS,
-    SET_WORKING_DIR_ON_THE_WORKSPACE,
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    tools_from_flag,
-    warn_argument_ignored,
-)
+from pydantic_ai_harness._warn import NO_TOOLS, tools_from_flag
 from pydantic_ai_harness._workspace import (
     in_working_dir,
     innermost_backend,
@@ -116,12 +109,18 @@ _GITMODULES_PATCH = 'pydantic_ai_harness:repo_context_gitmodules_submodules'
 """The durable replay patch for reading the working directory's `.gitmodules`, a workspace call each run makes as it
 starts: a run a durable engine recorded before it replays without it, telling submodules apart by their `.git` entry
 alone."""
+_PREPARE_ON_ACTIVATE_PATCH = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+"""The durable replay patch for preparing a copy loaded mid-run in `on_activate`, which added workspace calls at the
+load: a run a durable engine recorded before it replays without them, so the copy loads no files, as it did then."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
 _NESTED_NOTE_ORIGIN = 'pydantic-ai-harness.repo_context.nested_note.v1'
 """The `origin` in the `metadata` of the user-channel text an earlier version enqueued as a nested note, next to the
 surfaced `directory`; still recognized in a saved history, so a note in it isn't surfaced again."""
+_AUTOLOAD_SURVIVAL = CompactionSurvival(keep_latest_by=('directory', 'path'), lifetime='run')
+"""How an autoloaded `ContextFilePart` survives a compaction: its latest text per file is put back for the run that
+loaded it, which loads it again in each run. A nested note has no policy, as the next traversal surfaces it again."""
 
 
 @dataclass(kw_only=True)
@@ -135,6 +134,10 @@ class ContextFilePart(
     application's voice can't carry), and the walk-up sends an ancestor's file this way when it's below `'operator'`.
     Repository data on the user channel, in a `<pyai:data kind="repo_context.context_file">` frame naming the file. Find
     them in history by this type, and a nested file at `'operator'` authority by `ContextFileInstructionPart`.
+
+    The kind declares no survival policy: the autoload sets one on each ancestor's or extra source's part, a `'run'`
+    [`compaction_survival`][pydantic_ai.messages.CapabilityPart.compaction_survival] keyed by `directory` and `path`,
+    so a compaction in the run that loaded the file puts it back. A nested file's part carries none.
     """
 
     path: str
@@ -179,32 +182,6 @@ class ContextFilePathPart(
     """The directory the file applies to, which the traversal surfaced. Never sent to the model."""
 
 
-_DEFAULT_TRAVERSAL_TOOL_NAMES = frozenset({'list_directory', 'read_file'})
-_DEFAULT_TRAVERSAL_PATH_ARG = 'path'
-_TRAVERSAL_DEPRECATION = (
-    '`RepoContext.traversal_tool_names` and `RepoContext.traversal_path_arg` are deprecated. '
-    'Traversal detection now reacts to `FileReadEvent`, `DirectoryListedEvent` and `FileWrittenEvent`. '
-    'Hosts can emit these events by importing them from `pydantic_ai_harness.file_system`. '
-    'The customized tool-sniffing fallback remains active for this configuration.'
-)
-
-
-@positional_args_deprecated(
-    'workspace_dir',
-    'home_dir',
-    'filenames',
-    'autoload_instructions',
-    'expose_inventory_tool',
-    'inventory_tool_name',
-    'nested_traversal',
-    'nested_inject',
-    'traversal_tool_names',
-    'traversal_path_arg',
-    'asset_roots',
-    'walk_up',
-    'root_markers',
-    'nested_max_chars',
-)
 @dataclass
 class RepoContext(AbstractCapability[AgentDepsT]):
     """Discover and load a repo's accumulated coding-assistant context engineering.
@@ -262,12 +239,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     """
 
     _: KW_ONLY
-    workspace_dir: Path | None = None
-    """Deprecated and ignored: the walk-up and asset scan are anchored at the workspace's working directory.
-
-    Set the working directory on the workspace instead, e.g. `LocalWorkspace('./repo')`.
-    """
-
     home_dir: str | Path | None = None
     """The shallowest workspace directory to stop the walk-up at, inclusive, as a workspace path.
 
@@ -327,12 +298,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     nested_inject: Literal['pointer', 'contents'] = 'contents'
     """For Strategy 3: inline the file `contents`, or append a one-line `pointer` the model can follow."""
 
-    traversal_tool_names: frozenset[str] = _DEFAULT_TRAVERSAL_TOOL_NAMES
-    """Deprecated tool names used by the compatibility traversal detector."""
-
-    traversal_path_arg: str = _DEFAULT_TRAVERSAL_PATH_ARG
-    """Deprecated path argument used by the compatibility traversal detector."""
-
     asset_roots: Sequence[str] = ('.claude', '.agents', '.codex', '.grok')
     """Root directories the inventory tool scans, relative to the working directory."""
 
@@ -375,6 +340,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     too, so it drops when a compaction summarizes earlier notes away. A file that would take the total past it is
     surfaced as a pointer instead. `None` inlines every file. It has no effect with `nested_inject='pointer'`,
     which inlines nothing.
+    """
+
+    id: str | None = field(default='repo_context', kw_only=True)
+    """Fixed, so two `RepoContext` on one agent combine into one and a run-level instance replaces the agent's.
+
+    Both would read the same files from the run's workspace and register the same inventory tool. Pass a distinct
+    `id` to keep them apart.
     """
 
     _context_files: list[LoadedContextFile] | None = field(default=None, init=False, repr=False, compare=False)
@@ -426,8 +398,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _toolset: RepoContextToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one inventory toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
+    _run_prepared: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `_prepare_run` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
+
     _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
-    """Labels of files autoloaded during `before_run` (excluding the unloaded working-dir file), for inventory."""
+    """Labels of files autoloaded during `_prepare_run` (excluding the unloaded working-dir file), for inventory."""
 
     _by_authority: bool = field(default=True, init=False, repr=False, compare=False)
     """Whether nested traversal classifies a file by its authority this run.
@@ -444,8 +419,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     Empty for a run a durable engine recorded before they were read: see `_GITMODULES_PATCH`. `None` when the file
     exists but couldn't be read, so no directory can be known not to be a submodule.
     """
-
-    _sniff_traversal_tools: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.root_markers, str):
@@ -464,8 +437,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         self.extra_sources = tuple(coerce_context_source(source) for source in self.extra_sources)
         if self.nested_max_chars is not None and self.nested_max_chars < 0:
             raise UserError('`RepoContext.nested_max_chars` must not be negative.')
-        if self.workspace_dir is not None:
-            warn_argument_ignored('RepoContext', 'workspace_dir', SET_WORKING_DIR_ON_THE_WORKSPACE)
         self.tools = tools_from_flag(
             'RepoContext',
             'expose_inventory_tool',
@@ -476,18 +447,22 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             available=(self.inventory_tool_name,),
         )
         self.expose_inventory_tool = None
-        self._sniff_traversal_tools = (
-            self.traversal_tool_names != _DEFAULT_TRAVERSAL_TOOL_NAMES
-            or self.traversal_path_arg != _DEFAULT_TRAVERSAL_PATH_ARG
+
+    def durable_traits(self) -> DurableTraits:
+        # A copy loaded mid-run asks these at the load, so the run asks them as it starts whenever the copy is deferred,
+        # also through a wrapper or a group: on pgtask, a load after the run suspended then finds the answers the first
+        # attempt recorded, rather than asking them first in a later attempt, which takes the old path. A copy that's
+        # always on asks them in `before_run`.
+        return DurableTraits(
+            deferred_replay_patches=(_PREPARE_ON_ACTIVATE_PATCH, _NESTED_AUTHORITY_PATCH, _GITMODULES_PATCH)
         )
-        if self._sniff_traversal_tools:
-            warnings.warn(_TRAVERSAL_DEPRECATION, HarnessDeprecationWarning, stacklevel=2)
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # The nested-traversal patches are only asked with nested traversal on.
+        return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
-        """Return a fresh per-run instance with isolated traversal/cache state.
-
-        The copy skips `__post_init__`, so deprecated arguments warned about at construction are not warned again.
-        """
+        """Return a fresh per-run instance with isolated traversal/cache state."""
         run = replace_no_init(self)
         run._context_files = None
         run._unloaded_file = None
@@ -502,6 +477,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._latest_compaction = None
         run._cached_working_dir = None
         run._loaded_file_labels = None
+        run._run_prepared = False
         run._by_authority = True
         run._recorded_submodules = frozenset()
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
@@ -521,6 +497,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
+        await self._prepare_run(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
+
+        A copy that's always on keeps doing it in `before_run`, so nested traversal asks its replay patches at the
+        same point of every run as before. A run a durable engine recorded before this replays without it (see
+        `_PREPARE_ON_ACTIVATE_PATCH`, which a deferred copy declares, so the run asks it as it starts).
+        """
+        if not self._run_prepared and await replay_patched(ctx, _PREPARE_ON_ACTIVATE_PATCH):
+            await self._prepare_run(ctx)
+
+    async def _prepare_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self._load_run_context(ctx)
+        # Only once it succeeded: a failed load by the model is retried, and must prepare again.
+        self._run_prepared = True
+
+    async def _load_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
+        # A load by the model that failed partway is retried on the same copy: start again from what `for_run` left.
+        self._data_parts = []
+        self._unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
             await self._start_nested_traversal(ctx)
@@ -559,6 +556,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                         ),
                         path=item.label,
                         directory=str(context_file.directory),
+                        compaction_survival=_AUTOLOAD_SURVIVAL,
                     )
                 )
         self._loaded_file_labels = tuple(loaded_labels)
@@ -696,9 +694,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Send autoloaded ancestor and extra-source files below `'operator'` authority as repository data.
 
         Each goes in unless the history the model sees already holds it with the same text, checked on every request:
-        a conversation records a file again when it changed, and a run puts back one a compaction dropped, at the end
-        of the request being sent. A run that resumes from tool results sends a changed file after them too: unlike
-        user text, the part's frame and note say it's the repository's file, not a new message from the user.
+        a conversation records a file again when it changed. A compaction in the run puts the file back where it
+        records what it dropped; one a history processor dropped goes back at the end of the request being sent. A run
+        that resumes from tool results sends a changed file after them too: unlike user text, the part's frame and note
+        say it's the repository's file, not a new message from the user.
         """
         if not self._data_parts:
             return request_context
@@ -723,28 +722,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._toolset = toolset
         return self._toolset
 
-    async def after_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: dict[str, Any],
-        result: Any,
-    ) -> Any:
-        """Support customized legacy traversal tool and argument names."""
-        if (
-            not self.nested_traversal
-            or not self._sniff_traversal_tools
-            or call.tool_name not in self.traversal_tool_names
-        ):
-            return result
-        raw_path = args.get(self.traversal_path_arg)
-        if not isinstance(raw_path, str):
-            return result
-        await self._enqueue_context(ctx, await self._resolve_directory(ctx.workspace, raw_path))
-        return result
-
     @on_event(FileReadEvent, DirectoryListedEvent, FileWrittenEvent)
     async def _on_file_traversal(
         self, ctx: RunContext[AgentDepsT], event: FileReadEvent | DirectoryListedEvent | FileWrittenEvent
@@ -752,11 +729,16 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """Enqueue nested context after an authorized filesystem traversal, write or edit."""
         if not self.nested_traversal:
             return
+        working_dir = await self._working_dir(ctx.workspace)
         path = Path(await ctx.workspace.resolve(event.path, base=event.root_dir))
         directory = path if isinstance(event, DirectoryListedEvent) else path.parent
         # Only a full write shows the model a whole file: a read can return a window of it, and an edit changes part.
         full_write = isinstance(event, FileWrittenEvent) and not isinstance(event, FileEditedEvent)
         written_file = path if full_write else None
+        try:
+            directory.relative_to(working_dir)
+        except ValueError:
+            return
         await self._enqueue_context(ctx, directory, written_file=written_file)
 
     async def _enqueue_context(
@@ -771,8 +753,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         Files are enqueued shallowest first, so the most specific file is the latest one the model reads.
         """
         working_dir = await self._working_dir(ctx.workspace)
-        if not directory.is_relative_to(working_dir):
-            return
         real_working_dir: Path | None = None
         git_states: dict[Path, _GitState] = {}
         in_history = self._sync_surfaced_dirs(ctx.messages)
@@ -870,9 +850,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames, self._excluded_files)
         source = None if context_file is None else await _lower_source(ctx.workspace, context_file)
-        # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
-        # directory concurrently, so check again after the await.
-        if self._surfaced(key, in_history):
+        # `_enqueue_context` already skipped a surfaced key, and file events reach `RepoContext` one at a time,
+        # so this recheck only guards a future concurrent caller.
+        if self._surfaced(key, in_history):  # pragma: no cover
             return
         self._checked_dirs.add(key)
         if context_file is None or source is None:
@@ -1032,16 +1012,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def _same_file(self, workspace: Workspace, written_file: Path, context_file: Path) -> bool:
         return await workspace.realpath(str(written_file)) == await workspace.realpath(str(context_file))
-
-    async def _resolve_directory(self, workspace: Workspace, raw_path: str) -> Path:
-        working_dir = await self._working_dir(workspace)
-        text = await workspace.resolve(raw_path, base=working_dir.as_posix())
-        candidate = Path(text)
-        try:
-            entry = await workspace.stat(text)
-        except (FileNotFoundError, NotADirectoryError):
-            return candidate
-        return candidate.parent if not entry.is_dir else candidate
 
     async def _working_dir(self, workspace: Workspace) -> Path:
         if self._cached_working_dir is None:
