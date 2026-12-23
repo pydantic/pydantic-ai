@@ -1780,7 +1780,7 @@ async def test_connect_seeds_each_state_statement_in_full_with_a_withdrawal_kept
 ) -> None:
     """Seeded history has no earlier statement the session holds, so each is sent in full, never as its stored change.
 
-    The live channel has no lookalike notes, so a framing tag in state below operator authority is neutralized.
+    A framing tag in state below operator authority is seeded as written, behind a lookalike note.
     """
     ws = FakeWebSocket([_created(), _updated()])
     monkeypatch.setattr(_websocket, 'RealtimeConnect', FakeConnect(ws))
