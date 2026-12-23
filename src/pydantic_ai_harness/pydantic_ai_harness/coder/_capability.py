@@ -102,10 +102,10 @@ class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
         strategy counts once it's loaded, by the same rule core's dispatch applies.
         """
         return any(
-            capability._has_compact_history  # pyright: ignore[reportPrivateUsage]
+            capability._has_compact_history
             and not _serves_compaction_for(capability, (self,))
             and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
-            and capability._handles_compact_history(cap_ctx)  # pyright: ignore[reportPrivateUsage]
+            and capability._handles_compact_history(cap_ctx)
             for capability in ctx.capabilities.values()
         )
 
