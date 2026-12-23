@@ -800,10 +800,10 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         if resolved is None:
             return None
         if not isinstance(resolved, BrowserProfile):
-            raise UserError('`BrowserUse.browser_profile` callable must return a `BrowserProfile` or `None`.')
+            raise UserError('The `browser_profile` callable must return a `BrowserProfile` or `None`.')
         if self._allowed_domains is None and resolved.allowed_domains is not None and not resolved.allowed_domains:
             raise UserError(
-                '`BrowserUse.browser_profile` callable returned a profile with an empty `allowed_domains`; '
+                'The `browser_profile` callable returned a profile with an empty `allowed_domains`; '
                 'browser-use treats an empty list as unrestricted. Use `None` to leave navigation unrestricted.'
             )
         return resolved.model_copy(deep=True)
@@ -813,10 +813,10 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             return self._allowed_domains
         resolved = await _call_resolver(self._allowed_domains, ctx)
         if not _is_str_list(resolved):
-            raise UserError('`BrowserUse.allowed_domains` callable must return a list of domain strings.')
+            raise UserError('The `allowed_domains` callable must return a list of domain strings.')
         if not resolved:
             raise UserError(
-                '`BrowserUse.allowed_domains` callable must return a non-empty list of domain strings; '
+                'The `allowed_domains` callable must return a non-empty list of domain strings; '
                 'browser-use treats an empty list as unrestricted.'
             )
         return normalize_allowed_domains(resolved)
@@ -829,7 +829,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         resolved = await _call_resolver(self._sensitive_data, ctx)
         if resolved is not None and not _is_valid_sensitive_data(resolved):
             raise UserError(
-                '`BrowserUse.sensitive_data` callable must return a mapping of strings or domain-scoped string '
+                'The `sensitive_data` callable must return a mapping of strings or domain-scoped string '
                 'mappings, or `None`.'
             )
         sensitive_data = copy_sensitive_data(resolved)
@@ -841,7 +841,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
             return self._cdp_url
         resolved = await _call_resolver(self._cdp_url, ctx)
         if not isinstance(resolved, str) or not resolved.strip():
-            raise UserError('`BrowserUse.cdp_url` callable must return a non-empty URL string.')
+            raise UserError('The `cdp_url` callable must return a non-empty URL string.')
         return resolved
 
     async def _resolve_config(self, ctx: RunContext[AgentDepsT]) -> _ResolvedCallConfig:

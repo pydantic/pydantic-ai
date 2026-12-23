@@ -370,10 +370,12 @@ across calls.
   `allowed_domains=None`), leaving navigation unrestricted unless
   `allowed_domains` is also set; returning an explicit `allowed_domains=[]`
   fails closed unless overridden by the capability's `allowed_domains`.
-- Sync callables run in a worker thread via `run_in_executor`; async callables
-  run on the event loop. When callable `sensitive_data` is paired with a custom
-  `agent_settings.tools`, `evaluate` is excluded upfront so tool availability
-  does not depend on call order.
+- Sync callables run in a worker thread (the one set by
+  [UseThreadExecutor](https://pydantic.dev/docs/ai/capabilities/thread-executor/)
+  or [Agent.using_thread_executor()](https://pydantic.dev/docs/ai/api/agent/#pydantic_ai.agent.AbstractAgent.using_thread_executor),
+  if any); async callables run on the event loop. When callable `sensitive_data`
+  is paired with a custom `agent_settings.tools`, `evaluate` is excluded upfront
+  so tool availability does not depend on call order.
 
 ## Session reuse
 

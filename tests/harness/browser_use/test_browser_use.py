@@ -2431,7 +2431,7 @@ class TestPerRunCallables:
             browser_agent=factory,
         ).get_toolset()
 
-        with pytest.raises(UserError, match=r'`BrowserUse\.cdp_url` callable must return a non-empty URL string'):
+        with pytest.raises(UserError, match=r'The `cdp_url` callable must return a non-empty URL string'):
             await toolset.browse_web(_ctx(), 'task')
 
         assert factory.requests == []
@@ -2447,7 +2447,7 @@ class TestPerRunCallables:
             browser_agent=factory,
         ).get_toolset()
 
-        with pytest.raises(UserError, match=r'`BrowserUse\.allowed_domains` callable must return'):
+        with pytest.raises(UserError, match=r'The `allowed_domains` callable must return'):
             await toolset.browse_web(_ctx(), 'task')
 
         assert factory.requests == []
@@ -2460,7 +2460,7 @@ class TestPerRunCallables:
             browser_agent=factory,
         ).get_toolset()
 
-        with pytest.raises(UserError, match=r'`BrowserUse\.browser_profile` callable must return'):
+        with pytest.raises(UserError, match=r'The `browser_profile` callable must return'):
             await toolset.browse_web(_ctx(), 'task')
 
         assert factory.requests == []
@@ -2475,7 +2475,7 @@ class TestPerRunCallables:
             browser_agent=factory,
         ).get_toolset()
 
-        with pytest.raises(UserError, match=r'`BrowserUse\.sensitive_data` callable must return'):
+        with pytest.raises(UserError, match=r'The `sensitive_data` callable must return'):
             await toolset.browse_web(_ctx(), 'task')
 
         assert factory.requests == []
