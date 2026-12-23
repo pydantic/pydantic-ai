@@ -461,10 +461,7 @@ def run_durability(ctx: RunContext[AgentDepsT]) -> BaseDurabilityCapability[Agen
     # A durable unit's context holds the run tree too: an in-process unit gets a copy of the run's context, and one in
     # another process gets the worker agent's tree attached when its context is restored. Core's own lookup, so a
     # durability capability inside a `WrapperCapability` counts, as it does for core.
-    root = ctx.root_capability
-    if root is None:
-        return None
-    return BaseDurabilityCapability._find_in(root)  # pyright: ignore[reportPrivateUsage]
+    return BaseDurabilityCapability.from_run_context(ctx)
 
 
 def _runs_function_tools_in_workflow_code(ctx: RunContext[AgentDepsT]) -> bool:
