@@ -11,7 +11,7 @@ exchange shows, so the model is a `FunctionModel`.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 import anyio
@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai._capability_state import TOOL_CALL_OUTCOMES, CapabilityStateWrite
 from pydantic_ai._enqueue import UnitSideEffects
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, ValidatedToolArgs
 from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.durable_exec._toolset import CallToolResult, tool_call_side_effects
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, RunCancelled, ToolFailed, UserError
@@ -570,6 +570,99 @@ async def test_a_replayed_change_to_state_no_capability_of_the_run_declares_rais
     assert str(exc_info.value) == snapshot(
         "A durable unit changed capability state 'recorded:Ledger.entries', but no capability of this run declares it: the worker that ran the unit must be built with the same capabilities, and `id`s, as the run's agent."
     )
+
+
+@dataclass
+class _Picks(AbstractCapability[None]):
+    """Returns a run copy of another `id` from `for_run`, inside a `CombinedCapability` or on its own, as `Skills` does.
+
+    The run copy's hooks read and change the value of the instance it was made from, which the tools hold.
+    """
+
+    combine: bool = True
+    seed: bool = True
+    origin: _Picks | None = None
+    reports: list[list[str]] = field(default_factory=list[list[str]])
+
+    @dataclass
+    class Names:
+        items: list[str] = field(default_factory=list[str])
+
+    names: ClassVar[CapabilityState[Names]] = CapabilityState(Names, tool_access='copy')
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        run = replace(self, id=f'{self.id}_run', origin=self)
+        return CombinedCapability([run]) if self.combine else run
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.origin is not None and self.seed:
+            self.origin.names(ctx).items.append('seeded')
+
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        if self.origin is not None:
+            self.origin.reports.append(list(self.origin.names(ctx).items))
+        return result
+
+
+@pytest.mark.parametrize('durable', [False, True], ids=['plain', 'journal'])
+@pytest.mark.parametrize('combine', [True, False], ids=['combined', 'renamed'])
+@pytest.mark.parametrize('seed', [True, False], ids=['seeded', 'unseeded'])
+async def test_copy_state_of_a_capability_whose_for_run_returns_another_id(durable: bool, combine: bool, seed: bool):
+    """A `for_run` that returns a capability of another `id`, or a `CombinedCapability`, which has none and doesn't
+    declare the state, doesn't change the name the value crosses a durable unit under.
+
+    A tool holds the instance the agent was built with, and inside a unit reads the value by that instance's `id`, so
+    the unit starts from the run's value and the run takes back its change, as it does without durable execution.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    seen: list[list[str]] = []
+
+    def build(picks: _Picks) -> Agent[None, str]:
+        capabilities: list[AbstractCapability[None]] = [picks]
+        if durable:
+            capabilities.append(JournalDurability(journal))
+        agent = Agent(
+            FunctionModel(_sequential_calls('add', 'read')),
+            name='picks',
+            deps_type=type(None),
+            capabilities=capabilities,
+        )
+
+        @agent.tool
+        def add(ctx: RunContext[None]) -> str:
+            names = picks.names(ctx)
+            seen.append(list(names.items))
+            names.items.append('added')
+            return 'added'
+
+        @agent.tool
+        def read(ctx: RunContext[None]) -> str:
+            seen.append(list(picks.names(ctx).items))
+            return 'read'
+
+        return agent
+
+    seeded = ['seeded'] if seed else []
+    first = _Picks(id='picks', combine=combine, seed=seed)
+    await build(first).run('Go')
+    assert seen == [seeded, [*seeded, 'added']]
+    assert first.reports == [[*seeded, 'added']]
+    if not durable:
+        return
+
+    [payload] = [payload for (name, _), payload in journal.items() if name.endswith('call_tool:add')]
+    effects = JSON_CODEC.load(CallToolResult, payload).side_effects
+    assert effects is not None
+    assert effects.capability_state == {
+        'picks:_Picks.names': CapabilityStateWrite(base={'items': seeded}, value={'items': [*seeded, 'added']})
+    }
+
+    # A replay runs no tool, and writes back the recorded change.
+    seen.clear()
+    replayed = _Picks(id='picks', combine=combine, seed=seed)
+    await build(replayed).run('Go')
+    assert seen == []
+    assert replayed.reports == first.reports
 
 
 async def test_a_tool_call_made_inside_a_unit_records_its_changes_in_that_unit():
