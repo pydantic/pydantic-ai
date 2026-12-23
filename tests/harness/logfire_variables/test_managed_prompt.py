@@ -823,6 +823,27 @@ async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
     assert seen == [('production', 3)]
 
 
+async def test_a_durable_resolution_gets_the_label_targeting_key_and_attributes() -> None:
+    """The recorded resolution resolves with the same inputs as a plain run."""
+    capability = ManagedPrompt(
+        'durable_targeting_slug',
+        default=DEFAULT,
+        label='production',
+        targeting_key=lambda ctx: f'run:{ctx.run_step}',
+        attributes=lambda ctx: {'tier': 'enterprise'},
+    )
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, RecordingDurability()])
+
+    with patch.object(capability._variable, 'get', wraps=capability._variable.get) as spy:  # pyright: ignore[reportPrivateUsage]
+        await agent.run('hello')
+
+    spy.assert_called_once_with(targeting_key='run:0', attributes={'tier': 'enterprise'}, label='production')
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    operation = 'prompted__capability__managed-prompt-durable_targeting_slug.resolve'
+    assert [name for name, _ in bound.results if name == operation] == [operation]
+
+
 class _RecordedBeforeResolveDurability(RecordingDurability):
     """Replays a run recorded before the resolution was a durable operation, recording each patch it's asked."""
 
