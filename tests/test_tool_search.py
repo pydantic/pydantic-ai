@@ -2215,6 +2215,64 @@ async def test_anthropic_regex_strategy_replay_preserves_variant(allow_model_req
     assert regex_inputs == snapshot([{'pattern': 'weather.*'}])
 
 
+async def test_anthropic_regex_strategy_survives_vercel_round_trip(allow_model_requests: None):
+    """The tool-search `strategy` a client-held history carries is the one `sanitize_messages` keeps, so a regex
+    search dump-loaded through the Vercel AI adapter still replays as `tool_search_tool_regex`, with every other
+    `provider_details` key dropped on the way out.
+
+    Not VCR-backed: the Anthropic replay runs against a mock client and makes no model request.
+    """
+    pytest.importorskip('anthropic')
+
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('look it up'),
+        ModelResponse(
+            parts=[
+                NativeToolSearchCallPart(
+                    args={'queries': ['weather.*']},
+                    tool_call_id='srv_r',
+                    provider_name='anthropic',
+                    provider_details={'strategy': 'regex', 'retrieved_context': 'server-side only'},
+                ),
+                NativeToolSearchReturnPart(
+                    provider_name='anthropic',
+                    tool_call_id='srv_r',
+                    content={'discovered_tools': [{'name': 'get_weather'}]},
+                    provider_details={'strategy': 'regex', 'retrieved_context': 'server-side only'},
+                ),
+            ],
+            provider_name='anthropic',
+        ),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    call_part = next(part for part in reloaded[1].parts if isinstance(part, NativeToolSearchCallPart))
+    return_part = next(part for part in reloaded[1].parts if isinstance(part, NativeToolSearchReturnPart))
+    assert call_part.provider_details == {'strategy': 'regex'}
+    assert return_part.provider_details == {'strategy': 'regex'}
+
+    response = completion_message(
+        [BetaTextBlock(text='done', type='text')],
+        BetaUsage(input_tokens=5, output_tokens=5),
+    )
+    mock_client = MockAnthropic.create_mock(response)
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    agent = Agent(model=model, capabilities=[ToolSearch(strategy='regex')])
+
+    @agent.tool_plain(defer_loading=True)
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Weather in {city}.'
+
+    await agent.run('and again', message_history=reloaded)
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    blocks = [
+        cast('dict[str, Any]', block) for msg in kwargs['messages'] for block in cast('list[Any]', msg['content'])
+    ]
+    server_blocks = [block for block in blocks if block.get('type') == 'server_tool_use']
+    names = [block['name'] for block in server_blocks]
+    assert 'tool_search_tool_regex' in names
+    assert 'tool_search_tool_bm25' not in names
+
+
 async def test_anthropic_cache_tool_definitions_skips_deferred_tools(allow_model_requests: None) -> None:
     """`anthropic_cache_tool_definitions=True` must apply `cache_control` to the last
     *non-deferred* tool. Anthropic rejects requests with `cache_control` and

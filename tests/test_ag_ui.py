@@ -3824,8 +3824,9 @@ def test_dump_load_merged_text_keeps_the_provider_fields_it_can() -> None:
 
 
 @requires_ag_ui('0.1.11')
-def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> None:
-    """A thinking part's empty `provider_details` reload as `{}`, as they do on `main`: only text and tool-call parts are filtered.
+def test_a_thinking_parts_empty_provider_details_drop_on_the_round_trip() -> None:
+    """A thinking part's empty `provider_details` reload as `None`: thinking parts take the same kept-keys filter
+    as text and tool-call parts, so nothing replay doesn't need reaches the client.
 
     It is a unit test on a hand-built response: it pins the persisted format, which no recorded request shows.
     """
@@ -3836,7 +3837,7 @@ def test_a_thinking_parts_empty_provider_details_survive_the_round_trip() -> Non
 
     reloaded = AGUIAdapter.load_messages(AGUIAdapter.dump_messages(history, ag_ui_version='0.1.11'))
 
-    assert [part.provider_details for part in reloaded[-1].parts if isinstance(part, ThinkingPart)] == [{}]
+    assert [part.provider_details for part in reloaded[-1].parts if isinstance(part, ThinkingPart)] == [None]
 
 
 @requires_ag_ui('0.1.11')

@@ -9664,7 +9664,7 @@ _KEPT_PART_DETAILS_KEYS = frozenset({'phase', 'tool_plan', 'type', 'format', 'in
 
 OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `format` and `index`, and Gemini's
 `thought_signature`. Gemini's signature in a Chat Completions `extra_content` is kept too, by
-`_part_without_provider_state`.
+`_replay_provider_details`.
 """
 
 _PartWithProviderStateT = TypeVar(
@@ -9691,6 +9691,16 @@ def _replay_provider_details(details: dict[str, Any] | None) -> dict[str, Any] |
     return kept or None
 
 
+def _tool_search_provider_details(details: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A native tool search part's `details` reduced to Anthropic's `strategy`, the search variant to replay it as.
+
+    The one rule for these parts, inbound (`sanitize_messages`) and outbound (the UI adapters): a client-held
+    history keeps only the variant, so a regex search doesn't replay as bm25.
+    """
+    strategy = (details or {}).get('strategy')
+    return {'strategy': strategy} if strategy in ('bm25', 'regex') else None
+
+
 def _tool_search_part_without_provider_state(
     part: NativeToolSearchCallPart | NativeToolSearchReturnPart,
 ) -> NativeToolSearchCallPart | NativeToolSearchReturnPart:
@@ -9699,8 +9709,7 @@ def _tool_search_part_without_provider_state(
     Its provider `id` and every `provider_details` key but Anthropic's `strategy`, the search variant to replay it
     as, are dropped, and so are any keys of `args` or `content` besides the typed ones, which the typed parts allow.
     """
-    strategy = (part.provider_details or {}).get('strategy')
-    provider_details = {'strategy': strategy} if strategy in ('bm25', 'regex') else None
+    provider_details = _tool_search_provider_details(part.provider_details)
     if isinstance(part, NativeToolSearchCallPart):
         return replace(part, args={'queries': part.queries}, id=None, provider_details=provider_details)
     content: ToolSearchReturnContent = {

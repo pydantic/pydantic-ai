@@ -38,6 +38,8 @@ from ...messages import (
     MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
+    NativeToolSearchCallPart,
+    NativeToolSearchReturnPart,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
@@ -952,6 +954,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
             call_meta = dump_provider_metadata(
                 wrapper_key=None,
+                tool_search=isinstance(part, NativeToolSearchCallPart),
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -960,6 +963,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             )
             return_meta = dump_provider_metadata(
                 wrapper_key=None,
+                tool_search=isinstance(builtin_return, NativeToolSearchReturnPart),
                 provider_name=builtin_return.provider_name,
                 provider_details=builtin_return.provider_details,
                 tool_kind=builtin_return.tool_kind,
@@ -1006,6 +1010,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 )
         else:
             call_provider_metadata = dump_provider_metadata(
+                tool_search=isinstance(part, NativeToolSearchCallPart),
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,

@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     WebCitationSource,
     _replay_provider_details,  # pyright: ignore[reportPrivateUsage]
+    _tool_search_provider_details,  # pyright: ignore[reportPrivateUsage]
     tool_return_ta,
 )
 from pydantic_ai.ui._utils import (
@@ -123,12 +124,16 @@ def load_provider_metadata(provider_metadata: ProviderMetadata | None) -> dict[s
 
 def dump_provider_metadata(
     wrapper_key: str | None = PROVIDER_METADATA_KEY,
+    *,
+    tool_search: bool = False,
     **kwargs: ProviderDetailsDelta | ForceDownloadMode | str | list[Any] | None,
 ) -> dict[str, Any] | None:
     """Dump provider metadata from keyword arguments.
 
     Args:
         wrapper_key: The key to wrap the metadata in. Defaults to 'pydantic_ai'.
+        tool_search: Whether the `provider_details` are a native tool search part's, which keep only the search
+            `strategy` replay needs, as `sanitize_messages` keeps inbound.
         **kwargs: The keyword arguments to dump. `provider_details` keeps only the keys replay needs.
 
     Returns:
@@ -148,7 +153,8 @@ def dump_provider_metadata(
         # Only the keys replay needs go to the client. The rest, such as a provider's retrieved citation text, stay
         # server-side, as `ui_visibility` hides a tool's result but not the text it fed.
         details = kwargs['provider_details']
-        kwargs['provider_details'] = _replay_provider_details(details) if is_str_dict(details) else None
+        keep_details = _tool_search_provider_details if tool_search else _replay_provider_details
+        kwargs['provider_details'] = keep_details(details) if is_str_dict(details) else None
     filtered = {k: v for k, v in kwargs.items() if v is not None}
     if wrapper_key:
         return {wrapper_key: filtered} if filtered else None

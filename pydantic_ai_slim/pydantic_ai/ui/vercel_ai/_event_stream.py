@@ -23,6 +23,7 @@ from ...messages import (
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
+    NativeToolSearchCallPart,
     OutputToolCallEvent,
     OutputToolResultEvent,
     TextPart,
@@ -346,6 +347,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             tool_name=part.tool_name,
             provider_executed=provider_executed,
             provider_metadata=dump_provider_metadata(
+                tool_search=isinstance(part, NativeToolSearchCallPart),
                 id=part.id,
                 tool_kind=part.tool_kind,
                 provider_name=part.provider_name,
@@ -467,6 +469,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             input=part.args_as_dict(),
             provider_executed=True,
             provider_metadata=dump_provider_metadata(
+                tool_search=isinstance(part, NativeToolSearchCallPart),
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,

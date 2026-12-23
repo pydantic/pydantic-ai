@@ -64,7 +64,7 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
-    _replay_provider_details,  # pyright: ignore[reportPrivateUsage]
+    _part_without_provider_state,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     narrow_message_parts,
@@ -1625,7 +1625,7 @@ def _dump_file_part(part: FilePart, context: _DumpResponseContext) -> None:
         file_content['id'] = part.id
     if part.provider_name is not None:
         file_content['provider_name'] = part.provider_name
-    if provider_details := _replay_provider_details(part.provider_details):
+    if provider_details := _part_without_provider_state(part).provider_details:
         file_content['provider_details'] = provider_details
     if (canonical_system := part_canonical_system(context.msg, part.provider_name)) is not None:
         file_content['canonical_system'] = canonical_system
