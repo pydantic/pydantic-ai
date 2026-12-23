@@ -2,7 +2,7 @@
 
 A unit that runs on a worker, such as a Temporal activity, gets its run context from a payload the dispatching side
 serialized. The payload carries which capability's code dispatched the unit and whose conversation the run is, and
-the unit restores both around its body (`carried_capability_voice`). A payload written before it was carried, by a
+the unit restores both around its body (`carried_capability_voice`, which the unit scopes enter). A payload written before it was carried, by a
 worker on an older version, still loads, and the unit then runs as it did before: as the application's code, in the
 application's conversation.
 
@@ -12,10 +12,15 @@ model API involved.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
+import pytest
+
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, RunContext, SystemPromptPart, TextPart
-from pydantic_ai._capability_code import carried_capability_voice, conversation_owner, running_capability
+from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai._capability_parts import system_prompts_below_operator_as_data
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import JSON_CODEC, DurabilityEngineSpec, DurableRunContext
@@ -67,6 +72,19 @@ async def _payload() -> tuple[Agent[None, str], dict[str, Any]]:
     return agent, payload
 
 
+@contextmanager
+def _unit_scope(unit_ctx: RunContext[Any]) -> Iterator[None]:
+    """The scope a unit rebuilt on a worker runs its tool in, as a recovered DBOS child workflow or a Hatchet task does.
+
+    The shared `_durable_run_context_scope`, through the `_tool_run_context_scope` engines without their own use.
+    """
+    pytest.importorskip('dbos')
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+
+    with DBOSDurability()._tool_run_context_scope(unit_ctx):  # pyright: ignore[reportPrivateUsage]
+        yield
+
+
 def _own_prompt_framed() -> bool:
     """Whether a system prompt `lookup` built is framed as data in a request made now."""
     own = SystemPromptPart('You look things up.', source=CapabilitySource('lookup', authority='none'))
@@ -82,8 +100,10 @@ async def test_a_unit_runs_with_the_voice_its_lowered_capabilitys_code_dispatche
     # the unit takes that from the code that's running, as in-process.
     assert payload['_capability_voice'] == [['lookup', 'none'], None]
     unit_ctx = DurableRunContext.restore(payload, deps=None, agent=agent, engine_spec=SPEC)
+    # A copy made inside the unit, such as a tool's `prepare` context, keeps it.
+    unit_ctx = replace(unit_ctx, retry=1)
 
-    with carried_capability_voice(unit_ctx.__dict__.get('_capability_voice')):
+    with _unit_scope(unit_ctx):
         assert (running_capability(), conversation_owner()) == (('lookup', 'none'), ('lookup', 'none'))
         assert SystemPromptPart('Built in the unit.').source == CapabilitySource('lookup', authority='none')
         assert not _own_prompt_framed()
@@ -100,7 +120,7 @@ async def test_a_unit_whose_payload_predates_the_voice_runs_as_before():
     del payload['_capability_voice']
     unit_ctx = DurableRunContext.restore(payload, deps=None, agent=agent, engine_spec=SPEC)
 
-    with carried_capability_voice(unit_ctx.__dict__.get('_capability_voice')):
+    with _unit_scope(unit_ctx):
         assert (running_capability(), conversation_owner()) == (None, None)
         assert SystemPromptPart('Built in the unit.').source == OperatorSource()
         assert _own_prompt_framed()
