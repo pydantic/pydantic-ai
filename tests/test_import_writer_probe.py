@@ -72,7 +72,9 @@ def _scan_raiser(tmp_path: Path) -> ModuleType:
         "    raise RuntimeError('a different runtime error')\n"
         'def raise_value():\n'
         "    raise ValueError('dictionary keys changed during iteration')\n"
-        'def scan_import(importer):\n'
+        'def restore(importer):\n'
+        '    return importer()\n'
+        'def runpytest_inprocess(importer):\n'
         '    return importer()\n',
         encoding='utf-8',
     )
@@ -114,7 +116,7 @@ def test_the_finder_notes_only_off_main_thread_loads(tmp_path: Path, monkeypatch
 def test_the_finder_notes_main_thread_loads_under_pytester(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, pytester: pytest.Pytester
 ) -> None:
-    """A main-thread load under a `pytester` frame (a GC finalizer importing mid-scan) is buffered and recorded.
+    """A main-thread load under a `pytester.restore` frame (a GC finalizer importing mid-scan) is buffered and recorded.
 
     The main-thread load outside any `pytester` frame is covered by `test_the_finder_notes_only_off_main_thread_loads`.
     """
@@ -127,7 +129,7 @@ def test_the_finder_notes_main_thread_loads_under_pytester(
         importlib.import_module('probe_main_guarded_module')
 
     try:
-        _scan_raiser(tmp_path).scan_import(import_as_finalizer)
+        _scan_raiser(tmp_path).restore(import_as_finalizer)
         [entry] = [item for item in probe._loads if item[2] == 'probe_main_guarded_module']  # pyright: ignore[reportPrivateUsage]
         assert entry[3] == 'main thread'
         assert [frame[2] for frame in entry[4]] == ['import_as_finalizer', 'import_module']
@@ -137,6 +139,23 @@ def test_the_finder_notes_main_thread_loads_under_pytester(
         assert 'in import_as_finalizer' in record
     finally:
         probe.pytest_unconfigure(config)
+
+
+@pytest.mark.usefixtures('unowned')
+def test_the_finder_ignores_main_thread_loads_under_other_pytester_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A main-thread load under a non-`restore` `pytester` frame is not buffered, so inner runs cannot dilute the buffer."""
+    finder = probe._LoadFinder()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(sys, 'meta_path', [finder, *sys.meta_path])
+    monkeypatch.setattr(sys, 'path', [str(tmp_path), *sys.path])
+    _generated_module(tmp_path, 'probe_inner_run_module')
+
+    def import_as_finalizer() -> None:
+        importlib.import_module('probe_inner_run_module')
+
+    _scan_raiser(tmp_path).runpytest_inprocess(import_as_finalizer)
+    assert [item for item in probe._loads if item[2] == 'probe_inner_run_module'] == []  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.usefixtures('unowned')
