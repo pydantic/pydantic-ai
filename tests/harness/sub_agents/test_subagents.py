@@ -937,6 +937,30 @@ class TestRunControls:
             await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
         assert usage.requests == 6
 
+    async def test_parallel_children_with_no_request_limit_count_each_others_requests_in_flight(self) -> None:
+        # A child under the parent's limit reserves its request even when its own budget has no `request_limit`, so
+        # its sibling counts it in flight: together they send the five requests the parent's limit leaves, not six.
+        sent: list[str] = []
+        budget = UsageLimits(request_limit=None, total_tokens_limit=1_000_000)
+        parent = Agent(
+            _delegate_in_parallel('a', 'b'),
+            deps_type=type(None),
+            capabilities=[
+                SubAgents(
+                    agents=[
+                        SubAgent(_endless_worker('a', sent=sent), usage_limits=budget),
+                        SubAgent(_endless_worker('b', sent=sent), usage_limits=budget),
+                    ]
+                )
+            ],
+        )
+        usage = RunUsage()
+        with pytest.raises(UsageLimitExceeded, match='request_limit of 6'):
+            await parent.run('go', usage=usage, usage_limits=UsageLimits(request_limit=6))
+        assert set(sent) == {'a', 'b'}
+        assert len(sent) == 5
+        assert usage.requests <= 6
+
     async def test_child_with_own_budget_stops_at_the_parent_token_limit(self) -> None:
         # The parent's token ceiling counts the child's tokens while it runs, not only once its usage is added.
         def parent_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

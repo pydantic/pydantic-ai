@@ -8,7 +8,7 @@ import time
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field as dataclass_field, replace
 from functools import partial
@@ -23,7 +23,7 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
-from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
+from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_requests
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DurableTraits, HookTimeoutError
@@ -223,9 +223,14 @@ def _apply_limits_above(
 
     `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
     reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
-    activity has none. Returns what undoes both, which the caller calls once the child has ended.
+    activity has none. Under limits above it, the child reserves each request, as a run with a `request_limit` of its
+    own does, so its siblings count its request in flight against those limits. Returns what undoes all of this, which
+    the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
+    reserving = ExitStack()
+    if limits_above:
+        reserving.enter_context(reserving_requests())
     registered: tuple[int, list[RunUsage]] | None = None
     if separate is not None and limits_above:
         key = id(ctx.usage)
@@ -234,6 +239,7 @@ def _apply_limits_above(
         registered = key, siblings
 
     def undo() -> None:
+        reserving.close()
         _limits_above.reset(token)
         if registered is not None:
             key, siblings = registered
@@ -274,9 +280,9 @@ class _ParentLimits(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        # This delegate's own request is reserved already, when its limits have a `request_limit`: it's the one
-        # being checked, so it doesn't count as in flight.
-        own = RunUsage(requests=1 if ctx.usage_limits is not None and ctx.usage_limits.request_limit else 0)
+        # This delegate's own request is reserved already, as every request under limits above it is (see
+        # `_apply_limits_above`): it's the one being checked, so it doesn't count as in flight.
+        own = RunUsage(requests=1)
         for usage, limits in self.limits:
             try:
                 limits.check_before_request(_live_usage(usage) - own)

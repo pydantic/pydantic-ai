@@ -39,6 +39,7 @@ __all__ = (
     'reserved_requests',
     'reserved_tool_calls',
     'reserved_usage_limits',
+    'reserving_requests',
 )
 
 
@@ -118,6 +119,25 @@ def claimed_request(usage: RunUsage) -> Generator[None]:
         _claim.reset(token)
 
 
+_reserving_requests: ContextVar[bool] = ContextVar('pydantic_ai.reserving_requests', default=False)
+"""Whether runs started here reserve their requests even when their limits have no `request_limit`."""
+
+
+@contextmanager
+def reserving_requests() -> Generator[None]:
+    """Reserve the requests of runs started in this block even when their own limits have no `request_limit`.
+
+    For a run whose usage a limit above it reads while it runs, like a delegate that counts its usage separately
+    under a parent run's `request_limit`: its request in flight then counts against that limit, as a reserved one does,
+    and is released at the moment it's counted.
+    """
+    token = _reserving_requests.set(True)
+    try:
+        yield
+    finally:
+        _reserving_requests.reset(token)
+
+
 def reserved_tool_calls(usage: RunUsage) -> int:
     """How many tool calls runs sharing `usage` have approved but not yet counted in `usage.tool_calls`.
 
@@ -132,8 +152,9 @@ def reserved_tool_calls(usage: RunUsage) -> int:
 def reserved_requests(usage: RunUsage) -> int:
     """How many model requests runs sharing `usage` have approved but not yet counted in `usage.requests`.
 
-    Only runs with a `request_limit` reserve their requests. A run that gives a delegate its own budget on top of
-    `usage` starts that budget from `usage.requests + reserved_requests(usage)`, so the request already in flight,
+    Only runs with a `request_limit`, or started inside `reserving_requests`, reserve their requests. A run that gives
+    a delegate its own budget on top of `usage` starts that budget from `usage.requests + reserved_requests(usage)`,
+    so the request already in flight,
     like the one whose hook runs the delegate, doesn't come out of it.
     """
     entry = _reserved.get(id(usage))
@@ -215,7 +236,7 @@ class RequestReservation:
         if claim is not None and claim.usage is self.usage and not claim.spent:
             claim.spent = True
             return
-        if usage_limits.request_limit is not None:
+        if usage_limits.request_limit is not None or _reserving_requests.get():
             self._held = True
             _reserve(self.usage, requests=1)
 
