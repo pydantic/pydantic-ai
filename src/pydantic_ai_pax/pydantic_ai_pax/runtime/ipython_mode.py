@@ -33,6 +33,7 @@ from pydantic_ai_pax.runtime.speculative_mode import (
     capability_leaves,
     guarded_tools,
     is_local,
+    permissions_in,
     sandboxed_tool,
 )
 
@@ -122,7 +123,7 @@ def _inspect_capabilities(
             'code could bypass. Switch back with `/set run.code_mode_backend monty` or turn off code mode '
             'with `/set run.code_mode false`.',
         )
-    return tuple(leaf for leaf in leaves if isinstance(leaf, Permissions)), None
+    return permissions_in(leaves), None
 
 
 def _refuse_permissions(mode: PermissionMode) -> None:
@@ -139,12 +140,26 @@ def _require_full_permissions(
     permissions: Sequence[Permissions[AgentDepsT]],
     permission_mode: Callable[[], PermissionMode] | None,
 ) -> None:
-    """Refuse IPython execution unless every active permission check allows `full` access."""
+    """Refuse IPython execution unless every active permission check allows `full` access with no managed rules.
+
+    A cell's code runs on the host unchecked, so it could do what a managed rule denies or asks about. The run's own
+    `Permissions` count too, such as the managed layer a `SubAgents` delegate inherits for its run.
+    """
     if permission_mode is not None and (mode := permission_mode()) != 'full':
         _refuse_permissions(mode)
-    for permission in permissions:
+    leaves = capability_leaves(list(ctx.capabilities.values()))
+    if leaves is None:  # pragma: no cover -- a run's registry holds capabilities, so this fails closed only defensively
+        raise UserError('IPython code mode cannot audit the capabilities of this run.')
+    on_run = permissions_in(leaves)
+    for permission in [*permissions, *on_run]:
         if (mode := permission.mode_for(ctx)) != 'full':
             _refuse_permissions(mode)
+        if permission.managed_rules:
+            raise UserError(
+                'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on this machine without '
+                "tool permission checks, so it's refused while your organization's managed permission rules apply. "
+                'Switch back with `/set run.code_mode_backend monty`.'
+            )
 
 
 @dataclass(kw_only=True)

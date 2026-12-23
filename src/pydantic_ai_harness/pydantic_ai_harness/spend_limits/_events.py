@@ -29,8 +29,12 @@ class SpendBudgetStatus:
 
 
 @dataclass(kw_only=True)
-class SpendRecordedEvent(CapabilityEvent, namespace=SPEND_LIMITS_EVENTS, name='recorded'):
-    """A model response was recorded against the configured spend windows."""
+class SpendRecordedEvent(CapabilityEvent, namespace=SPEND_LIMITS_EVENTS, name='recorded', dispatch='immediate'):
+    """A model response was recorded against the configured spend windows.
+
+    Dispatched immediately so listeners receive the event even when the response is about to fail the run
+    (for example under `on_unpriced='raise'`).
+    """
 
     model: str | None
     usage: RequestUsage

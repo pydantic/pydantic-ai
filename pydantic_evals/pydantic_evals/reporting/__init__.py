@@ -292,6 +292,17 @@ class ReportCaseAggregate(BaseModel):
         )
 
 
+def _average_by_original_case(cases: list[ReportCase]) -> ReportCaseAggregate | None:
+    """Average a case list the way `EvaluationReport.averages` averages a whole report.
+
+    Building a report from just these (possibly filtered) cases applies the summary aggregation to exactly
+    this list: repeated runs are grouped by their original case and each original case weighs the same
+    however many runs or assertions it has, while a list with no repeated runs keeps the flat average.
+    Returns `None` for an empty list, like `averages()` itself.
+    """
+    return EvaluationReport(cases=cases, name='Averages').averages()
+
+
 def _scores_averages(scores_by_name: list[dict[str, int | float | bool]]) -> dict[str, float]:
     counts_by_name: dict[str, int] = defaultdict(int)
     sums_by_name: dict[str, float] = defaultdict(float)
@@ -702,7 +713,7 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
             # Single report - show metadata if present
             if not self.experiment_metadata:
                 return None
-            title = f'Evaluation Summary: {self.name}'
+            title = _escape_markup(f'Evaluation Summary: {self.name}')
             lines_styles = [(f'{key}: {value}', 'dim') for key, value in self.experiment_metadata.items()]
         else:
             # Diff report - show metadata diff if either has metadata
@@ -711,7 +722,7 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
             diff_name = (
                 baseline.name if baseline.name == self.name else f'{baseline.name} {_arrow(ascii_only)} {self.name}'
             )
-            title = f'Evaluation Diff: {diff_name}'
+            title = _escape_markup(f'Evaluation Diff: {diff_name}')
             lines_styles = self._metadata_diff_lines(baseline, ascii_only=ascii_only)
 
         metadata_text = Text()
@@ -1261,9 +1272,7 @@ class ReportCaseRenderer:
             row.append(metrics_diff)
 
         if self.include_assertions:  # pragma: no branch
-            assertions_diff = self._render_assertions_diff(
-                list(baseline.assertions.values()), list(new_case.assertions.values())
-            )
+            assertions_diff = self._render_assertions_diff(baseline.assertions, new_case.assertions)
             row.append(assertions_diff)
 
         if self.include_evaluator_failures:  # pragma: no branch
@@ -1447,14 +1456,33 @@ class ReportCaseRenderer:
         )
 
     def _render_assertions_diff(
-        self, assertions: list[EvaluationResult[bool]], new_assertions: list[EvaluationResult[bool]]
+        self, assertions: dict[str, EvaluationResult[bool]], new_assertions: dict[str, EvaluationResult[bool]]
     ) -> str:
         if not assertions and not new_assertions:  # pragma: no cover
             return EMPTY_CELL_STR
 
-        old = ''.join([self._render_assertion_mark(a) for a in assertions])
-        new = ''.join([self._render_assertion_mark(a) for a in new_assertions])
-        return old if old == new else f'{old} {_arrow(self.ascii_only)} {new}'
+        if list(assertions) == list(new_assertions):
+            old = ''.join([self._render_assertion_mark(a) for a in assertions.values()])
+            new = ''.join([self._render_assertion_mark(a) for a in new_assertions.values()])
+            return old if old == new else f'{old} {_arrow(self.ascii_only)} {new}'
+
+        return self._render_assertions_diff_by_name(assertions, new_assertions)
+
+    def _render_assertions_diff_by_name(
+        self, assertions: dict[str, EvaluationResult[bool]], new_assertions: dict[str, EvaluationResult[bool]]
+    ) -> str:
+        arrow = _arrow(self.ascii_only)
+        # The assertion names differ in order or membership, so marks can't be paired by position.
+        lines: list[str] = []
+        for name in sorted({*assertions, *new_assertions}):
+            old_mark = self._render_assertion_mark(assertions[name]) if name in assertions else EMPTY_CELL_STR
+            new_mark = self._render_assertion_mark(new_assertions[name]) if name in new_assertions else EMPTY_CELL_STR
+            lines.append(
+                f'{_escape_markup(name)}: {old_mark}'
+                if old_mark == new_mark
+                else f'{_escape_markup(name)}: {old_mark} {arrow} {new_mark}'
+            )
+        return '\n'.join(lines)
 
     def _render_assertion_mark(self, assertion: EvaluationResult[bool]) -> str:
         if assertion.value:
@@ -1623,7 +1651,7 @@ class EvaluationRenderer:
         """
         case_renderer = self._get_case_renderer(report)
 
-        title = f'Evaluation Summary: {report.name}' if with_title else ''
+        title = _escape_markup(f'Evaluation Summary: {report.name}') if with_title else ''
         table = case_renderer.build_base_table(title)
 
         for case in report.cases:
@@ -1660,7 +1688,7 @@ class EvaluationRenderer:
             else f'{baseline.name} {_arrow(self.ascii_only)} {report.name}'
         )
 
-        title = f'Evaluation Diff: {diff_name}' if with_title else ''
+        title = _escape_markup(f'Evaluation Diff: {diff_name}') if with_title else ''
         table = case_renderer.build_base_table(title)
 
         for baseline_case, new_case in diff_cases:
@@ -1675,14 +1703,12 @@ class EvaluationRenderer:
             table.add_row(*row)
 
         if self.include_averages:  # pragma: no branch
-            # Use flat averaging for both sides to keep the diff symmetric.
-            # baseline_cases is already filtered to only cases matching the report.
-            # Note: for multi-run reports, this differs from build_table which uses two-level
-            # aggregation via report.averages(). In practice the results are identical when all
-            # runs succeed (equal group sizes), and only diverge with partial failures within a
-            # group — a rare edge case. We can revisit if users report confusing behavior.
-            report_average = ReportCaseAggregate.average(report_cases) if report_cases else None
-            baseline_average = ReportCaseAggregate.average(baseline_cases) if baseline_cases else None
+            # Weight each original case equally on both sides, as build_table does via report.averages(),
+            # so a report compared with itself shows its summary averages. baseline_cases holds only the
+            # runs matching the report's case names unless include_removed_cases is set; weighting both
+            # lists the same way keeps the comparison symmetric.
+            report_average = _average_by_original_case(report_cases)
+            baseline_average = _average_by_original_case(baseline_cases)
             if report_average and baseline_average:  # pragma: no branch
                 table.add_row(*case_renderer.build_diff_aggregate_row(report_average, baseline_average))
 
@@ -1796,12 +1822,12 @@ def _render_analysis(
 
 
 def _render_confusion_matrix(analysis: ConfusionMatrix) -> RenderableType:
-    table = Table(title=analysis.title, show_lines=True)
+    table = Table(title=_escape_markup(analysis.title), show_lines=True)
     table.add_column('Expected \\ Predicted', style='bold')
     for label in analysis.class_labels:
-        table.add_column(label, justify='right')
+        table.add_column(_escape_markup(label), justify='right')
     for i, row_label in enumerate(analysis.class_labels):
-        row = [row_label] + [str(v) for v in analysis.matrix[i]]
+        row = [_escape_markup(row_label)] + [str(v) for v in analysis.matrix[i]]
         table.add_row(*row)
     return table
 
@@ -1829,11 +1855,11 @@ def _render_line_plot(analysis: LinePlot) -> RenderableType:
 
 
 def _render_table_result(analysis: TableResult) -> RenderableType:
-    table = Table(title=analysis.title, show_lines=True)
+    table = Table(title=_escape_markup(analysis.title), show_lines=True)
     for col in analysis.columns:
-        table.add_column(col)
+        table.add_column(_escape_markup(col))
     for row in analysis.rows:
-        table.add_row(*[str(v) if v is not None else '' for v in row])
+        table.add_row(*[_escape_markup(str(v)) if v is not None else '' for v in row])
     return table
 
 

@@ -47,7 +47,7 @@ async def answer(question: str) -> str:
     return result.output
 ```
 
-The [Prefect docs](https://pydantic.dev/docs/ai/capabilities/durable_execution/prefect/) cover task
+The [Prefect docs](https://pydantic.dev/docs/ai/harness/prefect/) cover task
 configuration, caching, streaming, and the rest of the integration.
 
 ## Telemetry

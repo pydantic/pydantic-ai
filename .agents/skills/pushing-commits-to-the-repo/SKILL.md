@@ -21,7 +21,10 @@ Choose by the session's model family, not by the harness.
 |---|---|---|
 | Claude | latest Opus | latest Haiku |
 | GPT | latest Sol | latest Luna |
+| Gemini | latest Neon | latest Helium |
 | Other | session's model | session's model |
+
+For Gemini, reserve Carbon for ad-hoc deep review (design, security, or repo optimization) and conceiving new features or areas, not the routine PR loop.
 
 Start sessions that drive a PR on the strong tier.
 Use the light tier for the metadata check and, when your environment provides it, local `/review-branch` runs.
@@ -51,6 +54,9 @@ Clean means douwebot's latest non-dismissed completed verdict on the current hea
 It also means no douwebot findings on that head except settled optional findings.
 A settled optional finding is an inline comment on that approval that starts with `Optional:` and whose review thread is resolved.
 Blocking findings and review-body findings block, resolved or not. An unresolved optional finding blocks.
+A maintainer's dismissal of a douwebot review, made directly or by an agent with the helper's `--decision-url` flag (step 4), sets aside that review's body findings. Its inline findings still block.
+A resolved `Optional:` finding is settled only on a non-dismissed approval, so dismissing an approval makes its resolved `Optional:` findings block again.
+The head still needs a clean douwebot approval of its own.
 Address every douwebot comment, including `Optional:` comments.
 After addressing comments, obtain a clean approval on the resulting head.
 Resolve every review thread.
@@ -178,7 +184,9 @@ Keep visible body content within 40 lines. Exclude template lines and collapsed 
 contents from the count. For a feature or behavior change, use this order:
 
 1. **Opening explanation** — Keep it to a few sentences. Link the issue.
-2. **New public surface** — List each new maintained symbol. Write `none` when there is none.
+2. **New public surface** — List each new maintained symbol, settings key, and telemetry name
+   (span, attribute or event). Write `none` when there is none. List new model ids under their own
+   item, **Models added**, right after this one.
 3. **User-visible behavior** — Show the smallest before-and-after example. Replace it with a
    call-path diff when the changed call chain explains the behavior; do not include both.
 4. **Verification** — Link the exact proving tests from the PR's Files changed tab so links survive
@@ -535,6 +543,10 @@ For prose-only documentation, follow the exception above for local review and me
 Capture the PR head SHA after the push. Every post-push gate below must prove it covered that SHA;
 if the head changes, capture the new SHA and restart the loop.
 
+Merge the target branch only when the PR conflicts with it, when the target branch changed a file the
+PR touches, or when a check fails because of a fix on the target branch. Do not merge it on a timer or
+before every push: the merge queue tests the PR against the current target branch.
+
 1. **Synchronize PR metadata.** Update the title, summary, verification, and collapsed PR-decisions
    section for the pushed commit. Compare the dated decision entries in the body with the local log;
    the local log is authoritative.
@@ -560,6 +572,7 @@ if the head changes, capture the new SHA and restart the loop.
    douwebot review is only a note, since only you can judge it obviously trivial. A bot's standing request for
    changes (`bot_changes`) clears once you have handled every finding and dismissed it with
    [`dismiss-addressed-bot-review`](dismiss-addressed-bot-review) (step 4).
+   A douwebot change request clears only through a maintainer's dismissal, an agent's dismissal with the helper's `--decision-url` flag (step 4), or a new head with a clean douwebot approval.
    It lists every review body and top-level comment with content, APPROVED reviews included, until you
    acknowledge each one after handling it: `pr-readiness ack <pr> <id>...`. Acknowledgements are local, not GitHub replies,
    and are bound to the body read: an edited body is listed again.
@@ -589,14 +602,13 @@ if the head changes, capture the new SHA and restart the loop.
    - **Douwebot:** required for every same-repository PR, except an obviously trivial S PR.
      A fork PR gets no douwebot review: recreate it as a same-repository PR.
      Apply either douwebot label, or ask a maintainer to, only after the `CI` workflow has succeeded on the captured SHA (step 2).
-     A head that fails CI gets another push, which leaves douwebot's review of that head stale. First apply the
-     agent-config guard from `.github/workflows/bots.yml` to the captured base-to-head diff. If the
-     PR changes an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
-     `.claude/`, `.agents/`, or `agent_docs/`, check whether the PR author has write or admin access.
-     Without that access, do not apply `douwebot`: its security guard will refuse the review.
-     Ask a maintainer to apply `douwebot:review-agent-config` on the captured head, following the authorization contract below.
-     The gate remains unsatisfied until that authorized run posts a clean approval. With
-     that access, or when the diff does not change guarded paths, apply the `douwebot` label. Do not
+     A head that fails CI gets another push, which leaves douwebot's review of that head stale.
+     A PR that changes agent config (an `AGENTS.md` or `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`,
+     `.claude/`, `.agents/` or `agent_docs/`) gets an ordinary `douwebot` review, whoever wrote it: the
+     strip step in `.github/workflows/bots.yml` deletes those files from the reviewer's copy of the head, so douwebot reviews
+     their changes from the diff under the base branch's rules, never the PR's own. That review satisfies this requirement
+     like any other, because only a write or admin user can apply `douwebot`. `douwebot:review-agent-config` still works,
+     following the authorization contract below, but is no longer needed for these PRs. Apply the `douwebot` label. Do not
      push or touch review threads while the label is present. Require the triggered run to succeed,
      and verify that the PR head still equals the captured SHA after the label is removed.
      Require a clean douwebot approval on that SHA, as the [Merge bar](#merge-bar) defines it.
@@ -640,6 +652,7 @@ if the head changes, capture the new SHA and restart the loop.
      A new commit, an outdated thread, or zero unresolved threads alone is insufficient.
      Leave the verdict active while a finding or decision remains open.
      Dismiss the fully addressed bot `REQUEST_CHANGES` with the tracked helper below.
+     Leave a douwebot review on the current head for a maintainer to dismiss. An agent dismisses one only with the helper's `--decision-url` flag, linking the public comment that records the maintainer's decision.
      Dismissal is not approval and never satisfies a required fresh review.
    - A human `REQUEST_CHANGES` remains blocking until that human re-reviews or a maintainer
      dismisses it. Do not dismiss a human request.
@@ -647,33 +660,27 @@ if the head changes, capture the new SHA and restart the loop.
    - Minimize issue-level review dumps when handled. Never silently ignore feedback or close it
      without a reply.
 
-   Thread mechanics — `gh` has no subcommand for either half, so both are GraphQL. Enumerate what
-   is still open, newest page last:
+   Thread mechanics — `gh` has no subcommand for either half, so use the tracked
+   [`review-threads`](review-threads) helper. Run `main`'s copy, never the one in the PR's checkout,
+   which a contributor could change. List the unresolved threads, one JSON object per thread:
 
    ```bash
-   gh api graphql --paginate -f query='
-     query($owner:String!, $name:String!, $pr:Int!, $endCursor:String) {
-       repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
-         reviewThreads(first:100, after:$endCursor) {
-           pageInfo { hasNextPage endCursor }
-           nodes { id isResolved isOutdated path
-                   comments(first:100) { nodes { databaseId author { login } body url } } } } } } }
-     ' -F owner=pydantic -F name=pydantic-ai -F pr="$PR_NUMBER" \
-     --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)'
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads | python3 -I - list "$PR_NUMBER"
    ```
 
    Read the whole `comments` list of a thread before deciding — the first comment is the finding,
-   the rest may already settle it. Reply on a thread with
-   `gh api repos/pydantic/pydantic-ai/pulls/$PR_NUMBER/comments/<databaseId>/replies -F body=@<file>`
-   — `-F` reads the file, `-f` would post the literal string `@<file>`. Pass the text through a file
-   so contributor-quoted `$(...)` and backticks are never expanded by your shell.
-   Then resolve the thread by its node `id`:
+   the rest may already settle it. Write the reply to a file so contributor-quoted `$(...)` and
+   backticks are never expanded by your shell. Reply by the thread's `id`. Add `--resolve` to
+   resolve the thread in the same call, unless a person still owes a response:
 
    ```bash
-   gh api graphql -f query='
-     mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { isResolved } } }
-     ' -F id="$THREAD_ID"
+   (git fetch -q upstream main || git fetch -q origin main) &&
+     git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/review-threads |
+     python3 -I - reply "$THREAD_ID" --body-file <file> --resolve
    ```
+
+   Run `resolve <id>...` the same way to resolve threads you answered earlier.
 
    Resolving is not the same as agreeing: resolve a thread you answered with evidence too. Leave
    one open only while a person still owes a response.
@@ -690,7 +697,7 @@ if the head changes, capture the new SHA and restart the loop.
    ```
 
    The final flag attests that you assessed every blocker, including review-body findings.
-   The helper rejects human verdicts, unresolved threads involving that bot, and changed or closed heads.
+   The helper rejects human verdicts, unresolved threads involving that bot, a douwebot verdict without `--decision-url`, and changed or closed heads.
    Multiple workflows share a bot account; identify the review by its body and originating run.
    Read the resulting PR review state; another active request may still block review eligibility.
    If dismissal fails, report the actual error and leave that close-out item pending.
@@ -710,7 +717,7 @@ Skip this choice for prose-only documentation, mechanical text/data refreshes de
 The required reviews are not on this menu. Step 3 applies the merge bar to them.
 
 What this section chooses is a second opinion on top of the required reviews, and the choice belongs to the
-person whose PR it is, not to you.
+person whose PR it is, or to whoever they delegated it to in the instructions you run under.
 
 Report the diff first: its size label, how many files it changes, and where the change lands on the
 review rubric — public API, then concepts and behavior, documentation, tests, code quality. Then
@@ -728,8 +735,8 @@ cheap to review, so take one when the call is close.
 | local | No hosted surface fits, or you want a read before the PR moves again. Dispatch `pre-push-review` under the context contract above and triage its findings like any other. |
 | none | No second opinion. The merge bar still gates the PR. |
 
-If the author does not answer, stop and hand the PR back naming the surface still pending. Do not
-pick one yourself to keep moving.
+If neither the author nor a delegation answers, stop and hand the PR back naming the surface still
+pending.
 
 ### Triggering a hosted surface
 
@@ -775,12 +782,12 @@ maintainers run them, not something this repo can show you.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.
-- **Known `douwebot` refusal:** the job fails without reviewing if the PR touches an `AGENTS.md` or
+- **Agent config is reviewed under the base branch's rules:** when the PR touches an `AGENTS.md` or
   `CLAUDE.md` at any depth, `CLAUDE.local.md`, `.mcp.json`, or anything under `.claude/`,
-  `.agents/` or `agent_docs/` — a security guard against a PR editing the reviewer's own
-  instructions. The guard is skipped for an author with write or admin access on the repo. Don't
-  apply the label to a PR the guard covers; the red check is the guard working.
-- When a maintainer explicitly requests review of those protected paths, apply
+  `.agents/` or `agent_docs/`, the job deletes those from its copy of the head before the reviewer
+  starts, so a PR can't edit the instructions of the reviewer judging it. The review still covers
+  their changes, from the diff. Apply `douwebot` as usual.
+- When a maintainer explicitly requests a one-head review of those paths, apply
   `douwebot:review-agent-config`. It authorizes one review only when its first `labeled` event came
   from a `User` with current write or admin permission and the PR still has the event head. Do not
   treat label presence as approval for an ordinary `douwebot` trigger or a later head. If the run
@@ -827,13 +834,17 @@ Any author-selected additional review must also have settled.
 
 ## After handback — watch until merge or close
 
-Keep watching the PR after you hand it back, until it merges or closes.
+Keep watching the PR after you hand it back, until it merges or closes, unless the instructions you run under hand the watch to another session, as below.
 Poll the PR's state, timeline, comments and reviews every 30 minutes.
 The merge queue can remove the PR after handback, and new reviews can still land.
 Handle a merge-queue removal as [Merge-queue removals](#merge-queue-removals) requires, then keep watching.
 Triage each new comment or review through step 4 of [After you push — the loop](#after-you-push--the-loop).
 A push changes the head, so restart that loop on the new head.
 
+When the instructions you run under hand the PR's watch to another session at the merge bar, do not watch it yourself.
+Record a handoff in `branch-context`, report the PR at the bar, and end your session.
+The session that takes over keeps this section's watch and resumes the PR from `branch-context` when an event needs work on it.
+
 This section exempts a non-interactive run that exits when it hands back.
 A pydanty run and a hosted review workflow are examples.
-If an interactive session ends before the PR merges or closes, its last report states that nothing watches the PR.
+If an interactive session ends before the PR merges or closes and no session took over its watch, its last report states that nothing watches the PR.

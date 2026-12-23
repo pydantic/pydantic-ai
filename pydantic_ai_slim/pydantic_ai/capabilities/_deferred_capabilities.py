@@ -29,7 +29,8 @@ def record_loaded_capability_tools(
 
     newly_discovered = sorted(newly_discovered, key=lambda tool_def: tool_def.name)
     tools_added = [tool_def.name for tool_def in newly_discovered]
-    delta = ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=tools_added)])
+    private = [tool_def.name for tool_def in newly_discovered if tool_def.ui_visibility == 'private']
+    delta = ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=tools_added, _private_tools=private)])
     request_context.messages = [*request_context.messages, delta]
     append_to_history(ctx, delta)
     ctx.discovered_tool_names.update(tools_added)

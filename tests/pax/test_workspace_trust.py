@@ -429,6 +429,9 @@ def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, mon
     assert not needs_folder_trust([], launch, workspaceless=True), '`--agent` gets no workspace from Pax'
     assert needs_folder_trust([LocalWorkspace('.')], launch)
     assert needs_folder_trust([LocalWorkspace(link)], launch)
+    # Lowering only a path below the root leaves the root at 'operator': still Pax's pick, so it still asks.
+    assert needs_folder_trust([LocalWorkspace('.', authority={'vendor': 'none'})], launch)
+    assert not needs_folder_trust([LocalWorkspace('.', authority={'.': 'user', 'vendor': 'none'})], launch)
     # A link the checkout retargets into a folder in it still gets the question; a folder named directly doesn't.
     (launch / 'docs').mkdir()
     current = tmp_path / 'current'
@@ -1234,6 +1237,22 @@ def test_trust_prompt_frame_and_keys() -> None:
     assert all(cell_len(Text.from_ansi(row).plain) <= 16 for row in tiny)
 
 
+def test_trust_prompt_gives_each_line_of_the_detail_its_own_row() -> None:
+    """A long first notice can't clip the `.env` warning, which is a line of its own.
+
+    Not a VCR test: it is pure prompt rendering and makes no provider request.
+    """
+    prompt = TrustPrompt(
+        target='~/src/foo',
+        detail="A very long notice about instruction files that fills the whole row.\nAnswering Yes loads the folder's `.env`.",
+    )
+
+    question, notice, warning = (Text.from_ansi(row).plain for row in prompt.frame(width=40))
+
+    assert question.startswith('Trust ~/src/foo?')
+    assert notice.endswith('…') and warning.startswith('Answering Yes loads')
+
+
 async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monkeypatch: pytest.MonkeyPatch) -> None:
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, width=80, height=24)
@@ -1260,7 +1279,7 @@ def test_trust_prompt_idle_polls_do_not_repaint(monkeypatch: pytest.MonkeyPatch)
     frames: list[int] = []
     frame = prompt.frame
 
-    def counted(*, width: int) -> tuple[str, str]:
+    def counted(*, width: int) -> tuple[str, ...]:
         frames.append(1)
         return frame(width=width)
 

@@ -817,8 +817,15 @@ async def test_job_finishing_mid_turn_delivers_when_idle_without_extra_turn(tmp_
     assert len(request_run_ids) == 1
 
 
-async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Path) -> None:
+async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Two jobs finishing while idle coalesce into one automated turn delivering both completion hints.
+
+    Each job has its own watcher task, so the first one to see its job finish wakes the session on its own.
+    The woken turn would race the second job's poll: if it starts first, the second notice arrives
+    `'when_idle'` into that turn and costs it an extra model request. The wake is held until both jobs
+    have reported, so both notices are pending when the woken turn starts.
 
     Not a VCR test: a scripted model drives the turns, and what is pinned is Pax waking and delivering around
     real background jobs, not a provider exchange.
@@ -872,6 +879,18 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
     shell = _make_shell(tmp_path, agent)
     await shell.loader.load_all()
 
+    # The watcher calls `wake()` once per job it records finished while idle: hold the first call until
+    # the second, so the woken turn starts with both notices pending whichever job's poll comes first.
+    wake = shell.wake
+    wake_calls = 0
+
+    def wake_once_both_finished() -> bool:
+        nonlocal wake_calls
+        wake_calls += 1
+        return wake() if wake_calls == 2 else True
+
+    monkeypatch.setattr(shell, 'wake', wake_once_both_finished)
+
     async def drive() -> None:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             # The fakes are registered by `respond` step 1 above; finishing them wakes the session once.
@@ -886,13 +905,13 @@ async def test_multiple_idle_jobs_coalesce_into_one_automated_turn(tmp_path: Pat
             shell.send_input('/exit')
 
     reason = None
-    reason = None
     async with anyio.create_task_group() as tg:
         tg.start_soon(drive)
         reason = await shell.loop()
 
     assert reason == 'exit'
     await shell.close(reason)
+    assert wake_calls == 2
     assert turn_step == 2
     notices = _job_notices(shell.session.messages)
     assert {part.tool_call_id for part in notices} == {'c1', 'c2'}
@@ -1643,3 +1662,84 @@ async def test_a_session_watching_a_job_is_not_idle(tmp_path: Path) -> None:
         shell.shell_jobs.clear(conversation_id=conversation_id)
         assert shell.idle
     await shell.close('exit')
+
+
+async def test_background_shell_job_waits_after_interrupt_and_empty_enter_continues(tmp_path: Path) -> None:
+    """Interrupting lists running shell jobs, holds their completion notice, and empty Enter delivers it.
+
+    Not a VCR test: drives a fake background shell job and local scripted model through the shell and editor.
+    """
+    finished = anyio.Event()
+    streaming = anyio.Event()
+    woken_done = anyio.Event()
+    calls = 0
+
+    async def status_fn() -> tuple[bool, int | None]:
+        return (False, 0) if finished.is_set() else (True, None)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            cid = shell.session.summary.id
+            shell.shell_jobs.on_job_started(
+                _fake_job(job_id='8' * 32, conversation_id=cid, tool_call_id='call_bg_int', status=status_fn)
+            )
+            streaming.set()
+            await anyio.sleep_forever()
+        woken_done.set()
+        return ModelResponse(parts=[TextPart('Saw background shell job finish.')])
+
+    output = StringIO()
+    shell = create_shell(
+        Agent(streamed(respond), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=output, force_terminal=True, width=200),
+        settings=Settings(model=None, permissions='full', code_mode=False),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start build')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                live.feed('escape')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await _wait_until_idle(shell)
+                assert 'Still running in background: background shell jobs.' in output.getvalue()
+                # Job finishes while paused: notice waits instead of auto-restarting the agent.
+                finished.set()
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while not shell.shell_jobs.waiting(shell.session.summary.id):
+                        await anyio.lowlevel.checkpoint()
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                assert calls == 1
+                assert 'background shell output' in live.notice
+                # Empty Enter resumes and delivers the held shell-job notice.
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await woken_done.wait()
+                await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+
+    assert calls == 2
+    assert len(_job_notices(shell.session.messages)) == 1

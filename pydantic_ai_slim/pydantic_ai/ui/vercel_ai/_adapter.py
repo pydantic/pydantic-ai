@@ -83,6 +83,8 @@ from .._adapter import (
     retry_feedback_payload,
     structured_content_from_payload,
     structured_content_payload,
+    system_prompt_from_payload,
+    system_prompt_identity_payload,
     tool_availability_delta_from_payload,
     tool_availability_delta_payload,
     tool_retry_payload,
@@ -90,6 +92,7 @@ from .._adapter import (
 from .._event_stream import DEFAULT_KEEPALIVE_INTERVAL
 from .._utils import (
     client_error_text,
+    client_file_error,
     client_view,
     custom_file_identifier,
     get_ui_message_id,
@@ -428,6 +431,14 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         """Conversation ID from the top-level `id` field of the Vercel AI request body (the chat ID)."""
         return self.run_input.id
 
+    @cached_property
+    def conversation_entry_id(self) -> str | None:
+        """The `pydanticAiEntryId` field of the request body: the last stored entry the client was told about.
+
+        See [`UIAdapter.conversation_entry_id`][pydantic_ai.ui.UIAdapter.conversation_entry_id].
+        """
+        return self.run_input.pydantic_ai_entry_id
+
     def _regenerates(self) -> bool:
         return isinstance(self.run_input, RegenerateMessage)
 
@@ -526,10 +537,11 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             case FileUIPart():
                 try:
                     file = BinaryContent.from_data_uri(part.url)
-                except ValueError as e:  # pragma: no cover
+                except ValueError as e:
                     # We don't yet handle non-data-URI file URLs returned by assistants, as no Pydantic AI models do this.
-                    raise ValueError(
-                        'Vercel AI integration can currently only handle assistant file parts with data URIs.'
+                    raise client_file_error(
+                        f'Vercel AI integration can currently only handle assistant file parts with base64 data URIs: {e}',
+                        part.url,
                     ) from e
                 provider_meta = load_provider_metadata(part.provider_metadata)
                 vendor_metadata = provider_meta.get('vendor_metadata')
@@ -801,7 +813,10 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     # A request-scoped prompt is for the model's current request only; loaded back, it would
                     # come back as a lasting system prompt.
                     if part.scope != 'request':
-                        _add_segment(segments, 'system', TextUIPart(text=part.content, state='done'))
+                        metadata = dump_provider_metadata(system_prompt=system_prompt_identity_payload(part))
+                        _add_segment(
+                            segments, 'system', TextUIPart(text=part.content, state='done', provider_metadata=metadata)
+                        )
                 case UserPromptPart():
                     _add_segment(segments, 'user', *_convert_user_prompt_part(part, starts_new_prompt=seen_user_prompt))
                     seen_user_prompt = True
@@ -908,7 +923,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                             ),
                         )
                     )
-                case SpeechPart():  # pragma: no cover
+                case SpeechPart():
                     pass  # Realtime audio parts are not rendered in the UI
                 case _:
                     assert_never(part)
@@ -1475,8 +1490,10 @@ def _load_system_message(builder: MessagesBuilder, msg: UIMessage) -> None:
             # marker this adapter dumped it with; a client-authored system message has
             # no such payload and stays a plain `SystemPromptPart`, so it can never gain
             # harness provenance. See `retry_feedback_from_payload`.
-            feedback = retry_feedback_from_payload(load_provider_metadata(part.provider_metadata).get('retry_feedback'))
-            builder.add(feedback if feedback is not None else SystemPromptPart(content=part.text))
+            metadata = load_provider_metadata(part.provider_metadata)
+            feedback = retry_feedback_from_payload(metadata.get('retry_feedback'))
+            prompt = system_prompt_from_payload(part.text, metadata.get('system_prompt'))
+            builder.add(feedback if feedback is not None else prompt)
         else:  # pragma: no cover
             raise ValueError(f'Unsupported system message part type: {type(part)}')
 
@@ -1594,12 +1611,15 @@ def _load_user_file(part: FileUIPart) -> MultiModalContent:
 def _load_user_data_part(builder: MessagesBuilder, part: DataUIPart, content: list[UserContent]) -> None:
     """Load a data part of a user `UIMessage`, closing off the user content before a record that follows it."""
     if part.type == TOOL_AVAILABILITY_DELTA_DATA_TYPE and _is_str_dict(part.data):
+        # After the prompt it was recorded behind, as a load restored after a compaction is (#17183).
+        _flush_user_prompt(builder, content)
         builder.add(tool_availability_delta_from_payload(part.data))
     elif (
         part.type == CAPABILITY_LOAD_DELTA_DATA_TYPE
         and _is_str_dict(part.data)
         and (load_part := capability_load_delta_from_payload(part.data)) is not None
     ):
+        _flush_user_prompt(builder, content)
         builder.add(load_part)
     elif (
         part.type == COMPACTION_DATA_TYPE

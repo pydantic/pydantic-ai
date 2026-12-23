@@ -11,6 +11,7 @@ import asyncio
 import gc
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
@@ -40,9 +41,11 @@ from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
     DynamicCapability,
+    ModelFallback,
     Toolset,
     durable_operation,
 )
+from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -75,6 +78,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
+from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .._background_job import BackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
@@ -1757,6 +1761,65 @@ async def test_replay_patch_answers_from_a_recorded_marker(
     stored = await checkpoints(absurd, ctx.task_id)
     assert stored['pydantic_ai:patch:tests:replay_patch'] is started_with_patch
     assert 'pydantic_ai:patch:tests:replay_patch#2' not in stored
+
+
+async def _drain_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """Only a task with the patch marker falls back from a streamed response `ModelFallback` rejected.
+
+    A task recorded while `ModelFallback` accepted streamed responses as is has a later checkpoint behind its
+    first model request, so the code after the upgrade must accept the response too, with the warning it gave then,
+    and its replay must find no second attempt. A task with nothing recorded after the response takes the patch.
+    Faking `replay_patched` off stands in for the code before the upgrade, which never asked it.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=always_announce, model_name='announcing'),
+        name='fallback',
+        deps_type=type(None),
+        capabilities=[
+            ModelFallback('answering', fallback_on=is_announcement),
+            AbsurdDurability(
+                event_stream_handler=_drain_events,
+                models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+            ),
+        ],
+    )
+    expected = ANSWER if started_with_patch else ANNOUNCEMENT
+    marker = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
+    unjudged = nullcontext() if started_with_patch else pytest.warns(UserWarning, match='are not applied')
+
+    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+        return False
+
+    async def two_runs() -> list[str]:
+        # The second run checkpoints a step after the first's model request, where a replay of a task that
+        # accepted the response finds it when it asks, as a tool call or a later request would be.
+        return [(await agent.run('go')).output, (await agent.run('go')).output]
+
+    async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
+        with monkeypatch.context() as first_run:
+            if not started_with_patch:
+                first_run.setattr(patches, 'replay_patched', before_the_patch)
+            with unjudged:
+                assert await two_runs() == [expected, expected]
+    recorded = await checkpoints(absurd, ctx.task_id)
+    assert (marker in recorded) == started_with_patch
+
+    async with reenter_running_task(absurd, ctx.task_id):
+        with unjudged:
+            assert await two_runs() == [expected, expected]
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert list(stored)[: len(recorded)] == list(recorded)
+    assert stored[marker] is started_with_patch
 
 
 async def test_replay_patch_answer_is_shared_by_the_runs_in_an_attempt(absurd: AsyncAbsurd) -> None:

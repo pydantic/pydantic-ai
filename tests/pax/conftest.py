@@ -1,8 +1,10 @@
 """Isolate settings and provider access for every Pax test."""
 
+import logging
 import os
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -207,6 +209,22 @@ def stored_accounts() -> set[str]:
     """Accounts with a saved credential: each is an encrypted file, while the keyring only holds their key."""
     directory = credential_store.credentials_path().parent
     return {path.stem.removeprefix('credentials-') for path in directory.glob('credentials-*.enc')}
+
+
+@contextmanager
+def unconfigured_logging() -> Generator[None]:
+    """Logging as the CLI leaves it, with no handler, inside the test body.
+
+    pytest's own root handlers would hide `logging.lastResort`, and it adds them again for the call phase, so a
+    fixture cannot remove them; restoring the same list before the call phase ends lets pytest remove its own.
+    """
+    root = logging.getLogger()
+    handlers = root.handlers
+    root.handlers = []
+    try:
+        yield
+    finally:
+        root.handlers = handlers
 
 
 @pytest.fixture
