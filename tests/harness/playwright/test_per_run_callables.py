@@ -1,4 +1,9 @@
-"""Tests for per-run callable configuration on `PlaywrightBrowser` and `PlaywrightBrowserSession`."""
+"""Tests for per-run callable configuration on `PlaywrightBrowser` and `PlaywrightBrowserSession`.
+
+None of these is a VCR test: the Playwright API surface is mocked with in-memory doubles and the browser
+is driven over its driver connection (which cassettes do not capture), while agent runs use `TestModel`
+or `FunctionModel` with no external provider request to record.
+"""
 
 from __future__ import annotations
 
@@ -31,16 +36,16 @@ from pydantic_ai_harness.playwright import (
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
-from tests.harness.playwright.test_playwright import (
-    _STORAGE_STATE,  # pyright: ignore[reportPrivateUsage]
-    _ctx,  # pyright: ignore[reportPrivateUsage]
-    _FakeChromium,  # pyright: ignore[reportPrivateUsage]
-    _FakeDriver,  # pyright: ignore[reportPrivateUsage]
-    _FakeDriverCM,  # pyright: ignore[reportPrivateUsage]
-    _FakePage,  # pyright: ignore[reportPrivateUsage]
-    _FakePlaywrightBrowser,  # pyright: ignore[reportPrivateUsage]
-    _install_fake_driver,  # pyright: ignore[reportPrivateUsage]
-    _recording_tracer,  # pyright: ignore[reportPrivateUsage]
+from tests.harness.playwright.fakes import (
+    STORAGE_STATE,
+    FakeChromium,
+    FakeDriver,
+    FakeDriverCM,
+    FakePage,
+    FakePlaywrightBrowser,
+    install_fake_driver,
+    make_ctx,
+    recording_tracer,
 )
 
 
@@ -54,23 +59,23 @@ class TestMultiTenantCallables:
             domain: str
             cookie: str
 
-        class _PerRunChromium(_FakeChromium):
+        class _PerRunChromium(FakeChromium):
             def __init__(self) -> None:
-                super().__init__(_FakePage())
-                self.sessions: dict[str, tuple[_FakePlaywrightBrowser, _FakePage]] = {}
+                super().__init__(FakePage())
+                self.sessions: dict[str, tuple[FakePlaywrightBrowser, FakePage]] = {}
 
             async def connect_over_cdp(
                 self, endpoint_url: str, *, timeout: int | None = None, no_defaults: bool | None = None
-            ) -> _FakePlaywrightBrowser:
+            ) -> FakePlaywrightBrowser:
                 self.connected.append(endpoint_url)
-                page = _FakePage(title=f'Home {endpoint_url}', body=f'content:{endpoint_url}')
-                browser = _FakePlaywrightBrowser(page)
+                page = FakePage(title=f'Home {endpoint_url}', body=f'content:{endpoint_url}')
+                browser = FakePlaywrightBrowser(page)
                 self.sessions[endpoint_url] = (browser, page)
                 self.browsers.append(browser)
                 return browser
 
         chromium = _PerRunChromium()
-        cm = _FakeDriverCM(_FakeDriver(chromium))
+        cm = FakeDriverCM(FakeDriver(chromium))
         monkeypatch.setattr(toolset_module, 'async_playwright', lambda: cm)
 
         def make_barrier() -> Callable[[], Awaitable[None]]:
@@ -170,9 +175,9 @@ class TestMultiTenantCallables:
             name: str
             policy: EgressPolicy
 
-        class _PerRunChromium(_FakeChromium):
+        class _PerRunChromium(FakeChromium):
             def __init__(self) -> None:
-                super().__init__(_FakePage())
+                super().__init__(FakePage())
 
             async def launch(
                 self,
@@ -182,16 +187,16 @@ class TestMultiTenantCallables:
                 timeout: int | None = None,
                 args: Sequence[str] | None = None,
                 proxy: ProxySettings | None = None,
-            ) -> _FakePlaywrightBrowser:
+            ) -> FakePlaywrightBrowser:
                 self.launched.append(headless)
                 self.launch_args.append(list(args or ()))
                 self.proxies.append(proxy)
-                browser = _FakePlaywrightBrowser(_FakePage(body='ok'))
+                browser = FakePlaywrightBrowser(FakePage(body='ok'))
                 self.browsers.append(browser)
                 return browser
 
         chromium = _PerRunChromium()
-        cm = _FakeDriverCM(_FakeDriver(chromium))
+        cm = FakeDriverCM(FakeDriver(chromium))
         monkeypatch.setattr(toolset_module, 'async_playwright', lambda: cm)
 
         arrived = 0
@@ -251,7 +256,7 @@ class TestMultiTenantCallables:
         assert chromium.launch_args == [[]]
 
     async def test_parallel_first_tool_calls_resolve_callables_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='ready'))
+        cm = install_fake_driver(monkeypatch, FakePage(body='ready'))
         counts = {'cdp_url': 0, 'storage_state': 0, 'policy': 0}
 
         async def resolve_cdp(ctx: RunContext[None]) -> str:
@@ -262,7 +267,7 @@ class TestMultiTenantCallables:
         async def resolve_state(ctx: RunContext[None]) -> StorageState:
             counts['storage_state'] += 1
             await asyncio.sleep(0)
-            return _STORAGE_STATE
+            return STORAGE_STATE
 
         async def resolve_policy(ctx: RunContext[None]) -> EgressPolicy:
             counts['policy'] += 1
@@ -307,7 +312,7 @@ class TestMultiTenantCallables:
         async def session_state() -> StorageState:
             session_counts['storage_state'] += 1
             await asyncio.sleep(0)
-            return _STORAGE_STATE
+            return STORAGE_STATE
 
         async def session_policy() -> EgressPolicy:
             session_counts['policy'] += 1
@@ -333,7 +338,7 @@ class TestMultiTenantCallables:
     async def test_deferred_loading_resolves_callables_and_resets_on_reload(
         self, monkeypatch: pytest.MonkeyPatch, policy_mode: str
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='tenant page'))
+        cm = install_fake_driver(monkeypatch, FakePage(body='tenant page'))
         state_calls: list[str] = []
         policy_calls: list[str] = []
 
@@ -413,10 +418,10 @@ class TestMultiTenantCallables:
     async def test_sync_and_async_callables_for_storage_state_allowed_domains_and_policy(
         self, monkeypatch: pytest.MonkeyPatch, mode: str
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='ok'))
+        cm = install_fake_driver(monkeypatch, FakePage(body='ok'))
 
         def sync_state(ctx: RunContext[str]) -> StorageState | None:
-            return None if ctx.deps == 'anon' else _STORAGE_STATE
+            return None if ctx.deps == 'anon' else STORAGE_STATE
 
         async def async_state(ctx: RunContext[str]) -> StorageState | None:
             return sync_state(ctx)
@@ -489,10 +494,10 @@ class TestMultiTenantCallables:
         )
         assert 'URL: https://policy.example/' in policy_return
         assert cm.driver.chromium.browser is not None
-        assert [c.storage_state for c in cm.driver.chromium.browser.contexts] == [_STORAGE_STATE]
+        assert [c.storage_state for c in cm.driver.chromium.browser.contexts] == [STORAGE_STATE]
 
     async def test_lazy_callables_not_invoked_without_browser_calls(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        cm = install_fake_driver(monkeypatch, FakePage())
         invoked: list[str] = []
 
         def fail_if_called(name: str) -> Callable[[RunContext[None]], object]:
@@ -527,7 +532,7 @@ class TestMultiTenantCallables:
     async def test_allowed_domains_callable_fails_closed_without_launching_browser(
         self, monkeypatch: pytest.MonkeyPatch, tool_name: str, bad_value: object
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        cm = install_fake_driver(monkeypatch, FakePage())
 
         def bad_domains(ctx: RunContext[None]) -> object:
             return bad_value
@@ -553,7 +558,7 @@ class TestMultiTenantCallables:
     async def test_policy_callable_fails_closed_without_launching_browser(
         self, monkeypatch: pytest.MonkeyPatch, tool_name: str, bad_value: object
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        cm = install_fake_driver(monkeypatch, FakePage())
 
         async def bad_policy(ctx: RunContext[None]) -> object:
             return bad_value
@@ -578,7 +583,7 @@ class TestMultiTenantCallables:
     async def test_storage_state_callable_invalid_return_fails_closed_without_launching_browser(
         self, monkeypatch: pytest.MonkeyPatch, bad_value: object
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        cm = install_fake_driver(monkeypatch, FakePage())
 
         def bad_state(ctx: RunContext[None]) -> object:
             return bad_value
@@ -599,7 +604,7 @@ class TestMultiTenantCallables:
     async def test_cdp_url_callable_invalid_return_fails_closed_without_connecting(
         self, monkeypatch: pytest.MonkeyPatch, bad_value: object
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        cm = install_fake_driver(monkeypatch, FakePage())
 
         def bad_cdp(ctx: RunContext[None]) -> object:
             return bad_value
@@ -655,8 +660,8 @@ class TestMultiTenantCallables:
         policy = CallablePolicy(allowed_domains=['example.com'])
         assert callable(policy)
         browser = PlaywrightBrowser[None](policy=policy)
-        assert browser._session.policy is policy  # pyright: ignore[reportPrivateUsage]
-        text = browser.get_instructions()(_ctx())
+        assert PlaywrightBrowserSession(policy=policy).policy is policy
+        text = browser.get_instructions()(make_ctx())
         assert text is not None and 'Allowed domains: example.com' in text
         assert not called
 
@@ -707,7 +712,7 @@ class TestMultiTenantCallables:
     async def test_storage_state_none_is_frozen_and_failures_are_not_cached(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('not ready'))
+        cm = install_fake_driver(monkeypatch, FakePage(), launch_error=PlaywrightError('not ready'))
         state_calls = 0
 
         async def resolve_state() -> StorageState | None:
@@ -724,7 +729,7 @@ class TestMultiTenantCallables:
         assert cm.exited
 
         # A timeout during `storage_state` resolution is NOT cached, so the next call retries.
-        _install_fake_driver(monkeypatch, _FakePage())
+        install_fake_driver(monkeypatch, FakePage())
         attempts = 0
 
         async def flaky_state() -> StorageState | None:
@@ -732,7 +737,7 @@ class TestMultiTenantCallables:
             attempts += 1
             if attempts == 1:
                 await asyncio.Event().wait()
-            return _STORAGE_STATE
+            return STORAGE_STATE
 
         async with PlaywrightBrowserSession(storage_state=flaky_state, launch_timeout_ms=1) as session:
             with pytest.raises(PlaywrightTimeoutError, match='Timeout 1ms'):
@@ -743,7 +748,7 @@ class TestMultiTenantCallables:
     async def test_policy_callable_timeout_in_navigate_returns_bounded_error_and_retries(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage(body='loaded'))
+        cm = install_fake_driver(monkeypatch, FakePage(body='loaded'))
         attempts = 0
 
         async def flaky_policy() -> EgressPolicy:
@@ -765,7 +770,7 @@ class TestMultiTenantCallables:
     async def test_session_reentry_reresolves_dynamic_policy_and_storage_state(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        cm = _install_fake_driver(monkeypatch, _FakePage())
+        cm = install_fake_driver(monkeypatch, FakePage())
         policy_calls = 0
         state_calls = 0
 
@@ -780,8 +785,8 @@ class TestMultiTenantCallables:
             return {'cookies': [{'name': 'run', 'value': str(state_calls), 'domain': 'example.com', 'path': '/'}]}
 
         session = PlaywrightBrowserSession(policy=next_policy, storage_state=next_state)
-        with pytest.raises(RuntimeError, match='not been resolved yet'):
-            _ = session.policy
+        # Before resolution, `policy` starts as a fail-closed deny-all EgressPolicy.
+        assert session.policy.allowed_domains == []
 
         async with session:
             await session.ensure_page()
@@ -811,7 +816,7 @@ class TestMultiTenantCallables:
             return EgressPolicy(allowed_domains=['example.com'])
 
         session = PlaywrightBrowserSession(policy=make_policy)
-        fake_page = _FakePage()
+        fake_page = FakePage()
         session.page = fake_page
         page = await session.ensure_page()
         assert page is fake_page
@@ -820,7 +825,7 @@ class TestMultiTenantCallables:
 
     async def test_session_policy_attribute_remains_assignable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Assigning `session.policy = ...` keeps working and overrides any callable policy across re-entry."""
-        _install_fake_driver(monkeypatch, _FakePage())
+        install_fake_driver(monkeypatch, FakePage())
         calls = 0
 
         def should_not_be_called() -> EgressPolicy:  # pragma: no cover
@@ -839,7 +844,7 @@ class TestMultiTenantCallables:
 
     async def test_navigate_records_error_span_when_policy_resolver_raises(self) -> None:
         """A policy resolver failure in `navigate` emits a `browser navigate` error span just like other tools."""
-        tracer, exporter = _recording_tracer()
+        tracer, exporter = recording_tracer()
 
         def bad_policy() -> EgressPolicy:
             return None  # type: ignore[return-value]

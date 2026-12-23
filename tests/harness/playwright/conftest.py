@@ -10,7 +10,9 @@ import urllib.request
 # than an `if` statement: branch coverage traces statement arcs, and no single
 # environment can take both arms of an install-dependent branch.
 collect_ignore = (
-    ['test_playwright.py', 'test_playwright_chromium.py'] if importlib.util.find_spec('playwright') is None else []
+    ['test_per_run_callables.py', 'test_playwright.py', 'test_playwright_chromium.py']
+    if importlib.util.find_spec('playwright') is None
+    else []
 )
 
 

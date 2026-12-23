@@ -1120,9 +1120,7 @@ def _normalize_session_policy(
     policy: EgressPolicy | Callable[[], EgressPolicy | Awaitable[EgressPolicy]] | None,
 ) -> tuple[EgressPolicy | None, Callable[[], EgressPolicy | Awaitable[EgressPolicy]] | None]:
     """Split a static `EgressPolicy` from a dynamic policy resolver, rejecting other values."""
-    if policy is None:
-        return EgressPolicy(), None
-    if isinstance(policy, EgressPolicy):
+    if policy is None or isinstance(policy, EgressPolicy):
         return policy, None
     if callable(policy):
         return None, policy
@@ -1170,7 +1168,18 @@ class PlaywrightBrowserSession:
                 raise UserError('`cdp_context="default"` requires `cdp_url`.')
             if storage_state is not None:
                 raise UserError('`storage_state` cannot be applied to the default CDP context.')
-        self._policy, self._policy_function = _normalize_session_policy(policy)
+        static_policy, self._policy_function = _normalize_session_policy(policy)
+        self._unresolved_policy: EgressPolicy | None = (
+            EgressPolicy(allowed_domains=[]) if self._policy_function is not None else None
+        )
+        self._resolved_dynamic_policy: EgressPolicy | None = None
+        policy = self._unresolved_policy if self._unresolved_policy is not None else static_policy
+        self.policy = policy if policy is not None else EgressPolicy()
+        """Egress policy the route guard enforces, and the default for a toolset built on this session.
+
+        When a callable policy is supplied, starts as a fail-closed deny-all `EgressPolicy(allowed_domains=[])`
+        until resolved lazily on first use (`ensure_page()` or `decide()`).
+        """
         self._headless = headless
         self._storage_state_function: Callable[[], StorageState | None | Awaitable[StorageState | None]] | None = (
             storage_state if callable(storage_state) else None
@@ -1242,39 +1251,27 @@ class PlaywrightBrowserSession:
         """
 
     @property
-    def policy(self) -> EgressPolicy:
-        """Egress policy the route guard enforces, and the default for a toolset built on this session.
-
-        Raises `RuntimeError` if a callable policy has not been resolved yet.
-        """
-        if self._policy is None:
-            raise RuntimeError(
-                'The egress policy has not been resolved yet; resolve it with `ensure_page()` or `decide()` first.'
-            )
-        return self._policy
-
-    @policy.setter
-    def policy(self, value: EgressPolicy) -> None:
-        self._policy = value
-        self._policy_function = None
+    def _policy_needs_resolution(self) -> bool:
+        return self._policy_function is not None and self.policy is self._unresolved_policy
 
     async def _resolve_policy(self) -> EgressPolicy:
         """Return the session's egress policy, resolving a dynamic policy function once under `_launch_lock`."""
-        if self._policy is not None:
-            return self._policy
+        if not self._policy_needs_resolution:
+            return self.policy
         async with self._launch_lock:
             return await self._resolve_policy_unlocked()
 
     async def _resolve_policy_unlocked(self) -> EgressPolicy:
         """Resolve a dynamic `policy` function while `_launch_lock` is held; failures are not cached."""
-        if self._policy is not None:
-            return self._policy
+        if not self._policy_needs_resolution:
+            return self.policy
         assert self._policy_function is not None
         raw = self._policy_function()
         resolved: object = await self._bounded(raw) if isinstance(raw, Awaitable) else raw
         if not isinstance(resolved, EgressPolicy):
             raise UserError(f'`policy` callable must return an `EgressPolicy`, got {type(resolved).__name__}.')
-        self._policy = resolved
+        self.policy = resolved
+        self._resolved_dynamic_policy = resolved
         return resolved
 
     async def _resolve_storage_state_unlocked(self) -> StorageState | None:
@@ -1415,7 +1412,7 @@ class PlaywrightBrowserSession:
                 raise BrowserUnavailableError(self.launch_error)
             if self.page is None:
                 raise BrowserUnavailableError('Browser failed to launch.')  # pragma: no cover
-        elif self._policy is None:
+        elif self._policy_needs_resolution:
             await self._resolve_policy()
         if self._cdp_context == 'default':
             await self._leave_tabs_off_the_web()
@@ -2340,8 +2337,12 @@ class PlaywrightBrowserSession:
         self._driver_cm = async_playwright()
         self._driver = None
         self._driver_entered = False
-        if self._policy_function is not None:
-            self._policy = None
+        if (
+            self._policy_function is not None
+            and self._unresolved_policy is not None
+            and self.policy is self._resolved_dynamic_policy
+        ):
+            self.policy = self._unresolved_policy
         if self._storage_state_function is not None:
             self._storage_state = None
             self._storage_state_resolved = False
