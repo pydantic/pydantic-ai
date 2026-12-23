@@ -131,12 +131,14 @@ class PeerOutbox(Protocol):
         ...
 
 
+# Defined as a standalone method protocol so runtime `isinstance` checks stay accurate and `PeerOutbox.send`
+# keeps its v1.0.0 signature unchanged.
 @runtime_checkable
 class PeerReplyOutbox(Protocol):
-    """Optional send protocol implemented alongside `PeerOutbox` or `PeerEndpoint` for `Peers(expect_reply=True)`.
+    """Implement alongside `PeerOutbox` or `PeerEndpoint` to support `Peers(expect_reply=True)`.
 
-    Defined as its own method so `isinstance` checks work accurately at runtime and `PeerOutbox.send`
-    keeps its v1.0.0 signature unchanged.
+    `send_expecting_reply` delivers a message whose `PeerMessage.expect_reply` is `True` so the
+    recipient knows an asynchronous reply is requested.
     """
 
     async def send_expecting_reply(

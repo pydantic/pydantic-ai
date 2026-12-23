@@ -71,11 +71,6 @@ class PeerMessagePart(
         )
 
 
-def make_peer_message(message: PeerMessage) -> PeerMessagePart:
-    """A peer's message as data its sender wrote, with no authority."""
-    return PeerMessagePart.from_message(message)
-
-
 def read_peer_message(part: ModelRequestPart) -> PeerMessage | None:
     """Read a message from its part, without relying on its model-facing text.
 
