@@ -5,7 +5,7 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
@@ -512,3 +512,115 @@ def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeyp
     result.stdout.fnmatch_lines(['*<Function test_ok>*'])
     assert 'test_skipped' not in result.stdout.str()
     assert 'sub_skipped' not in result.stdout.str()
+
+
+def test_close_httpx_clients_skips_plain_sync_tests_and_closes_tracked_clients(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Plain sync tests do not attach `close_httpx_clients`, and `track_httpx_clients` closes their clients."""
+    import pydantic_ai.models
+
+    assert 'close_httpx_clients' not in request.node.fixturenames
+    assert 'anyio_backend' not in request.node.fixturenames
+
+    # Exercise `track_httpx_clients`'s sync cleanup directly on an unclosed client.
+    gen = conftest.track_httpx_clients._fixture_function(None)  # pyright: ignore[reportPrivateUsage]
+    cache = next(gen)
+    client = pydantic_ai.models.create_async_http_client()
+    assert not client.is_closed
+    assert client in cache.values()
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert client.is_closed
+
+
+async def test_close_httpx_clients_attaches_to_async_tests(request: pytest.FixtureRequest) -> None:
+    """Async tests attach `close_httpx_clients` so tracked clients close inside the active event loop."""
+    assert 'close_httpx_clients' in request.node.fixturenames
+    assert 'anyio_backend' in request.node.fixturenames
+
+
+@pytest.fixture
+async def _sample_async_fixture() -> AsyncIterator[int]:
+    yield 42
+
+
+def test_sync_test_with_async_fixture_attaches_close_httpx_clients(
+    _sample_async_fixture: int, request: pytest.FixtureRequest
+) -> None:
+    """Sync tests using an async fixture without explicit `anyio_backend` still receive `close_httpx_clients`."""
+    assert _sample_async_fixture == 42
+    assert 'close_httpx_clients' in request.node.fixturenames
+    assert 'anyio_backend' in request.node.fixturenames
+
+    # Also exercise `pytest_collection_modifyitems` skipping non-Function items and already-attached items.
+    conftest.pytest_collection_modifyitems([cast(pytest.Item, SimpleNamespace()), request.node])
+
+
+def test_fresh_logfire_skips_redundant_shutdown_and_resets_otel_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fresh_logfire` skips redundant `shutdown()` calls when unchanged and still isolates OTel context."""
+    logfire = pytest.importorskip('logfire')
+    from opentelemetry import context as otel_context
+
+    shutdown_calls = 0
+    original_shutdown = logfire.shutdown
+
+    def counting_shutdown(*, flush: bool = True) -> bool:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        return original_shutdown(flush=flush)
+
+    monkeypatch.setattr(logfire, 'shutdown', counting_shutdown)
+    logfire.configure(send_to_logfire=False, console=False)
+
+    # First run after `configure` shuts down once; second run with unchanged providers skips shutdown.
+    gen1 = conftest.fresh_logfire._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    next(gen1)
+    with pytest.raises(StopIteration):
+        next(gen1)
+    assert shutdown_calls == 1
+
+    gen2 = conftest.fresh_logfire._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    next(gen2)
+    # Leak an OTel context value during the test and verify teardown clears it.
+    otel_context.attach(otel_context.set_value('leaked_key', 'leaked_value'))
+    assert otel_context.get_value('leaked_key') == 'leaked_value'
+    with pytest.raises(StopIteration):
+        next(gen2)
+    assert shutdown_calls == 1
+    assert not otel_context.get_current()
+
+    # Pre-existing OTel context is shielded inside the fixture and restored on teardown.
+    outer_token = otel_context.attach(otel_context.set_value('outer_key', 'outer_value'))
+    try:
+        gen3 = conftest.fresh_logfire._fixture_function()  # pyright: ignore[reportPrivateUsage]
+        next(gen3)
+        assert not otel_context.get_current()
+        with pytest.raises(StopIteration):
+            next(gen3)
+        assert otel_context.get_value('outer_key') == 'outer_value'
+    finally:
+        otel_context.detach(outer_token)
+
+
+def test_configure_deprecated_model_warning_filters_skips_when_recording() -> None:
+    """Session-level deprecated-model warning filters are installed only for playback, not recording."""
+    lines: list[tuple[str, str]] = []
+
+    def make_config(record_mode: str | None) -> pytest.Config:
+        return cast(
+            pytest.Config,
+            SimpleNamespace(
+                getoption=lambda name, default=None: record_mode if name == 'record_mode' else default,
+                addinivalue_line=lambda name, line: lines.append((name, line)),
+            ),
+        )
+
+    conftest._configure_deprecated_model_warning_filters(make_config('rewrite'))  # pyright: ignore[reportPrivateUsage]
+    assert lines == []
+
+    conftest._configure_deprecated_model_warning_filters(make_config('none'))  # pyright: ignore[reportPrivateUsage]
+    assert len(lines) == 2
+    assert all(name == 'filterwarnings' for name, _ in lines)

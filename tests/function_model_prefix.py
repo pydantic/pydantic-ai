@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import json
 import warnings
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -121,6 +123,79 @@ class RequestRecorder:
             # A request the test model rejects (a native tool it lacks, say) fails the run, and isn't checked.
             return
         self.requests.append(recorded)
+
+
+_active_recorder: RequestRecorder | None = None
+
+
+@contextmanager
+def install_session_recorder() -> Generator[None, None, None]:
+    """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per session for O(1) per-test recording."""
+    originals: list[tuple[type[Model], str, Any]] = []
+    for model_class in (FunctionModel, TestModel, ReplayModel):
+        original_request = model_class.request
+        original_request_stream = model_class.request_stream
+        original_prepare_messages = model_class.prepare_messages
+
+        async def request(
+            self: Any,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            _original: Any = original_request,
+        ) -> Any:
+            if (recorder := _active_recorder) is not None:
+                recorder.record(self, messages, model_settings, model_request_parameters)
+            return await _original(self, messages, model_settings, model_request_parameters)
+
+        def request_stream(
+            self: Any,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: Any = None,
+            _original: Any = original_request_stream,
+        ) -> Any:
+            if (recorder := _active_recorder) is not None:
+                recorder.record(self, messages, model_settings, model_request_parameters)
+            return _original(self, messages, model_settings, model_request_parameters, run_context)
+
+        def prepare_messages(
+            self: Any,
+            messages: list[ModelMessage],
+            model_request_parameters: ModelRequestParameters | None = None,
+            _original: Any = original_prepare_messages,
+        ) -> list[ModelMessage]:
+            prepared = _original(self, messages, model_request_parameters)
+            if (recorder := _active_recorder) is not None:
+                recorder.authored[id(self)] = list(messages)
+            return prepared
+
+        for attr, wrapper, original in (
+            ('prepare_messages', prepare_messages, original_prepare_messages),
+            ('request', request, original_request),
+            ('request_stream', request_stream, original_request_stream),
+        ):
+            setattr(model_class, attr, wrapper)
+            originals.append((model_class, attr, original))
+    try:
+        yield
+    finally:
+        for model_class, attr, original in originals:
+            setattr(model_class, attr, original)
+
+
+@contextmanager
+def record_requests() -> Generator[RequestRecorder, None, None]:
+    """Activate a fresh `RequestRecorder` for the current test."""
+    global _active_recorder
+    recorder = RequestRecorder()
+    previous = _active_recorder
+    _active_recorder = recorder
+    try:
+        yield recorder
+    finally:
+        _active_recorder = previous
 
 
 def patch_models(monkeypatch: pytest.MonkeyPatch, recorder: RequestRecorder) -> None:
