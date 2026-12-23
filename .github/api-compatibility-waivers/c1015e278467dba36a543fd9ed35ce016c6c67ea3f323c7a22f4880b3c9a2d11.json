@@ -1,0 +1,5 @@
+{
+  "against": "v2.80.0",
+  "reason": "Removes the keep-first-message pin: the summary prompt carries the user's original ask instead (#16582).",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16582"
+}

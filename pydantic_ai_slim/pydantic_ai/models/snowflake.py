@@ -218,7 +218,7 @@ class SnowflakeModel(OpenAIChatModel):
         return super()._settings_overriding_thinking(model_settings)
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _SnowflakeChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _SnowflakeChatCompletion:
         # Cortex returns an empty `finish_reason` for Claude models, which would fail validation.
         for choice in response.choices:
             if not choice.finish_reason:
@@ -242,9 +242,9 @@ class SnowflakeModel(OpenAIChatModel):
             return super()._process_thinking(message)
 
     @override
-    def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
         native = self.accepts_stateless_artifacts(message, part) and into_reasoning_detail(part)
-        return not native and super()._carries_thinking_in_user_turn(message, part)
+        return not native and super()._renders_thinking_as_text(message, part)
 
     @dataclass
     class _MapModelResponseContext(OpenAIChatModel._MapModelResponseContext):  # pyright: ignore[reportPrivateUsage]
@@ -267,7 +267,7 @@ class SnowflakeModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         return SnowflakeStreamedResponse
 
 
@@ -276,7 +276,7 @@ class SnowflakeStreamedResponse(OpenAIStreamedResponse):
     """Implementation of `StreamedResponse` for Snowflake Cortex models."""
 
     @override
-    async def _validate_response(self) -> AsyncIterable[chat.ChatCompletionChunk]:
+    async def validate_chunks(self) -> AsyncIterable[chat.ChatCompletionChunk]:
         async for chunk in self._response:
             # The SDK's lenient parse accepts the stub's invalid `type`, which warns when serialized.
             # Suppress those warnings before removing the stub and strictly revalidating the chunk.

@@ -8,6 +8,7 @@ import functools
 import importlib.util
 import itertools
 import os
+import re
 import sys
 import threading
 import warnings
@@ -23,6 +24,7 @@ import pytest
 
 import pydantic_ai._utils as utils_module
 from pydantic_ai import Agent, UserError
+from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer, resolve_json_pointer
 from pydantic_ai._utils import (
     UNSET,
     PeekableAsyncStream,
@@ -36,7 +38,10 @@ from pydantic_ai._utils import (
     has_yaml_structured_suffix,
     is_async_callable,
     is_google_files_api_url,
+    is_provider_file_url,
     is_str_dict,
+    is_youtube_url,
+    json_nesting_exceeds,
     merge_json_schema_defs,
     replace_no_init,
     run_in_executor,
@@ -47,6 +52,7 @@ from pydantic_ai.models.test import TestModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
+from ._regex_steps import Scan, StepCounter
 from .conftest import no_leaked_tasks, undrivable_event_loop
 from .models.mock_async_stream import MockAsyncStream
 from .realtime.simulation._loop import SimulatedLoop
@@ -76,6 +82,68 @@ from .realtime.simulation._loop import SimulatedLoop
 def test_is_google_files_api_url(url: str, expected: bool):
     """Pin classification directly: cassette matching alone does not protect prefix edge cases."""
     assert is_google_files_api_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    'url,expected',
+    [
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', True, id='files-v1beta'),
+        pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', True, id='files-v1'),
+        pytest.param('https://GENERATIVELANGUAGE.googleapis.com/v1beta/files/abc123', True, id='files-upper-host'),
+        pytest.param('https://generativelanguage%2Egoogleapis.com/v1beta/files/abc123', True, id='files-encoded-dot'),
+        pytest.param('https://generativelanguage.googleapis.com./files/abc123', True, id='files-trailing-dot'),
+        pytest.param('https://user@generativelanguage.googleapis.com/files/abc123', True, id='files-userinfo'),
+        pytest.param('files/abc123', True, id='bare-files-name'),
+        pytest.param('https://storage.googleapis.com/bucket/key.pdf', True, id='storage'),
+        pytest.param('https://bucket.storage.googleapis.com/key.pdf', True, id='storage-subdomain'),
+        pytest.param('gs://bucket/key.pdf', True, id='gs'),
+        pytest.param('s3://bucket/key.pdf', True, id='s3'),
+        pytest.param('', True, id='empty'),
+        pytest.param('https:///files/abc123', True, id='no-host'),
+        pytest.param('https://example.com\\@generativelanguage.googleapis.com/files/abc123', True, id='backslash'),
+        pytest.param('https://[generativelanguage.googleapis.com/files/abc123', True, id='unparseable'),
+        pytest.param(
+            'https://\uff47enerativelanguage.googleapis.com/v1beta/files/abc123', True, id='files-full-width-letter'
+        ),
+        pytest.param('https://storage.googleapis.com\u3002/bucket/key.pdf', True, id='storage-ideographic-full-stop'),
+        pytest.param('https://a..b/report.pdf', True, id='no-idna-form'),
+        pytest.param('https://' + '.'.join(['a' * 60] * 5) + '/report.pdf', True, id='host-longer-than-a-dns-name'),
+        pytest.param('https://' + '%61' * 2000 + '.example/report.pdf', True, id='encoded-host-longer-than-a-dns-name'),
+        pytest.param('https://b\u00fccher.example/report.pdf', False, id='public-idn'),
+        pytest.param('https://example.com/report.pdf', False, id='public'),
+        pytest.param('http://example.com/report.pdf', False, id='public-http'),
+        pytest.param('https://generativelanguage.googleapis.com.example.com/files/abc123', False, id='lookalike'),
+        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', False, id='youtube'),
+    ],
+)
+def test_is_provider_file_url(url: str, expected: bool):
+    """Pin classification directly: the URL forms here (IDNA hosts, encoded dots, over-long hosts, URLs that fail to parse) reach no recorded request."""
+    assert is_provider_file_url(url) is expected
+
+
+@pytest.mark.parametrize(
+    'url,expected',
+    [
+        pytest.param('https://www.youtube.com/watch?v=lCdaVNyHtjU', True, id='youtube'),
+        pytest.param('https://youtube.com/watch?v=lCdaVNyHtjU', True, id='youtube-bare'),
+        pytest.param('https://youtu.be/lCdaVNyHtjU', True, id='youtube-short'),
+        pytest.param('http://music.youtube.com/watch?v=lCdaVNyHtjU', True, id='youtube-subdomain'),
+        pytest.param('https://YOUTU.BE./lCdaVNyHtjU', True, id='youtube-upper-trailing-dot'),
+        pytest.param('https://www%2Eyoutube.com/watch?v=lCdaVNyHtjU', True, id='youtube-encoded-dot'),
+        pytest.param('https://www.\uff59outube.com/watch?v=lCdaVNyHtjU', True, id='youtube-full-width-letter'),
+        pytest.param('https://www.youtube.com.example.com/watch?v=lCdaVNyHtjU', False, id='lookalike'),
+        pytest.param('https://notyoutube.com/watch?v=lCdaVNyHtjU', False, id='suffix-lookalike'),
+        pytest.param('https://example.com/youtube.com/video.mp4', False, id='public'),
+        pytest.param('youtube.com/watch?v=lCdaVNyHtjU', False, id='schemeless'),
+        pytest.param('https://[youtube.com/watch', False, id='unparseable'),
+    ],
+)
+def test_is_youtube_url(url: str, expected: bool):
+    """Pin classification directly: the host forms here (IDNA hosts, encoded dots, lookalikes, URLs that fail to parse) reach no recorded request.
+
+    Hosts are compared like `is_provider_file_url`'s; a URL whose host can't be compared is left to that check.
+    """
+    assert is_youtube_url(url) is expected
 
 
 async def test_await_maybe():
@@ -1021,6 +1089,41 @@ def test_merge_json_schema_defs_internal_refs_in_renamed_defs():
     )
 
 
+def test_merge_json_schema_defs_renamed_def_keeps_percent_from_title():
+    """A renamed definition keeps a `%` from its `title` in its name, as written, and its `$ref` still resolves and inlines.
+
+    Providers match a `$ref` to a name as written, so the name is not changed; a resolver looks the name up as written
+    before it percent-decodes it.
+
+    Unit test: `merge_json_schema_defs` writes the key and the `$ref` before any request is built.
+    """
+
+    def schema(title: str, item_type: str) -> dict[str, Any]:
+        return {
+            '$defs': {'Item': {'type': 'object', 'properties': {'v': {'type': item_type}}}},
+            'properties': {'item': {'$ref': '#/$defs/Item'}},
+            'type': 'object',
+            'title': title,
+        }
+
+    rewritten_schemas, all_defs = merge_json_schema_defs(
+        [schema('First', 'string'), schema('10%Cash', 'integer'), schema('Plain', 'number')]
+    )
+
+    assert sorted(all_defs) == snapshot(['10%Cash_Item_1', 'Item', 'Plain_Item_1'])
+    assert [s['properties']['item']['$ref'] for s in rewritten_schemas] == snapshot(
+        ['#/$defs/Item', '#/$defs/10%Cash_Item_1', '#/$defs/Plain_Item_1']
+    )
+    for rewritten in rewritten_schemas:
+        ref = rewritten['properties']['item']['$ref']
+        assert resolve_json_pointer({'$defs': all_defs}, ref) == all_defs[ref.removeprefix('#/$defs/')]
+
+    inlined = InlineDefsJsonSchemaTransformer({'anyOf': rewritten_schemas, '$defs': all_defs}).walk()
+    assert [member['properties']['item']['properties']['v']['type'] for member in inlined['anyOf']] == snapshot(
+        ['string', 'integer', 'number']
+    )
+
+
 def test_merge_json_schema_defs_non_renamed_def_refs_renamed_def():
     """A non-renamed def that references a renamed def must also have its $refs updated."""
     schema_a = {
@@ -1403,6 +1506,13 @@ def test_strip_markdown_fences():
     assert strip_markdown_fences('```json\n{"foo": "bar"}\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\r\n{"foo": "bar"}\r\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\n{\n  "foo": "bar"\n}') == '{\n  "foo": "bar"\n}'
+    assert strip_markdown_fences('```json\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\r\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\n{"foo": "ba') == '```json\n{"foo": "ba'
+    assert (
+        strip_markdown_fences('```json\n{"a": 1\n```json\n{"b": 2', allow_partial=True)
+        == '```json\n{"a": 1\n```json\n{"b": 2'
+    )
     assert (
         strip_markdown_fences('{"foo": "```json\\n{"foo": "bar"}\\n```"}')
         == '{"foo": "```json\\n{"foo": "bar"}\\n```"}'
@@ -1421,6 +1531,48 @@ def test_strip_markdown_fences():
     # Nested JSON objects should still be fully captured
     assert strip_markdown_fences('```json\n{"nested": {"key": "value"}}\n```') == '{"nested": {"key": "value"}}'
     assert strip_markdown_fences('```json\n{"a": {"b": {"c": 1}}}\n```') == '{"a": {"b": {"c": 1}}}'
+
+
+class _StepCountingPattern:
+    """Stands in for a compiled pattern, adding the steps each `search` or `match` takes to `calls`."""
+
+    def __init__(self, pattern: re.Pattern[str], calls: list[int]) -> None:
+        self._pattern = pattern
+        self._counter = StepCounter(pattern.pattern, pattern.flags)
+        self._calls = calls
+
+    def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self._count(self._counter.search(text, 1_000_000, pos), self._pattern.search(text, pos))
+
+    def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self._count(self._counter.match(text, 1_000_000, pos), self._pattern.match(text, pos))
+
+    def _count(self, scan: Scan, match: re.Match[str] | None) -> re.Match[str] | None:
+        assert scan.spans == ([match.span()] if match else [])
+        self._calls.append(scan.steps)
+        return match
+
+
+@pytest.mark.parametrize('allow_partial', [False, True])
+def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch, allow_partial: bool):
+    """Each doubling of the unclosed fences adds fewer than three times the regex steps the previous doubling added.
+
+    The steps are counted rather than timed, so the result is the same on any runner.
+    """
+    calls: list[int] = []
+    for name in ('_MARKDOWN_FENCE_OPENING_PATTERN', '_MARKDOWN_FENCES_PATTERN'):
+        pattern: re.Pattern[str] = getattr(utils_module, name)
+        assert isinstance(pattern, re.Pattern)
+        monkeypatch.setattr(utils_module, name, _StepCountingPattern(pattern, calls))
+
+    steps: list[int] = []
+    for n in (32, 64, 128):
+        text = 'x' + '```\n{' * n
+        assert strip_markdown_fences(text, allow_partial=allow_partial) == text
+        steps.append(sum(calls))
+        calls.clear()
+
+    assert steps[2] - steps[1] < 3 * (steps[1] - steps[0])
 
 
 class _AmbiguousBool:
@@ -1626,3 +1778,17 @@ def test_sync_entry_point_does_not_warn_about_a_missing_event_loop(
     with warnings.catch_warnings():
         warnings.simplefilter('error', DeprecationWarning)
         entry_point()
+
+
+@pytest.mark.parametrize(
+    ('text', 'exceeds'),
+    [
+        ('{"a": [1, {"b": 2}]}', False),
+        ('{"a": [[[1]]]}', True),
+        ('{"a": "[[[[ \\" {{{{"}', False),
+        ('[{}, {}, {}]', False),
+    ],
+)
+def test_json_nesting_exceeds(text: str, exceeds: bool):
+    """Brackets inside strings, escaped quotes included, don't count."""
+    assert json_nesting_exceeds(text, 3) is exceeds

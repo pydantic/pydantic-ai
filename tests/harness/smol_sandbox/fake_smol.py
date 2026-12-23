@@ -9,6 +9,7 @@ recorded in `pydantic_ai_harness.smol_sandbox._backend`'s module docstring.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import os
 import queue
 import signal
@@ -222,7 +223,6 @@ def _drain(events: queue.Queue[dict[str, object]]) -> Iterator[dict[str, object]
 
 def _kill(process: subprocess.Popen[bytes]) -> None:
     if process.returncode is None:
-        try:
+        # The process can be reaped between the check and the kill.
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:  # pragma: no cover - the process was reaped between the check and the kill
-            pass

@@ -208,11 +208,11 @@ CASES = [
         key_fixture='mistral_api_key',
         expected=snapshot(
             {
-                'category': 'ModelRequestRejectedError',
+                'category': 'ModelNotFoundError',
                 'status_code': 400,
                 'provider_error_code': '1500',
                 'provider_error_type': 'invalid_model',
-                'suggested_model_id': None,
+                'suggested_model_id': 'mistral:mistral-small-latest',
             }
         ),
     ),

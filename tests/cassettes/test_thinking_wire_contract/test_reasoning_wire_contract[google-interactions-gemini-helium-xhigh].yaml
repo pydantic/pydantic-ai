@@ -1,0 +1,85 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://generativelanguage.googleapis.com/v1beta/interactions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "224"
+      content-type:
+      - application/json
+      host:
+      - generativelanguage.googleapis.com
+    body:
+      type: json
+      content:
+        model: gemini-helium
+        generation_config:
+          thinking_level: xhigh
+          thinking_summaries: auto
+        store: false
+        input:
+        - type: user_input
+          content:
+          - type: text
+            text: What is 2+2? Reply with just the number.
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+      content-type:
+      - application/json
+      server-timing:
+      - gfet4t7; dur=3607
+      transfer-encoding:
+      - chunked
+      vary:
+      - Origin
+      - X-Origin
+      - Referer
+    body:
+      type: json
+      content:
+        status: completed
+        usage:
+          total_tokens: 89
+          total_input_tokens: 47
+          input_tokens_by_modality:
+          - modality: text
+            tokens: 47
+          total_cached_tokens: 0
+          total_output_tokens: 2
+          output_tokens_by_modality:
+          - modality: text
+            tokens: 2
+          total_tool_use_tokens: 0
+          total_thought_tokens: 40
+          initial_input_tokens: 47
+        created: 2026-12-18T21:33:53Z
+        updated: 2026-12-18T21:33:53Z
+        service_tier: standard
+        steps:
+        - signature: >-
+            EpsCCpgCAVjVB3vftROtjPCuf/GYRyurjKQC0PLskMjWEXTFvSl6aG2Wkng0C+Al0ZYHorw3LRpo5GQDQ+yp8CxrJGhpjrRRWQF1/8hFCkcXxbMUIsNFggokbRp2mE2Mwc3D36jC8xqPeMZJDcF2VLC9wKN45tiK3ZUC6+a51tnzTyVLHoP03tsT2sFd95zCrVpNaZFhLawsHtvBV3/rVHAFlzdQn3ENQa8sFCJcITLBOLglAmHLyvq50xYrnwZRvdKiV3BP8Rsr0cx3J/ko6v070/6VWceMbRTMklItxiY/CQ4kp3bhgyN8TUGlfzcSu4Hx/0hTyR86P5WLRYGrWGRA+6Xpm72PBHAgJ76fMpFhq8EsFaNahwNVkheKNg==
+          summary:
+          - text: |+
+              **Arithmetic Query Resolution**
+
+              I processed the user's straightforward request to solve the basic addition problem "2+2." Recognizing the explicit formatting constraint to reply with "just the number," I immediately calculated the sum as 4 and prepared my output to consist solely of that single digit.
+
+            type: text
+          type: thought
+        - content:
+          - text: "4"
+            type: text
+          type: model_output
+        object: interaction
+        model: gemini-helium
+  recorded_at: 2026-12-18T21:33:53.769371+00:00

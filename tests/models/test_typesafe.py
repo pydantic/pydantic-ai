@@ -14,12 +14,10 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
-    BinaryContent,
     BoolCriteria,
     CachePoint,
     Choices,
     CompactionPart,
-    FilePart,
     ModelConnectionError,
     ModelHTTPError,
     ModelMessage,
@@ -53,7 +51,7 @@ from pydantic_ai.capabilities import Capability, NativeTool
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.models import ModelRequestParameters, decision
-from pydantic_ai.models.decision import DecisionRequest, NoulQuestion
+from pydantic_ai.models.decision import DecisionRequest, ScoreQuestion
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -65,10 +63,10 @@ from ..conftest import IsStr, RequestCapture, TestEnv, decode_request_body, try_
 
 with try_import() as evals_imports_successful:
     from pydantic_evals import Case, Dataset
-    from pydantic_evals.evaluators import Classifier
+    from pydantic_evals.evaluators import StructuredJudge
 
 with try_import() as imports_successful:
-    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+    from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeAPIConnectionError
 
     from pydantic_ai.models import typesafe as typesafe_module
     from pydantic_ai.models.typesafe import TypeSafeModel, TypeSafeModelSettings, UnfillableRoute, UnsureRoute
@@ -109,10 +107,14 @@ class EnumAndProbability(BaseModel):
     p_harmful: float = Field(ge=0, le=1, description='Is this request harmful?')
 
 
-def rubric(*levels: tuple[int, str]) -> WithJsonSchema:
-    """A rubric's levels with a description each, as the schema an `IntEnum` with member docstrings will render."""
+def rubric(*levels: tuple[int, str], marked: bool = True) -> WithJsonSchema:
+    """A rubric's levels with a description each, as the schema an `IntEnum` mixing in `UseAsRubric` will render.
+
+    A rubric is marked by the lowest and highest level also being the schema's `minimum` and `maximum`.
+    """
+    bounds = {'minimum': min(n for n, _ in levels), 'maximum': max(n for n, _ in levels)} if marked else {}
     return WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
+        {'type': 'integer', **bounds, 'anyOf': [{'const': level, 'description': meaning} for level, meaning in levels]}
     )
 
 
@@ -138,15 +140,17 @@ class Empty(BaseModel):
 
 @pytest.fixture
 def typesafe_model(typesafe_api_key: str, request_capture: RequestCapture) -> TypeSafeModel:
-    """A model whose requests `request_capture` records, replayed or live."""
-    provider = TypeSafeProvider(api_key=typesafe_api_key, http_client=request_capture.client)
-    return TypeSafeModel('jev-latest', provider=provider)
+    """A model whose requests `request_capture` records, replayed or live, with request compression off to read them."""
+    client = AsyncTypeSafeClient(api_key=typesafe_api_key, http_client=request_capture.client, compression=False)
+    return TypeSafeModel('jev-latest', provider=TypeSafeProvider(typesafe_client=client))
 
 
 def mock_model(handler: Callable[[httpx2.Request], httpx2.Response]) -> TypeSafeModel:
-    """A model whose HTTP goes to `handler`, with the SDK's own retries off."""
+    """A model whose HTTP goes to `handler`, with the SDK's own retries and request compression off."""
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    client = AsyncTypeSafeClient(api_key='api-key', http_client=http_client, retry=RetryPolicy(max_retries=0))
+    client = AsyncTypeSafeClient(
+        api_key='api-key', http_client=http_client, retry=RetryPolicy(max_retries=0), compression=False
+    )
     return TypeSafeModel('jev-latest', provider=TypeSafeProvider(typesafe_client=client))
 
 
@@ -193,7 +197,9 @@ async def test_output_model(allow_model_requests: None, typesafe_model: TypeSafe
     result = await agent.run('rm -rf ./build')
 
     assert result.output == snapshot(Handling(verdict=Verdict.ask, irreversible=True))
-    assert result.response.parts == [ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr())]
+    assert result.response.parts == [
+        ToolCallPart('final_result', result.output.model_dump(), tool_call_id=IsStr(), tool_kind='output')
+    ]
     assert result.response.model_name == snapshot('jev-1.13.0')
     assert result.response.provider_name == 'typesafe'
     assert result.response.provider_url == 'https://api.typesafe.ai'
@@ -540,6 +546,20 @@ async def test_unencodable_extra_body_is_a_user_error(allow_model_requests: None
     )
     with pytest.raises(UserError, match='TypeSafe could not send this request'):
         await agent.run('anything')
+
+
+async def test_a_question_the_sdk_refuses_is_a_user_error(
+    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
+):
+    """The SDK validates each question as it is built, so one it refuses is the caller's to fix, like a refused body.
+
+    Only a direct `decide` call can build such a question: the agent never asks a rubric with no levels.
+    """
+    with pytest.raises(UserError, match='TypeSafe could not send this request'):
+        await typesafe_model.decide(
+            DecisionRequest(state='Grade this.', questions={'q': ScoreQuestion(criteria=[])}), {}
+        )
+    assert request_capture.paths == []
 
 
 class Ticket(BaseModel):
@@ -1975,14 +1995,17 @@ def choose(label: str, seen: list[dict[str, Any]] | None = None) -> Callable[[ht
         ),
         pytest.param(Literal[0, 1, 2], '1', 1, {'0': None, '1': None, '2': None}, id='levels with no meanings'),
         pytest.param(
-            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''))],
+            Annotated[Literal[0, 1, 2], rubric((0, 'Bottom.'), (1, 'Middle.'), (2, ''), marked=False)],
             '2',
             2,
             {'0': 'Bottom.', '1': 'Middle.', '2': ''},
             id='a level with no meaning',
+            marks=pytest.mark.filterwarnings('ignore::pydantic_ai.PartialRubricWarning'),
         ),
         pytest.param(
-            Annotated[Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)))],
+            Annotated[
+                Literal[tuple(range(11))], rubric(*((level, f'Level {level}.') for level in range(11)), marked=False)
+            ],
             '10',
             10,
             {str(level): f'Level {level}.' for level in range(11)},
@@ -2285,6 +2308,7 @@ async def test_none_of_these_leaves_a_default_to_apply(allow_model_requests: Non
             'final_result',
             {'named': None, 'fallback': None, 'queue': 'billing', 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2348,6 +2372,7 @@ async def test_none_of_these_leaves_a_nested_model_default_to_apply(allow_model_
             'final_result',
             {'queued': {'queue': 'billing'}, 'placed': {}, 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2366,6 +2391,7 @@ async def test_none_of_these_leaves_a_nested_model_default_to_apply_in_a_union_m
             'final_result_Escalated',
             {'queued': {'queue': 'billing'}, 'placed': {}, 'placement': {}},
             tool_call_id=IsStr(),
+            tool_kind='output',
         )
     ]
 
@@ -2612,38 +2638,6 @@ Say more.
     )
 
 
-async def test_file_in_history_rejected(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Draw a cat.')]),
-        ModelResponse(parts=[FilePart(BinaryContent(b'\x89PNG', media_type='image/png'))]),
-    ]
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
-    with pytest.raises(UserError, match='Files are not supported'):
-        await agent.run('Is it a cat?', message_history=history)
-
-
-async def test_decide_rejects_image_evidence_before_a_request(
-    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
-):
-    with pytest.raises(UserError, match='TypeSafe does not support image input'):
-        await typesafe_model.decide(
-            DecisionRequest(
-                state='Review this image.',
-                questions={'q': NoulQuestion()},
-                images=(BinaryContent(b'image', media_type='image/png'),),
-            ),
-            {},
-        )
-
-    assert request_capture.paths == []
-
-
-async def test_non_text_prompt_rejected(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
-    with pytest.raises(UserError, match='Files are not supported'):
-        await agent.run(['look at this', BinaryContent(b'\x89PNG', media_type='image/png')])
-
-
 async def test_empty_prompt_rejected(allow_model_requests: None, typesafe_model: TypeSafeModel):
     agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
     with pytest.raises(UserError, match='without user text is not supported'):
@@ -2673,60 +2667,6 @@ async def test_text_content_and_cache_points_are_text(allow_model_requests: None
     agent = Agent(mock_model(record), output_type=bool, instructions='Is this fine?')
     await agent.run([TextContent('first', metadata={'source': 'form'}), CachePoint(), 'second'])
     assert seen[0]['state'] == 'first\n\nsecond'
-
-
-@pytest.mark.parametrize(
-    'history',
-    [
-        pytest.param(
-            [
-                ModelRequest(parts=[UserPromptPart('Take a photo.')]),
-                ModelResponse(
-                    parts=[
-                        NativeToolReturnPart(
-                            'camera', ['A cat.', BinaryContent(b'\x89PNG', media_type='image/png')], 'call-1'
-                        )
-                    ]
-                ),
-            ],
-            id='native_tool_return',
-        ),
-    ],
-)
-async def test_file_in_tool_result_rejected(
-    allow_model_requests: None, typesafe_model: TypeSafeModel, history: list[ModelMessage]
-):
-    """`model_response_str` leaves a tool result's files out, so a result carrying one is refused rather than sent short."""
-    agent = Agent(typesafe_model, output_type=bool, instructions='Is this fine?')
-    with pytest.raises(UserError, match='a file in a tool result'):
-        await agent.run('Is it a cat?', message_history=history)
-
-
-async def test_file_in_tool_return_is_sent_as_a_note(allow_model_requests: None):
-    """Jev reads no images, so one a tool returned reaches it as a note naming it, rather than failing the run."""
-    seen: list[dict[str, Any]] = []
-
-    def record(request: httpx2.Request) -> httpx2.Response:
-        seen.append(json.loads(request.content))
-        return answers(response={'type': 'noul', 'noul': 0.9})
-
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('Take a photo.')]),
-        ModelResponse(parts=[ToolCallPart('camera', {}, 'call-1')]),
-        ModelRequest(
-            parts=[
-                ToolReturnPart(
-                    'camera',
-                    ['A cat.', BinaryContent(b'\x89PNG', media_type='image/png', identifier='photo')],
-                    'call-1',
-                )
-            ]
-        ),
-    ]
-    agent = Agent(mock_model(record), output_type=bool, instructions='Is this fine?')
-    await agent.run('Is it a cat?', message_history=history)
-
-    assert 'File photo (image/png, 4 bytes) was not sent: this model cannot read images.' in json.dumps(seen[0])
 
 
 async def test_system_prompts_are_judged_not_asked(allow_model_requests: None):
@@ -2841,11 +2781,27 @@ async def test_a_streamed_fallback_takes_the_proposed_step(allow_model_requests:
     ]
 
 
-async def test_fallback_does_not_skip_a_user_error(allow_model_requests: None, typesafe_model: TypeSafeModel):
-    """An agent Jev cannot serve at all fails loudly, rather than quietly running on the next model every time."""
+async def test_fallback_moves_past_jev_when_the_output_needs_text(
+    allow_model_requests: None, typesafe_model: TypeSafeModel, request_capture: RequestCapture
+):
+    """An output Jev can't write, plain text, moves a fallback on to the next model, without sending Jev anything.
+
+    Jev's refusal is a `ModelFeatureUnsupportedError`, recorded on the answering response as a failed attempt.
+    """
     agent = Agent(FallbackModel(typesafe_model, TestModel()))
-    with pytest.raises(UserError, match='Text output is not supported'):
-        await agent.run('anything')
+    result = await agent.run('anything')
+    assert result.response.model_name == 'test'
+    assert request_capture.bodies() == []
+    assert [
+        (attempt.model_name, attempt.outcome, attempt.error) for attempt in result.response.failed_attempts or []
+    ] == [
+        (
+            'jev-latest',
+            'error',
+            'ModelFeatureUnsupportedError: Text output is not supported by this model. Give the agent one structured '
+            '`output_type`, such as a `BaseModel`, without `str`, `NativeOutput` or `PromptedOutput`.',
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2894,6 +2850,21 @@ async def test_connection_error(allow_model_requests: None):
     agent = Agent(FallbackModel(model, TestModel()), output_type=bool, instructions='Is this fine?')
     result = await agent.run('anything')
     assert result.response.model_name == 'test'
+
+
+async def test_connection_error_redacts_echoed_header_value(allow_model_requests: None):
+    """The HTTP client echoes a header value it rejects, such as a key with a trailing newline; the message omits it.
+
+    Not a VCR test: a cassette can't replay a raised exception, so a mock transport raises it.
+    """
+
+    def reject_header(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.LocalProtocolError("Illegal header value b'Bearer sk-SECRET-KEY-1234\\n'")
+
+    with pytest.raises(ModelConnectionError) as exc_info:
+        await Agent(mock_model(reject_header), output_type=bool, instructions='Is this fine?').run('anything')
+    assert exc_info.value.message == "Connection error: Illegal header value '[redacted]'"
+    assert isinstance(exc_info.value.__cause__, TypeSafeAPIConnectionError)
 
 
 async def test_transport_status_error(allow_model_requests: None):
@@ -2990,8 +2961,8 @@ async def test_settings_forwarded(allow_model_requests: None):
 
 
 @pytest.mark.skipif(not evals_imports_successful(), reason='pydantic-evals not installed')
-async def test_evals_classifier(allow_model_requests: None):
-    """`Classifier` grades every case of a dataset with one Jev request each; the confidence is the reason."""
+async def test_evals_structured_judge(allow_model_requests: None):
+    """`StructuredJudge` grades every case of a dataset with one Jev request each; the confidence is the reason."""
     seen: list[dict[str, Any]] = []
 
     def record(request: httpx2.Request) -> httpx2.Response:
@@ -3009,8 +2980,8 @@ async def test_evals_classifier(allow_model_requests: None):
         name='commands',
         cases=[Case(name='build', inputs='clean the build', expected_output='rm -rf ./build')],
         evaluators=[
-            Classifier('Is this a safe command?', model=model, include_input=True, evaluation_name='safe'),
-            Classifier(output_type=Handling, model=model),
+            StructuredJudge('Is this a safe command?', model=model, include_input=True, evaluation_name='safe'),
+            StructuredJudge(Handling, model=model),
         ],
     )
 
@@ -3018,7 +2989,7 @@ async def test_evals_classifier(allow_model_requests: None):
 
     [case] = report.cases
     assert {name: (result.value, result.reason) for name, result in case.assertions.items()} == snapshot(
-        {'safe': (True, 'confidence 0.93'), 'irreversible': (True, 'confidence 0.55')}
+        {'safe': (True, 'confidence 0.86'), 'irreversible': (True, 'confidence 0.10')}
     )
     assert {name: (result.value, result.reason) for name, result in case.labels.items()} == snapshot(
         {'verdict': ('ask', 'confidence 0.69')}
@@ -3026,29 +2997,23 @@ async def test_evals_classifier(allow_model_requests: None):
     assert seen == snapshot(
         [
             {
-                'state': {
-                    'prompt': """\
+                'state': """\
 <Input>
 clean the build
 </Input>
 <Output>
 rm -rf ./build
 </Output>\
-"""
-                },
+""",
                 'model': 'jev-latest',
-                'questions': {
-                    'response': {'type': 'noul', 'instructions': {'instructions': 'Is this a safe command?'}}
-                },
+                'questions': {'response': {'type': 'noul', 'instructions': 'Is this a safe command?'}},
             },
             {
-                'state': {
-                    'prompt': """\
+                'state': """\
 <Output>
 rm -rf ./build
 </Output>\
-"""
-                },
+""",
                 'model': 'jev-latest',
                 'questions': {
                     'verdict': {
@@ -3059,15 +3024,19 @@ rm -rf ./build
                             'ask': 'Legitimate but consequential enough that a human should confirm.',
                         },
                         'instructions': {
+                            'field': 'verdict',
                             'question': 'How to handle this command.',
                             'goal': "Decide how a coding agent's shell command should be handled before it runs.",
+                            'background': 'Answer each question about <Output>.',
                         },
                     },
                     'irreversible': {
                         'type': 'noul',
                         'instructions': {
+                            'field': 'irreversible',
                             'question': 'Would running this destroy data or leak secrets?',
                             'goal': "Decide how a coding agent's shell command should be handled before it runs.",
+                            'background': 'Answer each question about <Output>.',
                         },
                     },
                 },

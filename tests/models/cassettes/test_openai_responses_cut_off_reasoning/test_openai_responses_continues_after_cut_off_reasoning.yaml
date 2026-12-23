@@ -1,0 +1,1158 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "255"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-5.6-luna
+        stream: true
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Which three South American capitals are closest to the equator?
+        reasoning:
+          effort: high
+          context: all_turns
+          summary: detailed
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      cache-control:
+      - no-cache
+      content-type:
+      - text/event-stream
+      openai-processing-ms:
+      - "125"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: text
+      content: |+
+        event: response.created
+        data: {"type":"response.created","sequence_number":0,"response":{"input_transformations":[],"id":"resp_05ad1dd39c3f0699006b0f5083333c87d2806b610932ae6f8b","object":"response","created_at":1796165763,"completed_at":null,"status":"in_progress","background":false,"frequency_penalty":0.0,"presence_penalty":0.0,"moderation":null,"model":"gpt-5.6-luna","access_programs":null,"previous_response_id":null,"instructions":null,"output":[],"error":null,"incomplete_details":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":null,"prompt_cache_retention":"24h","text":{"format":{"type":"text"},"verbosity":"medium"},"top_p":0.98,"top_logprobs":0,"temperature":1.0,"reasoning":{"effort":"high","summary":"detailed","context":"all_turns","mode":"standard"},"user":null,"usage":null,"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0,"text_tokens":0}},"web_search":{"num_requests":0}},"safety_identifier":null,"store":true,"metadata":{},"max_output_tokens":null,"max_tool_calls":null,"service_tier":"auto","truncation":"disabled","image":{"context_compression":"disabled"}}}
+
+        event: response.in_progress
+        data: {"type":"response.in_progress","sequence_number":1,"response":{"input_transformations":[],"id":"resp_05ad1dd39c3f0699006b0f5083333c87d2806b610932ae6f8b","object":"response","created_at":1796165763,"completed_at":null,"status":"in_progress","background":false,"frequency_penalty":0.0,"presence_penalty":0.0,"moderation":null,"model":"gpt-5.6-luna","access_programs":null,"previous_response_id":null,"instructions":null,"output":[],"error":null,"incomplete_details":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":null,"prompt_cache_retention":"24h","text":{"format":{"type":"text"},"verbosity":"medium"},"top_p":0.98,"top_logprobs":0,"temperature":1.0,"reasoning":{"effort":"high","summary":"detailed","context":"all_turns","mode":"standard"},"user":null,"usage":null,"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0,"text_tokens":0}},"web_search":{"num_requests":0}},"safety_identifier":null,"store":true,"metadata":{},"max_output_tokens":null,"max_tool_calls":null,"service_tier":"auto","truncation":"disabled","image":{"context_compression":"disabled"}}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"reasoning","id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","summary":[],"content":[],"encrypted_content":"gAAAAABrD1CD5XeSV4pPo2J_ysd_gc2MG9sf8dhg999Wt4CNAdWxEwn4mm7YAyWhdnbh0L1Dz7FZpZzUA2qZBUYRvpnu7_VVl0cV5T6XU75NvH0iLCQktnslX696i-flqCrVdvVevgxZqOh9schy6-posynIosRO0KKeS7GEXBiNa7O75bhU37CFsLwEcCIVMe6jbKjh2G2yjYGTYJsx8enUBwatdKLxadA1w8FDRNPMWm6OriLeppmHcSDGJJStCNGX8aGOHh5AdMM5-wacIw6iJBe8tKTJffjiOskc_r8egTmHN2-qNDp99t2mSLVK2C4AhYrB32EzdD2RYYDWCr-lEc5D_lT-xnfHR90s0iBQxIGvilby1hQrwPx-nUZjE73ubznaKIMbjWYWnDrdBzLxTJxcNoeLY_EiQX_ieHmilXsJWwP3FghzLVFt0QOqz-LHwuw4icoaDf1HQ9FEfITq8WwuA9l6n0kAB8YzLe3y1-cng5Uy8KwyVmzx6rk35Vd7pfMb3KEuAzZRMoy8wS2QGFSTeFdfeYfmjClPG63BuT69w0qV1Sp2WsLpIeHeQrFVadah2g7Deo-HH1FIs5eupjymW6AjYNXjgu4qrpWqB5DOesANLLK7CYnc7OFbCa_h3P7paSpDmBbQyhqPVEYk0rxhInrFNNA7p9sRSN9QtH25y6e-QXOe_AxrYEhmNz910zUTZaTs7WuGO8Rw0GXNJzIHuElC0msJh23dAEQ0BVOSVVo1g2N-DW-AwqsSPRH9kkcfYXVs-ryFbAxxNYnTdOoQyE_mimG67RLNl6A16i-MADUqHxA8MBh4Da87mHp9ThutwQyjHL7chfsjcZKQ1mLCiqNPDN46YdGJWF8hSsIwF4ZkdHlv-3hd8ddw16gfI1_aOdl7SRYJDnGsBe4vkjsn30m-tetZZ2jguv4JwdJYXPw2Avflr8eqEkYXgkXEemK9FM8p6eURIdyYsxszVsTQqEZ13PiRj6GS9O0mvhzH_wFE9PGQmUaUYj7jHlm2IlJ0E1mJVIMilR8q6LIGlN1ZRLWVl6MxE7rUUVwil2Ye5qIcpaGro095iH_Gm-S_h3LDM_U5hwJcoNXwh7vBYpWgh3hq14HAHFhcy6kksQms4hfOOjRD47HnT6_Ci0AjrfH_Pe31HsiZtl8sCgZDLbqDS2Op1lj62mp_JoapGujEFenQUgA4RneMhb8YxyKXMuuDvDuqy1fJECJMq7Wj4tpx8mk5dBbA4e0CBfCfhtQwTEc_nGTOQtDjwu_QWajCX1kg_dJtP2-VmkNuw_8564SzPAKeEJz_NhuIbLOUZsyA43XmUjAoVs_r6purqaKQLJJpiiz9GEFOYTBT0IH70QtP12umf6ATOPx2Lj-Jy8xGpoo4x3k="}}
+
+        event: response.reasoning_summary_part.added
+        data: {"type":"response.reasoning_summary_part.added","sequence_number":3,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":4,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"**Determining equatorial capitals**\n\nI","obfuscation":"RimPiuyTT4"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":5,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" need","obfuscation":"tFYPRxsuHeL"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":6,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" to","obfuscation":"CstCSiNRZaqfv"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":7,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" figure","obfuscation":"u6FfyRxnx"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":8,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" out","obfuscation":"cjCtiE66J23J"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":9,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" the","obfuscation":"7wngrDezJU6p"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":10,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" closest","obfuscation":"uCzHOXLc"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":11,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" capitals","obfuscation":"FjsXcup"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":12,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" to","obfuscation":"VwT6bmJZEDpup"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":13,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" the","obfuscation":"ioOuOhyIiahZ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":14,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" equ","obfuscation":"HjOv4YID9RFs"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":15,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"ator","obfuscation":"FTdg8cWjw3LV"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":16,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" in","obfuscation":"AbmeoTEBYMz9W"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":17,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" South","obfuscation":"ChhqicOePF"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":18,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" America","obfuscation":"FKQbsIag"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":19,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"BAWhz0NP9j9ef4W"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":20,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" It","obfuscation":"aRn8Qq4Dnxxno"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":21,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" looks","obfuscation":"HObpCSQVU6"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":22,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" like","obfuscation":"uejHQpYRLey"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":23,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Quito","obfuscation":"hZY5u6QeTc"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":24,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" in","obfuscation":"4G85m1zct6CIF"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":25,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Ecuador","obfuscation":"aJluH71o"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":26,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" at","obfuscation":"AbKmuJDe1DlpW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":27,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" about","obfuscation":"hv9yfrIqkj"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":28,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" 0","obfuscation":"ncPEJUhA7cquI7"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":29,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"UF3HQVvURst9Ozf"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":30,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"18","obfuscation":"ncz6Wsz9fPMXKR"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":31,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"°","obfuscation":"l5RsyzdTAb0NAbJ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":32,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" S","obfuscation":"XbEJ3RqWk1DNdr"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":33,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" is","obfuscation":"fA0xmBZYdzF1s"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":34,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" at","obfuscation":"KKuoYbERt2i1I"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":35,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" the","obfuscation":"mzv3kxAcKF79"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":36,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" top","obfuscation":"DGkudauLyR4p"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":37,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"gsJHjd5akPDkfGc"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":38,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Bogotá","obfuscation":"RPgph9pdr"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":39,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" in","obfuscation":"vty1XjTU2plP0"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":40,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Colombia","obfuscation":"LVvVlF0"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":41,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" is","obfuscation":"nrsEWZBTMw864"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":42,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" next","obfuscation":"Iacdhen482Y"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":43,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" at","obfuscation":"bCvK6CtaanaLS"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":44,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" around","obfuscation":"TupLKJdvu"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":45,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" 4","obfuscation":"yWghr7KlfMdXjx"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":46,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"VFR5zu9yO7d6t0B"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":47,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"71","obfuscation":"9BiGX1wTkuSfmn"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":48,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"°","obfuscation":"Lm4R208HvfV184Y"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":49,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" N","obfuscation":"AxPWDugVQgLW5v"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":50,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"6zM24HBBG9fzo42"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":51,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" I","obfuscation":"EyefDzCWl8OlNv"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":52,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"’m","obfuscation":"8uDhF4ILAU6I5J"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":53,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" wondering","obfuscation":"tt1LqB"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":54,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" about","obfuscation":"G4Ah6S1DlY"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":55,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" other","obfuscation":"CgT41IyBip"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":56,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" capitals","obfuscation":"yCQXuri"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":57,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" like","obfuscation":"MnmwJhWL97Z"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":58,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Param","obfuscation":"QBxeegQjAT"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":59,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"ar","obfuscation":"L64VyxWqiZuHOx"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":60,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"ibo","obfuscation":"ED1OfnRDJHhx4"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":61,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" in","obfuscation":"k17BDn8sLhP2n"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":62,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Sur","obfuscation":"4s9C9xr0X8xS"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":63,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"iname","obfuscation":"fesXGTsQ62U"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":64,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" at","obfuscation":"uawNaXk7SLdz0"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":65,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" about","obfuscation":"7T9czGyiMD"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":66,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" 5","obfuscation":"iwxe9GeM9rVm3k"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":67,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"s42u7sb4J3jFFJY"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":68,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"82","obfuscation":"bhV1BsHSBTlRHG"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":69,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"°","obfuscation":"wLuGlnUUaRFRFQA"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":70,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" N","obfuscation":"erE6e9yA1cpGi8"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":71,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":",","obfuscation":"5vReHgIRVCsofMP"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":72,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" and","obfuscation":"W702Cozh2jph"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":73,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" maybe","obfuscation":"NjVAfeTaYH"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":74,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Cay","obfuscation":"QNoV2hlCijww"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":75,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"enne","obfuscation":"DXDfD0kABvEW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":76,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":",","obfuscation":"SECHHHVfkCPsfdM"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":77,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" which","obfuscation":"jyKj7MT6MY"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":78,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" isn't","obfuscation":"Ubv0ORqvLu"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":79,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" an","obfuscation":"jXSVox5L6dcH9"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":80,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" independent","obfuscation":"P7i5"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":81,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" country","obfuscation":"rtfofujW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":82,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"mV4AMvEqYnIp92l"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":83,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" I'll","obfuscation":"uX956em4MQQ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":84,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" conclude","obfuscation":"vBjVy0U"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":85,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" that","obfuscation":"BJ1ArwYVi5u"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":86,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" the","obfuscation":"pu5GEQsQ9vBD"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":87,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" three","obfuscation":"BZ069uSK6T"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":88,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" closest","obfuscation":"B0SaTNoW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":89,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" sovereign","obfuscation":"dqF1yl"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":90,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" capitals","obfuscation":"CCK1P5y"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":91,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" are","obfuscation":"m1E8EO2RJ2Hg"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":92,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" likely","obfuscation":"8VrbOJgjA"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":93,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Quito","obfuscation":"qQQEw0niKA"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":94,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":",","obfuscation":"kA9BJmoc8lm5fJk"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":95,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Bogotá","obfuscation":"fEUdXObXm"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":96,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":",","obfuscation":"RSf8fnbz3sKNta8"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":97,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" and","obfuscation":"aGbWICetZQPf"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":98,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":" Param","obfuscation":"LAB4lnlMZt"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":99,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"ar","obfuscation":"drxCLXBcxQNE1K"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":100,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":"ibo","obfuscation":"PMqSbb2wnu7Nq"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":101,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"delta":".","obfuscation":"WLZhQid4fC2vupR"}
+
+        event: response.reasoning_summary_text.done
+        data: {"type":"response.reasoning_summary_text.done","sequence_number":102,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"text":"**Determining equatorial capitals**\n\nI need to figure out the closest capitals to the equator in South America. It looks like Quito in Ecuador at about 0.18° S is at the top. Bogotá in Colombia is next at around 4.71° N. I’m wondering about other capitals like Paramaribo in Suriname at about 5.82° N, and maybe Cayenne, which isn't an independent country. I'll conclude that the three closest sovereign capitals are likely Quito, Bogotá, and Paramaribo."}
+
+        event: response.reasoning_summary_part.done
+        data: {"type":"response.reasoning_summary_part.done","sequence_number":103,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"**Determining equatorial capitals**\n\nI need to figure out the closest capitals to the equator in South America. It looks like Quito in Ecuador at about 0.18° S is at the top. Bogotá in Colombia is next at around 4.71° N. I’m wondering about other capitals like Paramaribo in Suriname at about 5.82° N, and maybe Cayenne, which isn't an independent country. I'll conclude that the three closest sovereign capitals are likely Quito, Bogotá, and Paramaribo."}}
+
+        event: response.reasoning_summary_part.added
+        data: {"type":"response.reasoning_summary_part.added","sequence_number":104,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"part":{"type":"summary_text","text":""}}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":105,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"**Clarifying equatorial capitals**\n\nI","obfuscation":"3g7vIFDDRs5"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":106,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" need","obfuscation":"Vqn28isEWDy"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":107,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" to","obfuscation":"NkR9DpT84BB0w"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":108,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" determine","obfuscation":"1LI5Lc"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":109,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" the","obfuscation":"siSaogXH04XV"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":110,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" closest","obfuscation":"lrmAYRqA"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":111,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" capitals","obfuscation":"tzf2f2w"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":112,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" to","obfuscation":"jX5FXe7qM24K0"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":113,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" the","obfuscation":"uyEZ92cFHVMG"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":114,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" equ","obfuscation":"MbnOAWtSPuNV"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":115,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"ator","obfuscation":"iKJiffKFaA2P"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":116,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" based","obfuscation":"DgqslNwf8m"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":117,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" on","obfuscation":"AszcEfTfaGdxj"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":118,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" geography","obfuscation":"IkEZbJ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":119,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":".","obfuscation":"HSBDZy0yLEFlkEG"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":120,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Cay","obfuscation":"FNQF3MEw3cEx"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":121,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"enne","obfuscation":"1ShUx6tugBiL"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":122,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" in","obfuscation":"zSvSP4hoTE7vB"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":123,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" French","obfuscation":"GozSF6o31"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":124,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Gu","obfuscation":"Day6K7eIB0IOh"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":125,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"iana","obfuscation":"0WmYvae9O5mW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":126,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" is","obfuscation":"rPTof8zGGgf47"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":127,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" indeed","obfuscation":"m7e82DjXP"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":128,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" a","obfuscation":"mJC1ZK2Qha1Ojj"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":129,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" capital","obfuscation":"8NOBvsRt"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":130,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" and","obfuscation":"6tMhKP9ogefR"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":131,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" closer","obfuscation":"RpFP8dliu"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":132,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" to","obfuscation":"II2hrGeGgAuf7"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":133,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" the","obfuscation":"ur7j1nJ2wXth"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":134,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" equ","obfuscation":"hPLXIJkKWEcJ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":135,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"ator","obfuscation":"nE0Ski5XaeIX"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":136,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" than","obfuscation":"dgH6tbjR1Ii"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":137,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Param","obfuscation":"af5jJr9DNM"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":138,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"ar","obfuscation":"7nBsSpHhm9Y2HT"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":139,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"ibo","obfuscation":"TqzfdEZyuHLsh"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":140,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":".","obfuscation":"F3uhYyc5Sr94UQ7"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":141,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" It","obfuscation":"5AmZYD2gpEpol"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":142,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" seems","obfuscation":"B69VGz4YRW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":143,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" important","obfuscation":"XuB04Z"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":144,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" to","obfuscation":"UjALJowDX0m4l"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":145,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" clarify","obfuscation":"cb8eB4oI"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":146,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" the","obfuscation":"N8BI3NPcxGWP"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":147,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" terms","obfuscation":"laIhtx1vXR"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":148,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" since","obfuscation":"kbStvhMWDb"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":149,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" the","obfuscation":"r1X1EUkfH8j9"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":150,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" question","obfuscation":"GgJnAJO"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":151,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" mentions","obfuscation":"2qdWPJ5"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":152,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" \"","obfuscation":"bMeorgPbpLDaju"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":153,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"South","obfuscation":"BXMYChq1iGa"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":154,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" American","obfuscation":"69lIgdT"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":155,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" capitals","obfuscation":"csgDcTU"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":156,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":",\"","obfuscation":"P2pZmcv73GxfFn"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":157,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" not","obfuscation":"Iyupp2oUuUhB"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":158,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" just","obfuscation":"HETzIcggnAD"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":159,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" those","obfuscation":"6e0AJpDgET"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":160,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" of","obfuscation":"5DXZ3yNplbCjo"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":161,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" independent","obfuscation":"xtcu"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":162,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" countries","obfuscation":"4ySapw"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":163,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":".","obfuscation":"slk5xUlbeT6DSDw"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":164,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Quito","obfuscation":"hWOvwzoDGb"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":165,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" is","obfuscation":"qzVmzXFR3rR8z"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":166,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" 0","obfuscation":"iVjzlCH4oNwYKX"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":167,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"°","obfuscation":"ph6k2hb9fQa2cFQ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":168,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"13","obfuscation":"8GrqKxX7ESzKmG"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":169,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"′","obfuscation":"ryiO4d1ycg3TB8h"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":170,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"S","obfuscation":"x0MXEM1u1DZu1G9"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":171,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":",","obfuscation":"e3keQhjQONFCJ9Y"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":172,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Bogotá","obfuscation":"06GLiu67t"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":173,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" is","obfuscation":"fjHGYBcUDDPGL"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":174,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" 4","obfuscation":"tWdu1UyUXjS1lr"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":175,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"°","obfuscation":"vBUCiwn6JiwIwq2"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":176,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"43","obfuscation":"Mn33M3H6bORCjK"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":177,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"′","obfuscation":"QMTzvJdjR7ahun1"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":178,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"N","obfuscation":"uD7LqUJEkBxNLqF"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":179,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":",","obfuscation":"XaBuG0IzNJ6Zlx3"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":180,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" and","obfuscation":"PMct6DTMuTWf"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":181,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Cay","obfuscation":"Pgs3iiJHYXk2"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":182,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"enne","obfuscation":"RC5bVt5wRLz1"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":183,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" is","obfuscation":"EXg3HDKUdHbe5"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":184,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" about","obfuscation":"fPyM6wzrjh"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":185,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" 4","obfuscation":"RrnNtsQRAaNFqv"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":186,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"°","obfuscation":"jzwkG9rjM3KFHrU"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":187,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"56","obfuscation":"MEiR1rCW9miRsI"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":188,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"′","obfuscation":"N3JgDj6ddVGYvtu"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":189,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"N","obfuscation":"2K8y46cVCPVWZ6V"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":190,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":".","obfuscation":"LCoHVPt70BHtVrB"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":191,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" If","obfuscation":"7Hie6UuZQcVYH"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":192,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" we're","obfuscation":"drhxXeC5FJ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":193,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" only","obfuscation":"EVwQQsLjU4V"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":194,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" counting","obfuscation":"CQRe31z"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":195,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" sovereign","obfuscation":"uHYBho"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":196,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" states","obfuscation":"2vwwKIYD5"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":197,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":",","obfuscation":"BbIVskfBoJasRFC"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":198,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" then","obfuscation":"Kppe0zI7yUa"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":199,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" the","obfuscation":"Mv6tlXH5luYn"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":200,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" third","obfuscation":"DyMxwKmoFC"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":201,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" capital","obfuscation":"5IgvZS2q"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":202,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" would","obfuscation":"RnDpy4ecv6"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":203,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" be","obfuscation":"ewJc5LbjbieFc"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":204,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" Param","obfuscation":"vLxDDHf2kJ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":205,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"ar","obfuscation":"GTz1wcD5S2zu0t"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":206,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"ibo","obfuscation":"NZ7xoKVBuhFJU"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":207,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" at","obfuscation":"DJHtyN1f97I9g"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":208,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":" 5","obfuscation":"fsoQM0HgtPbwLQ"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":209,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":".","obfuscation":"0bSLvZOx6FB3Amg"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":210,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"852","obfuscation":"sw1fPRruFB7yO"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":211,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"°","obfuscation":"lDDNTBZj0MvAemj"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":212,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":"N","obfuscation":"Q0vdqRjsdLnGuPW"}
+
+        event: response.reasoning_summary_text.delta
+        data: {"type":"response.reasoning_summary_text.delta","sequence_number":213,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"delta":".","obfuscation":"iS4YWvoDuCIJRd3"}
+
+        event: response.reasoning_summary_text.done
+        data: {"type":"response.reasoning_summary_text.done","sequence_number":214,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"text":"**Clarifying equatorial capitals**\n\nI need to determine the closest capitals to the equator based on geography. Cayenne in French Guiana is indeed a capital and closer to the equator than Paramaribo. It seems important to clarify the terms since the question mentions \"South American capitals,\" not just those of independent countries. Quito is 0°13′S, Bogotá is 4°43′N, and Cayenne is about 4°56′N. If we're only counting sovereign states, then the third capital would be Paramaribo at 5.852°N."}
+
+        event: response.reasoning_summary_part.done
+        data: {"type":"response.reasoning_summary_part.done","sequence_number":215,"item_id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","output_index":0,"summary_index":1,"part":{"type":"summary_text","text":"**Clarifying equatorial capitals**\n\nI need to determine the closest capitals to the equator based on geography. Cayenne in French Guiana is indeed a capital and closer to the equator than Paramaribo. It seems important to clarify the terms since the question mentions \"South American capitals,\" not just those of independent countries. Quito is 0°13′S, Bogotá is 4°43′N, and Cayenne is about 4°56′N. If we're only counting sovereign states, then the third capital would be Paramaribo at 5.852°N."}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":216,"output_index":0,"item":{"type":"reasoning","id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","summary":[{"type":"summary_text","text":"**Determining equatorial capitals**\n\nI need to figure out the closest capitals to the equator in South America. It looks like Quito in Ecuador at about 0.18° S is at the top. Bogotá in Colombia is next at around 4.71° N. I’m wondering about other capitals like Paramaribo in Suriname at about 5.82° N, and maybe Cayenne, which isn't an independent country. I'll conclude that the three closest sovereign capitals are likely Quito, Bogotá, and Paramaribo."},{"type":"summary_text","text":"**Clarifying equatorial capitals**\n\nI need to determine the closest capitals to the equator based on geography. Cayenne in French Guiana is indeed a capital and closer to the equator than Paramaribo. It seems important to clarify the terms since the question mentions \"South American capitals,\" not just those of independent countries. Quito is 0°13′S, Bogotá is 4°43′N, and Cayenne is about 4°56′N. If we're only counting sovereign states, then the third capital would be Paramaribo at 5.852°N."}],"content":[],"encrypted_content":"gAAAAABrD1CIv1HZq1g9Ukmw2zUetr_piI4_1SY3CpQNRC6LaiclP-lii70dITaLa_myCQv0SelpXG2YHnTFrw6KDGzxlFxfwPrM4tJe3JagdQilvyURgo3tT3DvlZ9dTZUBh7DZPuRTKHFPKlOSIhwbR8F7VdLNlYHU2iqbWrNzbkWbxxyjrSUW3eXZwfUQ4xsgPl1zvj-bAx0QzDEo6uEmWG9lwh54B4I-mRwGp-uJJI09qsIrEtorSBm6ooqmrYC-vWg1wZ2soQYBWCcb9dyKiuhXk79Z_i4KIujoVxA9NIrmLuYjxRWs_jO-wT_CKFDcjN--UWUzrf8GKctV2qaq12Oi1Abl9yqVT0WMBDGS3PTC9II1_iZV0P2sRBn7wyhMYELGC2kJKKHTPKuna5tjxNZoXbFMue5zGHznJikPDhPT5PkTIbI5aKp9R5q99n6wsw2EwYGe1usay3OpxGYqDOetF1VGmSrH3jcEaJb9qrnQt3K5Ve8r6Orx9A0mlfPHM1086Ea6V64cW8wVKnqjbCdv0gkPO-aP70xH88gFwAkrAOd73rfuqLZnzhE5vDh3r7s2SwZbUU1mTquw8v2HHfqlOSOGMsyqotXuigm5iKv7EwMd67bp4pcgI_RpqJVPcGAhrRN1Jl4ymDL8R3guGAO7vodIp8DbO7CE597-FLma85IalzMrE4Z5eOMZwkRQE-pjQQms4XQxqQsBTu-9X9nPj6aDhSt0J42ih-ZRiPpPmqexcjukr3h2AnAasA5YLYNONeQEc8Fvxq2kgPLY2etrpwuOfW15-aKoJBtFLZjwN-QPzXO9cW2HLy-M_L0V5jT0eSBoV5c5PGpUZHFJWdd0xSSEDc3mx9fuiV9RGvu2-ch5PjF_-D8TX9ggFvbMi5Nf3JZqg1zdAGC069FKLU7LlLr7FibOPLBzm83oCOvYaL_EoAdUSIkt3pm72pCgQ6az8MliurQTu6m6H3UlCJ4Qp6uEV1yvktREwsFADkdiBVtwlJ6XXUDRrUxt7teuRexKndLKvIXc-aV7xIKJI3A9HlFvQOQDLVgwphyex2fAjZWhuar9Bigx1YVqm9sZYHguh6RTTQfzAuyj8bKPKmcG6L2QbFj980n0bcUP9Kt6_Jl6oSROz2aI9XyAnz0qahXB3vhthOIjQ9WL_j7q8eXJHnNI0ZUUMOOM9TGXDTiswwkxLnQccZSsdQ3rB7cH-8GZlzG5WM4375F-YjEWmNQjEaKnt-Pe3DelAG3uL25iNhm7ExRiHpzbZS3Zp1mW0MHX7AbH23kAm8B3jZ1ize_6toDhO4cKGAU86Zuv0NH8n0WkPnbuAKDTAI31okjj1oGFcjoi0yJ0q2Y0FJ14ZrJYx2eUVbzUR2Q_r77LUqibDu0ZKd5tt7s7sKUn8fRJM6QepD8oEZsh73PJROeAkyKxUH-bnSBJKeWqAe7fHlUfjTVxTixS3_BAjsR8M2YYcugf80hV2vmr7GTCtwDSEqgc09C_xkhdkg9pRIdxsPK0hOZlUN9aDxy21Ss6IHPe1kTiKKqytZ5wh3X8GC0NBb-nvnNyzuJT6iOpfMNrYIdIEDKDJYBWqDnEB5EQvtXadgyiubBpvGx57aT4C8CjnVBVMlP4u3xL6cHWROG0iA5F641pNJwG173dWeH8NGV9aadNzDB2rMK06qzbHS9PqNpgM9ds9Z5PJKi9p1130gSNNSdL00Gi-8k0vgd2pfBAlMEYMNPRwfL5qqMnJ2ga5ih2U4zef22HNgi6P9oU7awubV5x3ILqHzrkqn6WwCpMLVnMOzfAmt4OW541i9FJ4Wck_-dfKDsjmj_e3rXQwdF7YZ5Xca58wkycZfhX0wRfr3CbuKQS5rwJ3F-Ymtl55MWymcniwm1TM5SDB1uAMw5yerxlj2Bx-bMci810k6ZuuKaDH1NMzTM9cdBBA7Q0N3fr0K_MyowLpNwDjDnuIx4NHfSJENizXC5ppH3jf5YUa1rXB6hY63dNkIw65HS4Vz8cI_beCn4aTgOs25FGgvnPrnwBdKGr1b2NklCafaDkhpIwhON85Pbu7aiHZCWuj0iR-ibN1z7F6NupKx-F9aeB1rK5vaYwCPSadBRGVXG2dwhVeANDzYe-MmvISmq4K0Arw4RV3udbsDtFy3xuF-dIA2q7GZyuY8zaCUWceGHW4-Kvo9QHO6r89fwo_iWeIz-K4zlDu66qXePI54NCfFERvGH7BnjaJXIEkfiXPfAvZvSXcPoYNrnfnO98qapg3HsQehQ3ov56hWrvXlQ9PVl5owfkFvUfadsv8nPrSkfZ9j4pgpr5dPf26jsn20yVVIWW7mMqCIaJMJe-CzQqtHHN9Yro8WYS_cvhOFYZZoCGg_tjKOhdbDK_LWgHYb5betmQmgei1bElvb9uaP9WOBe5O4yphLqvTKERrfi3qCEZSE8381JistJU6xPPXLHqDWsAK71z0L39lWycC-Mkll7ZYMI1SGCT5qM4FiKf8Qd-2Wk4DIwXF0t5ZNB0xW8qNT3jjrAQkqJKYZfjNdvvKWJnhLvtO8pi0iubvXXrQlsNjdJul2Wd48u4ayCDGCVc48_xXkPxTRSTvHcxBUHkzVsmLgVFmP2PeYxcmUvfOfCSmiiO8BpmqneSXIY3rfo4q0McdVR-3AZJBOgi0qEQvUvGYCLkqfNiiIfBMHxW_2yJTyVdNF8MiyS5OA-go3KjhO-O_XEYEyFFfxn4MmSCX1ommbLg7OTJbVpZyi9U0RMfTWZWfYdDIUpXUUiXIMJgpEaryrM5htwklbRUOMU5a43iSMH_cwRoIU958zykWqrE7YNmo0KmsU_0DR1O6wDZtc-97EsWINU5iSHKcq1J25id3NsPXPUgRnyvr1bybKUTDFa3yEBYpsmJLyfKRzdkDc8BJG1lkkxsMhmR7VEyHhWlIfhGFAvvyRPNUL6drRfmfVVIxWFiPv944FFSA9n_BGGoMLm5hPtjvEsIEMSajv-VcgEvjtdxEv5Gv63gmUU-NvFIdAScZzq-J4etEQh6UliesLBNcTdMfwuxkckaa7Xc3VPBrTXuK_QGIxAf6Kfe-fAlHU5ebq6QIR66jo9cLDTQesVY9EOUPjNhmOzV3WzCz7rEBRmoDctUF_0uV65HcVh2MkptNX8pslTkE7Vy5yqiT4N7yElOnROjsdD9xOsNW9yDdC6Z8_7e760kWo_50YuDhtEi3AONC6QXqNwL66ZamkfJRUt9F2UecfB4hSZT6J6yyB2k1SEwMAEmMqYU7v4fWYBiamg9wF3Fx1OSJjzAarOE6KGCe4hg-sCD-5KdXRW7QHWU_OJtCkui7ah4KMwkhsmoOvdOOB67TfHDN682W-6eQL88rDHqeFjbre5NC6BeMd7Av1viRXnyfMOAkycZqlcWNbnLCy9oMcvBVMpwPPDKcWqy0IDoiZ8HwzmyZGm2hQpWqp1MnkVdr8fC-T1G1EiYuFTH-OVasWFAhHhWJDtOxxvTKL-GhPfowYZJ2-P-PCK7NHxTwtK-KWKAvoMJUW0TPFfJ-IdAFgb4CxunPwym1o0F9CcnwM__2cEdcVrC8qYjmUIvkSqzCMgoqilnKKDKA4Y6P2_bI_ObF8DfKAwELaUN32nCn0hyyifBzENPDJFgIh2rk88lSjG0yWZMJYjbH8RnI_U7stbp5zfYiVuNu__Ksfz2p26Ss_IAgRrWkqrwqbWbslpswWDMrPBM7G6F2k3IljQCUfCEVBp0OIECCDqkyLs6XM-tdd62Awm-K2TaVM3CzM914nl-I03ktFyiTrt3D99NMfbs8kWSELwfCj53fKxjDB3jZb-XWVnvqWLrjTMACmYS4BdgwxvY-ibsigJSLfLTnawLnFQgaORIfWPgfaG6ysDB31EbcasUdCnrYt453biiWVcJudXaa_Xqt1REDC_2xI4uwLv5S4MdcJObHkbwlR22bTHZrFdMgtjGbwdIX5d3AlpU82PemNoeRg7ncLKZ-TzApX6dYuCn9lyMwPCwPoYyRJwF65Kt49zz1jcCKACiVwMMTNOBNwlJHxHJMNueYD9-boMZ1miak3pNVi83lMDsNORZjFUq6ZQ4KAhHuKDwNChTt4LAXb2vzAaRD_j3eBz-ngesXbCcr2swyd6STjlbRSq47-j4qGiAERRTEGCfBjA6D6b9wo1Nk_AN3BijkYcYCnttYfOoKvF5KPTETR_U-N1z-N8yk96I0HMRzWT3SmWn2fa-JTpIs7IJxOu3QaIkN_BCoGgYxxmSUsCRggAZFJZILf03-j-TK3z2aZU1BXZtcRCNSSw_qTcAweUheBNNDI2zlIcQ1uaB4Ud9lbkJwdjCKSqvd05D01mvymnfn-5Q6qQXqWg4maADM-m484j_YZa3pLWddEgHzJ6SWJ3TE9N3SgUlpUDsJkjwwJvCC3e5P_b9PzBKqwLmK620f9pBRqde9MwaKFGFp4AJVSm7qO5Dbh5EC_vUFS2893buCXd_NOyGzdlu29SaqPJfQFoWvKV-xYDG6P9Dq01aRR69fGSrwz2CQmU-wBZUBhOumI91lrHs7Temek7ZNEwmMZV3KApMAqDYa-216UosqJ3Htfdfov6ug_ZSbZ5OLcStd7QNBgbMiPJEnTqYQ9TIfqwymn54i49svdllhHa2A4cBUvSYV7HTKlekmT1PeOAJ2zEpWo_WwhTvkssuiWqiyzYJCgNLfqKeyWyMN6d3yMRe9OViuoyr8_ShVXv40K0ec246ce5ZlwM0QuFpZFYWDWoY-M4X8bN-dXUobHzhbp5D2fB-_g4mah0HA_rggXOi5Uqsv3RnFxuQQJmxG0x2MtBgo526duY8ihi7bSdOF4T1MNrplcfK_9jDgxAF_DdLQbRTIvtcT19eLIgDPqXnA5bWTq34qAFdd4pmCr89AzJCOGoRLihSbbPEVteVfoHDP9r4Pj2DY8CJV1sEq1puHFP7fUD7Qvv3WeRnglncOr1lnDZAJzhP_AouyMKpzEGLSWJQP6VW1q8LtHn6nuAeHo8EcVIgVZJGVHE3iONdEDEzStwAuFCrj1qSMLJJjmJO0DI9NlJsQiAxAxI2QiF9NKsypcH_bHrWWW23rvYcwegobJ3WEy0vF4w_bYqno6gXGdOxxcTN6_EPiNtvCnCQCS3kci8sB1wroCuP6H3d_z4lPW1zHA0glyH6a4hroo_W0ViRZpjJ1bdn7N641-Fvz3Bsh6fDqnJp9qHFc9aIdCOYbURd5MVRHtSj4S92SyMtc6SmZowbE2o-fG8Uu24ZTOK3nbxEmpXz_PnZ81SHtHWeThOakXeYLZwyj4Cinz14rr1Q8J__5XxtrKhfDf1cesTJTEJ4uez_gmiKIpbWESbyISWlveSBnudvwZfgxYiDV1LgKqLuR4SrJbJOpgYrh2-wg0gub5iaurT4NaLXAZfIw6md2bGJfH5o8d9bEGsKSBtbpQybQfekET9VLgqVbkDptTmRE0-1fwjMBfOx6Ouj96hcIv_3HkwzaE8ONtrfk7qd9F-z3e5L-kSC6Qp4ammQgl9YpTOlmrH2PZCU8V3-UN3LrB-rhAxEkE2aaGZbOMMpqh7IFMa9sU_iFoz5gll1Kd9XIxdhV9tQItCotp_3ieUmTv3Qv9OmYaZCyTgRG62qB29sBHVFMezB9_mpBjmG762QXohqXrjdflVCqSIMtxAZLex6aPhosqYbEQ52z3TPTFlXd9uI4t7aou0OUz_FFm774GCrNud0uPfkmnwILRdCam1VBXvtmx1sA6ZGlqKOs-Oajcsi6d94V7BO9I39TK2ckHJVaWwLycovL1jZWBxghJnRQOoJ29yQqpl-lbrvgJa7fM8uuFrSN8yj3iR1dJd2fs7jn9I7DpmIroxIwiIUtRBVO0nAFFVneygfntCxGC7DnykT8dg3Hs84crKuDLtrxiYDlDUGNLsXgpYEbZNfHyBiQgzme5w_gsNdSqWnn5TsP3WGHma03oc0aLpZ8c8C3Nik722VmTQrVayFvYK7EzsnglgMoYZqylh0GKRQPdQX-U9Yd0a4v0nZ4rpnd1GAfPjD5EXOQ4ZQVsJrAfe3KDQi0umU9QdXNQwdBbZQiBYPOUAuxMiJAnyV0bLMXXfExaPmJvxeKbl37kygh6I5rgSzo76NIeRCOmEZgi6NNIss5a0gK0mesKKoat3G8hCIWyhluAsvzitFuKDp6pTPG2T2ST0gAF_Y7rhc-a9qLjE_oVKQszwREXTqgRmnpiVEQnTgLT9kChBWJuXD9HBUQt0XwCZYU_h7yayPvopxowIYHB1BCPfyJwzYAnf9lh3Y6AcLw79uxClp57d1LfjqD_85X37INvzLwVl7Gy6iBLRKnrwg_Pg7V4R-kcTHHHxx2ndFd_sCWjHvcgNyacz_Hg1Z7JMfs_Z_KM_egdmrBTclyuAF_JYIyk8o_XT9QiZ40r_RhnpjNOovqq1RIOO_eUcmWEfxiwZmzlz3bQIcgEfdlnhsR2dShyQYf0U04vyZI4e0pJeMTNuYvn3CFg5TvzZ0PlrvCCBtIGAn9wQAvalf_Xyr12cMVNTYnLBUC_nW7pQY96bWAXlrzBSmzLJCKlXl7c-56p0cmcatUnSFFmzRIajiBVCXAI_VXpBUnluLktNYGH9YUzTTnldlTW2P2UehDL2efq5xJ07xtW36FLp3Dhhr6H7zB-yTyM4gpXUUK1UlJZq_MN6Oo6OInKKxtGjzGSgmm1iDtA6BBM0JG01RF959B9JblUf6S1dDEw_rT8_TG-w4w-RFR0T6Yt8hqITiMb5ZR6OSyRifyqw3CRLjY0JdvTAsKocQzyo69dBWjaL0QVp8L-tw1s8cy7C4GvD54T1ZGQCIDlEhv1TGDPN7bk73dFflnxEE6sYiAYwQKx2GOSxjtsetCeJc4BCcJDSZoOLj2fO2wHVztxTxyPQL3Vf2bDjFUfgKiD4mQPGNAemxDkq6Ko-mqXND5Ve6f4r8hM61XnEGWZ5wp6xiotJhIxBhOGyFYsOJg5Cg2qDmBSjCez3fXvFhvAvFPALaJXj1dNUl_WjvGaXSAnUD_Nczs3e693z9E3WbHcKLw_no5xplFXD5YMVhiLXgvlxHjWSeRyXMre7apvb85HL4l2JP-HkinZhhj3sthitMvlhqepNIz6HpOI3jQkT2dC3ZlejuOP2FS_ptc1YMVOnS_EyTW3TWvg71zgOJxI1JIOJTr_Rsm81O0cw5cQ2efdhPvHcreQp2Vl4sj5pWGAdEThnzZAG7qgzjySMMb531sNXIw65Bw1dn2cj71dvvRubXSeNUel-HkgrCbMFPgYzBNbQrnvJtNponxzYQuw37Nhjt3rkhLVdAg8RZotZU0pOe3ovL9lQGyJCi6t8AITIEoMxrNoYrsMmoqSFLJl_X_G9c6yBJ1zOluasd1x7pKS8RN_Lfla9ZRMD0FcanxTu6AFavau23b2t3XAX58ofOgzEK2WYLHdek-TU_9INmvNBfsWRz5AhBbWCyOJh5Pm3cY9VFSQO3PLb-36qj-71TcSBeOPe8iaw1bYBJYky72d_FtofwLiPzwdnbcQ7FvLrJEZrJ2QAG0nzxFNUToiYFhhrt-wlcT2Crewn_RJwixksaxz89VtccUkAhpFYb-FPxdSwFOQ7tLVbeiQjQd0OXuVk4C4Lz0w5qZ4WTVNMlBhbgsK2903Lvooba9sdnARRy9xe3QJevKQzezItw7HC9dOsMDWADioYUdKcw6YCy0x_7vRvNiTT0PM6vvowehokdFISJUIaVy8_6xK9kmMq_qbXR850KOMQiJgtZYaCigDsW1FCUzKs8lVey6Kja-RZ6JX3WDSwbXQfZBILzkGzAv2XWiDw6lawItSUc7SnnMQKIodG9xvCseOLa4kg01Bg2HktBwAxyBPmOdGBN8r7TWItlwAsa5gGDHoPoc7I-WpB3lZkC0XLPY2E5qjXb5c28uE8Fw0RjxilRXAa3EW53JLxKPJq0FcMFjL88x-VATmlUdSy8XWx_Zn4EXTXuajccwlXpv2hmdewqjZW2ZB2dYeBkKlzgf031oBqf2OV267nuAnium_cwB5il_A2t9o8jCX1PQ2tga1uABQooyLWIVGbQIXstr1ZYo12mR9tmqfExU98bEB8SsIw_92FrEB3OeQ1aoYs9IoCFmJPZOEtU1RAGzktNkMvrosaH-yDTQdMXGRmTl3kgH9HwlPr-HxgXLg-mi3I3xEmF0AYY2a3mvG6_VNaAlA=="}}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","sequence_number":217,"output_index":1,"item":{"type":"message","id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","role":"assistant","status":"in_progress","content":[],"phase":"final_answer"}}
+
+        event: response.content_part.added
+        data: {"type":"response.content_part.added","sequence_number":218,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":219,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"The","logprobs":[],"obfuscation":"pWmAqztjKyGIM"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":220,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" three","logprobs":[],"obfuscation":"EdICdQ5NbL"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":221,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" South","logprobs":[],"obfuscation":"gC4r2ljel6"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":222,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" American","logprobs":[],"obfuscation":"BkyWKVC"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":223,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" capitals","logprobs":[],"obfuscation":"SRzCNGF"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":224,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" closest","logprobs":[],"obfuscation":"S1uWOxMN"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":225,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" to","logprobs":[],"obfuscation":"idhjJXoVUL4VZ"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":226,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" the","logprobs":[],"obfuscation":"sBRomVqm4gdh"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":227,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" equ","logprobs":[],"obfuscation":"dhzaKQ1KrNKQ"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":228,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"ator","logprobs":[],"obfuscation":"LSSubUJC0fxu"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":229,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" are","logprobs":[],"obfuscation":"zo3pWU5RDQeK"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":230,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":":\n\n","logprobs":[],"obfuscation":"Y6IkXIM6nBHFi"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":231,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"1","logprobs":[],"obfuscation":"HAR2JV16lHfIC0b"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":232,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"VxF5unbqfr0eKur"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":233,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"TZvFQyk5e2bfG"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":234,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"Q","logprobs":[],"obfuscation":"53vFGdftnoROOHj"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":235,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"uito","logprobs":[],"obfuscation":"bmP4pZaZ4xpo"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":236,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":",","logprobs":[],"obfuscation":"6794CJretezcNfA"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":237,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" Ecuador","logprobs":[],"obfuscation":"qEpyKvQt"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":238,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**","logprobs":[],"obfuscation":"F2iJGpAZyVSjuj"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":239,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" —","logprobs":[],"obfuscation":"8QMsHFuTMmLxIV"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":240,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" about","logprobs":[],"obfuscation":"ailfVccbLW"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":241,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"8ygOwNUXmA8RO"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":242,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"0","logprobs":[],"obfuscation":"sScHuVdGRWuy1N6"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":243,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"dP2RR14tqUd7HJ5"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":244,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"2","logprobs":[],"obfuscation":"nzqIG1GBShUMt2i"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":245,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"°","logprobs":[],"obfuscation":"98LH5QmIRPptp5U"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":246,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" south","logprobs":[],"obfuscation":"f04XZ1l7lO"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":247,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**\n","logprobs":[],"obfuscation":"vXks8IV4WAGbQ"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":248,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"2","logprobs":[],"obfuscation":"qOV4Z2XKX6W5pTX"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":249,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"ncQFwVxb0Ub8TDf"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":250,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"hWkrK8rbm4808"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":251,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"Bog","logprobs":[],"obfuscation":"olbYwuCBpSDbv"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":252,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"otá","logprobs":[],"obfuscation":"KX8x2B7eaHrAp"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":253,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":",","logprobs":[],"obfuscation":"kuKjmwT9zuA0vXR"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":254,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" Colombia","logprobs":[],"obfuscation":"zW0g8st"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":255,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**","logprobs":[],"obfuscation":"pI3vFJnaut6WMy"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":256,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" —","logprobs":[],"obfuscation":"UpsjQLSCx9bLmS"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":257,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" about","logprobs":[],"obfuscation":"EYi8N9sXfa"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":258,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"iLwJ5aZnJtl4w"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":259,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"4","logprobs":[],"obfuscation":"nNpkcUdANikgnII"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":260,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"EoOpBGFs9uCNUET"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":261,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"7","logprobs":[],"obfuscation":"UWRNvLioZFrkGLC"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":262,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"°","logprobs":[],"obfuscation":"oODpIwffRggygS2"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":263,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" north","logprobs":[],"obfuscation":"IND6I9zeDq"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":264,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**\n","logprobs":[],"obfuscation":"sHblytw4vhieB"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":265,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"3","logprobs":[],"obfuscation":"FIWdDgCEc0NQX0A"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":266,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"eOZbuEHcWIAwaws"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":267,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"pTEH3F3c6zKgA"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":268,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"C","logprobs":[],"obfuscation":"64my1S2YDUN1aIH"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":269,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"ay","logprobs":[],"obfuscation":"cWoHJm2v4odKk5"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":270,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"enne","logprobs":[],"obfuscation":"4gQfA2cejY8Q"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":271,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":",","logprobs":[],"obfuscation":"6twKQ6xdkB03ydl"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":272,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" French","logprobs":[],"obfuscation":"K4nd4cPEO"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":273,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" Gu","logprobs":[],"obfuscation":"H1PLjTfygK5Zc"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":274,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"iana","logprobs":[],"obfuscation":"rt1DOP9vFDU4"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":275,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**","logprobs":[],"obfuscation":"s71KOGx240hc5E"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":276,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" —","logprobs":[],"obfuscation":"qqi1AKeEgIxBLr"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":277,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" about","logprobs":[],"obfuscation":"J95EHVsDPN"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":278,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"aJm0gXIPRqJ4Y"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":279,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"4","logprobs":[],"obfuscation":"4BfoKpdGJuSdrQF"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":280,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"ulFxAcoX3D6b1Gn"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":281,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"9","logprobs":[],"obfuscation":"q9Hc7TGv0cv2FdW"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":282,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"°","logprobs":[],"obfuscation":"iSOnA7qi1uLzlYq"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":283,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" north","logprobs":[],"obfuscation":"X0ndHjP0m9"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":284,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**\n\n","logprobs":[],"obfuscation":"qfhkg1nbwToe"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":285,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"If","logprobs":[],"obfuscation":"3ntlghL3yvdWh0"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":286,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" counting","logprobs":[],"obfuscation":"KBa0w3a"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":287,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" only","logprobs":[],"obfuscation":"i94NAPAnjuD"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":288,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"8kJh3NwBsGPOQ"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":289,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"ind","logprobs":[],"obfuscation":"VHvhFBMctLWlO"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":290,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"ependent","logprobs":[],"obfuscation":"43QNuOT3"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":291,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" countries","logprobs":[],"obfuscation":"mOtV7F"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":292,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**,","logprobs":[],"obfuscation":"6fLEXuVEbT7NG"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":293,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" the","logprobs":[],"obfuscation":"EocZtrdckOiU"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":294,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" third","logprobs":[],"obfuscation":"bKYZs06yXE"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":295,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" is","logprobs":[],"obfuscation":"ibuGB2Bv72V8Q"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":296,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" **","logprobs":[],"obfuscation":"Ay7M8fmoScWr1"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":297,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"Param","logprobs":[],"obfuscation":"Y3YPuIr6VMr"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":298,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"ar","logprobs":[],"obfuscation":"UThgmD1seYv5Us"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":299,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"ibo","logprobs":[],"obfuscation":"I7ZLQUHIHe2KW"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":300,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":",","logprobs":[],"obfuscation":"oX1Sjg7fDwsQdPR"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":301,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":" Sur","logprobs":[],"obfuscation":"jzunbNIyH6Cx"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":302,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"iname","logprobs":[],"obfuscation":"sYZc1BISA5m"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":303,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":"**","logprobs":[],"obfuscation":"s6fBoSVOHhCI4g"}
+
+        event: response.output_text.delta
+        data: {"type":"response.output_text.delta","sequence_number":304,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"delta":".","logprobs":[],"obfuscation":"ojpNOCAhobwUvIZ"}
+
+        event: response.output_text.done
+        data: {"type":"response.output_text.done","sequence_number":305,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"text":"The three South American capitals closest to the equator are:\n\n1. **Quito, Ecuador** — about **0.2° south**\n2. **Bogotá, Colombia** — about **4.7° north**\n3. **Cayenne, French Guiana** — about **4.9° north**\n\nIf counting only **independent countries**, the third is **Paramaribo, Suriname**.","logprobs":[]}
+
+        event: response.content_part.done
+        data: {"type":"response.content_part.done","sequence_number":306,"item_id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","output_index":1,"content_index":0,"part":{"type":"output_text","text":"The three South American capitals closest to the equator are:\n\n1. **Quito, Ecuador** — about **0.2° south**\n2. **Bogotá, Colombia** — about **4.7° north**\n3. **Cayenne, French Guiana** — about **4.9° north**\n\nIf counting only **independent countries**, the third is **Paramaribo, Suriname**.","annotations":[],"logprobs":[]}}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","sequence_number":307,"output_index":1,"item":{"type":"message","id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","role":"assistant","status":"completed","content":[{"type":"output_text","text":"The three South American capitals closest to the equator are:\n\n1. **Quito, Ecuador** — about **0.2° south**\n2. **Bogotá, Colombia** — about **4.7° north**\n3. **Cayenne, French Guiana** — about **4.9° north**\n\nIf counting only **independent countries**, the third is **Paramaribo, Suriname**.","annotations":[],"logprobs":[]}],"phase":"final_answer"}}
+
+        event: response.completed
+        data: {"type":"response.completed","sequence_number":308,"response":{"input_transformations":[],"id":"resp_05ad1dd39c3f0699006b0f5083333c87d2806b610932ae6f8b","object":"response","created_at":1796165763,"completed_at":1796165768,"status":"completed","background":false,"frequency_penalty":0.0,"presence_penalty":0.0,"moderation":null,"model":"gpt-5.6-luna","access_programs":null,"previous_response_id":null,"instructions":null,"output":[{"type":"reasoning","id":"rs_05ad1dd39c3f0699006b0f5083788c87d296ed64955393a8ef","summary":[{"type":"summary_text","text":"**Determining equatorial capitals**\n\nI need to figure out the closest capitals to the equator in South America. It looks like Quito in Ecuador at about 0.18° S is at the top. Bogotá in Colombia is next at around 4.71° N. I’m wondering about other capitals like Paramaribo in Suriname at about 5.82° N, and maybe Cayenne, which isn't an independent country. I'll conclude that the three closest sovereign capitals are likely Quito, Bogotá, and Paramaribo."},{"type":"summary_text","text":"**Clarifying equatorial capitals**\n\nI need to determine the closest capitals to the equator based on geography. Cayenne in French Guiana is indeed a capital and closer to the equator than Paramaribo. It seems important to clarify the terms since the question mentions \"South American capitals,\" not just those of independent countries. Quito is 0°13′S, Bogotá is 4°43′N, and Cayenne is about 4°56′N. If we're only counting sovereign states, then the third capital would be Paramaribo at 5.852°N."}],"content":[],"encrypted_content":"gAAAAABrD1CIv1HZq1g9Ukmw2zUetr_piI4_1SY3CpQNRC6LaiclP-lii70dITaLa_myCQv0SelpXG2YHnTFrw6KDGzxlFxfwPrM4tJe3JagdQilvyURgo3tT3DvlZ9dTZUBh7DZPuRTKHFPKlOSIhwbR8F7VdLNlYHU2iqbWrNzbkWbxxyjrSUW3eXZwfUQ4xsgPl1zvj-bAx0QzDEo6uEmWG9lwh54B4I-mRwGp-uJJI09qsIrEtorSBm6ooqmrYC-vWg1wZ2soQYBWCcb9dyKiuhXk79Z_i4KIujoVxA9NIrmLuYjxRWs_jO-wT_CKFDcjN--UWUzrf8GKctV2qaq12Oi1Abl9yqVT0WMBDGS3PTC9II1_iZV0P2sRBn7wyhMYELGC2kJKKHTPKuna5tjxNZoXbFMue5zGHznJikPDhPT5PkTIbI5aKp9R5q99n6wsw2EwYGe1usay3OpxGYqDOetF1VGmSrH3jcEaJb9qrnQt3K5Ve8r6Orx9A0mlfPHM1086Ea6V64cW8wVKnqjbCdv0gkPO-aP70xH88gFwAkrAOd73rfuqLZnzhE5vDh3r7s2SwZbUU1mTquw8v2HHfqlOSOGMsyqotXuigm5iKv7EwMd67bp4pcgI_RpqJVPcGAhrRN1Jl4ymDL8R3guGAO7vodIp8DbO7CE597-FLma85IalzMrE4Z5eOMZwkRQE-pjQQms4XQxqQsBTu-9X9nPj6aDhSt0J42ih-ZRiPpPmqexcjukr3h2AnAasA5YLYNONeQEc8Fvxq2kgPLY2etrpwuOfW15-aKoJBtFLZjwN-QPzXO9cW2HLy-M_L0V5jT0eSBoV5c5PGpUZHFJWdd0xSSEDc3mx9fuiV9RGvu2-ch5PjF_-D8TX9ggFvbMi5Nf3JZqg1zdAGC069FKLU7LlLr7FibOPLBzm83oCOvYaL_EoAdUSIkt3pm72pCgQ6az8MliurQTu6m6H3UlCJ4Qp6uEV1yvktREwsFADkdiBVtwlJ6XXUDRrUxt7teuRexKndLKvIXc-aV7xIKJI3A9HlFvQOQDLVgwphyex2fAjZWhuar9Bigx1YVqm9sZYHguh6RTTQfzAuyj8bKPKmcG6L2QbFj980n0bcUP9Kt6_Jl6oSROz2aI9XyAnz0qahXB3vhthOIjQ9WL_j7q8eXJHnNI0ZUUMOOM9TGXDTiswwkxLnQccZSsdQ3rB7cH-8GZlzG5WM4375F-YjEWmNQjEaKnt-Pe3DelAG3uL25iNhm7ExRiHpzbZS3Zp1mW0MHX7AbH23kAm8B3jZ1ize_6toDhO4cKGAU86Zuv0NH8n0WkPnbuAKDTAI31okjj1oGFcjoi0yJ0q2Y0FJ14ZrJYx2eUVbzUR2Q_r77LUqibDu0ZKd5tt7s7sKUn8fRJM6QepD8oEZsh73PJROeAkyKxUH-bnSBJKeWqAe7fHlUfjTVxTixS3_BAjsR8M2YYcugf80hV2vmr7GTCtwDSEqgc09C_xkhdkg9pRIdxsPK0hOZlUN9aDxy21Ss6IHPe1kTiKKqytZ5wh3X8GC0NBb-nvnNyzuJT6iOpfMNrYIdIEDKDJYBWqDnEB5EQvtXadgyiubBpvGx57aT4C8CjnVBVMlP4u3xL6cHWROG0iA5F641pNJwG173dWeH8NGV9aadNzDB2rMK06qzbHS9PqNpgM9ds9Z5PJKi9p1130gSNNSdL00Gi-8k0vgd2pfBAlMEYMNPRwfL5qqMnJ2ga5ih2U4zef22HNgi6P9oU7awubV5x3ILqHzrkqn6WwCpMLVnMOzfAmt4OW541i9FJ4Wck_-dfKDsjmj_e3rXQwdF7YZ5Xca58wkycZfhX0wRfr3CbuKQS5rwJ3F-Ymtl55MWymcniwm1TM5SDB1uAMw5yerxlj2Bx-bMci810k6ZuuKaDH1NMzTM9cdBBA7Q0N3fr0K_MyowLpNwDjDnuIx4NHfSJENizXC5ppH3jf5YUa1rXB6hY63dNkIw65HS4Vz8cI_beCn4aTgOs25FGgvnPrnwBdKGr1b2NklCafaDkhpIwhON85Pbu7aiHZCWuj0iR-ibN1z7F6NupKx-F9aeB1rK5vaYwCPSadBRGVXG2dwhVeANDzYe-MmvISmq4K0Arw4RV3udbsDtFy3xuF-dIA2q7GZyuY8zaCUWceGHW4-Kvo9QHO6r89fwo_iWeIz-K4zlDu66qXePI54NCfFERvGH7BnjaJXIEkfiXPfAvZvSXcPoYNrnfnO98qapg3HsQehQ3ov56hWrvXlQ9PVl5owfkFvUfadsv8nPrSkfZ9j4pgpr5dPf26jsn20yVVIWW7mMqCIaJMJe-CzQqtHHN9Yro8WYS_cvhOFYZZoCGg_tjKOhdbDK_LWgHYb5betmQmgei1bElvb9uaP9WOBe5O4yphLqvTKERrfi3qCEZSE8381JistJU6xPPXLHqDWsAK71z0L39lWycC-Mkll7ZYMI1SGCT5qM4FiKf8Qd-2Wk4DIwXF0t5ZNB0xW8qNT3jjrAQkqJKYZfjNdvvKWJnhLvtO8pi0iubvXXrQlsNjdJul2Wd48u4ayCDGCVc48_xXkPxTRSTvHcxBUHkzVsmLgVFmP2PeYxcmUvfOfCSmiiO8BpmqneSXIY3rfo4q0McdVR-3AZJBOgi0qEQvUvGYCLkqfNiiIfBMHxW_2yJTyVdNF8MiyS5OA-go3KjhO-O_XEYEyFFfxn4MmSCX1ommbLg7OTJbVpZyi9U0RMfTWZWfYdDIUpXUUiXIMJgpEaryrM5htwklbRUOMU5a43iSMH_cwRoIU958zykWqrE7YNmo0KmsU_0DR1O6wDZtc-97EsWINU5iSHKcq1J25id3NsPXPUgRnyvr1bybKUTDFa3yEBYpsmJLyfKRzdkDc8BJG1lkkxsMhmR7VEyHhWlIfhGFAvvyRPNUL6drRfmfVVIxWFiPv944FFSA9n_BGGoMLm5hPtjvEsIEMSajv-VcgEvjtdxEv5Gv63gmUU-NvFIdAScZzq-J4etEQh6UliesLBNcTdMfwuxkckaa7Xc3VPBrTXuK_QGIxAf6Kfe-fAlHU5ebq6QIR66jo9cLDTQesVY9EOUPjNhmOzV3WzCz7rEBRmoDctUF_0uV65HcVh2MkptNX8pslTkE7Vy5yqiT4N7yElOnROjsdD9xOsNW9yDdC6Z8_7e760kWo_50YuDhtEi3AONC6QXqNwL66ZamkfJRUt9F2UecfB4hSZT6J6yyB2k1SEwMAEmMqYU7v4fWYBiamg9wF3Fx1OSJjzAarOE6KGCe4hg-sCD-5KdXRW7QHWU_OJtCkui7ah4KMwkhsmoOvdOOB67TfHDN682W-6eQL88rDHqeFjbre5NC6BeMd7Av1viRXnyfMOAkycZqlcWNbnLCy9oMcvBVMpwPPDKcWqy0IDoiZ8HwzmyZGm2hQpWqp1MnkVdr8fC-T1G1EiYuFTH-OVasWFAhHhWJDtOxxvTKL-GhPfowYZJ2-P-PCK7NHxTwtK-KWKAvoMJUW0TPFfJ-IdAFgb4CxunPwym1o0F9CcnwM__2cEdcVrC8qYjmUIvkSqzCMgoqilnKKDKA4Y6P2_bI_ObF8DfKAwELaUN32nCn0hyyifBzENPDJFgIh2rk88lSjG0yWZMJYjbH8RnI_U7stbp5zfYiVuNu__Ksfz2p26Ss_IAgRrWkqrwqbWbslpswWDMrPBM7G6F2k3IljQCUfCEVBp0OIECCDqkyLs6XM-tdd62Awm-K2TaVM3CzM914nl-I03ktFyiTrt3D99NMfbs8kWSELwfCj53fKxjDB3jZb-XWVnvqWLrjTMACmYS4BdgwxvY-ibsigJSLfLTnawLnFQgaORIfWPgfaG6ysDB31EbcasUdCnrYt453biiWVcJudXaa_Xqt1REDC_2xI4uwLv5S4MdcJObHkbwlR22bTHZrFdMgtjGbwdIX5d3AlpU82PemNoeRg7ncLKZ-TzApX6dYuCn9lyMwPCwPoYyRJwF65Kt49zz1jcCKACiVwMMTNOBNwlJHxHJMNueYD9-boMZ1miak3pNVi83lMDsNORZjFUq6ZQ4KAhHuKDwNChTt4LAXb2vzAaRD_j3eBz-ngesXbCcr2swyd6STjlbRSq47-j4qGiAERRTEGCfBjA6D6b9wo1Nk_AN3BijkYcYCnttYfOoKvF5KPTETR_U-N1z-N8yk96I0HMRzWT3SmWn2fa-JTpIs7IJxOu3QaIkN_BCoGgYxxmSUsCRggAZFJZILf03-j-TK3z2aZU1BXZtcRCNSSw_qTcAweUheBNNDI2zlIcQ1uaB4Ud9lbkJwdjCKSqvd05D01mvymnfn-5Q6qQXqWg4maADM-m484j_YZa3pLWddEgHzJ6SWJ3TE9N3SgUlpUDsJkjwwJvCC3e5P_b9PzBKqwLmK620f9pBRqde9MwaKFGFp4AJVSm7qO5Dbh5EC_vUFS2893buCXd_NOyGzdlu29SaqPJfQFoWvKV-xYDG6P9Dq01aRR69fGSrwz2CQmU-wBZUBhOumI91lrHs7Temek7ZNEwmMZV3KApMAqDYa-216UosqJ3Htfdfov6ug_ZSbZ5OLcStd7QNBgbMiPJEnTqYQ9TIfqwymn54i49svdllhHa2A4cBUvSYV7HTKlekmT1PeOAJ2zEpWo_WwhTvkssuiWqiyzYJCgNLfqKeyWyMN6d3yMRe9OViuoyr8_ShVXv40K0ec246ce5ZlwM0QuFpZFYWDWoY-M4X8bN-dXUobHzhbp5D2fB-_g4mah0HA_rggXOi5Uqsv3RnFxuQQJmxG0x2MtBgo526duY8ihi7bSdOF4T1MNrplcfK_9jDgxAF_DdLQbRTIvtcT19eLIgDPqXnA5bWTq34qAFdd4pmCr89AzJCOGoRLihSbbPEVteVfoHDP9r4Pj2DY8CJV1sEq1puHFP7fUD7Qvv3WeRnglncOr1lnDZAJzhP_AouyMKpzEGLSWJQP6VW1q8LtHn6nuAeHo8EcVIgVZJGVHE3iONdEDEzStwAuFCrj1qSMLJJjmJO0DI9NlJsQiAxAxI2QiF9NKsypcH_bHrWWW23rvYcwegobJ3WEy0vF4w_bYqno6gXGdOxxcTN6_EPiNtvCnCQCS3kci8sB1wroCuP6H3d_z4lPW1zHA0glyH6a4hroo_W0ViRZpjJ1bdn7N641-Fvz3Bsh6fDqnJp9qHFc9aIdCOYbURd5MVRHtSj4S92SyMtc6SmZowbE2o-fG8Uu24ZTOK3nbxEmpXz_PnZ81SHtHWeThOakXeYLZwyj4Cinz14rr1Q8J__5XxtrKhfDf1cesTJTEJ4uez_gmiKIpbWESbyISWlveSBnudvwZfgxYiDV1LgKqLuR4SrJbJOpgYrh2-wg0gub5iaurT4NaLXAZfIw6md2bGJfH5o8d9bEGsKSBtbpQybQfekET9VLgqVbkDptTmRE0-1fwjMBfOx6Ouj96hcIv_3HkwzaE8ONtrfk7qd9F-z3e5L-kSC6Qp4ammQgl9YpTOlmrH2PZCU8V3-UN3LrB-rhAxEkE2aaGZbOMMpqh7IFMa9sU_iFoz5gll1Kd9XIxdhV9tQItCotp_3ieUmTv3Qv9OmYaZCyTgRG62qB29sBHVFMezB9_mpBjmG762QXohqXrjdflVCqSIMtxAZLex6aPhosqYbEQ52z3TPTFlXd9uI4t7aou0OUz_FFm774GCrNud0uPfkmnwILRdCam1VBXvtmx1sA6ZGlqKOs-Oajcsi6d94V7BO9I39TK2ckHJVaWwLycovL1jZWBxghJnRQOoJ29yQqpl-lbrvgJa7fM8uuFrSN8yj3iR1dJd2fs7jn9I7DpmIroxIwiIUtRBVO0nAFFVneygfntCxGC7DnykT8dg3Hs84crKuDLtrxiYDlDUGNLsXgpYEbZNfHyBiQgzme5w_gsNdSqWnn5TsP3WGHma03oc0aLpZ8c8C3Nik722VmTQrVayFvYK7EzsnglgMoYZqylh0GKRQPdQX-U9Yd0a4v0nZ4rpnd1GAfPjD5EXOQ4ZQVsJrAfe3KDQi0umU9QdXNQwdBbZQiBYPOUAuxMiJAnyV0bLMXXfExaPmJvxeKbl37kygh6I5rgSzo76NIeRCOmEZgi6NNIss5a0gK0mesKKoat3G8hCIWyhluAsvzitFuKDp6pTPG2T2ST0gAF_Y7rhc-a9qLjE_oVKQszwREXTqgRmnpiVEQnTgLT9kChBWJuXD9HBUQt0XwCZYU_h7yayPvopxowIYHB1BCPfyJwzYAnf9lh3Y6AcLw79uxClp57d1LfjqD_85X37INvzLwVl7Gy6iBLRKnrwg_Pg7V4R-kcTHHHxx2ndFd_sCWjHvcgNyacz_Hg1Z7JMfs_Z_KM_egdmrBTclyuAF_JYIyk8o_XT9QiZ40r_RhnpjNOovqq1RIOO_eUcmWEfxiwZmzlz3bQIcgEfdlnhsR2dShyQYf0U04vyZI4e0pJeMTNuYvn3CFg5TvzZ0PlrvCCBtIGAn9wQAvalf_Xyr12cMVNTYnLBUC_nW7pQY96bWAXlrzBSmzLJCKlXl7c-56p0cmcatUnSFFmzRIajiBVCXAI_VXpBUnluLktNYGH9YUzTTnldlTW2P2UehDL2efq5xJ07xtW36FLp3Dhhr6H7zB-yTyM4gpXUUK1UlJZq_MN6Oo6OInKKxtGjzGSgmm1iDtA6BBM0JG01RF959B9JblUf6S1dDEw_rT8_TG-w4w-RFR0T6Yt8hqITiMb5ZR6OSyRifyqw3CRLjY0JdvTAsKocQzyo69dBWjaL0QVp8L-tw1s8cy7C4GvD54T1ZGQCIDlEhv1TGDPN7bk73dFflnxEE6sYiAYwQKx2GOSxjtsetCeJc4BCcJDSZoOLj2fO2wHVztxTxyPQL3Vf2bDjFUfgKiD4mQPGNAemxDkq6Ko-mqXND5Ve6f4r8hM61XnEGWZ5wp6xiotJhIxBhOGyFYsOJg5Cg2qDmBSjCez3fXvFhvAvFPALaJXj1dNUl_WjvGaXSAnUD_Nczs3e693z9E3WbHcKLw_no5xplFXD5YMVhiLXgvlxHjWSeRyXMre7apvb85HL4l2JP-HkinZhhj3sthitMvlhqepNIz6HpOI3jQkT2dC3ZlejuOP2FS_ptc1YMVOnS_EyTW3TWvg71zgOJxI1JIOJTr_Rsm81O0cw5cQ2efdhPvHcreQp2Vl4sj5pWGAdEThnzZAG7qgzjySMMb531sNXIw65Bw1dn2cj71dvvRubXSeNUel-HkgrCbMFPgYzBNbQrnvJtNponxzYQuw37Nhjt3rkhLVdAg8RZotZU0pOe3ovL9lQGyJCi6t8AITIEoMxrNoYrsMmoqSFLJl_X_G9c6yBJ1zOluasd1x7pKS8RN_Lfla9ZRMD0FcanxTu6AFavau23b2t3XAX58ofOgzEK2WYLHdek-TU_9INmvNBfsWRz5AhBbWCyOJh5Pm3cY9VFSQO3PLb-36qj-71TcSBeOPe8iaw1bYBJYky72d_FtofwLiPzwdnbcQ7FvLrJEZrJ2QAG0nzxFNUToiYFhhrt-wlcT2Crewn_RJwixksaxz89VtccUkAhpFYb-FPxdSwFOQ7tLVbeiQjQd0OXuVk4C4Lz0w5qZ4WTVNMlBhbgsK2903Lvooba9sdnARRy9xe3QJevKQzezItw7HC9dOsMDWADioYUdKcw6YCy0x_7vRvNiTT0PM6vvowehokdFISJUIaVy8_6xK9kmMq_qbXR850KOMQiJgtZYaCigDsW1FCUzKs8lVey6Kja-RZ6JX3WDSwbXQfZBILzkGzAv2XWiDw6lawItSUc7SnnMQKIodG9xvCseOLa4kg01Bg2HktBwAxyBPmOdGBN8r7TWItlwAsa5gGDHoPoc7I-WpB3lZkC0XLPY2E5qjXb5c28uE8Fw0RjxilRXAa3EW53JLxKPJq0FcMFjL88x-VATmlUdSy8XWx_Zn4EXTXuajccwlXpv2hmdewqjZW2ZB2dYeBkKlzgf031oBqf2OV267nuAnium_cwB5il_A2t9o8jCX1PQ2tga1uABQooyLWIVGbQIXstr1ZYo12mR9tmqfExU98bEB8SsIw_92FrEB3OeQ1aoYs9IoCFmJPZOEtU1RAGzktNkMvrosaH-yDTQdMXGRmTl3kgH9HwlPr-HxgXLg-mi3I3xEmF0AYY2a3mvG6_VNaAlA=="},{"type":"message","id":"msg_05ad1dd39c3f0699006b0f5088baf087d286df4a5c847afcd3","role":"assistant","status":"completed","content":[{"type":"output_text","text":"The three South American capitals closest to the equator are:\n\n1. **Quito, Ecuador** — about **0.2° south**\n2. **Bogotá, Colombia** — about **4.7° north**\n3. **Cayenne, French Guiana** — about **4.9° north**\n\nIf counting only **independent countries**, the third is **Paramaribo, Suriname**.","annotations":[],"logprobs":[]}],"phase":"final_answer"}],"error":null,"incomplete_details":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":null,"prompt_cache_retention":"24h","text":{"format":{"type":"text"},"verbosity":"medium"},"top_p":0.98,"top_logprobs":0,"temperature":1.0,"reasoning":{"effort":"high","summary":"detailed","context":"all_turns","mode":"standard"},"user":null,"usage":{"input_tokens":18,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":0}},"output_tokens":608,"output_tokens_details":{"reasoning_tokens":516},"total_tokens":626},"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0,"text_tokens":0}},"web_search":{"num_requests":0}},"safety_identifier":null,"store":true,"metadata":{},"max_output_tokens":null,"max_tool_calls":null,"service_tier":"default","truncation":"disabled","image":{"context_compression":"disabled"}}}
+
+  recorded_at: 2026-12-01T22:56:08.914663+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "499"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-5.6-luna
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Which three South American capitals are closest to the equator?
+        - role: assistant
+          content: |-
+            <think>
+            **Determining equatorial capitals**
+
+            I
+            </think>
+        - role: user
+          content: Please go on.
+        prompt_cache_options:
+          comparison_response_id: resp_05ad1dd39c3f0699006b0f5083333c87d2806b610932ae6f8b
+        reasoning:
+          effort: high
+          context: all_turns
+          summary: detailed
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "6061"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1796165775
+        created_at: 1796165769
+        error: null
+        frequency_penalty: 0.0
+        id: resp_00b959a95e9b19b8006b0f50890e6887d2a3ee90f6ec1e7cf5
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: null
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-5.6-luna
+        moderation: null
+        object: response
+        output:
+        - content: []
+          encrypted_content: >-
+            gAAAAABrD1COIJ--x9xNNls-_d07-ZSFONOSaCGH2wiRmHNp327uN1hFRMOtGHA4Aq_UFgRqsMMNwUlAOAiMOGzOQ60hVnN693XiC6rGBSBx7XYeHoPh7IU3Hw_7s3JuJggETLt3JiuIIZdCCPmHr-fEcnhhWXct9DI6guTUa0RH02lgsqPFzUefLGqlvSjn4uXv1tLVdwBY6GlsU0PM6MIEdzv0ciD4rDnaDBGHxHDiE5QuK-4BdG6cNOj5zdUwNrimMFaCgw40ZtdWl5xvLVxBnr_uMxccsNM_CWDfb2n9LKijYQceUM3F7p1bzdHVqTLS1Kb66juMqravhwR4qo9G4l9pr53odjJsqgdUCrk0bbaj2aePL5VElAtx2V5zf6LuOZqy9lgQA6bbkRxWtqjRZj8nsXb6tW03AfgrGxAX66GHSafxgLNeVNCHp7JWd68-BSkLgqgqD5NosxFP1tvtuCFEHoRDJNPYlprfHJAJBsFXobK2ve0_pReHKqhSBFh5dldJyIQ2JlJINhV_vYDbvMwk-rKd567m3ZB_Nw9dF4k1ojz3Qy4kuI5WBCUQcBITG4-LU0pjFm9woJnK-OWg2V6UmC5iHowEoVhq-i45VKrOEE9FIvdy22EPSWPNljFBld-rhPJDSJV69gFcoXh9zyrwEd-MdF1Ww4bK4OnEo7qfMBr43JZQfIwRJgrPMui4fz0h5DKPcMT0kobgszBI81SDjDbasvUSoPA6mB6nrEtVfeD4lVlEy9C7BsTSYJlsEvbgvgJxJuNBTWpVhz2S2xv7lnWDzW2pTcFqt6KjJIIqDR82wCaHDgx-DPSx4Y7vfLKg7mp7qcaJixEtlNF0B8l3xcOtFvPueNdsFF6NS73uX1UkMfJB-ma2nbGRfAPpwKS1SpOcf7iGmxh7YfERdVlbV4aOFpRqXyYLm_Uxwabjq-Rm66PXLHg8abG8Q9cCFP9W1Kxx44loENcwohYqmbz_-I1sGd3bK9j-FvpQj68Gd_X_VNkXNSeAoDwOBXPHchEEeG2eWU42EhmYW2_IFy2eoT8Jjn5NI5Dov47CCSLa2K3IzOtHk30IZGiLs0uwqAcU2FsEfemBEm_TixQbHzoTKpg47XfLxAqpLJTpD588FgSbe73NWeJLD4zUgU4L3WuuGBRc2R8t40Jvq8Uoe-dSciBp0m_apK_lcl5gjXJzUWjixeqJOLvQtl_0KITmCX0iKwEHfcguF3OQYc8ykq1VRBS92COLmI8pqllZIElVWAT67xFcP5Q2Obd5ovpc4RsUSWrkN1EkOWTwKy5bZxsKgxEGTHjXl2ysuyYKjjXy69PKwuyw4FJnnqg3N6EjUQHPzs1_orCghjmAaSSIMpImx5T3bCKEzUL5qLan-EX-Micj1eywYW0Ia54KFtfs0PJ373ePWbOdkpEQclxgnrR2DbQdiWROvIRiOOgaHNwVn68_IyIO1F4Am1vo-JEH-8cEOsbKWbwcMS_JYgHV4TRq5fWfu1XT34UcQGCh2XQkITJrSC2dQLLZbWqCdk_kadnk0IEpdKb1kyvKnBu31Th_E_vEGyidQm3eywC1HJbQSZ1lJiA_zo2Msvj90A1zcbNenuqiX48bmUN3eYkUS9W6PGOKLSRuYklVs5F9_SNmrrnBfVo7InfN7V9R6QGGVCfJYruxjYsrzS2C96eQ9mb3NKphqsFTIgVqXbQe7R4lbCCHBti2lQMVkvPobP61EWrSAtb9eoHN18Xa7RfexFfRMAwe1ll4zPeXk6jhMrIeMTQgBAYPzLXh1kj5ybwqGTTrgDGL_n6tJNa1GnuCmO7toGJcHFfVrbP7CBG8rY5dIqSHyhziDn3dTk6T1FqsUSPhuPYel2C289DIIyRs8rbcnDZ5YB6_eTLG9OuL8NHhcpql3CR5_3TyLmUKzizcB-orpvI8TtXSgaokSqH-NqCG1V4tSkj84pWta9hhYs5rnE8CPmFfYy4DU_nksHZp7ClBh04GsTIJcQZb2faXKakzARBaXPCRoVQMELWJHYO-yoOBktTPQuIT3ei_St3GmQQkfDQFRZEbmC9tcJTnmUvPfKynD1tH8CmCVfRV960XchSaCPY3LX-iAKmiMNWyHq7Gi3zarbO6cHXnxWR9TdzOSLXwjTkNXsganTW6gACV3W2caUAzS6Hsp68ry5_olbuAMsdI7HXVLEjsfghSUkjEuackvm9eyDfTuvObK90Y2ujlf7Awy1a5AEjxpIEkq1_HQkTQeP0Cdohug8rtzzm_oZKBQfgUzD8TBsFQnpae3xM3XySy1pp5C7GQ8Jz0roHCvG-QpfjCpaIEGRjo4To3_2CvYQgJCjMlC9ehzVILZQQBUc4ub1rBvkSDxpod0GYqwIUKOhOhl3TDMjlhDmQYS6mUIL6W6VGKxT4FWWR14cuAE0VF897zJ0uD33HCHskPUjkR5Ue0e8XjZGRNjPD9qxjTOESibQqklCU_Zzl3S3-ZVkbOOccIIlCVpPzKEvTBe15ZaJQfxfXOb1CWHdpSxYrAoqs7ik43dxPYzbK7j2tk53DGjEX-6ezuvy_az29-SxMIuurUAbKDtmq8J8w0vROgky8jgQKE2n7qSz8HKfjrpxACTulIuLyEhgGg-njvA4RsW8cZxoaRhpEOlGppoAHboV_bEf-m0l3cIZpyXS51D-TMq6qn3opkuGG0zQYptGmk0IJDu16OxZR3j1ZnvAHdE8HrciOsGXvPrT8Gpd_NvhsWG9jQuHJkYJ7h9C5dVUrmlkXE35M2Yqn6htZVHy9XfafhFSq1KR54bNJZTRD8vBpp-socnfiqBdVADAuKhtEWf26ucP8TWaC2ryxHCQgkBAH6SDOUrqp4foujR6_fEJPxxXAsgcbCytBStC7Xb_hhuB9UdbwQn7zkfNI--9iozTQrs94E3B5ygbirdtkqDIHK_OMmPKSiewyrCgmkXD6c3a7XBi1kfdKY-f_RBjyPSLwekORH9EQFKlcmUKRELefWeDz8r15GOHssx5cUU9NoZq9Aepjw4QIRJYgs2nsmL2tEpMbOdcXmvkJ5LvDMEtwC_rIZO4XDARL4k86vBouo5SxjO5M3-4EOYC_yxJymXpHuPwvXXz8sZPZvPTDbjCush8UxxauDdRFQANjw5bzHzDC5gmRjx0_ULqiEUeQTRg5KH-TVfoB5gQn3TumwhB3V0-czuBkQXStPubzC7HkIZHhlM2IV_lShankUxVavVkfl0XISYRuq26b2kffDcwcJm68ClD14w2E_UHeJTHxMFm_a4mtHUF1lXNR8wETecFX6-XvG9TB7X3kPXnnj0W4Yl6gu-t3Vn5nZZtUYU4cJFeZ2FgoXsBu7MjwhgmWTRrigSXUVZftX-XBFSVGeywRWSm3qYs3Fdhi1dRIoWRRBcudMhedokSARie52EpJk7c2oLpiNtM777-L0eyJY_NaarakW3UftKQ7ExCQry_uYA3WK3QpGw0GyeWpWFAsmNbIhLA-9wD5L8y0_2qbDbWOAhZPX6TcbnzbVRS0QLQcVY5iFlCrOAsX1bqL_O01Dd3CTVC6SxsBD5NGsysBtlmnM_cEdYM8OBmV6TwA0IRkDjyYQI_I7hYnFBexJJf6yT8BPKvoWzbiCX7VjsYDjrVv2IOJMAZoWAoFPfBlOoOMflasV_99jSem0d2Z9LhYIWidxkHInl_rCB5gbsp2DC5YB_Ukpx4wId07S7-slFl6dNjXKXhLY9Kw0l8PZIWSc2koqjANlO7TCuUmnvWmTPT5SZv11kKRKHQDQytGA6IdVOqi6-uB_ZIis9pbbrQJ1JW4V3sErfj9xoo6fEBpw62U_kVDQSYghCUHGQ50LqAEX9x2DlBdt0G26S4ZxSN1ZvybGWwqSaEHHZfpUgrPuFVD0_AHpwSkB6AxoGjqtwI9AbHNze3Ek_-NTOpVaPcsPLf5VFkNsd1D4JW7RwTqjXcN37BfLqs0-M7RISHpUlGaLalX-yWq21jpeohCj0vNYDuBkZEDiggfpYu8gYh-mnC3vthwv7pNDxRioDKE3SiQht9eUiifcSyBSs6ywhsWYPMqRcXLbaCfzJYtoilVVP-KpghSvCTmiJF6-8gwtM9jGCDfFwGO5ea7LQw2t5FdcQCsJRTxgGaVO64iXPDds1ANQpAuppBlFm-hHXT5aFnPvvFmeCb3-MNNpv6wjyRDoM8njAdmZPyph7F0l5zIoyPFXwzb6iJ4JdRYV5-p2dX_tXdKx_h75x2Qjprhb9eSzJlyde62w9HWPRpKo9v99HDHZp-Iab4XksgiJige7RCuRzSPEZ3pTSYcIL-02S4Qwt3dZdQpqPEMK9ylhR8tfdkxX06Rx_462Kj0nUWsDnScZe7sQAIPWzkuDi9ffY_m-So2cFva8b7Mb_RkeNpMFHiI2zAHpqeWi9JcR7eNLq-9amhjQ_9U4mAPqb83Y9oV2Ew7ZWrbkRJcYRXOlcRbgL5B4TswPXAAlc6oV3UcwDOJ-vCixnj6792STKWlEP3seDa5CJGfVvR4fWS2T5rmAlZZ0Znn1RokmMZ7EDis09H09Wwcyj0S814pLeKW8C9m8MbcFZOGrXJ0pCe_my5PNRaN6qBFQmUOx-dIPynkfvIQirIOdn_LVm33rbQFgnBi7PE11UMbGIRgy_ntD03DvDK_wN609Z9POtKp2YO5RtdDmN3LcgIj11ABy3r4-tS-VVyUbnNgXW8gH0W3a2FjF2KjemP4k8jCh0t4z6JB_adtyHf5k2VDJIRIKMPwjCsijZ7AM6QiJomLl4DqZKDOLzdK-uSwAFskpU45gU3vWBlRSim4NALfMMojhO8Ld1_UNKc6rOgGUMS5ccv3pHeRvCwHOzut2fdokUm88qN1vVxhhgGED4CGLfoH7-B7txgKtt-vlWJZfPS1XNC4iF_umTfj-DAWE5ZZshqIddLvwuccUGAH9czAs9l2H6QgT-ZnDw-mpdPkVyTVuhHfCUb7-bYJXRkq9f9CaIwR10RDYgZ4Xhi8q4Ysv9Gb6rMqI_mbpJWICwghpM3mtbVaPxBZeVJnrJcXrLB7o17cARa7VQ8x9mXSRnvNsrNhgKJW2NYhf4qjAEER8cd1dll2L0wntD0wZ_he3lzPLBpIA9HmCl7yrjoQbj3oKoq-R3LVIc_at1yvKw6cVxJonrPdzOj78-QwLc-25IlxrOF_YGUczvMucB6fyuN9aoE7ueVEidQknskDF_GzxiOPF30lckFZc7imqdQ__PX1mGS8Nhbv9Ug5QFpa3JXifnj0cSdW6wgYEc-2hfjg3SlhOq8DOE078im-0vd35h0rDBPmpqELNcdbe6CvOLrrQBLRAjbHKS50nqNd1S0yM4osmK7T4eTJxRZVRdeMH5VuNz8eyRtrBvF_-nDkzZYlca4O-NSWuazZj8P-BLklZqoA3RLyPnVax1BGWfUHDXnwDUUYxe4xvEzCdSmjKlavlR-OIhPvfld5iTydQA0Yt2b5f-Qc3VDFimOLCg-19TYBNyOvbMbGYWlASetioHPdoxy9UVGPfSESN-S8ycqFqfA9YGIc5jn-tZp8SnO2SOgnJpzbhur2tpxLbs5dqb2N8t56pUFy0ZoRg79oGj_ia_w0WpUNaMQcIZw4NoSNQ2bXVLqOJGD2E5KP0LxbdmiKct3uWRR8CueYlN9c9vTlfCu1obX9ZfwkGi4fwYIZzMiZhNSR5XROjc-DQD84INvxoKmLDTKgDaN9RsbPlRdzGEDeQpupZuo2JegC1syy0KuWm37BW0CUqn7WL3J0KGkCk4dCf-lJ1KG9HIZ0j3r7YlIriIzGvt2T92pZniwTYa2GlC3CcL5SPXrxKnCIqSY5jtOlqz2A7XpntLoUBW4Zdq6KCUQ94f8N4yEQmiLhGqko_eh_5RJHew9drjMMDRwLBvMV5V6nvAfizaPyEKZPODDn4v3j-HdzFitVLmewhv7av6qJO6pDlE9ISJqlimXiXsLH6Q_C1hsxkSlJypbCZ8JSJ_wD4uYsDa07fQn2Ldyy9loYojMxQ7KRcej5XTY8aXiRSeBzb8P1PwzcUJLHuEsJ3Ol_VUc7648tRVP9_04HHwuMlETyxVUDVDBLkKEfAxpKq-lAnt3Iu7X2lS2n1f4wXV75t3JDYTbHHEVbXKezP6pmNST-BXY4WoicBtRDxwGt5B-QahET1PyYaSL4Z0ebL2cnZNQomMHckL6xrGDaGBpdnSqHZKQwumjyVaQTp5f-wcIbpj1AxgEcRCNJm4dvk9L3VhtoWaefvcsH50enui7k9q_EDY_T1Yoe5fpSsrY19ECP7ujcGeExg71v2KRAobJi-14nTsMHchG-2q1beSJ51nyd5CjvZ62QoyjEtiTz1I6d0Xz2EW7QtyIWcKUj2Q64os0QJIcrGy2yjvV_5QvU2pgF889R77bHWAg5eGxLPx9F4WxmAc1hcYkXa6H0bZdmPmxgmE6nQGj9wtNnQMRy9eCxINpegbUAn6G6dd8LCgBJLQ0-BanD6r5Rb1q0M0cnXCxU8L1_Kp9rc4RhNfyjPZyHyKVAq2YFqLntAMjf_kA0sitqGG93_Q5fLdiN0yHoLQ2JBVoxQS6dzCO9WIyxRw22K3XID6MGoGz6ruwnUS4sEUljTrb3ZlZWyF2PFr862sKHOn_lwX32dUGd6vFjVWJ-GjiEkLtKhGTYCrQgJsnohyBhdSMO4kRO598q-CralO1XVCt7qkDnBUIBOErfeC6ahyODRYKSFXZru3GVD43VJZzojVmQzsRR-A-2sGBYLKdhoqCri7wbzaPGj-kDHXKHDNWzNN77sND9rNSH36nc2T_0NQyzvf93B-76toXKfjigyETtO3acOOEmVIEhXJN3AC-ocI3Gg4Ue3u2ZVLBgPZEj4UoptZO0uJK5HV3Z2wft4Pk5ht4_scA_Bhg3cKmUKOHTLox9athOJXGgilgmk4QOFY19XFDsW0pRA5LHyCgZOaJM0YbO7cGKH6b_tJE4UmI2Eg_Y4wTKTS6AwqA54a-xIifMniAEuxTdcmzKu_DLJ7OgwgluMHVOq3zZ8ROfh3K3zSZ_42KcYI_v0Dg_GSQ14HVUMmibfyHqLipKf8hQw9K3H66vJ-Ut5ijyMTCSVinj19zp-cdd7-oOhCFqjH4Av02KtmhwQcHZjut8H_ilOFQxMSNXrheeWRoRG0lSzoncdjsfZ_Sgz5974V3gE8bfMMTDoKnZgLUq-BeAPvd4PHfH_pFRrrSugW_2Ba7ipYEvRmH5DcmILTEWVc-8wjZo9wHjWzmdn4x2hxVZCz0h7gbYJBziA76sTrQ3Z1iBwBxTOSgZr-xefMNmDA274Fsl9lumYdDDpw0DFF2C1k6qyher3MJHc0krqqNhMXkKNwJZHdHUpEikWuLJbYfoMV741KAQUcvBJ0AhbMSWkDGCY0v4h4j93HiSxcpP23NYiVbP_Qf5DjAm39F_cG_zfzLXs4r_pHrVzOfH2nidruKqqf5KAULZTRE7XWpGq5ZSC9E9UK-fXCOTb2pKBip9EKRDDN7AsF9G8Kzyy72YzRux9onhmpICJ9uHdFjKiAM8WcVxI5BVp4Apj9YjPRgmuPreh9O3lXmsRtEjK6FPvEwOTuGEy3Z8uri8QgATQWiSrvxFf
+          id: rs_00b959a95e9b19b8006b0f5089579487d2a87b5d5572510a82
+          summary:
+          - text: |-
+              **Analyzing South American Capitals**
+
+              I need to find the capitals of sovereign South American countries that are closest to the equator by latitude. For example, Quito, Ecuador, is about 0.18° S, and Georgetown, Guyana, is around 6.8° N, while Paramaribo, Suriname, is approximately 5.85° N. Cayenne, French Guiana, isn't a sovereign capital but would be about 4.9° N. It seems the top three sovereign capitals closest to the equator are Quito, Paramaribo, and Georgetown. I should clarify that.
+            type: summary_text
+          - text: |-
+              **Clarifying Closest Capitals**
+
+              I'm determining which capitals of sovereign South American countries are closest to the equator. Typically, I would list Quito (Ecuador), Georgetown (Guyana), and Paramaribo (Suriname). However, since French Guiana is not independent, I should explicitly state that Cayenne is closer at about 4.93° N. For clarity, I could include exact distances: Quito is around 20.4 km from the equator, Paramaribo is about 650 km, and Cayenne is roughly 548 km. This needs to be concise while addressing the user's request accurately.
+            type: summary_text
+          type: reasoning
+        - content:
+          - annotations: []
+            logprobs: []
+            text: |-
+              Among **sovereign South American countries**, the three capitals closest to the Equator are:
+
+              1. **Quito, Ecuador** -- about **0.2° south**
+              2. **Paramaribo, Suriname** -- about **5.8° north**
+              3. **Georgetown, Guyana** -- about **6.8° north**
+
+              If **Cayenne, French Guiana** is included--though French Guiana is not an independent country--it ranks second at about **4.9° north**, ahead of Paramaribo and Georgetown.
+            type: output_text
+          id: msg_00b959a95e9b19b8006b0f508eb3fc87d2b47d77053627a09a
+          phase: final_answer
+          role: assistant
+          status: completed
+          type: message
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_05ad1dd39c3f0699006b0f5083333c87d2806b610932ae6f8b
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: high
+          mode: standard
+          summary: detailed
+        safety_identifier: null
+        service_tier: default
+        status: completed
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools: []
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 47
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 551
+          output_tokens_details:
+            reasoning_tokens: 430
+          total_tokens: 598
+        user: null
+        metadata: {}
+  recorded_at: 2026-12-01T22:56:15.248979+00:00

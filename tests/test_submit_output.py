@@ -51,7 +51,14 @@ from pydantic_ai.capabilities import (
     WrapToolExecuteHandler,
 )
 from pydantic_ai.durable_exec import durable_unit_scope
-from pydantic_ai.exceptions import SkipToolExecution, ToolFailed, ToolRetryError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import (
+    OutputRetriesExceeded,
+    SkipToolExecution,
+    ToolFailed,
+    ToolRetryError,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -207,8 +214,12 @@ async def test_rejected_submissions_run_out_of_output_retries():
         await ctx.submit_output('final_result', {'order_id': 'ord_1'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)') as exc_info:
         await agent.run('go')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert (error.tool_name, error.max_retries, error.last_cause) == (None, 1, 'validation_error')
 
 
 async def test_output_functions_and_validators_run_on_submissions():
@@ -416,8 +427,12 @@ async def test_rejected_output_tool_submissions_run_out_of_output_retries():
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(1\)') as exc_info:
         await agent.run('go')
+
+    error = exc_info.value
+    assert isinstance(error, UnexpectedModelBehavior)
+    assert (error.tool_name, error.max_retries, error.last_cause) == ('submit_invoice', 1, 'validation_error')
 
 
 async def test_text_submission_with_invalid_arguments_is_rejected():
@@ -638,8 +653,10 @@ async def test_inline_approved_tool_runs_out_of_output_retries():
         await ctx.submit_output('submit_invoice', {'order_id': 'ord_1', 'total': 'lots'})
         return 'assembled'  # pragma: no cover
 
-    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(0\)'):
+    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(0\)') as exc_info:
         await agent.run('go')
+
+    assert (exc_info.value.tool_name, exc_info.value.max_retries) == ('submit_invoice', 0)
 
 
 async def test_context_retained_past_the_end_of_its_run():
@@ -834,6 +851,50 @@ async def test_submission_before_a_model_request_ends_the_run_without_sending_it
     assert [m.kind for m in messages] == ['request', 'response', 'request']
     [tool_return] = tool_returns(messages)
     assert (tool_return.tool_name, tool_return.content) == ('look_up', 'found')
+
+
+@pytest.mark.parametrize('mode', ['run', 'event_stream_handler', 'run_stream'])
+async def test_submission_in_before_model_request_ends_the_run_before_prepare_model_request(mode: str):
+    """The request the submission leaves unsent isn't prepared: `prepare_model_request` runs for the first step only."""
+    prepared_steps: list[int] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='look_up', json_args='{}', tool_call_id='call-1')}
+
+    class RecordPreparedSteps(AbstractCapability[None]):
+        async def prepare_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            prepared_steps.append(ctx.run_step)
+            return request_context
+
+    agent = Agent(
+        FunctionModel(model, stream_function=stream_model),
+        output_type=Invoice,
+        capabilities=[SubmitBeforeModelRequest(2), RecordPreparedSteps()],
+        deps_type=type(None),
+    )
+
+    @agent.tool_plain
+    def look_up() -> str:
+        return 'found'
+
+    async def handle_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    if mode == 'run_stream':
+        async with agent.run_stream('go') as stream:
+            output = await stream.get_output()
+    else:
+        result = await agent.run('go', event_stream_handler=handle_events if mode == 'event_stream_handler' else None)
+        output = result.output
+
+    assert output == Invoice(order_id='from_hook', total=1)
+    assert prepared_steps == [1]
 
 
 async def test_submission_before_the_first_request_ends_the_run_without_one():

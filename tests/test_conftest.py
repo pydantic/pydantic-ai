@@ -1,18 +1,29 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from importlib.machinery import ModuleSpec
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import httpx2
 import pytest
 from cassetter import Body, Cassette, RecordMode, WsFrame
 from coverage.python import get_python_source
 
-from . import conftest
-from .conftest import BLOCKBUSTER_EXEMPTIONS, RequestCapture, check_vcr_cassette_usage
+from . import conftest, main_module_guard
+from .conftest import (
+    BLOCKBUSTER_EXEMPTIONS,
+    RequestCapture,
+    check_vcr_cassette_usage,
+    drop_root_log_handlers_on_closed_streams,
+)
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster, BlockingError
@@ -150,6 +161,17 @@ def test_blockbuster_disabled_when_explicitly_configured(monkeypatch: pytest.Mon
         next(fixture)
 
 
+def test_function_model_prefix_check_disabled_when_explicitly_configured(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
+    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, monkeypatch)  # pyright: ignore[reportPrivateUsage]
+
+    assert next(fixture) is None
+    with pytest.raises(StopIteration):
+        next(fixture)
+
+
 @pytest.mark.subprocess(reason='asserts what a fresh interpreter imports')
 def test_disabled_blockbuster_does_not_import_instrumentation() -> None:
     subprocess.run(
@@ -214,3 +236,245 @@ def test_blockbuster_deactivates_when_activation_fails(
         pass
 
     assert os.stat is stat
+
+
+def test_drop_root_log_handlers_on_closed_streams() -> None:
+    closed = io.StringIO()
+    closed.close()
+    on_closed, on_open, streamless = logging.StreamHandler(closed), logging.StreamHandler(), logging.NullHandler()
+    for handler in (on_closed, on_open, streamless):
+        logging.root.addHandler(handler)
+    try:
+        drop_root_log_handlers_on_closed_streams()
+
+        assert on_closed not in logging.root.handlers
+        assert on_open in logging.root.handlers
+        assert streamless in logging.root.handlers
+    finally:
+        for handler in (on_closed, on_open, streamless):
+            logging.root.removeHandler(handler)
+
+
+def _teardown_after(item: pytest.Item, change: Callable[[], None]) -> None:
+    """Run `main_module_guard`'s teardown wrapper for `item` around `change`, as pytest would after a test."""
+    teardown = main_module_guard.pytest_runtest_teardown(item)
+    next(teardown)
+    change()
+    with pytest.raises(StopIteration):
+        teardown.send(None)
+
+
+def _set_up() -> pytest.Item:
+    """An item `main_module_guard`'s setup wrapper ran for, so it found the current `__main__` and its spec."""
+    item = cast(pytest.Item, SimpleNamespace(stash=pytest.Stash()))
+    setup = main_module_guard.pytest_runtest_setup(item)
+    next(setup)
+    with pytest.raises(StopIteration):
+        setup.send(None)
+    return item
+
+
+def test_main_module_guard_passes_a_test_that_leaves_main_as_it_found_it() -> None:
+    _teardown_after(_set_up(), lambda: None)
+
+
+def test_main_module_guard_passes_a_test_whose_fixtures_put_main_back() -> None:
+    """A swap a fixture undoes as it's torn down, as `monkeypatch.setitem` does, is undone before the check."""
+    main = sys.modules['__main__']
+    item = _set_up()
+
+    def swap_and_put_back() -> None:
+        sys.modules['__main__'] = ModuleType('__main__')
+        sys.modules['__main__'] = main
+
+    _teardown_after(item, swap_and_put_back)
+
+
+def test_main_module_guard_restores_main_when_a_fixture_teardown_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The teardown's own error is the one reported, but what the test left is still put back."""
+    main = sys.modules['__main__']
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    item = _set_up()
+    teardown = main_module_guard.pytest_runtest_teardown(item)
+    next(teardown)
+    sys.modules['__main__'] = ModuleType('__main__')
+
+    with pytest.raises(RuntimeError, match='finalizer failed'):
+        teardown.throw(RuntimeError('finalizer failed'))
+    assert sys.modules['__main__'] is main
+
+
+def test_main_module_guard_fails_and_restores_a_test_that_leaves_main_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    main = sys.modules['__main__']
+    monkeypatch.setitem(sys.modules, '__main__', main)
+    item = _set_up()
+
+    def replace_main() -> None:
+        sys.modules['__main__'] = ModuleType('__main__')
+
+    with pytest.raises(pytest.fail.Exception, match=r'left `sys.modules\["__main__"\]` changed'):
+        _teardown_after(item, replace_main)
+    assert sys.modules['__main__'] is main
+
+
+def test_main_module_guard_fails_and_restores_a_test_that_leaves_main_spec_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main = sys.modules['__main__']
+    spec = main.__spec__
+    monkeypatch.setattr(main, '__spec__', spec)
+    item = _set_up()
+
+    def name_main_spec() -> None:
+        main.__spec__ = ModuleSpec('__main__', None)
+
+    with pytest.raises(pytest.fail.Exception, match=r"ModuleSpec\(name='__main__'"):
+        _teardown_after(item, name_main_spec)
+    assert main.__spec__ is spec
+
+
+def test_main_module_guard_fails_and_removes_a_main_the_test_added(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    item = cast(pytest.Item, SimpleNamespace(stash=pytest.Stash()))
+    item.stash[main_module_guard._FOUND] = (None, None)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(pytest.fail.Exception, match='where it found None'):
+        _teardown_after(item, lambda: None)
+    assert '__main__' not in sys.modules
+
+
+def test_the_suite_runs_with_the_main_module_guard(request: pytest.FixtureRequest) -> None:
+    assert request.config.pluginmanager.has_plugin(main_module_guard.PLUGIN_NAME)
+
+
+@dataclass
+class _ServerProcess:
+    returncode: int | None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+
+@dataclass
+class _HarnessServer:
+    """Stands in for `SubprocessASGIServer`: the harness registers it as the default server before starting it."""
+
+    server_process: _ServerProcess | None
+    stopped: bool = False
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+@dataclass
+class _Harness:
+    """Stands in for `prefect_test_harness`, whose server exits during startup on each of its first `failures` starts."""
+
+    instances: dict[str | None, object]
+    failures: int
+    exit_code: int | None = 1
+    registers: bool = True
+    """Whether a start registers its server before failing; one that fails earlier leaves the previous default."""
+    launches: bool = True
+    """Whether a registered server got as far as launching its process."""
+    servers: list[_HarnessServer] = field(default_factory=list[_HarnessServer])
+    defaults: list[object | None] = field(default_factory=list[object | None])
+    """The default server registered as each start began."""
+    entered: int = 0
+
+    @contextmanager
+    def __call__(self, server_startup_timeout: int | None = 30) -> Generator[None]:
+        displaced = len(self.servers) < self.failures
+        server = _HarnessServer(_ServerProcess(self.exit_code if displaced else None) if self.launches else None)
+        self.defaults.append(self.instances.get(None))
+        self.servers.append(server)
+        if self.registers:
+            self.instances[None] = server
+        if displaced:
+            raise RuntimeError("Client error '404 Not Found' for url '.../api/health'")
+        self.entered += 1
+        yield
+
+
+def _harness(
+    monkeypatch: pytest.MonkeyPatch,
+    failures: int,
+    exit_code: int | None = 1,
+    *,
+    has_default: bool = True,
+    registers: bool = True,
+    launches: bool = True,
+) -> _Harness:
+    pytest.importorskip('prefect')
+    import prefect.testing.utilities
+    from prefect.server.api.server import SubprocessASGIServer
+
+    # A default server registered before the harness, as a Prefect test that started its own can leave.
+    instances: dict[str | None, object] = {None: object()} if has_default else {}
+    monkeypatch.setattr(SubprocessASGIServer, '_instances', instances)
+    harness = _Harness(instances, failures, exit_code, registers=registers, launches=launches)
+    monkeypatch.setattr(prefect.testing.utilities, 'prefect_test_harness', harness)
+    return harness
+
+
+@pytest.mark.parametrize('has_default', [True, False])
+def test_prefect_harness_starts_again_when_its_server_was_displaced(
+    monkeypatch: pytest.MonkeyPatch, has_default: bool
+) -> None:
+    # Another server took the harness's port before uvicorn bound it, so uvicorn exited and the health check
+    # reached the other server (#19810).
+    harness = _harness(monkeypatch, failures=1, has_default=has_default)
+
+    with conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        assert harness.entered == 1
+
+    first, second = harness.servers
+    assert first.stopped and not second.stopped
+    # The failed start's server doesn't stay registered as the default: the previous default, or none, is restored.
+    assert (harness.defaults[0] is not None) is has_default
+    assert harness.defaults[1] is harness.defaults[0]
+    assert harness.instances[None] is second
+
+
+def test_prefect_harness_failure_with_its_server_running_is_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A server still starting when the harness gives up is slow, not displaced: starting another wouldn't help.
+    harness = _harness(monkeypatch, failures=1, exit_code=None)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    assert len(harness.servers) == 1
+
+
+@pytest.mark.parametrize(
+    ('has_default', 'registers', 'launches'),
+    [(True, False, True), (False, False, True), (True, True, False)],
+    ids=['unregistered-with-default', 'unregistered-without-default', 'not-launched'],
+)
+def test_prefect_harness_failure_without_a_server_process_is_raised(
+    monkeypatch: pytest.MonkeyPatch, has_default: bool, registers: bool, launches: bool
+) -> None:
+    # A start that failed before registering its server, or before launching its process, has no exited process to
+    # blame a displaced port on: the failure is raised after one attempt, and no server is stopped.
+    harness = _harness(monkeypatch, failures=1, has_default=has_default, registers=registers, launches=launches)
+    previous_default = harness.instances.get(None)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    [server] = harness.servers
+    assert not server.stopped
+    if not registers:
+        assert harness.instances.get(None) is previous_default
+
+
+def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _harness(monkeypatch, failures=3)
+
+    with pytest.raises(RuntimeError), conftest._started_prefect_harness():  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    assert len(harness.servers) == 3
+    assert harness.entered == 0
+    assert [server.stopped for server in harness.servers] == [True, True, False]
+    assert harness.instances[None] is harness.servers[-1]

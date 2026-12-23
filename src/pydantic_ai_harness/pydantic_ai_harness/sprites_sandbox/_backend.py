@@ -40,6 +40,12 @@ WebSocket transport probe (2026-09-15), and the live service on the dates given 
   not pass `env`; it runs the command under the POSIX `env` utility instead, which adds the
   variables to the Sprite's own environment:
   https://sprites.dev/api/sprites/exec
+* The exec API's `env` parameter, like the argv, goes in the WebSocket URL, where proxies and request
+  logs record it. So the variables travel as stdin data frames, which the SDK sends before the EOF
+  the wrapper waits on, and the wrapper runs the command under `env` with them. The wrapper refuses to
+  run the command when they don't arrive whole. `test_commands_get_a_usable_environment` in the live
+  tier is what checks a real Sprite delivers stdin data to a non-TTY exec; it passed on this path on
+  2026-12-21.
 * A disconnect does not stop a non-TTY command at once; it keeps running for
   `max_run_after_disconnect` (10 seconds by default; `0` means no limit, as the TTY default shows).
   The backend asks for one second, so closing the socket on a timeout or cancellation ends the
@@ -57,11 +63,13 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import io
 import logging
 import math
 import os
 import posixpath
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -93,6 +101,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_env_types,
     check_provider,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -135,6 +144,11 @@ _HANDSHAKE_TIMEOUT = 10.0
 _INTERNAL_EXEC_TIMEOUT = 30
 # Bounds the control-plane lookup that confirms, after each command, the Sprite was not deleted while it ran.
 _DELETION_CHECK_TIMEOUT = 2.0
+# A deletion can end a command before the control plane stops listing the Sprite: the live test that deletes
+# one mid-command got it back from a lookup right after the command ended (2026-11-25 and 2026-11-30). A
+# command whose wrapper never reported is looked up again until the Sprite is gone or this many seconds pass.
+_DELETION_WAIT = 10.0
+_DELETION_POLL_INTERVAL = 0.5
 # Combined output ceiling and error preview size, as in Pydantic AI's local backend.
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _PREVIEW_BYTES = 64 * 1024
@@ -402,20 +416,29 @@ def _gone_message(sprite_name: str) -> str:
     )
 
 
-async def _check_sprite_deleted(sprite: AsyncSprite, *, deadline: float) -> None:
+async def _check_sprite_deleted(sprite: AsyncSprite, *, deadline: float, finished: bool) -> None:
     """Raise `WorkspaceUnavailableError` if the control plane says `sprite` no longer exists.
 
     A Sprite deleted mid-command can still report a normal exit, and a user's SIGKILL also exits
     137; only a control-plane 404 proves the Sprite died. A stalled or failing lookup must not
-    replace the command's real result, and the lookup ends by the command's `deadline`.
+    replace the command's real result, and the lookups end by the command's `deadline`.
+
+    A command that `finished` (its wrapper reported) gets one lookup. One whose wrapper was killed
+    may have been ended by a deletion the control plane does not show yet, so it is looked up again
+    for up to `_DELETION_WAIT` seconds.
     """
-    with anyio.CancelScope(deadline=min(deadline, anyio.current_time() + _DELETION_CHECK_TIMEOUT)):
-        try:
-            await sprite.client.get_sprite(sprite.name)
-        except NotFoundError as error:
-            raise WorkspaceUnavailableError(_gone_message(sprite.name)) from error
-        except Exception:
-            pass
+    wait = _DELETION_CHECK_TIMEOUT if finished else _DELETION_WAIT
+    with anyio.CancelScope(deadline=min(deadline, anyio.current_time() + wait)):
+        while True:
+            try:
+                await sprite.client.get_sprite(sprite.name)
+            except NotFoundError as error:
+                raise WorkspaceUnavailableError(_gone_message(sprite.name)) from error
+            except Exception:
+                pass
+            if finished:
+                return
+            await anyio.sleep(_DELETION_POLL_INTERVAL)
 
 
 def _create_refused(error: Exception) -> bool:
@@ -538,10 +561,21 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         # Every operation acquires the Sprite first, so this one check covers them all.
         require_asyncio(_ASYNCIO_ONLY)
         async with self._lock:
-            sandbox = await self._acquire_locked(fetched=fetched)
-            if self._working_dir_pending:
-                # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
-                await self._make_working_dir(sandbox)
+            if (sandbox := self._sandbox) is not None and not (fetched and self._unfetched):
+                if self._working_dir_pending:
+                    # Still pending after a failed or cancelled attempt, so the next acquisition retries it.
+                    # Returns the handle it checked: a cancelled operation's cleanup may clear `_sandbox` meanwhile.
+                    await self._make_working_dir(sandbox)
+                return sandbox
+            ref = self._ref
+            if not fetched and not self._working_dir_pending and ref is not None and ref.id == self._attached_name:
+                # This backend already attached to the Sprite: a client opened for this operation builds its handle
+                # by name without a control-plane request, so this is per-call work, not startup.
+                return await self._acquire_locked(fetched=False)
+            with lifecycle_span(self, 'sprites', attach=self._pending_name is None):
+                sandbox = await self._acquire_locked(fetched=fetched)
+                if self._working_dir_pending:
+                    await self._make_working_dir(sandbox)
             return sandbox
 
     async def _make_working_dir(self, sandbox: AsyncSprite) -> None:
@@ -564,10 +598,7 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         self._working_dir_pending = False
 
     async def _acquire_locked(self, *, fetched: bool) -> AsyncSprite:
-        """Create or attach to the Sprite; the caller holds `_lock`."""
-        if (sandbox := self._sandbox) is not None and not (fetched and self._unfetched):
-            return sandbox
-
+        """Create or attach to the Sprite; the caller holds `_lock` and has no handle it can reuse."""
         client = self._client
         if client is None:
             client = await _new_client()
@@ -750,14 +781,15 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         capture = f'/tmp/pydantic-ai-stderr-{uuid.uuid4().hex}'
         # `env` runs inside the wrapper: a `sh` such as dash drops variables whose names are not shell
         # identifiers from the environment it passes on.
-        args = _ending_with(marker, capture, self._command_args(command, shell, env))
+        argv, stdin, token = self._command_args(command, shell, env)
+        args = _ending_with(marker, capture, token, argv)
 
         # Acquiring the Sprite and each exec handshake attempt have their own bounds: the command's deadline
         # starts once its socket is open, so a slow handshake or a retry does not use it up.
         if sandbox is None:
             sandbox = await self._get_sandbox()
         deadline = anyio.CancelScope()
-        exec_command = _ExecCommand(sandbox.command(*args, cwd=directory), marker)
+        exec_command = _ExecCommand(_command(sandbox, args, directory, stdin), marker)
         code = -1
         interrupted = False
         try:
@@ -767,7 +799,7 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
                 for delay in (*_HANDSHAKE_RETRY_DELAYS, None):  # pragma: no branch - each breaks or raises
                     if await _start_or_back_off(exec_command, delay):
                         break
-                    exec_command = _ExecCommand(sandbox.command(*args, cwd=directory), marker)
+                    exec_command = _ExecCommand(_command(sandbox, args, directory, stdin), marker)
                 if timeout is not None:
                     deadline.deadline = anyio.current_time() + timeout
                 try:
@@ -792,12 +824,20 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         unconfirmed = _working_dir_to_confirm(code, directory, marker, exec_command, check=check_working_dir)
         if unconfirmed is not None:
             await self._check_working_dir(sandbox, unconfirmed, result, timeout=timeout, deadline=deadline.deadline)
-        await _check_sprite_deleted(sandbox, deadline=deadline.deadline)
+        # Without the marker the wrapper was killed or never ran; a working-directory check that ran since shows
+        # the Sprite was still there, so only an unexplained missing marker is looked up again. A wrapper that
+        # could not create its stderr capture (a full disk, a read-only `/tmp`) also exits 125 without the
+        # marker, so in that state every command waits out `_DELETION_WAIT` before it returns.
+        finished = unconfirmed is not None or marker.encode() in exec_command.get_stdout()
+        await _check_sprite_deleted(sandbox, deadline=deadline.deadline, finished=finished)
         return result
 
-    def _command_args(self, command: WorkspaceCommand, shell: bool, env: Mapping[str, str] | None) -> list[str]:
-        """`command`'s argv, run with the backend's environment and `env` over it."""
-        return _with_env(command_argv(command, shell), {**self._env, **(env or {})})
+    def _command_args(
+        self, command: WorkspaceCommand, shell: bool, env: Mapping[str, str] | None
+    ) -> tuple[list[str], bytes | None, str]:
+        """`command`'s argv, and the stdin and token that carry the backend's environment with `env` over it."""
+        stdin, token = _env_on_stdin({**self._env, **(env or {})})
+        return command_argv(command, shell), stdin, token
 
     async def _timed_out(
         self, exec_command: _ExecCommand, marker: str, capture: str, timeout: float, *, capture_stderr: bool
@@ -941,11 +981,17 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
             return await _ShellFilesystem(self).exists(path)
 
 
-def _ending_with(marker: str, capture: str, args: list[str]) -> list[str]:
+def _ending_with(marker: str, capture: str, token: str, args: list[str]) -> list[str]:
     """`args` run under a `sh` that reports their stdout, a `marker` line, then their stderr, all on stdout.
 
     The `sh` first reads stdin to its EOF, which the client sends once its socket is open: output
-    printed before the client's stream attaches is lost, beyond a short replay.
+    printed before the client's stream attaches is lost, beyond a short replay. Unless the `token` is
+    `-` (no environment), stdin carries `_env_on_stdin`'s words, which must end with it: they become the
+    start of the command, so it runs under `env`. Without the token at the end, the environment didn't
+    arrive whole, and the `sh` exits 125 without running the command rather than run it without its
+    environment. It still prints the marker, with its message after it as the command's stderr: a wrapper
+    that never reports is taken for one a deletion ended, which waits out `_DELETION_WAIT`. The token is
+    never empty: the exec URL carries argv as query values, and an empty one can be dropped on the way.
 
     The live Sprite's stderr stream is not dependable: the same command's stderr arrived on the stderr
     stream in one run and on the stdout stream in the next, whole lines included (2026-09-25), while
@@ -953,13 +999,20 @@ def _ending_with(marker: str, capture: str, args: list[str]) -> list[str]:
     printed on stdout after the marker line, and `_split_output` separates the two again. The file is
     removed when the command finishes; one stopped by a timeout or a cancellation can leave it in
     `/tmp`, but every command gets a fresh name, so no later command reads it. The exit status is the
-    command's.
+    command's. The command is `exec`ed in a subshell, so an `argv[0]` named like a builtin (`echo`, `cd`,
+    `exit`) runs the program on `PATH` and cannot end the wrapper before it reports.
     """
     script = (
-        'cat >/dev/null; err=$1; shift; : >"$err" || exit 125; '
-        f'"$@" 2>"$err"; status=$?; printf "\\n%s\\n" {marker}; cat "$err"; rm -f "$err"; exit "$status"'
+        'env_words=$(cat); err=$1; token=$2; shift 2; '
+        'if [ "$token" != - ]; then case $env_words in '
+        '*" $token") words=${env_words%" $token"}; eval "set -- $words"\' "$@"\';; '
+        f'*) printf "\\n%s\\n" {marker}; '
+        "echo 'the environment of the command did not arrive on stdin, so it did not run'; exit 125;; "
+        'esac; fi; unset env_words words; '
+        ': >"$err" || exit 125; '
+        f'(exec "$@") 2>"$err"; status=$?; printf "\\n%s\\n" {marker}; cat "$err"; rm -f "$err"; exit "$status"'
     )
-    return ['sh', '-c', script, 'sh', capture, *args]
+    return ['sh', '-c', script, 'sh', capture, token, *args]
 
 
 def _split_output(stdout: bytes, stderr: bytes, marker: str) -> tuple[str, str]:
@@ -973,17 +1026,28 @@ def _split_output(stdout: bytes, stderr: bytes, marker: str) -> tuple[str, str]:
     return head, tail + _decode(stderr)
 
 
-def _with_env(args: list[str], env: dict[str, str]) -> list[str]:
-    """`args` run under the POSIX `env` utility, which adds `env` to the Sprite's own environment."""
+def _env_on_stdin(env: dict[str, str]) -> tuple[bytes | None, str]:
+    """The stdin that has `_ending_with`'s wrapper run its command under `env`, and the token that ends it.
+
+    The words run the POSIX `env` utility, which adds `env` to the Sprite's own environment. They travel
+    on stdin because the exec API takes argv in its WebSocket URL, which proxies and request logs record.
+    """
     if not env:
-        return args
+        return None, '-'
     for key, value in env.items():
         if not key or '=' in key or '\0' in key or '\0' in value:
             raise ValueError(
                 f'illegal environment variable {key!r}: a name is non-empty without "=" or NUL, a value without NUL'
             )
+    token = uuid.uuid4().hex
     # `--` ends `env`'s options, so a name starting with `-` is not read as one.
-    return ['env', '--', *(f'{key}={value}' for key, value in env.items()), *args]
+    words = shlex.join(['env', '--', *(f'{key}={value}' for key, value in env.items())])
+    return f'{words} {token}'.encode(errors='surrogateescape'), token
+
+
+def _command(sandbox: AsyncSprite, args: list[str], directory: str | None, stdin: bytes | None) -> AsyncCmd:
+    """The exec command for `args`, with a fresh copy of `stdin` for each attempt."""
+    return sandbox.command(*args, cwd=directory, stdin=None if stdin is None else io.BytesIO(stdin))
 
 
 def _decode(data: bytes) -> str:

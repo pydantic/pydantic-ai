@@ -32,7 +32,7 @@ from pydantic_ai_pax.ui.menus.spinner_picker import SpinnerPicker, spinner_comma
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
-from pydantic_ai_pax.ui.rendering import spinners as spinners_module, theme
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import (
     BUILTIN_SPINNERS,
     DEFAULT_SPINNER,
@@ -393,6 +393,10 @@ class Busy(Interrupts):
     def active(self) -> bool:
         return True
 
+    @property
+    def visible(self) -> bool:
+        return True
+
 
 @pytest.mark.parametrize('width', [80, 10])
 async def test_prompt_title_follows_the_selection(width: int) -> None:
@@ -433,19 +437,10 @@ async def test_prompt_title_follows_the_selection(width: int) -> None:
             # Editing a recalled queued prompt swaps in the keys that finish the edit.
             live.feed('up')
             follow_up, plain = (Text.from_ansi(row).plain for row in live.frame()[:2])
-            assert follow_up == 'Follow-up (editing): follow up'
+            assert follow_up == "Editing - won't send while you edit it"
             assert plain.startswith(f'─ Working {frame} 0s · Enter to save · Esc to stop editing · Clear it to remove ')
         else:
             # Too narrow to show the whole frame: nothing is highlighted rather than half a frame.
             assert plain.startswith('─ Working') and accent not in title
         async with live.opened():
             pass
-
-
-def test_make_spinner_is_a_deprecated_alias_of_build_spinner() -> None:
-    from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
-    with pytest.warns(PydanticAIDeprecationWarning, match='`make_spinner` has been renamed to `build_spinner`'):
-        from pydantic_ai_pax.ui.rendering.spinners import make_spinner
-    assert make_spinner is build_spinner
-    assert not hasattr(spinners_module, 'make_spinners')

@@ -6,7 +6,7 @@ description: "Namespace a capability's tool names with the Pydantic AI PrefixToo
 
 [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] is a [capability](overview.md) that wraps another capability and prefixes all of its tool names, useful for namespacing when composing multiple capabilities that might have conflicting tool names:
 
-```python {title="prefix_tools_example.py" test="skip" lint="skip"}
+```python {title="prefix_tools_example.py" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import MCP, PrefixTools
 
@@ -21,6 +21,8 @@ agent = Agent(
 
 Every [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] has a convenience method [`prefix_tools`][pydantic_ai.capabilities.AbstractCapability.prefix_tools] that returns a [`PrefixTools`][pydantic_ai.capabilities.PrefixTools] wrapper:
 
-```python {title="prefix_convenience.py" test="skip" lint="skip"}
+```python {title="prefix_convenience.py" lint="skip"}
+from pydantic_ai.capabilities import MCP
+
 MCP(url='https://mcp.example.com/api', native=True).prefix_tools('mcp')
 ```

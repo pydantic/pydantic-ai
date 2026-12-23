@@ -57,7 +57,7 @@ def run(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> RunPytest
     monkeypatch.delenv(COLLECT_BUDGET_ENV_VAR, raising=False)
     monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
     # An inner session that sets the collection budget would otherwise import the real shared dependencies.
-    monkeypatch.setattr(cost_guards, 'SHARED_DEPENDENCIES', ())
+    monkeypatch.setattr(cost_guards, 'SHARED_DEPENDENCIES', {})
     pytester.makeini(
         """
         [pytest]
@@ -299,13 +299,25 @@ def test_guards_work_under_xdist(run: RunPytest, pytester: pytest.Pytester, monk
         [str(Path(__file__).parent.parent), *xdist.workermanage._sys_path],  # pyright: ignore[reportPrivateUsage]
     )
     # Workers load this conftest before collecting, so they preload a local module rather than paying for the real
-    # shared dependencies. It also runs in this process, where the `run` fixture's `monkeypatch` restores the tuple.
+    # shared dependencies. It also runs in this process, where the `run` fixture's `monkeypatch` restores them.
     pytester.makepyfile(shared_dependency='')
     pytester.makeconftest(
         """
         from tests import cost_guards
 
-        cost_guards.SHARED_DEPENDENCIES = ('shared_dependency',)
+        cost_guards.SHARED_DEPENDENCIES = {'shared_dependency': 'shared_dependency'}
+        """
+    )
+    # Over the collection budget in one worker only, so its fastest reading is within it.
+    pytester.makepyfile(
+        test_one_slow_worker="""
+        import os, time
+
+        if os.environ['PYTEST_XDIST_WORKER'] == 'gw0':
+            time.sleep(0.1)
+
+        def test_nothing():
+            pass
         """
     )
     result = run(
@@ -328,16 +340,17 @@ def test_guards_work_under_xdist(run: RunPytest, pytester: pytest.Pytester, monk
         '-n',
         '2',
     )
-    result.assert_outcomes(passed=2, failed=1)
+    result.assert_outcomes(passed=3, failed=1)
     result.stdout.fnmatch_lines(
         [
             '*`test_guarded.py::test_unmarked` launched a Python interpreter during call:*',
             '*test_guarded.py::test_stale: no test covered by its `@pytest.mark.subprocess`*',
             '*slow test module collection*',
             'test_guarded.py took *s to collect, over the 0.05s per-module budget (PYTEST_COLLECT_BUDGET_SECONDS).',
-            '*worker startup and collection of 3 tests took *s (slowest worker collected in *s)',
+            '*worker startup and collection of 4 tests took *s (slowest worker collected in *s)',
         ]
     )
+    result.stdout.no_fnmatch_line('test_one_slow_worker.py took *')
 
 
 def test_the_time_budget_fails_slow_tests_unless_marked(run: RunPytest, monkeypatch: pytest.MonkeyPatch):
@@ -449,17 +462,23 @@ def test_the_collection_budget_imports_shared_dependencies_before_collection(
     budget: str,
     preloaded: bool,
 ):
-    """So no module is charged for being the first to import one; a dependency that isn't installed is skipped."""
-    pytester.makepyfile(shared_dependency='')
+    """So no module is charged for being the first to import one; one whose requirement isn't installed is skipped."""
+    pytester.makepyfile(shared_dependency='', gated_dependency='')
     pytester.syspathinsert()
-    monkeypatch.setattr(cost_guards, 'SHARED_DEPENDENCIES', ('shared_dependency', 'not_an_installed_dependency'))
+    monkeypatch.setattr(
+        cost_guards,
+        'SHARED_DEPENDENCIES',
+        {'shared_dependency': 'shared_dependency', 'gated_dependency': 'not_an_installed_dependency'},
+    )
     monkeypatch.setenv(COLLECT_BUDGET_ENV_VAR, budget)
     result = run(
         f"""
         PRELOADED = 'shared_dependency' in sys.modules
+        GATED = 'gated_dependency' in sys.modules
 
         def test_preloaded():
             assert PRELOADED is {preloaded}
+            assert not GATED
         """
     )
     result.assert_outcomes(passed=1)

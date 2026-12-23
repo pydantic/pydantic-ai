@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import timedelta
 from typing import Annotated, Literal, cast, get_args
 
 import pytest
@@ -1204,6 +1205,26 @@ def test_bedrock_boolean_defs_preserved(definition: bool):
     original = deepcopy(schema)
     assert BedrockJsonSchemaTransformer(schema).walk() == original
     assert schema == original
+
+
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_supports_native_output(model_name: str) -> None:
+    """Pin local profile resolution for both inference IDs, which share the recorded Converse path."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_json_schema_output') is True
+
+
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_caching_flags(model_name: str) -> None:
+    """Ergo caches instructions only: tool, message and marker caching stay off pending a tools-only probe."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_cache') is True
+    assert profile.get('bedrock_supports_instruction_caching') is True
+    assert not profile.get('bedrock_supports_prompt_caching')
+    assert not profile.get('bedrock_supports_tool_caching')
+    assert profile.get('default_cache_retention') == timedelta(minutes=30)
 
 
 @pytest.mark.parametrize(

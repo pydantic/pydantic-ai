@@ -2,16 +2,22 @@
 
 from __future__ import annotations as _annotations
 
+import importlib.util
+import sys
+from importlib.metadata import requires
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from inline_snapshot import snapshot
+from packaging.requirements import Requirement
 
 from ..conftest import try_import
 
 with try_import() as imports_successful:
     from opentelemetry import baggage as _baggage, context as _otel_context
 
+    from pydantic_evals import _otel_emit as _otel_emit_module
     from pydantic_evals._otel_emit import build_parent_context, emit_otel_events
     from pydantic_evals.evaluators.evaluator import EvaluationResult, EvaluatorFailure, EvaluatorSpec
     from pydantic_evals.online import SpanReference
@@ -176,8 +182,6 @@ def test_string_label_only(capfire: CaptureLogfire):
 
 
 def test_failure_emits_error_type_and_no_score(capfire: CaptureLogfire):
-    from opentelemetry._logs import SeverityNumber
-
     failure = EvaluatorFailure(
         name='X',
         error_message='boom',
@@ -198,7 +202,8 @@ def test_failure_emits_error_type_and_no_score(capfire: CaptureLogfire):
     assert 'gen_ai.evaluation.score.value' not in attrs
     assert 'gen_ai.evaluation.score.label' not in attrs
     # Failure events are emitted at WARN severity so log viewers can filter/highlight.
-    assert record.severity_number is SeverityNumber.WARN
+    assert record.severity_number is not None
+    assert record.severity_number.name == 'WARN'
 
 
 def test_evaluator_version_attribute(capfire: CaptureLogfire):
@@ -464,3 +469,54 @@ def test_include_baggage_false_skips_snapshot(capfire: CaptureLogfire):
     record = capfire.log_exporter.get_finished_logs()[0].log_record
     assert 'tenant' not in dict(record.attributes or {})
     assert _baggage.get_all(record.context) == {}
+
+
+def test_declares_opentelemetry_api_floor_for_log_record_export():
+    """Checks the declared requirement because every install CI resolves gets a newer `opentelemetry-api`."""
+    requirements = [Requirement(requirement) for requirement in requires('pydantic-evals') or []]
+    [floor] = [r.specifier for r in requirements if r.name == 'opentelemetry-api']
+    assert not floor.contains('1.36.0')
+    assert floor.contains('1.37.0')
+
+
+def test_fresh_copy_imports_opentelemetry_logs_when_available(monkeypatch: pytest.MonkeyPatch):
+    """Simulates `opentelemetry-api` 1.46, the public `opentelemetry.logs` module the lock does not have yet.
+
+    A fresh, unregistered copy of `_otel_emit` must import its log API from the stand-in module installed in
+    `sys.modules`, so removing the guarded import disconnects the recording logger this test asserts on.
+    """
+    recordings: list[_otel_emit_module.LogRecord] = []
+
+    class _RecordingLogger:
+        def emit(self, record: _otel_emit_module.LogRecord) -> None:
+            recordings.append(record)
+
+    def _get_logger(name: str) -> _RecordingLogger:
+        assert name == 'pydantic-evals'
+        return _RecordingLogger()
+
+    logs_module = ModuleType('opentelemetry.logs')
+    logs_module.__dict__.update(
+        {
+            'LogRecord': _otel_emit_module.LogRecord,
+            'SeverityNumber': _otel_emit_module.SeverityNumber,
+            'get_logger': _get_logger,
+        }
+    )
+    monkeypatch.setitem(sys.modules, 'opentelemetry.logs', logs_module)
+
+    spec = importlib.util.find_spec('pydantic_evals._otel_emit')
+    assert spec is not None and spec.loader is not None
+    fresh_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh_module)
+
+    fresh_module.emit_otel_events(
+        results=[_result('Correctness', True, reason='looks right')],
+        failures=[],
+        target=_target(),
+        scoring_run_id=_RUN_ID,
+    )
+
+    assert len(recordings) == 1
+    assert recordings[0].event_name == 'gen_ai.evaluation.result'
+    assert recordings[0].body == 'evaluation: Correctness=True'

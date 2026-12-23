@@ -28,6 +28,8 @@ never discarded.
 | [`FunctionToolResultEvent`][pydantic_ai.messages.FunctionToolResultEvent] | A local function tool produced a result — a return, a failure, or a retry. |
 | [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] | A tool call was deferred (e.g. needs approval); emitted before any inline capability handler runs. |
 | [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] | An inline capability handler resolved the deferred requests; the results go through normal tool processing. |
+| [`DeferredToolCallsWaitStartEvent`][pydantic_ai.messages.DeferredToolCallsWaitStartEvent] | A [handler that takes a resume token](../capabilities/handle-deferred-tool-calls.md#showing-the-wait-in-a-stream) started waiting for its answer; carries the pending requests, never the token. |
+| [`DeferredToolCallsWaitEndEvent`][pydantic_ai.messages.DeferredToolCallsWaitEndEvent] | That wait ended: answered, failed, or timed out (`error` says why). |
 | [`EnqueuedMessagesEvent`][pydantic_ai.messages.EnqueuedMessagesEvent] | Enqueued content was delivered into session history. |
 | [`CustomEvent`][pydantic_ai.messages.CustomEvent] / [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] | A tool or capability hook [emitted](capabilities.md#the-event-stream) an application or capability event. |
 | [`RealtimeInputSpeechStartEvent`][pydantic_ai.realtime.RealtimeInputSpeechStartEvent] | The provider detected that the user started speaking, when the profile declares [`emits_input_speech_events`][pydantic_ai.realtime.RealtimeModelProfile.emits_input_speech_events]. |
@@ -77,11 +79,11 @@ cut their reply off for it (see [Gemini](gemini.md#provider-specific-quirks)).
 A response the user cuts off by speaking ends the exchange, as does a response the provider started on its own
 (server-side voice activity detection). The user's transcript can still finish after it.
 
-A [tool that raises](tools.md#function-tools) doesn't end the exchange: the model is told the call failed, and the
-event comes once it has answered that. An exchange that fails also ends with the event, once: when a tool's result
-would pass a [usage limit](../agent.md#usage-limits), or a failed tool's result can't be sent, the model never gets
-what it needs to reply. The event follows the exception in the event stream, or comes as the response still under
-way ends.
+A [tool that raises](tools.md#function-tools) doesn't end the exchange: the model is told the call failed, and the event
+comes once it has answered that. An exchange that fails also ends with the event, once: when a tool's result would pass
+a [usage limit](../agent.md#usage-limits), or a tool's result, whether it returned or failed, can't be sent, the model
+never gets what it needs to reply. The event follows the exception in the event stream, or comes as the response still
+under way ends.
 
 ## Reading raw audio events
 

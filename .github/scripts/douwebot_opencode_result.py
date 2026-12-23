@@ -16,6 +16,8 @@ _EVENT = TypeAdapter(dict[str, object])
 # The last fenced block is the answer when it ends the text; text after it still fails.
 _OPENING_FENCE = re.compile(r'[ \t]*```[\w+-]*[ \t]*')
 _CLOSING_FENCE = re.compile(r'[ \t]*```')
+# The shape of the JSON parser's message, such as `trailing characters at line 40 column 1`: fixed text and a position.
+_JSON_ERROR = re.compile(r'[a-zA-Z0-9 `:,()\\-]{1,80} at line [0-9]{1,9} column [0-9]{1,9}')
 
 
 def final_text(path: Path) -> str:
@@ -90,8 +92,14 @@ def unfenced(text: str) -> str:
 def rejection_reason(error: ValueError) -> str:
     """Say why `final_text`, or validation of the text it returned, rejected a stream, without repeating the stream."""
     if isinstance(error, ValidationError):
-        # A validation error's message repeats its input, which can be model text, and job logs are public.
-        return 'validation failed: ' + ', '.join(sorted({detail['type'] for detail in error.errors()}))
+        # A validation error's message repeats its input, which can be model text, and job logs are public. The JSON
+        # parser's own message names only where parsing stopped; one of another shape is left out.
+        reasons: set[str] = set()
+        for detail in error.errors():
+            parsed = str(detail.get('ctx', {}).get('error', ''))
+            json_error = detail['type'] == 'json_invalid' and _JSON_ERROR.fullmatch(parsed)
+            reasons.add(f'{detail["type"]} ({parsed})' if json_error else detail['type'])
+        return 'validation failed: ' + ', '.join(sorted(reasons))
     # A subclass, such as `UnicodeDecodeError`, can describe its input.
     return str(error) if type(error) is ValueError else type(error).__name__
 
@@ -102,13 +110,25 @@ def review_result(path: Path) -> ReviewResult:
 
 
 def main() -> None:
-    """Publish one compact validated result as a GitHub Actions output."""
+    """Write one compact validated result to the file named by the second argument, or as the `result` job output.
+
+    The file is the artifact hand-off; the job output remains for PRs whose `bots.yml` predates it. A job output is
+    fragile: GitHub drops a job output whose value contains any secret's value, and a review can match one by
+    coincidence, which left the publisher with an empty result.
+    """
     try:
         result = review_result(Path(sys.argv[1]))
     except ValueError as exc:
         sys.exit(f'OpenCode returned an invalid review: {rejection_reason(exc)}')
-    with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
-        output.write('result=' + json.dumps(result.model_dump(), separators=(',', ':')) + '\n')
+    compact = json.dumps(result.model_dump(), separators=(',', ':'))
+    if len(sys.argv) < 3:
+        # A PR whose `bots.yml` predates the artifact still reads the result from a job output.
+        with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as github_output:
+            github_output.write(f'result={compact}\n')
+        return
+    output = Path(sys.argv[2])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(compact, encoding='utf-8')
 
 
 if __name__ == '__main__':
