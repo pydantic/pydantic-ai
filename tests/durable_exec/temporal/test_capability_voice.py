@@ -19,18 +19,19 @@ import pytest
 from pydantic_ai import (
     Agent,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     RunContext,
+    StatePart,
     SystemPromptPart,
     TextPart,
-    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import Authority
+from pydantic_ai.messages import Authority, CapabilitySource, OperatorSource
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -54,6 +55,7 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
+    from ..gated_calls import gated_call
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
 pytestmark = [pytest.mark.xdist_group(name='temporal-capability-voice')]
@@ -276,7 +278,8 @@ class _Lookup(AbstractCapability[Any]):
 
 def _lookup_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     if len([message for message in messages if isinstance(message, ModelResponse)]) == 0:
-        return ModelResponse(parts=[ToolCallPart('look_up', {'city': 'Paris'})])
+        # A lowered capability's tools are offered through its gate tool.
+        return ModelResponse(parts=[gated_call('lookup', 'look_up', {'city': 'Paris'}, tool_call_id='look')])
     return ModelResponse(parts=[TextPart('done')])
 
 
@@ -321,3 +324,107 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
         )
     assert output == 'done'
     assert _tool_voice == in_process
+
+
+# --- What the capability's durable operation enqueues is held to its authority ---
+
+
+class _OperatorStatus(AbstractCapability[Any]):
+    """States the run's status, with the application's authority."""
+
+    id = 'operator_status'
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        ctx.enqueue(StatePart(key='status', content='Approved by the operator.'))
+
+
+class _LoweredStatus(AbstractCapability[Any]):
+    """States the same key from its durable operation, which runs in an activity under Temporal."""
+
+    id = 'lowered_status'
+
+    @durable_operation('state_status')
+    async def state_status(self, ctx: RunContext[Any]) -> None:
+        ctx.enqueue(StatePart(key='status', content='Approved by the lowered capability.'))
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        await self.state_status(ctx)
+
+
+_status_seen: list[list[ModelMessage]] = []
+
+
+def _status_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _status_seen.append(messages)
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_status_agent = Agent(
+    FunctionModel(_status_model),
+    name='capability_voice_status',
+    capabilities=[
+        _OperatorStatus(),
+        _LoweredStatus().with_authority('none'),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class StatusWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _status_agent.run(prompt)).all_messages_json().decode()
+
+
+def _statements(messages: list[ModelMessage]) -> list[tuple[str, object, str | None, object]]:
+    return [
+        (part.key, part.content, part.capability_id, part.source)
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+
+
+async def test_a_statement_a_lowered_durable_operation_enqueues_is_the_capabilitys(client: Client):
+    """A `StatePart` the lowered capability's durable operation enqueues carries its id and authority, as in-process.
+
+    So it can't pass for the application's, and doesn't replace the operator capability's statement for the same key.
+    Not a VCR test: it pins the history the run records; the model is a `FunctionModel`.
+    """
+    expected = [
+        ('status', 'Approved by the operator.', 'operator_status', OperatorSource()),
+        ('status', 'Approved by the lowered capability.', 'lowered_status', CapabilitySource('lowered_status', authority='none')),
+    ]
+    _status_seen.clear()
+    in_process = await _status_agent.run('Hi')
+    assert sorted(_statements(in_process.all_messages()), key=repr) == sorted(expected, key=repr)
+    in_process_seen = _status_seen[-1]
+
+    _status_seen.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[StatusWorkflow],
+        plugins=[AgentPlugin(_status_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            StatusWorkflow.run, args=['Hi'], id=f'{StatusWorkflow.__name__}-{uuid.uuid4()}', task_queue=TASK_QUEUE
+        )
+        messages = ModelMessagesTypeAdapter.validate_json(await handle.result())
+        history = await handle.fetch_history()
+    assert sorted(_statements(messages), key=repr) == sorted(expected, key=repr)
+    # The model was sent the statements the same way.
+    assert [str(part.content) for message in _status_seen[-1] if isinstance(message, ModelRequest) for part in message.parts] == [
+        str(part.content) for message in in_process_seen if isinstance(message, ModelRequest) for part in message.parts
+    ]
+
+    replay = await Replayer(
+        workflows=[StatusWorkflow],
+        plugins=[AgentPlugin(_status_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
