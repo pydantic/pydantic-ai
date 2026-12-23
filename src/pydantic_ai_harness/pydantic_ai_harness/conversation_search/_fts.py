@@ -716,7 +716,8 @@ def _cut(item: _Item, kept: Sequence[int]) -> _Item:
             bookkeeping.append((index, words))
         else:
             parts.append(part)
-    # A message with nothing but bookkeeping has its own `message_hash` as its only part hash, which is `rest`.
+    # A message with nothing but bookkeeping has its own `message_hash` as its only part hash. That hash leaves
+    # bookkeeping out, so it is the `message_hash` of the message without its parts: `rest`.
     hashes = parts or [keys.rest[:_PART_KEY_CHARS]]
     artifacts = set(keys.artifacts)
     copy = _Keys(
@@ -952,7 +953,8 @@ class _StoredRecords:
         found: dict[str, _PartWords] = {}
         for item in items:
             sha256 = (item.source or item).sha256
-            assert sha256 is not None, 'a loaded message is stored, or decoded from an inline snapshot'
+            # Only an inline snapshot decoded to be shown has no `sha256`, and nothing is indexed from it.
+            assert sha256 is not None, 'an indexed item names the message its parts were kept for'
             found.update(self.fresh_parts.get(sha256, {}))
         wanted = {key for item in items for _, key in item.keys.layout if key not in found}
         for key, words, statement in conn.execute(

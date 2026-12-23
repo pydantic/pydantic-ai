@@ -1775,6 +1775,28 @@ class TestPartWords:
         assert 'the LARK event 3' in await _search(_toolset(sqlite, context_lines=0), 'event')
         assert 'No matches' in await _search(_toolset(sqlite), 'oldsecret')
 
+    async def test_a_copy_left_with_only_bookkeeping_is_the_stored_message_it_equals(self, tmp_path: Path) -> None:
+        """A copy cut down to an instruction change has the keys of a stored request holding just that change."""
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        delta = InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='state'), content='status MAGPIE')
+        summary = CompactionPart(content='a summary', metadata={SUMMARY_METADATA_KEY: True})
+        question = _user('a question')
+        for store in (memory, sqlite):
+            await _seed_run(
+                store,
+                'r1',
+                [question, ModelRequest(parts=[delta])],
+                # The summary is taken out, leaving a copy equal to the request before.
+                [question, ModelRequest(parts=[summary, delta]), _reply('an answer')],
+                minute=1,
+            )
+
+        expected = await _search(_toolset(memory, context_lines=0), 'magpie')
+        actual = await _search(_toolset(sqlite, context_lines=0), 'magpie')
+
+        assert _excerpts(actual) == _excerpts(expected)
+        assert actual.count('MAGPIE') == 1
+
     async def test_a_first_index_decodes_no_stored_message_after_reading_the_store(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
