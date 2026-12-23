@@ -406,20 +406,16 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         id: str | None = None,
     ):
         user_data_dir_resolver: Callable[[RunContext[AgentDepsT]], str | Path | Awaitable[str | Path]] | None = None
-        static_user_data_dir: str | Path | None = None
-        if user_data_dir is None or isinstance(user_data_dir, str | Path):
-            static_user_data_dir = user_data_dir
-        else:
+        if user_data_dir is not None and not isinstance(user_data_dir, str | Path):
             user_data_dir_resolver = user_data_dir
+            user_data_dir = None
 
         policy_resolver: Callable[[RunContext[AgentDepsT]], EgressPolicy | Awaitable[EgressPolicy]] | None = None
-        static_policy: EgressPolicy | None = None
-        if policy is None:
-            static_policy = EgressPolicy()
-        elif isinstance(policy, EgressPolicy):
-            static_policy = policy
-        else:
+        unresolved_policy: EgressPolicy | None = None
+        if policy is not None and not isinstance(policy, EgressPolicy):
             policy_resolver = policy
+            unresolved_policy = EgressPolicy(allowed_domains=[])
+            policy = unresolved_policy
 
         if session_scope == 'agent' and (user_data_dir_resolver is not None or policy_resolver is not None):
             raise UserError(
@@ -429,10 +425,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
         self._user_data_dir_resolver = user_data_dir_resolver
         self._policy_resolver = policy_resolver
-        self._policy: EgressPolicy | None = static_policy
-        self._user_data_dir: str | Path | None = static_user_data_dir
+        self._unresolved_policy = unresolved_policy
         self._resolved: bool = user_data_dir_resolver is None and policy_resolver is None
         self._run_ctx: RunContext[AgentDepsT] | None = None
+        self.user_data_dir = user_data_dir
+        self.policy = policy if policy is not None else EgressPolicy()
         # CDP mistakes are common and cheap to correct, so allow a few in a row
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
@@ -466,42 +463,17 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._closed = False
 
     @property
-    def policy(self) -> EgressPolicy:
-        """The resolved egress policy for this toolset.
-
-        Raises `RuntimeError` if a per-run callable policy has not been resolved yet.
-        """
-        if self._policy is None:
-            raise RuntimeError('`CDPBrowserToolset` policy has not been resolved for this run yet')
-        return self._policy
-
-    @policy.setter
-    def policy(self, value: EgressPolicy) -> None:
-        self._policy = value
-        self._policy_resolver = None
-        self._resolved = self._user_data_dir_resolver is None or self._resolved
+    def _needs_policy_resolution(self) -> bool:
+        return self._policy_resolver is not None and self.policy is self._unresolved_policy
 
     @property
-    def user_data_dir(self) -> str | Path | None:
-        """The resolved profile directory for this toolset, or `None` for a throwaway profile.
-
-        Raises `RuntimeError` if a per-run callable `user_data_dir` has not been resolved yet.
-        """
-        if self._user_data_dir_resolver is not None and not self._resolved:
-            raise RuntimeError('`CDPBrowserToolset` user_data_dir has not been resolved for this run yet')
-        return self._user_data_dir
-
-    @user_data_dir.setter
-    def user_data_dir(self, value: str | Path | None) -> None:
-        self._user_data_dir = value
-        self._user_data_dir_resolver = None
-        self._event_domains = self._compute_event_domains()
-        self._resolved = self._policy_resolver is None or self._resolved
+    def _needs_user_data_dir_resolution(self) -> bool:
+        return self._user_data_dir_resolver is not None and not self._resolved and self.user_data_dir is None
 
     def _compute_event_domains(self) -> frozenset[str] | None:
         return (
             None
-            if self._user_data_dir is None
+            if self.user_data_dir is None
             else frozenset(method.split('.', 1)[0] for method in self.allowed_methods)
         )
 
@@ -511,13 +483,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         Deferred toolsets with a callable policy keep the fixed generic notice across the entire run so resolving the
         policy on the first browser tool call does not invalidate the prompt cache mid-run.
         """
-        if self._policy is None or (self._lazy and self._policy_resolver is not None):
+        if self._needs_policy_resolution or (self._lazy and self._policy_resolver is not None):
             reach = 'Hosts the browser may reach'
             hosts = 'determined by the per-run egress policy'
         else:
-            default = self._policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
+            default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
             reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-            hosts = self._policy.describe()
+            hosts = self.policy.describe()
         instructions = INSTRUCTIONS.format(reach=reach, hosts=hosts)
         return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
@@ -532,11 +504,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=(
-                self._user_data_dir_resolver if self._user_data_dir_resolver is not None else self._user_data_dir
+                self._user_data_dir_resolver if self._needs_user_data_dir_resolution else self.user_data_dir
             ),
             extra_args=self.extra_args,
             allowed_methods=tuple(self.allowed_methods),
-            policy=self._policy_resolver if self._policy_resolver is not None else self._policy,
+            policy=self._policy_resolver if self._needs_policy_resolution else self.policy,
             overlay=self.overlay,
             driver=self.driver,
             id=self.id,
@@ -558,18 +530,26 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         """Resolve per-run callables; caller must hold `_start_lock`. Never caches failures."""
         if self._resolved:
             return
+        needs_dir = self._needs_user_data_dir_resolution
+        needs_policy = self._needs_policy_resolution
+        if not needs_dir and not needs_policy:
+            self._event_domains = self._compute_event_domains()
+            self._resolved = True
+            return
         if self._run_ctx is None:
             raise RuntimeError(
                 '`CDPBrowserToolset` with per-run callable configuration requires `for_run(ctx)` before use'
             )
-        resolved_user_data_dir = self._user_data_dir
-        if self._user_data_dir_resolver is not None:
+        resolved_user_data_dir = self.user_data_dir
+        if needs_dir:
+            assert self._user_data_dir_resolver is not None
             resolved_user_data_dir = await _resolve_user_data_dir(self._user_data_dir_resolver, self._run_ctx)
-        resolved_policy = self._policy
-        if self._policy_resolver is not None:
+        resolved_policy = self.policy
+        if needs_policy:
+            assert self._policy_resolver is not None
             resolved_policy = await _resolve_policy(self._policy_resolver, self._run_ctx)
-        self._user_data_dir = resolved_user_data_dir
-        self._policy = resolved_policy
+        self.user_data_dir = resolved_user_data_dir
+        self.policy = resolved_policy
         self._event_domains = self._compute_event_domains()
         self._resolved = True
 
@@ -662,7 +642,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 self._entered == 0
                 and not self._lazy
                 and self._exit_stack is None
-                and (self._resolved or self._run_ctx is not None)
+                and (
+                    not (self._needs_user_data_dir_resolution or self._needs_policy_resolution)
+                    or self._run_ctx is not None
+                )
             ):
                 await self._start()
             self._entered += 1

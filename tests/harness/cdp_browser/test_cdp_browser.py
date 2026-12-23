@@ -2943,7 +2943,7 @@ class TestMultiTenantCallables:
             "'https://blocked.example/' is refused by the egress policy: domain not in allowed_domains"
         ]
 
-    async def test_direct_toolset_guards_for_unresolved_callables(self):
+    async def test_direct_toolset_guards_for_unresolved_callables(self, chrome: FakeChrome, tmp_path: Path):
         called = False
 
         def get_policy(ctx: RunContext[None]) -> EgressPolicy:  # pragma: no cover
@@ -2957,10 +2957,9 @@ class TestMultiTenantCallables:
             return Path('/tmp/unused')
 
         toolset = CDPBrowserToolset[None](policy=get_policy, user_data_dir=get_dir)
-        with pytest.raises(RuntimeError, match='policy has not been resolved'):
-            _ = toolset.policy
-        with pytest.raises(RuntimeError, match='user_data_dir has not been resolved'):
-            _ = toolset.user_data_dir
+        # Before resolution, policy defaults to fail-closed deny-all and user_data_dir is None.
+        assert toolset.policy.allowed_domains == []
+        assert toolset.user_data_dir is None
         with pytest.raises(RuntimeError, match='must be entered'):
             await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
         assert not called
@@ -2971,13 +2970,17 @@ class TestMultiTenantCallables:
                 await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
         assert not called
 
-        # Both properties remain assignable for backwards compatibility and clear pending resolvers.
+        # Both attributes remain plain assignable attributes for backwards compatibility and override resolvers.
         replacement_policy = EgressPolicy(allowed_domains=['static.example'])
-        replacement_dir = Path('/tmp/static-profile')
+        replacement_dir = tmp_path / 'static-profile'
         toolset.policy = replacement_policy
         toolset.user_data_dir = replacement_dir
         assert toolset.policy is replacement_policy
         assert toolset.user_data_dir == replacement_dir
+        async with toolset:
+            assert toolset.policy is replacement_policy
+            assert toolset.user_data_dir == replacement_dir
+        assert not called
 
     async def test_async_with_agent_works_with_per_run_callables(self, chrome: FakeChrome, tmp_path: Path):
         """Entering `async with agent:` leaves the unresolved prototype unstarted and launches per-run Chrome on run()."""
