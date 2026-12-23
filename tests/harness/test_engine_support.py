@@ -322,25 +322,28 @@ def test_a_declaration_says_what_it_needs(make: Callable[[], object], error: str
         make()
 
 
-@pytest.mark.parametrize('engine', ENGINES)
-def test_foreground_under_agrees_with_the_tables(engine: Engine) -> None:
-    """`BackgroundTools`' `foreground_under` names an engine exactly when it runs the suite and its table runs
+@pytest.mark.parametrize('engine', tuple(SUITES))
+def test_background_in_foreground_agrees_with_the_tables(engine: Engine) -> None:
+    """An engine's suite sets `background_in_foreground` exactly when its table runs
     `BackgroundTools.runs_in_background` in the foreground: `limited`, checked by `ran_in_foreground`.
 
-    The case can't read the tables itself, as importing one imports its engine's SDK, so a pending engine that joins
-    the suite fails here until the case says how it runs the calls. A pending engine runs no case, so it's never named.
+    The suite checks the same against the cells when it runs the `BackgroundTools` case. This reads the suite's
+    class from its source, as importing its module imports the engine's SDK, so it holds even where the suite skips,
+    such as without the database an engine needs.
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    declared = engine in HARNESS_CASES['BackgroundTools'].foreground_under
-    if engine in PENDING_ENGINES:
-        assert not declared, f'{engine} runs no case yet, so `foreground_under` names it for nothing'
-        return
+    path, class_name = SUITES[engine]
+    tree = ast.parse((REPO_ROOT / path).read_text())
+    [suite] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
+    declared = any(
+        ast.unparse(node) == 'background_in_foreground = True' for node in suite.body if isinstance(node, ast.Assign)
+    )
     cell = _table(engine).support.get('BackgroundTools.runs_in_background', Support('supported'))
     foreground = cell.level == 'limited' and cell.check is ran_in_foreground
     assert declared == foreground, (
         f'{engine} runs `BackgroundTools` in the {"foreground" if foreground else "background"} by its table, '
-        f'so its case {"must" if foreground else "must not"} list it in `foreground_under`'
+        f'so its suite {"must" if foreground else "must not"} set `background_in_foreground = True`'
     )
 
 
@@ -390,7 +393,7 @@ def test_test_only_cases_only_shrink() -> None:
 
     It reads test tables, docs or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    built_in = suite_cases(DURABLE_DBOS, 'dbos')
+    built_in = suite_cases(DURABLE_DBOS)
     assert set(HarnessDurableEngineSuite.cases) <= set(built_in)
     assert sorted(set(built_in) - set(HarnessDurableEngineSuite.cases)) == snapshot(
         [

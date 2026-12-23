@@ -53,7 +53,7 @@ from ..run import AgentRunResult
 from ..tools import RunContext, Tool, ToolDefinition
 from ..toolsets import AbstractToolset
 from ._base import BaseDurabilityCapability
-from ._support import EngineRun, Recovery, RecoveryMode, Support, SupportLevel
+from ._support import EngineRun, Recovery, RecoveryMode, Support, SupportLevel, ran_in_foreground
 
 __all__ = (
     'DurableEngine',
@@ -82,6 +82,9 @@ one gets a key of its own, and a recovery that makes them again counts keys the 
 _NESTED: Counter[str] = Counter()
 """The requests the suite counted itself since the current cell started: its model's, and those of the stand-ins
 `pydantic_ai_harness.conformance` counts."""
+
+_PROMPTED: list[int] = [0]
+"""How many model requests with `PROMPT` the suite's model answered since the current cell started."""
 
 _OBSERVED: dict[str, list[str]] = {}
 """What each scenario agent's recorder saw in its latest run, by agent name: an engine may run a copy of it."""
@@ -122,7 +125,7 @@ def _scripted_model(made: Sequence[ToolCall], profile: ModelProfile | None) -> F
     """A model that makes the calls in `made`, one per response, then answers `ANSWER`; call `i` has the ID `call_{i}`.
 
     Every request past the calls, such as one a call's follow-up causes, gets the answer. It streams when the run
-    does, as it does when a capability listens for events.
+    does, as it does when a capability listens for events. Each request with `PROMPT` is counted in `_PROMPTED`.
 
     A request whose first message isn't the run's `PROMPT` is a capability's own run on the run's model: it gets the
     answer and is counted, as recovery must not make it again. `profile` is the model's profile.
@@ -134,6 +137,7 @@ def _scripted_model(made: Sequence[ToolCall], profile: ModelProfile | None) -> F
             made_before = sum(key.startswith(_UNPROMPTED_REQUEST) for key in _NESTED)
             _NESTED[f'{_UNPROMPTED_REQUEST}.{made_before + 1}' if made_before else _UNPROMPTED_REQUEST] += 1
             return ModelResponse(parts=[TextPart(ANSWER)])
+        _PROMPTED[0] += 1
         step = sum(isinstance(message, ModelResponse) for message in messages)
         if step >= len(made):
             return ModelResponse(parts=[TextPart(ANSWER)])
@@ -285,6 +289,15 @@ def _concurrent_calls_agent(durability: BaseDurabilityCapability[None]) -> Agent
     )
 
 
+@dataclass(frozen=True)
+class _Fixtures:
+    """The suite's fixtures a cell's test passes on to its checks."""
+
+    can_fork_mid_run: bool
+    count_requests: Callable[[], Mapping[str, int]]
+    runs_background_in_foreground: bool
+
+
 def _describe(output: str | BaseException) -> str:
     return f'{type(output).__name__}: {output}' if isinstance(output, BaseException) else repr(output)
 
@@ -312,7 +325,8 @@ class DurableEngineSuite:
       `expected_requests` pins it. Recovery from the whole record returns the same, records the same units, observes
       the same, and makes no counted request again. With `can_fork_mid_run`, recovery from the middle of the record
       returns and observes the same, and keeps the units before the cut. When `expected_units` names the units, the
-      run records exactly those.
+      run records exactly those. A case whose calls cause follow-ups makes one model request per call, one per
+      follow-up and one to answer, or none per follow-up with `runs_background_in_foreground`.
     - `limited`: the same, except that the cell's `check` asserts the limit, and owns the count of the model
       requests `expected_units` pins.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching `match`, before the
@@ -351,6 +365,17 @@ class DurableEngineSuite:
     def can_fork_mid_run(self) -> bool:
         """Override to return `False` if the engine can't recover a run from part of its record. Document the limit."""
         return True
+
+    @pytest.fixture
+    def runs_background_in_foreground(self) -> bool:
+        """Override to return `True` if the engine runs a backgrounded tool call in the foreground.
+
+        An engine that runs tool calls one at a time does: a `BackgroundTools` call's result then comes back inline,
+        as its tool return, so a case whose calls cause follow-ups causes none. The suite then expects no follow-up
+        request, and fails the case while `support` declares any of its capability's cells `supported`. Declare them
+        `limited`, and document the limit.
+        """
+        return False
 
     @pytest.fixture
     def count_requests(self) -> Callable[[], Mapping[str, int]]:
@@ -410,9 +435,17 @@ class DurableEngineSuite:
         can_fork_mid_run: bool,
         count_requests: Callable[[], Mapping[str, int]],
         tmp_path: Path,
+        runs_background_in_foreground: bool,
     ) -> None:
         """A case's calls, made one per response, recover the way the cell says."""
-        await self._check(case_name, self.cases[case_name], None, engine, can_fork_mid_run, count_requests, tmp_path)
+        await self._check(
+            case_name,
+            self.cases[case_name],
+            None,
+            engine,
+            _Fixtures(can_fork_mid_run, count_requests, runs_background_in_foreground),
+            tmp_path,
+        )
 
     async def test_scenario(
         self,
@@ -421,11 +454,17 @@ class DurableEngineSuite:
         can_fork_mid_run: bool,
         count_requests: Callable[[], Mapping[str, int]],
         tmp_path: Path,
+        runs_background_in_foreground: bool,
     ) -> None:
         """What a scenario's run observes, its events and enqueued messages, comes back the same, each once."""
         scenario = self.scenarios[scenario_name]
         await self._check(
-            scenario_name, scenario.calls, scenario.observed, engine, can_fork_mid_run, count_requests, tmp_path
+            scenario_name,
+            scenario.calls,
+            scenario.observed,
+            engine,
+            _Fixtures(can_fork_mid_run, count_requests, runs_background_in_foreground),
+            tmp_path,
         )
 
     async def test_concurrent_units_keep_their_results(self, engine: DurableEngine) -> None:
@@ -460,15 +499,16 @@ class DurableEngineSuite:
         calls: Calls,
         observed: tuple[str, ...] | None,
         engine: DurableEngine,
-        can_fork_mid_run: bool,
-        count_requests: Callable[[], Mapping[str, int]],
+        fixtures: _Fixtures,
         directory: Path,
     ) -> None:
+        self._check_foreground_cells(name, engine, fixtures.runs_background_in_foreground)
         _NESTED.clear()
+        _PROMPTED[0] = 0
 
         async def counts() -> Counter[str]:
             # The stand-ins may count in files, so the count is read off the event loop.
-            counted = await anyio.to_thread.run_sync(count_requests)  # workflow-nondeterminism-ok: test-side only
+            counted = await anyio.to_thread.run_sync(fixtures.count_requests)  # workflow-nondeterminism-ok: test-side
             return Counter({**counted, **_NESTED})
 
         agent_name = re.sub(r'\W', '_', name) + '_agent'
@@ -487,15 +527,51 @@ class DurableEngineSuite:
             breaks = [f'the run raised {_describe(run.output)}']
             breaks += await self._refusal_breaks(engine, run, observer, counts) if run.units or run.failed else []
         else:
-            breaks = self._run_breaks(name, calls, observed, run, await counts())
-            breaks += await self._recovery_breaks(engine, run, observer, can_fork_mid_run, counts)
+            foreground = fixtures.runs_background_in_foreground
+            breaks = self._run_breaks(name, calls, observed, run, await counts(), foreground=foreground)
+            breaks += await self._recovery_breaks(engine, run, observer, fixtures.can_fork_mid_run, counts)
         self._assert_cell(name, engine, run, breaks)
 
+    def _check_foreground_cells(self, name: str, engine: DurableEngine, foreground: bool) -> None:
+        """Fail a case whose calls cause follow-ups when its capability's cells disagree with
+        `runs_background_in_foreground`.
+
+        The capability's cells are its case's and its scenarios', named `<owner>.<scenario>` after it. With the fixture,
+        none may be declared `supported`; without it, none may be `limited` by `ran_in_foreground`, the check of a
+        call that ran in the foreground.
+        """
+        calls = self.cases.get(name)
+        if calls is None or not calls.follow_ups:
+            return
+        disagreeing = sorted(
+            cell_name
+            for cell_name, cell in self.support.items()
+            if cell_name.partition('.')[0] == name
+            and (cell.level == 'supported' if foreground else cell.check is ran_in_foreground)
+        )
+        if disagreeing:
+            says = 'returns `True`' if foreground else 'returns `False`'
+            declared = 'declares them `supported`' if foreground else 'limits them by `ran_in_foreground`'
+            pytest.fail(
+                f'`runs_background_in_foreground` {says} under {engine.name}, but `support` {declared}: '
+                f'{", ".join(disagreeing)}',
+                pytrace=False,
+            )
+
     def _run_breaks(
-        self, name: str, calls: Calls, observed: tuple[str, ...] | None, run: EngineRun, first: Counter[str]
+        self,
+        name: str,
+        calls: Calls,
+        observed: tuple[str, ...] | None,
+        run: EngineRun,
+        first: Counter[str],
+        *,
+        foreground: bool,
     ) -> list[str]:
         """How the first run breaks the cell: its answer, its requests, its units and what it observed."""
         breaks = [] if run.output == ANSWER else [f'the run returned {_describe(run.output)}, not {ANSWER!r}']
+        follow_ups = 0 if foreground else calls.follow_ups
+        breaks += self._follow_up_breaks(name, calls, follow_ups, foreground=foreground)
         expected_requests = self.expected_requests(name)
         if expected_requests is None:
             if repeated := _repeated(first):
@@ -506,10 +582,40 @@ class DurableEngineSuite:
             breaks.append(f'the run observed {run.observed}, not {list(observed)}')
         expected = self.expected_units(name)
         if expected is not None:
-            breaks += self._unit_breaks(name, calls, run, expected)
+            breaks += self._unit_breaks(name, calls, follow_ups, run, expected)
         return breaks
 
-    def _unit_breaks(self, name: str, calls: Calls, run: EngineRun, expected: Sequence[str]) -> list[str]:
+    def _follow_up_breaks(self, name: str, calls: Calls, follow_ups: int, *, foreground: bool) -> list[str]:
+        """How the first run's model requests break the follow-ups of a case whose calls cause them.
+
+        The suite's model counts its requests in the test's process: an engine that makes them elsewhere leaves the
+        count at zero, which isn't checked. A `limited` cell owns its model request count.
+        """
+        prompted = _PROMPTED[0]
+        cell = self.support.get(name)
+        if not calls.follow_ups or not prompted or (cell is not None and cell.level == 'limited'):
+            return []
+        expected = len(calls.made) + follow_ups + 1
+        if prompted == expected:
+            return []
+        message = (
+            f'the run asked its model {prompted} times, not {expected}: once per call, per follow-up and to answer'
+        )
+        if not foreground and prompted == len(calls.made) + 1:
+            message += (
+                '. No follow-up came, as when the engine runs a backgrounded call in the foreground: if it does, '
+                'return `True` from the `runs_background_in_foreground` fixture'
+            )
+        elif foreground and prompted == len(calls.made) + calls.follow_ups + 1:
+            message += (
+                '. A follow-up came, so the engine ran a backgrounded call in the background, but the '
+                '`runs_background_in_foreground` fixture returns `True`'
+            )
+        return [message]
+
+    def _unit_breaks(
+        self, name: str, calls: Calls, follow_ups: int, run: EngineRun, expected: Sequence[str]
+    ) -> list[str]:
         """How the first run's units break the pin of `expected_units`: one model request per response, and the rest."""
         model_request = self.model_request_unit(name)
         if model_request is None:
@@ -526,7 +632,7 @@ class DurableEngineSuite:
         requests = sum(map(is_request, run.units))
         cell = self.support.get(name)
         counted = cell is None or cell.level != 'limited'
-        if counted and requests != len(calls.made) + calls.follow_ups + 1:
+        if counted and requests != len(calls.made) + follow_ups + 1:
             breaks.append(
                 f'the run recorded {requests} `{model_request}` units, not one per call, one per follow-up and '
                 'one to answer'

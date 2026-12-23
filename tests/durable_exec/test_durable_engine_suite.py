@@ -27,7 +27,7 @@ from pydantic_ai.durable_exec import (
     JournalOperationNamer,
     OperationConfigRole,
 )
-from pydantic_ai.durable_exec._support import fell_back
+from pydantic_ai.durable_exec._support import fell_back, ran_in_foreground
 from pydantic_ai.durable_exec.conformance import (
     ANSWER,
     PROMPT,
@@ -169,10 +169,11 @@ async def _judge(
     directory: Path,
     can_fork_mid_run: bool = True,
     name: str = 'case',
+    foreground: bool = False,
 ) -> None:
     """Run the cell `name` of `suite`, a case unless the suite has it as a scenario, under `engine`."""
     test = suite.test_scenario if name in suite.scenarios else suite.test_case
-    await test(name, engine, can_fork_mid_run, _counted(*counts), directory)
+    await test(name, engine, can_fork_mid_run, _counted(*counts), directory, foreground)
 
 
 async def _breaks(
@@ -182,11 +183,14 @@ async def _breaks(
     script: Calls | None = None,
     can_fork_mid_run: bool = True,
     overrides: Mapping[str, object] | None = None,
+    foreground: bool = False,
 ) -> list[str]:
     """How the run and its recovery break a `supported` cell: what its failure message lists, or nothing."""
     suite = _suite(cases={'case': script or _script()}, **(overrides or {}))
     try:
-        await _judge(suite, engine, *counts, directory=directory, can_fork_mid_run=can_fork_mid_run)
+        await _judge(
+            suite, engine, *counts, directory=directory, can_fork_mid_run=can_fork_mid_run, foreground=foreground
+        )
     except AssertionError as error:
         return str(error).partition('\nassert')[0].removeprefix('case under stand-in: ').split('; ')
     return []
@@ -323,6 +327,85 @@ async def test_the_first_run_must_answer_once_and_record_the_pinned_units(tmp_pa
         "the calls record ('other',), not ('tool',). A recorded name is what a run from an earlier release recovers "
         'by: change it only with a compatibility note',
     ]
+
+
+@dataclass
+class _AsksTimes(_Engine):
+    """Runs the agent `asks` times for the first run, each run asking the model once more."""
+
+    asks: int = 1
+
+    async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
+        for _ in range(self.asks):
+            await agent.run(prompt)
+        return self.runs.pop(0)
+
+
+async def test_a_backgrounded_call_follows_up_unless_the_engine_runs_it_in_the_foreground(tmp_path: Path) -> None:
+    """A case whose calls cause a follow-up asks the model once more for it, and not with
+    `runs_background_in_foreground`; a count that matches the other setting says which to use.
+
+    The case makes no call and declares one follow-up, so each time the stand-in runs the agent, it asks the model once:
+    once is a run in the foreground, and twice one in the background.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    script = Calls((), build=_builds_nothing, follow_ups=1)
+    run = EngineRun('', ANSWER)
+
+    async def breaks(asks: int, *, foreground: bool, overrides: Mapping[str, object] | None = None) -> list[str]:
+        engine = _AsksTimes([run, run], asks=asks)
+        return await _breaks(
+            engine, {}, {}, {}, directory=tmp_path, script=script, foreground=foreground, overrides=overrides
+        )
+
+    assert await breaks(2, foreground=False) == []
+    assert await breaks(1, foreground=True) == []
+    assert await breaks(1, foreground=False) == [
+        'the run asked its model 1 times, not 2: once per call, per follow-up and to answer. No follow-up came, as '
+        'when the engine runs a backgrounded call in the foreground: if it does, return `True` from the '
+        '`runs_background_in_foreground` fixture'
+    ]
+    assert await breaks(2, foreground=True) == [
+        'the run asked its model 2 times, not 1: once per call, per follow-up and to answer. A follow-up came, so the '
+        'engine ran a backgrounded call in the background, but the `runs_background_in_foreground` fixture returns '
+        '`True`'
+    ]
+    assert await breaks(3, foreground=False) == [
+        'the run asked its model 3 times, not 2: once per call, per follow-up and to answer'
+    ]
+    # A `limited` cell owns its model request count.
+    limited = {'support': {'case': Support('limited', 'asks once', check=lambda run: None, issue=1)}}
+    assert await breaks(1, foreground=False, overrides=limited) == []
+
+
+@pytest.mark.parametrize(
+    ('foreground', 'cell', 'error'),
+    [
+        (True, Support('supported'), r'returns `True` under stand-in, but `support` declares them `supported`'),
+        (
+            False,
+            Support('limited', 'runs inline', check=ran_in_foreground, issue=1),
+            r'returns `False` under stand-in, but `support` limits them by `ran_in_foreground`',
+        ),
+    ],
+)
+async def test_runs_background_in_foreground_agrees_with_the_cells(
+    foreground: bool, cell: Support, error: str, tmp_path: Path
+) -> None:
+    """A case whose calls cause follow-ups fails while `runs_background_in_foreground` disagrees with its
+    capability's cells, its own or its scenarios'.
+
+    It judges synthetic runs from a stand-in engine, with no provider exchange to record, so it isn't a VCR test.
+    """
+    cases = {'case': Calls((), build=_builds_nothing, follow_ups=1), 'other': _script()}
+    support = {'case.scenario': cell, 'other.scenario': cell}
+    with pytest.raises(pytest.fail.Exception, match=rf'{error}: case\.scenario$'):
+        await _judge(_suite(support, cases=cases), _Engine([]), directory=tmp_path, foreground=foreground)
+    # A case without follow-ups isn't judged by its cells.
+    other = EngineRun('', ANSWER)
+    suite = _suite(support, cases=cases)
+    await _judge(suite, _Engine([other, other]), {}, {}, {}, directory=tmp_path, name='other', foreground=foreground)
 
 
 async def test_a_limited_cell_owns_its_model_request_count(tmp_path: Path) -> None:
@@ -578,9 +661,9 @@ async def test_a_refusal_when_the_case_is_built_is_judged_by_its_cell(tmp_path: 
     """
     cases = {'case': Calls((('work', {}),), build=_refused_at_build)}
     refused = _suite({'case': Support('refused', 'unit', match='inside a durable', issue=1)}, cases=cases)
-    await refused.test_case('case', _Engine([]), True, dict, tmp_path)
+    await refused.test_case('case', _Engine([]), True, dict, tmp_path, False)
     with pytest.raises(AssertionError, match='the run raised UserError'):
-        await _suite(cases=cases).test_case('case', _Engine([]), True, dict, tmp_path)
+        await _suite(cases=cases).test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 def _needs_a_missing_dependency(directory: Path, /) -> Sequence[AbstractCapability[None]]:
@@ -607,7 +690,7 @@ async def test_a_case_whose_dependency_is_missing_is_skipped(
     monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
     suite = _suite(cases={'case': Calls((('work', {}),), build=build)})
     with pytest.raises(pytest.skip.Exception, match='case needs `missing_sdk`, from an optional dependency'):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 async def test_a_missing_dependency_fails_when_extras_are_required(
@@ -622,7 +705,7 @@ async def test_a_missing_dependency_fails_when_extras_are_required(
     with pytest.raises(
         pytest.fail.Exception, match=r'case needs `missing_sdk`.*`PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS`'
     ):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 async def test_an_import_error_that_is_no_missing_module_fails(tmp_path: Path) -> None:
@@ -632,7 +715,7 @@ async def test_an_import_error_that_is_no_missing_module_fails(tmp_path: Path) -
     """
     suite = _suite(cases={'case': Calls((('work', {}),), build=_imports_a_missing_name)})
     with pytest.raises(ImportError, match="cannot import name 'gone'"):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 def _misses_its_own_module(directory: Path, /) -> Sequence[AbstractCapability[None]]:
@@ -649,7 +732,7 @@ async def test_a_module_missing_from_the_suites_own_packages_fails(
     monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
     suite = _suite(cases={'case': Calls((('work', {}),), build=_misses_its_own_module)})
     with pytest.raises(ModuleNotFoundError, match=r'pydantic_ai_harness\.gone'):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 @pytest.mark.parametrize('value', ['0', 'false', ''])
@@ -661,7 +744,7 @@ async def test_extras_are_optional_unless_required(value: str, tmp_path: Path, m
     monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', value)
     suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
     with pytest.raises(pytest.skip.Exception):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 async def test_an_unknown_value_of_the_extras_variable_is_rejected(
@@ -674,7 +757,7 @@ async def test_an_unknown_value_of_the_extras_variable_is_rejected(
     monkeypatch.setenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', 'yes')
     suite = _suite(cases={'case': Calls((('work', {}),), build=_needs_a_missing_dependency)})
     with pytest.raises(ValueError, match='must be `1`, `true`, `0` or `false`'):
-        await suite.test_case('case', _Engine([]), True, dict, tmp_path)
+        await suite.test_case('case', _Engine([]), True, dict, tmp_path, False)
 
 
 @dataclass
@@ -691,7 +774,7 @@ async def test_a_missing_module_in_the_engine_fails(tmp_path: Path, monkeypatch:
     monkeypatch.delenv('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', raising=False)
     suite = _suite(cases={'case': Calls((('work', {}),), build=_builds_nothing)})
     with pytest.raises(ModuleNotFoundError, match='engine_sdk'):
-        await suite.test_case('case', _BrokenEngine([]), True, dict, tmp_path)
+        await suite.test_case('case', _BrokenEngine([]), True, dict, tmp_path, False)
 
 
 async def test_a_refused_unit_records_no_result(tmp_path: Path) -> None:
