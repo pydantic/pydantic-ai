@@ -5,7 +5,9 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import threading
 from collections.abc import Awaitable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, TypeVar, overload
@@ -2618,9 +2620,6 @@ class TestPerRunCallables:
 
     async def test_sync_resolver_uses_configured_thread_executor(self, kill_calls: list[BrowserSession]) -> None:
         """Sync per-run resolvers honor `Agent.using_thread_executor()` via `run_in_executor`."""
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
-
         seen_threads: list[str] = []
 
         def resolve_cdp(ctx: RunContext[object]) -> str:
