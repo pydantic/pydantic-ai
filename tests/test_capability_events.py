@@ -130,7 +130,10 @@ def test_redefined_event_class_replaces_registration():
 
 
 def test_an_unknown_event_dumps_the_bytes_its_class_wrote():
-    """An event of a kind this process hasn't imported dumps its fields in the order its class wrote them."""
+    """An event of a kind this process hasn't imported dumps its fields in the order its class wrote them.
+
+    A unit test, not a recorded one: it covers in-process (de)serialization, which makes no model request.
+    """
     adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
     wire = adapter.dump_json(FileReadEvent(path='a.txt')).replace(b'test_file_system.file_read', b'elsewhere.file_read')
     with pytest.warns(UserWarning, match="Unknown event kind 'elsewhere.file_read'"):
