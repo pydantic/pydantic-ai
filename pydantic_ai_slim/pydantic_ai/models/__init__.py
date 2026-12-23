@@ -7466,10 +7466,10 @@ def _tool_removal_announcements(
 
 
 def _tool_reveal_announcements(
-    part: ToolAvailabilityDeltaPart, *, deferred_tool_names: set[str] | None
+    part: ToolAvailabilityDeltaPart, timestamp: datetime | None, *, deferred_tool_names: set[str] | None
 ) -> list[ModelRequestPart]:
     """What `part` says to a model whose API can't express a reveal itself: the tools it reveals that are served deferred."""
-    announcement = _tool_availability_announcement(part, deferred_tool_names)
+    announcement = _tool_availability_announcement(part, deferred_tool_names, timestamp)
     return [announcement] if announcement is not None else []
 
 
@@ -7483,7 +7483,7 @@ def _announce_tool_removal_messages(messages: list[ModelMessage]) -> list[ModelM
 
 
 def _tool_availability_announcement(
-    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None
+    part: ToolAvailabilityDeltaPart, deferred_tool_names: set[str] | None, timestamp: datetime | None
 ) -> SystemPromptPart | None:
     """The announcement for one delta, or `None` when it adds nothing currently revealed.
 
@@ -7500,7 +7500,13 @@ def _tool_availability_announcement(
     if unnamed := len(added) - len(named):
         sentences.append(_TOOL_AVAILABILITY_COUNT_ANNOUNCEMENT.format(count=unnamed))
     # Fixed wording around a count and names the check above held to identifiers.
-    return system_voice(OperatorText('. '.join(sentences))) if sentences else None
+    # The announcement's own time, so it renders the same on every request: a model that continues server-side
+    # state compares a digest of the history it was sent, timestamps included.
+    return (
+        system_voice(OperatorText('. '.join(sentences)), timestamp=timestamp or _UNDATED_REQUEST_TIME)
+        if sentences
+        else None
+    )
 
 
 def _announce_tool_availability_delta_messages(
@@ -7535,7 +7541,8 @@ def _announce_tool_availability_delta_messages(
     tool itself still goes on the wire; it just isn't announced.
     """
     return _project_tool_availability_deltas(
-        messages, lambda part, _timestamp: _tool_reveal_announcements(part, deferred_tool_names=deferred_tool_names)
+        messages,
+        lambda part, timestamp: _tool_reveal_announcements(part, timestamp, deferred_tool_names=deferred_tool_names),
     )
 
 

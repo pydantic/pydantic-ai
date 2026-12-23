@@ -27,6 +27,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._history_digest import continuation_digest, history_hasher
+from pydantic_ai.tools import Tool
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
@@ -66,18 +67,31 @@ async def test_xai_previous_response_id_sends_only_what_follows_the_stored_respo
     [
         pytest.param(ToolAvailabilityDeltaPart(tools_removed=['lookup']), id='tool-withdrawal'),
         pytest.param(CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True), id='capability-unload'),
+        pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
     ],
 )
 async def test_xai_continues_after_a_tool_withdrawal_or_capability_unload(
     allow_model_requests: None, delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart
 ):
-    """A tool withdrawal or a capability unload renders the same on every request, so both follow-ups continue
-    the stored response with only their new message instead of resending the history without the id."""
+    """A tool withdrawal, a capability unload, or a tool reveal renders the same on every request, so both
+    follow-ups continue the stored response with only their new message instead of resending the history
+    without the id."""
     mock_client = MockXai.create_mock(
         [create_response(content='first'), create_response(content='second'), create_response(content='third')]
     )
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
-    agent = Agent(m, instructions='Support policies.', model_settings=XaiModelSettings(xai_store_messages=True))
+
+    def lookup(q: str) -> str:
+        return q
+
+    tools = (
+        [Tool(lookup, name='lookup', defer_loading=True)]
+        if isinstance(delta, ToolAvailabilityDeltaPart) and delta.tools_added
+        else []
+    )
+    agent = Agent(
+        m, instructions='Support policies.', tools=tools, model_settings=XaiModelSettings(xai_store_messages=True)
+    )
     history: list[ModelMessage] = [
         ModelRequest(
             timestamp=datetime(2026, 1, 1, tzinfo=UTC),
