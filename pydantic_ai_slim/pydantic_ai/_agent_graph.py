@@ -6695,7 +6695,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             replaced=history,
             metadata=result.metadata,
         )
-        _record_replaced_authority(record, view.messages[:kept_from])
+        # `kept_from` is in the compacted messages: the handler summarized all of `view.messages` but the kept tail.
+        kept_tail = len(result.messages) - kept_from
+        _record_replaced_authority(record, view.messages[: len(view.messages) - kept_tail])
         # Committed at the provider boundary, like a response: billed whether or not the attempt is accepted.
         compaction.billed = _messages.ModelResponse(
             parts=[result.part],

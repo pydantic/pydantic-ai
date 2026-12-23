@@ -113,7 +113,9 @@ def summary_turn(recorded: Authority | None) -> list[ModelMessage]:
 
 
 async def compacted_part(history: list[ModelMessage], handler: KeepLast | None = None) -> CompactionPart:
-    result = await Agent(FunctionModel(not_sent), deps_type=type(None), capabilities=[handler or KeepLast()]).compact_history(history)
+    result = await Agent(
+        FunctionModel(not_sent), deps_type=type(None), capabilities=[handler or KeepLast()]
+    ).compact_history(history)
     [record] = result.compactions
     return record.part
 

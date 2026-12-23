@@ -2348,9 +2348,8 @@ def test_rewrites_and_drops_apply(sentinel: Sentinel):
     # Equality leaves some fields out, like `CompactionPart.replaced_authority`: a rewrite of one shows serialized.
     # (Only then: an `after` side can hold matchers such as `IsStr`, which don't serialize.)
     expected = ModelMessagesTypeAdapter.dump_json(sentinel.after) if sentinel.before == sentinel.after else None
-    assert expected != sent if expected is not None else sentinel.before != sentinel.after, (
-        'a sentinel must show the rewrite, so its two sides differ'
-    )
+    differs = expected != sent if expected is not None else sentinel.before != sentinel.after
+    assert differs, 'a sentinel must show the rewrite, so its two sides differ'
 
     if sentinel.warns is None:
         with warnings.catch_warnings():

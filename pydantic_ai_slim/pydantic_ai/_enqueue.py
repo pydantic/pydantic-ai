@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Mapping, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import Field as DataclassField, dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, SupportsIndex, TypeAlias, TypeGuard, TypeVar, cast
 
 from pydantic import Discriminator, Field
@@ -1519,7 +1519,9 @@ def says_the_same(a: object, b: object) -> bool:
         return all(says_the_same(getattr(a, f.name), getattr(b, f.name)) for f in fields(BinaryContent) if f.compare)
     if is_dataclass(a) and not isinstance(a, type):
         return type(a) is type(b) and all(
-            says_the_same(getattr(a, f.name), getattr(b, f.name)) for f in fields(a) if _said_field(f)
+            says_the_same(getattr(a, f.name), getattr(b, f.name))
+            for f in fields(a)
+            if (f.compare and f.name != 'metadata') or f.name in _AUTHORITY_FIELDS
         )
     if isinstance(a, list | tuple) and isinstance(b, list | tuple):
         first, second = cast(Sequence[object], a), cast(Sequence[object], b)
@@ -1538,11 +1540,6 @@ _AUTHORITY_FIELDS: Final = frozenset({'replaced_authority'})
 [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority] says whether the history
 a summary replaced held untrusted content: a capability below `'operator'` that raised it in place would clear that.
 """
-
-
-def _said_field(f: DataclassField[Any]) -> bool:
-    """Whether `says_the_same` compares dataclass field `f`: every compared one but `metadata`, and the authority ones."""
-    return (f.compare and f.name != 'metadata') or f.name in _AUTHORITY_FIELDS
 
 
 def _same_scalar(a: object, b: object) -> bool:
@@ -1575,7 +1572,9 @@ def _fingerprint(item: object) -> object:
         # The codec narrows binary content to the class its media type implies, which `says_the_same` ignores.
         kind = BinaryContent if isinstance(item, BinaryContent) else type(item)
         return kind, tuple(
-            _fingerprint(getattr(item, f.name)) for f in fields(item) if _said_field(f)
+            _fingerprint(getattr(item, f.name))
+            for f in fields(item)
+            if (f.compare and f.name != 'metadata') or f.name in _AUTHORITY_FIELDS
         )
     if isinstance(item, list | tuple):
         return tuple(_fingerprint(value) for value in cast(Sequence[object], item))

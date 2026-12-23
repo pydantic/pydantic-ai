@@ -120,7 +120,7 @@ def replaced_authority(messages: Sequence[ModelMessage]) -> Authority:
     lowest: Authority = 'operator'
     for message in messages:
         if isinstance(message, ModelRequest):
-            authorities = [_request_part_authority(part) for part in message.parts]
+            authorities: list[Authority] = [_request_part_authority(part) for part in message.parts]
         else:
             authorities = [_response_part_authority(part) for part in message.parts]
         for authority in authorities:
@@ -133,8 +133,11 @@ def _request_part_authority(part: ModelRequestPart) -> Authority:
 
 
 def _response_part_authority(part: ModelResponsePart) -> Authority:
-    """What a response part adds: nothing for the model's own output, which was written from parts counted in the
-    history, but `'none'` for a provider-native tool's result, such as a web search's, which is data."""
+    """What a response part adds to the authority of the history it's in.
+
+    Nothing for the model's own output, which was written from parts counted in the history, but `'none'` for a
+    provider-native tool's result, such as a web search's, which is data.
+    """
     if isinstance(part, CompactionPart):
         return _summarized_authority(part)
     return 'none' if isinstance(part, NativeToolReturnPart) else 'operator'
