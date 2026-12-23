@@ -1897,7 +1897,7 @@ class _Added:
 def held_part(
     part: ModelRequestPart, capability_id: str, ceiling: Authority, inside: Collection[str] = ()
 ) -> ModelRequestPart:
-    """`part` as `ctx.enqueue` sends it for a capability at `ceiling`: within the ceiling, and attributed to the capability.
+    """`part` as `ctx.enqueue` sends it for a capability at `ceiling`: within it, and attributed to the capability.
 
     `inside` are the run ids of the capabilities it holds, whose attribution of a part is kept (see `_stamped`).
     """
