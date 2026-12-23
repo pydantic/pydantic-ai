@@ -980,6 +980,7 @@ class TestPermissions:
             ('cargo -qC /tmp install ripgrep', 'ask'),
             ('cargo -vZ unstable-options install ripgrep', 'ask'),
             ('pnpm -rF pkg add left-pad', 'ask'),
+            ('pnpm -gC /tmp add left-pad', 'ask'),
             ('yarn --emoji true add left-pad', 'ask'),
             ('npm --tmp install left-pad', 'ask'),
             ('gıt -C repo push', 'ask'),

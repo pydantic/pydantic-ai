@@ -177,7 +177,7 @@ _NPM_VALUE_OPTIONS = (
 _NPM_GLOBAL_OPTIONS = _options_before_subcommand('npm', _NPM_VALUE_OPTIONS)
 
 _PNPM_VALUE_OPTIONS = (
-    r'(?-i:-[hryv]*[CF])|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
+    r'(?-i:-[DEHLOPSdfghilpqrsvw]*[CF])|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
     r'https-proxy|http-proxy|no-proxy|reporter|loglevel|filter-prod|test-pattern|changed-files-ignore-pattern|'
     r'workspace-concurrency|env-file)'
 )
@@ -190,9 +190,10 @@ _YARN_VALUE_OPTIONS = (
     r'network-timeout|otp|preferred-cache-folder|proxy|registry|use-yarnrc)'
 )
 """`yarn`'s options before its subcommand whose value is the next word, as in `--cwd /tmp`. Its `--emoji`,
-`--prod`/`--production` and `--scripts-prepend-node-path` take an optional value, which yarn 1's parser binds
-from the next word unless that word is another option; it never binds `install`, because with no command word
-left yarn runs its default `install` anyway. So those four bind a following non-option, non-`install` word only."""
+`--prod`/`--production` and `--scripts-prepend-node-path` take an optional value. Yarn 1's parser binds the next
+non-option word to them, `install` included. This pattern leaves `install` unbound, because `yarn --prod install`
+then has no command word and runs yarn's default `install`, so reading `install` as the subcommand asks for that
+install; `yarn --prod install left-pad`, which runs the script `left-pad`, asks too."""
 _YARN_GLOBAL_OPTIONS = _options_before_subcommand('yarn', _YARN_VALUE_OPTIONS)
 
 _GEM_VALUE_OPTIONS = r'(?-i:-C)|--config-file'
@@ -516,8 +517,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
     none, so a value it does take, as in `npm --scope @x install left-pad`, can still hide the subcommand. A command
     in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can still
     hide the subcommand. A pattern that exempts a spelling with a negative lookahead, such as
-    `^(?!git -C repo status$).+`,
-    does not exempt the command without the options, so that command asks.
+    `^(?!git -C repo status$).+`, does not exempt the command without the options, so that command asks.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
