@@ -1754,9 +1754,9 @@ async def test_steering_at_a_deferred_tool_pause_is_recorded_and_counted_deliver
     `drain_pending_messages_at_end` drains the accepted steering into history marked as part of the pause, emitting the
     `EnqueuedMessagesEvent` that makes the footer read 'Steering delivered' even though the paused run never sends the
     steering to the model. So the steering lands once in the turn's history, after the paused response, and is not held
-    for the next prompt; the delivered count clears when the turn ends. Whether a resume from the saved pause then sends
-    that steering to the model is tracked in #19972: the `pending_deferred` row is written before the pause drain, so
-    it does not carry the recorded steering.
+    for the next prompt; the delivered count clears when the turn ends. A new session resuming the saved pause then
+    sends that steering to the model, which
+    `test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it` in `test_interrupt_batching.py` covers.
     """
     seen_typed: list[list[object]] = []
     started, release = anyio.Event(), anyio.Event()
