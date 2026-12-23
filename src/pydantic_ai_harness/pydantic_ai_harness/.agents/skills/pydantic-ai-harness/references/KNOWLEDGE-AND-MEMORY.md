@@ -266,7 +266,9 @@ both raises `UserError`). On a large existing database the first search indexes 
 minutes, so build the index in the background first (see the docs' Indexed search section). A source you write must
 enforce `conversation_id` and `run_id` itself, and
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
-scanning, ranking and tokenizing apply to a `HistorySource`.
+scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` and a
+`SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
+memory, since search can find them; `Memory` then holds lasting facts and preferences.
 
 Gotchas:
 - `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
