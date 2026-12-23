@@ -549,8 +549,10 @@ class SubAgent(Generic[AgentDepsT]):
     delegation whose budget it is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
-    isn't counted. Hitting this budget is a soft outcome (steering message), not a
-    run-stopping `UsageLimitExceeded`."""
+    isn't counted: each such unit can spend at most what was left of the parent's limits
+    when it started, and the parent's own checks stop the run at its next request.
+    Hitting this budget is a soft outcome (steering message), not a run-stopping
+    `UsageLimitExceeded`."""
 
     timeout: float | None = None
     """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
