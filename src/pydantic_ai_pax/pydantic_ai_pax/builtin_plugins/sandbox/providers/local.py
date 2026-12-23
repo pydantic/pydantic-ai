@@ -22,10 +22,9 @@ import platform
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from importlib.util import find_spec
 from typing import TypeVar
-
-import anyio
 
 from pydantic_ai.computer_use import Point, Region
 from pydantic_ai.workspaces import (
@@ -50,6 +49,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     SANDBOX_ENV,
     GitHubCredential,
     ref_provider,
+    undo,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
 from pydantic_ai_pax.cli.install import install_hint
@@ -81,9 +81,7 @@ async def _boot(
     try:
         await backend.working_dir()
     except BaseException:
-        with anyio.CancelScope(shield=True):
-            if backend.ref is not None:
-                await delete(backend.ref)
+        await undo(None if backend.ref is None else partial(delete, backend.ref))
         raise
     assert backend.ref is not None
     return WorkspaceRef(provider=ref_provider(name), id=backend.ref.id), backend

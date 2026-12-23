@@ -63,6 +63,7 @@ from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelInvalidResponseError,
     OutputTokenLimitExceeded,
 )
@@ -1645,12 +1646,12 @@ async def test_document_url_no_force_download_responses() -> None:
 
 async def test_audio_url_force_download_responses() -> None:
     """Test that force_download=True calls _download_item for AudioUrl in OpenAIResponsesModel."""
-    m = OpenAIResponsesModel('gpt-4.5-nano', provider=OpenAIProvider(api_key='test-key'))
+    m = OpenAIResponsesModel('gpt-6.3-astra', provider=OpenAIProvider(api_key='test-key'))
 
     with patch('pydantic_ai.models.openai._responses_model._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2',
-            'data_type': 'mp3',
+            'data_type': 'audio/mp3',
         }
 
         messages = [
@@ -2183,8 +2184,12 @@ async def test_parameterized_structured_suffix_media_type_inlined(allow_model_re
 async def test_video_url_not_supported(allow_model_requests: None):
     m = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
     agent = Agent(m)
-    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions user prompts'
+    ) as exc_info:
         await agent.run(['Describe this video', VideoUrl(url='https://example.com/video.mp4')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 @pytest.mark.parametrize(

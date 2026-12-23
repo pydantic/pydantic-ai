@@ -1,14 +1,12 @@
-# Render Sandbox
+# Render Sandboxes
 
 Run your agent's commands and file edits in an isolated [Render sandbox](https://render.com/docs/sandboxes) instead of on your machine.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/render_sandbox/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
-    accTitle: Render Sandbox: your agent's commands run in a Render sandbox
+    accTitle: Render Sandboxes: your agent's commands run in a Render sandbox
     accDescr: On your machine, the model calls Coder, Shell or FileSystem tools like run_command. Via ctx.workspace, RenderSandbox hands the run a Render sandbox, created on first use over the Render API with RENDER_API_KEY and RENDER_WORKSPACE_ID. Later runs reattach with the WorkspaceRef in the message history or result.workspace.ref. destroy(ref) terminates the sandbox, and Render terminates it when sandbox_timeout runs out.
     subgraph machine["Your machine"]
         model(["model"])
@@ -40,7 +38,7 @@ pip:
 pip install "pydantic-ai-harness[coder,render,anthropic]"
 ```
 
-Set `RENDER_API_KEY` to a [Render API key](https://render.com/docs/api#1-create-an-api-key), and `RENDER_WORKSPACE_ID` to the `tea-...` ID of your [Render workspace](https://render.com/docs/team-members), Render's name for a team. The workspace needs Sandboxes access and billing set up. The examples also use `Coder` and an Anthropic model, so they need the `coder` and `anthropic` extras and `ANTHROPIC_API_KEY`. Swap them for your own tools and model provider.
+Set `RENDER_API_KEY` to a [Render API key](https://render.com/docs/api#1-create-an-api-key), and `RENDER_WORKSPACE_ID` to the `tea-...` ID of your [Render workspace](https://render.com/docs/team-members), Render's name for a team. The workspace needs billing set up. The examples also use `Coder` and an Anthropic model, so they need the `coder` and `anthropic` extras and `ANTHROPIC_API_KEY`. Swap them for your own tools and model provider.
 
 ## Quick start
 
@@ -205,10 +203,10 @@ Then terminate it: `await RenderSandbox().destroy(WorkspaceRef(provider='render'
 | `working_dir` | Absolute directory commands start in and relative paths resolve from. Default: `None`, the sandbox's home directory. Created on a new sandbox. On an attached one, it must already exist. |
 | `env` | Environment variables every command gets. Default: `None`. Nothing from your machine reaches the sandbox. The agent's commands can read these, so leave out secrets it shouldn't see. |
 | `desktop` | Give the sandbox a graphical display for [`ComputerUse`](../computer_use/): `True` for 1280x800, or its `(width, height)`. The first use installs the desktop's programs with `apt-get`, so a new sandbox needs `allow_internet_access`. The size applies when the display first starts. Default: `False`. |
-| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. |
-| `path_authority` | Levels for some directories and files, overriding `authority` under them. The longest matching path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. Default: `None`. |
+| `authority` | Who wrote the sandbox's files. A capability that puts a file's text in the prompt gives it no more [authority](https://pydantic.dev/docs/ai/core-concepts/workspace-custom/#workspace-authority) than this. Default: `'operator'`, your own files. Use `'user'` for the user's files, and `'none'` for files nobody on your side wrote, such as a cloned third-party repository. A mapping gives directories and files their own levels, such as `{'.': 'none', 'AGENTS.md': 'operator'}`: `'.'` is the working directory (`'operator'` when left out), and the most specific path wins. Paths are in the sandbox, relative to the working directory or absolute, and `~` isn't expanded. |
+| `path_authority` | Deprecated: put these paths in the `authority` mapping instead. Default: `None`. |
 
-`client`, `working_dir`, `env`, `desktop`, `authority` and `path_authority` also apply when you reattach, and `destroy` uses `client`. The other options only shape a new sandbox.
+`client`, `working_dir`, `env`, `desktop` and `authority` also apply when you reattach, and `destroy` uses `client`. The other options only shape a new sandbox.
 
 ## Limits
 
@@ -232,7 +230,7 @@ Then terminate it: `await RenderSandbox().destroy(WorkspaceRef(provider='render'
 
 ## Telemetry
 
-`RenderSandbox` emits no spans of its own. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation runs inside its tool call's span.
+`RenderSandbox` records creating its sandbox, or attaching to the one `ref` names, as a `workspace create` or `workspace attach` span, under the call that needed it ([workspace spans](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans)), with `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id`. A failure sets `error.type` and an error status. Core's [instrumentation](https://pydantic.dev/docs/ai/capabilities/instrumentation/) records `pydantic_ai.workspace.provider` and `pydantic_ai.workspace.id` on the agent run span, and each command or file operation is a [`workspace {operation}` span](https://pydantic.dev/docs/ai/integrations/logfire/#workspace-spans) under its tool call's span.
 
 ## API reference
 

@@ -40,6 +40,7 @@ from pydantic_ai._utils import (
     is_provider_file_url,
     is_str_dict,
     is_youtube_url,
+    json_nesting_exceeds,
     merge_json_schema_defs,
     replace_no_init,
     run_in_executor,
@@ -1469,6 +1470,13 @@ def test_strip_markdown_fences():
     assert strip_markdown_fences('```json\n{"foo": "bar"}\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\r\n{"foo": "bar"}\r\n```') == '{"foo": "bar"}'
     assert strip_markdown_fences('```json\n{\n  "foo": "bar"\n}') == '{\n  "foo": "bar"\n}'
+    assert strip_markdown_fences('```json\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\r\n{"foo": "ba', allow_partial=True) == '{"foo": "ba'
+    assert strip_markdown_fences('```json\n{"foo": "ba') == '```json\n{"foo": "ba'
+    assert (
+        strip_markdown_fences('```json\n{"a": 1\n```json\n{"b": 2', allow_partial=True)
+        == '```json\n{"a": 1\n```json\n{"b": 2'
+    )
     assert (
         strip_markdown_fences('{"foo": "```json\\n{"foo": "bar"}\\n```"}')
         == '{"foo": "```json\\n{"foo": "bar"}\\n```"}'
@@ -1509,7 +1517,8 @@ class _StepCountingPattern:
         return match
 
 
-def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('allow_partial', [False, True])
+def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.MonkeyPatch, allow_partial: bool):
     """Each doubling of the unclosed fences adds fewer than three times the regex steps the previous doubling added.
 
     The steps are counted rather than timed, so the result is the same on any runner.
@@ -1523,7 +1532,7 @@ def test_strip_markdown_fences_is_linear_in_unclosed_fences(monkeypatch: pytest.
     steps: list[int] = []
     for n in (32, 64, 128):
         text = 'x' + '```\n{' * n
-        assert strip_markdown_fences(text) == text
+        assert strip_markdown_fences(text, allow_partial=allow_partial) == text
         steps.append(sum(calls))
         calls.clear()
 
@@ -1733,3 +1742,17 @@ def test_sync_entry_point_does_not_warn_about_a_missing_event_loop(
     with warnings.catch_warnings():
         warnings.simplefilter('error', DeprecationWarning)
         entry_point()
+
+
+@pytest.mark.parametrize(
+    ('text', 'exceeds'),
+    [
+        ('{"a": [1, {"b": 2}]}', False),
+        ('{"a": [[[1]]]}', True),
+        ('{"a": "[[[[ \\" {{{{"}', False),
+        ('[{}, {}, {}]', False),
+    ],
+)
+def test_json_nesting_exceeds(text: str, exceeds: bool):
+    """Brackets inside strings, escaped quotes included, don't count."""
+    assert json_nesting_exceeds(text, 3) is exceeds

@@ -7,8 +7,6 @@ description: "Send a Pydantic AI coding agent back to run its tests, lint, type 
 
 Send a coding agent back to verify its work when it tries to finish after editing code without a passing check since its last edit. Use it on agents that edit code, where a claim of finished, verified work should rest on a check that ran after the final edit.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Usage
 
 ```bash
@@ -126,7 +124,7 @@ Under [durable execution](../durable_execution/overview.md), the tool hooks that
 
 ## Telemetry
 
-Each redirect records a zero-duration `verification required` span with `require_verification.attempt`. A run that ends unverified records a `completion unverified` span with `require_verification.attempts`. Neither carries command text.
+Each redirect records a zero-duration `verification required` span with `pydantic_ai.require_verification.attempt`. A run that ends unverified records a `completion unverified` span with `pydantic_ai.require_verification.attempts`. Neither carries command text.
 
 ## Composition
 
@@ -135,6 +133,7 @@ Each redirect records a zero-duration `verification required` span with `require
 - [Refine Output](refine-output.md) asks the agent to review its answer. `RequireVerification` asks it to run checks, and only after it edited code. With both on one agent, each sends the run back for its own reason.
 - [Wrap Up at Limits](wrap-up-at-limits.md) makes the final request answer without tools; `RequireVerification` does not send that response back, ending the run with it and emitting `CompletionUnverifiedEvent`.
 - [Permissions](permissions.md) may ask a person before a check runs. A denied check is not a check result.
+- With `defer_loading=True` on its own, `RequireVerification` does nothing until the model loads it, and it warns about that. Keep it always on, or defer it inside the `CombinedCapability` of the tools it guards.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/require_verification/).
 

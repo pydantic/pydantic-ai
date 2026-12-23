@@ -23,6 +23,7 @@ from .._framing import (
     lookalike_tags,
 )
 from .._instrumentation import get_instructions
+from .._state_parts import drop_rewritten_state
 from .._utils import dataclasses_no_defaults_repr, now_utc
 from ..exceptions import UserError
 from ..messages import (
@@ -49,6 +50,7 @@ from ..messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
+    _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _tagged_append_parts,  # pyright: ignore[reportPrivateUsage]
@@ -62,6 +64,7 @@ from ..models import (
     _render_append_blocks,  # pyright: ignore[reportPrivateUsage]
     _render_system_prompt_contexts,  # pyright: ignore[reportPrivateUsage]
     _standing_system_prompt_count,  # pyright: ignore[reportPrivateUsage]
+    _summaries_as_data,  # pyright: ignore[reportPrivateUsage]
     _wrap_non_leading_system_prompts,  # pyright: ignore[reportPrivateUsage]
     prepare_return_schemas,
     resolve_request_tools,
@@ -195,10 +198,12 @@ def _with_lookalike_notes(messages: Sequence[ModelMessage], *, system_role: bool
     Text that resembles an application frame stays as written and gets a note saying who wrote it, as in a standard
     run (`Model._note_lookalike_frames`): ahead of the user's text or a capability part's body, and right after a tool
     result. A tool result's note names the tool alone, as providers shorten or drop the call id in seeded history.
+    State a later statement rewrote is left out, and a local compaction summary is rendered as data from the
+    summarizing model, with its note behind it, as in a standard request (`_summaries_as_data`).
     """
     noted: list[ModelMessage] = []
     to_explain = False
-    for message in messages:
+    for message in _summaries_as_data(drop_rewritten_state(list(messages)), render=True):
         if isinstance(message, ModelRequest):
             parts: list[ModelRequestPart] = []
             for part in message.parts:
@@ -216,20 +221,30 @@ def _part_with_lookalike_notes(part: ModelRequestPart, *, system_role: bool) -> 
         # The application's own text, whose tag is genuine.
         return [part], False
     if isinstance(part, CapabilityPart):
-        # A structured body's tags can't be named in a note, so they're neutralized, as on the live channel.
-        rendered = render_capability_part(neutralized_structured_body(part))
+        # A structured body's tags can't be named in a note, so they're neutralized, as on the live channel. The live
+        # channel sends every mid-conversation system message as a `<system>` block in the user turn.
+        rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
         notes = [
-            _lookalike_note(source, tags, part, system_role=system_role, naming=rendered.naming)
-            for source, tags in rendered.lookalikes
+            _lookalike_note(source, found.tags, part, system_role=system_role, naming=rendered.naming)
+            for source, found in rendered.lookalikes
         ]
         if rendered.body is None:
             return [*rendered.parts], False
-        return [*(p for p in rendered.parts if p is not rendered.body), *notes, rendered.body], True
+        others = [p for p in rendered.parts if p is not rendered.body]
+        if isinstance(part, _ConversationSummaryPart):
+            # A summary's note follows it, as in a standard request (`Model.prepare_messages`).
+            return [*notes, rendered.body, *others], True
+        return [*others, *notes, rendered.body], True
     if isinstance(part, SpeechPart):
         tags = lookalike_tags(part.transcript or '')
         sources: list[tuple[LookalikeSource, list[str]]] = [('user', tags)] if tags else []
     else:
-        sources = _lookalike_sources(part, inlines_text_file=lambda _item: False, file_texts=lambda _part: [])
+        sources = [
+            (source, found.tags)
+            for source, found in _lookalike_sources(
+                part, inlines_text_file=lambda _item: False, file_texts=lambda _part: []
+            )
+        ]
     if not sources:
         return [part], False
     if _is_tool_result_part(part):
@@ -265,9 +280,7 @@ def _lookalike_note(
         tags=tags,
         system_role=system_role,
         tool_name=naming.get('tool_name'),
-        tool_call_id=naming.get('tool_call_id'),
         author_name=naming.get('author_name'),
-        frame_tag=naming.get('frame_tag'),
     )
     timestamp = getattr(part, 'timestamp', None) or now_utc()
     return _seeded_note(
@@ -340,8 +353,10 @@ def wrap_seeded_system_prompts(messages: Sequence[ModelMessage], *, system_role:
     """Turn the mid-conversation `SystemPromptPart`s in seeded history into `<system>`-tagged user text.
 
     The standing system prompt is left for the seeders to skip, as `session_instructions` carries it. Capability parts
-    are rendered in place, after the standing prompt is counted: none is ever part of it. Text that resembles an
-    application frame gets a `SeededNote` beside it, for the seeder to put in an operator message with `system_role`.
+    are rendered in place, after the standing prompt is counted: none is ever part of it. So is a local compaction
+    summary, as data from the summarizing model with the note a standard request gives it (`_summaries_as_data`), or a
+    truncation marker with its own note. Text that resembles an application frame gets a `SeededNote` beside it, for
+    the seeder to put in an operator message with `system_role`.
     A later system prompt stays where it was in the conversation, and a request-scoped one whose request
     has been answered is left out: what `Model.prepare_messages` does for a model without inline or
     request-scoped system prompts.

@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     DynamicCapability,
     NativeTool,
+    WrapperCapability,
     durable_operation,
 )
 from pydantic_ai.capabilities._dynamic import PerStepDynamicCapability
@@ -495,6 +496,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_call_id='status',
                         timestamp=IsDatetime(),
                     ),
+                    ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
                     ),
@@ -513,7 +515,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
-                usage=RequestUsage(input_tokens=126, output_tokens=11),
+                usage=RequestUsage(input_tokens=134, output_tokens=11),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -656,6 +658,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         tool_call_id='status-1',
                         timestamp=IsDatetime(),
                     ),
+                    ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
                     ),
@@ -674,7 +677,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='ping', args={}, tool_call_id='ping')],
-                usage=RequestUsage(input_tokens=126, output_tokens=12),
+                usage=RequestUsage(input_tokens=134, output_tokens=12),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -702,7 +705,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load-3')],
-                usage=RequestUsage(input_tokens=161, output_tokens=17),
+                usage=RequestUsage(input_tokens=169, output_tokens=17),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -732,7 +735,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[ToolCallPart(tool_name='refund_status', args={'order_id': 'A1'}, tool_call_id='status-4')],
-                usage=RequestUsage(input_tokens=192, output_tokens=22),
+                usage=RequestUsage(input_tokens=200, output_tokens=22),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -758,7 +761,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done')],
-                usage=RequestUsage(input_tokens=197, output_tokens=23),
+                usage=RequestUsage(input_tokens=205, output_tokens=23),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -808,6 +811,7 @@ async def test_unload_is_streamed_like_a_load() -> None:
     ] == snapshot(
         [
             ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-0'),
+            ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
             CapabilityLoadDeltaPart(unloaded=['refunds']),
             ToolAvailabilityDeltaPart(tools_added=['refund_status'], tool_call_id='load-3'),
         ]
@@ -877,7 +881,8 @@ async def test_reveal_of_an_unloaded_capability_ends_with_the_unload(loaded_by: 
     assert [('refund_status' in tools) for tools in seen.tools] == snapshot([False, True, False, False, True, True])
     reveal = '<system>The following tool(s) are now available: `refund_status`</system>'
     assert announcements == [[], [reveal], [], [], [reveal], [reveal]]
-    # The first load's reveal stays in history as recorded, and the reload records a fresh one.
+    # The first load's reveal stays in history as recorded, the tool's departure is recorded, and the reload records
+    # a fresh reveal.
     reveals = [
         part
         for message in result.all_messages()
@@ -885,7 +890,11 @@ async def test_reveal_of_an_unloaded_capability_ends_with_the_unload(loaded_by: 
         for part in message.parts
         if isinstance(part, ToolAvailabilityDeltaPart)
     ]
-    assert [part.tools_added for part in reveals] == [['refund_status'], ['refund_status']]
+    assert [(part.tools_added, part.tools_removed) for part in reveals] == [
+        (['refund_status'], []),
+        ([], ['refund_status']),
+        (['refund_status'], []),
+    ]
 
 
 async def test_unloaded_capability_leaving_mid_run_leaves_the_catalog() -> None:
@@ -1063,6 +1072,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
                         outcome='retried',
                         retry=RetryInfo(cause='unknown_tool', attempt=1, max_retries=1),
                     ),
+                    ToolAvailabilityDeltaPart(tools_removed=['refund_status']),
                     InstructionDeltaPart(
                         id=InstructionId(source=CapabilityInstructionSource(id='deferred_capabilities')), content=None
                     ),
@@ -1081,7 +1091,7 @@ The following capabilities are deferred and can be loaded using the `load_capabi
             ),
             ModelResponse(
                 parts=[TextPart(content='done after 3 responses')],
-                usage=RequestUsage(input_tokens=131, output_tokens=18),
+                usage=RequestUsage(input_tokens=139, output_tokens=18),
                 model_name='function:model_fn:',
                 model_id='function:function:model_fn:',
                 timestamp=IsDatetime(),
@@ -1168,6 +1178,31 @@ async def test_factory_is_called_once_per_step_including_a_resumed_suspended_res
     )
     assert result.output == 'pausedresumed'
     assert steps == snapshot([0, 1])
+
+
+@pytest.mark.parametrize('wrapper_id', [None, 'outer'])
+async def test_factory_keeps_its_attribution_on_every_step_under_a_wrapper(wrapper_id: str | None) -> None:
+    """A later step's factory call is attributed as the first step's was: to an id'd wrapper the run knows it by."""
+    attributed: list[tuple[int, str | None]] = []
+
+    def capability_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        attributed.append((ctx.run_step, ctx.attributed_capability_id))
+        return make_refunds()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = responses(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('refund_status', {'order_id': 'A1'}, tool_call_id='status')])
+        return make_text_response('done')
+
+    dynamic = DynamicCapability(capability_for_step, per_run_step=True, id='dynamic')
+    agent = Agent(FunctionModel(model_fn), capabilities=[WrapperCapability(id=wrapper_id, wrapped=dynamic)])
+    result = await agent.run('Refund order A1')
+    assert result.output == 'done'
+    owner = wrapper_id or 'dynamic'
+    assert attributed == [(0, owner), (1, owner), (2, owner), (3, owner)]
 
 
 @dataclass

@@ -151,7 +151,7 @@ agent = Agent('{{ anthropic:large }}', name='coder', capabilities=[container, Co
 
 The mount is writable, so the agent's edits land in your project while the rest of your files stay out of reach. With no network, the image needs your test dependencies already installed: build one from your project instead of using `python:3.13-slim` as is.
 
-Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), [boxd](harness/boxd-sandbox.md), [Render](harness/render-sandbox.md), [Kubernetes](harness/kubernetes-sandbox.md), or [OpenSandbox](harness/opensandbox-sandbox.md). For isolation without leaving your machine, local micro-VMs such as [smol](harness/smol-sandbox.md) and [BoxLite](harness/boxlite-sandbox.md) work the same way:
+Or a cloud sandbox, such as [Modal](harness/modal-sandbox.md), [E2B](harness/e2b-sandbox.md), [Daytona](harness/daytona-sandbox.md), [Sprites](harness/sprites-sandbox.md), [boxd](harness/boxd-sandbox.md), [Render](harness/render-sandboxes.md), [Kubernetes](harness/kubernetes-sandbox.md), or [OpenSandbox](harness/opensandbox-sandbox.md). For isolation without leaving your machine, local micro-VMs such as [smol](harness/smol-sandbox.md) and [BoxLite](harness/boxlite-sandbox.md) work the same way:
 
 <!-- test="skip": needs Modal credentials and network access -->
 ```python {test="skip"}
@@ -301,7 +301,7 @@ agent = Agent(
 )
 ```
 
-The capability alone does not make a run durable: the run has to execute inside a Temporal workflow your worker runs, as the [Temporal guide](durable_execution/temporal.md) shows. A resumed run picks up after its last completed step, so the workspace has to survive too, and commands that already ran are not undone. Workflow history keeps the model messages and tool results, including source the agent read and command output, so restrict who can read it and set an encrypting [payload codec](https://docs.temporal.io/payload-codec) for sensitive projects. `Coder` also works under DBOS and Prefect; the [workspace guide](workspace.md#harness-workspace-capabilities) lists what each engine supports. Without a workflow engine, [Step Persistence](harness/step-persistence.md) saves a snapshot after every step, so you can resume or fork a run later. `FileStepStore` writes them as plain JSON, so keep its directory outside the checkout and readable only by the agent's account.
+The capability alone does not make a run durable: the run has to execute inside a Temporal workflow your worker runs, as the [Temporal guide](harness/temporal.md) shows. A resumed run picks up after its last completed step, so the workspace has to survive too, and commands that already ran are not undone. Workflow history keeps the model messages and tool results, including source the agent read and command output, so restrict who can read it and set an encrypting [payload codec](https://docs.temporal.io/payload-codec) for sensitive projects. `Coder` also works under DBOS and Prefect; the [workspace guide](workspace.md#harness-workspace-capabilities) lists what each engine supports. Without a workflow engine, [Step Persistence](harness/step-persistence.md) saves a snapshot after every step, so you can resume or fork a run later. `FileStepStore` writes them as plain JSON, so keep its directory outside the checkout and readable only by the agent's account.
 
 ## See what it did
 

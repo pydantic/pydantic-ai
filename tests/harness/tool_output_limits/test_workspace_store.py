@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import ntpath
 import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio.to_thread
 import pytest
@@ -25,6 +26,7 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.tool_output_limits import (
     READ_TOOL_NAME,
     Band,
@@ -487,3 +489,135 @@ def _refuse_files(real_open: Callable[..., int]) -> Callable[..., int]:
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
     return _open
+
+
+class _InMemoryWindowsBackend:
+    """Minimal `'windows'` workspace backend so Windows path logic runs on every CI platform."""
+
+    workspace_platform: Literal['posix', 'windows'] = 'windows'
+
+    def __init__(self, root: str = 'C:\\Work\\repo') -> None:
+        self._root = root
+        self.files: dict[str, bytes] = {}
+        self.symlinks: dict[str, str] = {}
+
+    @property
+    def ref(self) -> WorkspaceRef:
+        return WorkspaceRef(provider='windows', id=self._root)
+
+    def _key(self, path: str) -> str:
+        return ntpath.normcase(ntpath.normpath(path))
+
+    async def working_dir(self) -> str:
+        return self._root
+
+    async def realpath(self, path: str) -> str:
+        key = self._key(path)
+        if key in self.symlinks:
+            return self.symlinks[key]
+        return ntpath.normpath(path)
+
+    async def make_dir(self, path: str) -> None:
+        return None
+
+    async def exists(self, path: str) -> bool:
+        return self._key(path) in self.files
+
+    async def read_bytes(self, path: str) -> bytes:
+        key = self._key(path)
+        if key not in self.files:
+            raise FileNotFoundError(path)
+        return self.files[key]
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.files[self._key(path)] = data
+
+    async def stat(self, path: str) -> FileEntry:
+        key = self._key(path)
+        if key in self.files:
+            return FileEntry(
+                name=ntpath.basename(path), path=ntpath.normpath(path), is_dir=False, size=len(self.files[key])
+            )
+        raise FileNotFoundError(path)  # pragma: no cover
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        raise NotImplementedError  # pragma: no cover
+
+    async def remove(self, path: str) -> None:
+        raise NotImplementedError  # pragma: no cover
+
+
+class TestWindowsWorkspaceOverflowStore:
+    async def test_windows_paths_write_read_and_case_insensitivity(self) -> None:
+        backend = _InMemoryWindowsBackend('C:\\Users\\Dev\\Project')
+        workspace = Workspace(backend)
+        store = WorkspaceOverflowStore()
+
+        handle = await store.write(workspace, '0b3dd8a9/call_1.0', b'payload')
+        expected = 'C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\tool-output\\0b3dd8a9\\call_1.0'
+        assert handle == expected
+        assert await store.read(workspace, handle) == b'payload'
+        assert await store.read(workspace, '0b3dd8a9/call_1.0') == b'payload'
+        assert await store.read(workspace, '0b3dd8a9\\call_1.0') == b'payload'
+        assert (
+            await store.read(workspace, 'c:/users/dev/project/.pydantic-ai-harness/tool-output/0b3dd8a9/call_1.0')
+            == b'payload'
+        )
+        with pytest.raises(FileNotFoundError):
+            await store.read(workspace, '0b3dd8a9/missing.0')
+
+    @pytest.mark.parametrize(
+        'handle',
+        [
+            '../secret.txt',
+            '..\\secret.txt',
+            'C:\\Users\\Dev\\secret.txt',
+            'D:\\other\\file.txt',
+            '/etc/passwd',
+            '\\\\server\\share\\file.txt',
+            '.',
+        ],
+    )
+    async def test_windows_paths_outside_store_directory_are_refused(self, handle: str) -> None:
+        workspace = Workspace(_InMemoryWindowsBackend('C:\\Users\\Dev\\Project'))
+        with pytest.raises(PermissionError, match='outside the store directory'):
+            await WorkspaceOverflowStore().read(workspace, handle)
+
+    async def test_windows_reparse_point_escaping_store_directory_is_refused(self) -> None:
+        backend = _InMemoryWindowsBackend('C:\\Users\\Dev\\Project')
+        leak = 'C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\tool-output\\leak'
+        backend.symlinks[ntpath.normcase(leak)] = 'C:\\Users\\Dev\\secret.txt'
+        workspace = Workspace(backend)
+        with pytest.raises(PermissionError, match='outside the store directory'):
+            await WorkspaceOverflowStore().read(workspace, 'leak')
+
+    async def test_windows_workspace_read_file_reads_spill_without_respilling(self) -> None:
+        backend = _InMemoryWindowsBackend('C:\\Users\\Dev\\Project')
+        payload = '\n'.join(f'line {i}' for i in range(500))
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if read := _returns(messages, 'read_file'):
+                return ModelResponse(parts=[TextPart(str(read[0].content))])
+            if spilled := _returns(messages, 'big_tool'):
+                assert spilled[0].metadata is not None
+                handle = spilled[0].metadata['overflow_handle']
+                return ModelResponse(parts=[ToolCallPart('read_file', {'path': handle})])
+            return ModelResponse(parts=[ToolCallPart('big_tool', {})])
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[ToolOutputLimits(bands=[Band(over=100, action=Spill())]), FileSystem()],
+        )
+
+        @agent.tool_plain
+        def big_tool() -> str:
+            return payload
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        [spilled] = _returns(result.all_messages(), 'big_tool')
+        assert spilled.metadata is not None
+        handle = spilled.metadata['overflow_handle']
+        assert handle.startswith('C:\\Users\\Dev\\Project\\.pydantic-ai-harness\\tool-output\\')
+        assert 'line 100' in result.output
+        assert 'Tool output too large' not in result.output

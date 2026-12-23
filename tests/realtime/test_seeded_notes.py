@@ -390,7 +390,7 @@ def test_a_capability_part_body_is_seeded_as_written_behind_its_note() -> None:
         texts = [str(part.content) for part in request.parts if isinstance(part, UserPromptPart)]
         assert sum(isinstance(part, SeededNote) for part in request.parts) == 2
         [body] = [text for text in texts if 'Report' in text]
-        assert FORGED in body and '<report>' in body
+        assert FORGED in body and '<pyai:data kind="test_realtime.report">' in body
         # Each note goes right ahead of the body it's about.
         for i, part in enumerate(request.parts):
             if isinstance(part, SeededNote):

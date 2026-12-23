@@ -14,12 +14,13 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Generator,
     Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import AbstractContextManager, AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -44,7 +45,6 @@ from .._deferred_capabilities import (
 from .._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -60,15 +60,18 @@ from .._framing import (
 from .._instrumentation import annotate_tool_call_otel_metadata
 from .._parts_manager import tool_def_ui_visibility
 from .._run_context import (
-    _CURRENT_RUN_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+    CURRENT_RUN_CONTEXT_VAR,
+    ContextValues,
     RealtimeEventBuffer,
     context_window_fraction,
+    run_step_scope,
 )
 from .._tool_execution import (
     _reject_unloaded_capability_reveals,  # pyright: ignore[reportPrivateUsage]
     build_tool_return_part,
     cancelled_sub_agent_return,
     tool_bound_retry_part,
+    tool_user_parts,
 )
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
 from ..capabilities._dynamic import (
@@ -111,6 +114,7 @@ from ..messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    PendingMessagePlacement,
     RealtimeInputSpeechEndEvent,
     RealtimeInputSpeechStartEvent,
     RealtimeInputTranscriptionErrorEvent,
@@ -140,6 +144,7 @@ from ..native_tools import SUPPORTED_NATIVE_TOOLS
 from ..run import AgentRunResult
 from ..settings import FramingAnnouncement
 from ..tool_manager import ToolManager
+from ..toolsets._definition_gate import gate_catalogs, reject_realtime_gates
 from ..toolsets._tool_search import parse_discovered_tools
 from ..usage import RequestUsage, RunUsage, UsageLimits
 from ._core import (
@@ -500,8 +505,11 @@ _TranslatableEvent: TypeAlias = (
     | PartEndEvent
     | RealtimeSessionErrorEvent
 )
-_SettledToolResult: TypeAlias = tuple[ToolReturnPart, str | Sequence[UserContent] | None, list[str]]
-"""A settled call's history part, the content it follows its result with, and the tools it revealed (`ToolReturn.tools`)."""
+_SettledToolResult: TypeAlias = tuple[
+    ToolReturnPart, str | Sequence[UserContent] | None, list[ModelRequestPart], list[str]
+]
+"""A settled call's history part, the content it follows its result with, that content as history parts held to its
+capability's authority, and the tools it revealed (`ToolReturn.tools`)."""
 
 
 def _tool_kinds(tools: Sequence[ToolDefinition]) -> dict[str, ToolPartKind]:
@@ -524,8 +532,14 @@ def _build_session_tool_return(
         call=call_part,
         tool_kind=tool_def.tool_kind if tool_def else None,
     )
+    user_parts: list[ModelRequestPart] = []
+    if user_content:
+        user_parts = tool_user_parts(tool_manager, call_part, user_content)
+        if not any(isinstance(part, CapabilityPart) for part in user_parts):
+            # No capability lowered it: history keeps the content as the tool returned it.
+            user_parts = [UserPromptPart(content=user_content)]
     if not tools_added:
-        return result_part, user_content, []
+        return result_part, user_content, user_parts, []
     # As in the graph (`_tool_execution._call_tool`): `load_capability` reveals its own capability's tools, a name
     # another capability owns is refused until that capability loads, and any other name (a typo, a tool the model
     # can already call) changes nothing.
@@ -534,7 +548,41 @@ def _build_session_tool_return(
         tool_manager,
         activating_capability_id=call_part.capability_id if isinstance(call_part, LoadCapabilityCallPart) else None,
     )
-    return result_part, user_content, list(dict.fromkeys(tools_added))
+    return result_part, user_content, user_parts, list(dict.fromkeys(tools_added))
+
+
+def _wire_user_content(user_parts: Sequence[ModelRequestPart]) -> _LiveContent:
+    """The user content a tool's result is sent with: `user_parts` rendered for the live channel.
+
+    A capability's content keeps its frame, and the note naming the capability goes ahead of it, `<system>`-tagged as
+    in `_pending_message_text`. The text in its body that resembles an application frame is returned with who wrote
+    it, so the session puts a note ahead of the result, as for an enqueued message.
+    """
+    content: list[UserContent] = []
+    lookalikes: _LiveLookalikes = []
+    framed = False
+    for part, user_written in _rendered_parts(user_parts, lookalikes):
+        framed = framed or not user_written
+        if isinstance(part, UserPromptPart):
+            content.extend([part.content] if isinstance(part.content, str) else part.content)
+        else:
+            assert isinstance(part, SystemPromptPart)
+            content.append(frame(SYSTEM_TAG, part.content))
+    return _LiveContent(content, lookalikes, framed)
+
+
+@dataclass(frozen=True)
+class _LiveContent:
+    """The user content a tool's result goes out with on the live channel."""
+
+    content: list[UserContent]
+    """The content, a capability's with its note ahead of its framed body."""
+
+    lookalikes: _LiveLookalikes
+    """The text in a capability's body that resembles an application frame, with who wrote it."""
+
+    framed: bool
+    """Whether it holds a capability part's framed body, which the announcement is for even with no lookalike."""
 
 
 def _check_image_retention(retain_images_every_n: int, retain_images_max: int | None) -> None:
@@ -560,6 +608,36 @@ def _chain_context(error: BaseException, context: BaseException) -> None:
         tail = tail.__context__
     if tail is not context:
         tail.__context__ = context
+
+
+_UNDELIVERABLE = (RealtimeError, UsageLimitExceeded)
+"""What stops a settled tool result from reaching the provider: a dropped link, or a request past a usage limit.
+
+Anything else, such as content the connection refuses on a live link, fails the call, so the generic failure goes out
+and the model answers it.
+"""
+
+
+class _DeliveryFailed(Exception):
+    """Delivering a settled tool result failed with `error`, after its reveal recorded `tools_added`."""
+
+    def __init__(self, error: RealtimeError | UsageLimitExceeded, tools_added: list[str]) -> None:
+        super().__init__('The tool result could not be delivered.')
+        self.error = error
+        self.tools_added = tools_added
+
+
+class _ResultNotSent(Exception):
+    """A settled tool result that couldn't be delivered, with the `error` that stopped it.
+
+    `settled`'s tool names are the ones its reveal recorded before the send failed, which `_reveal_tools` already marked
+    revealed.
+    """
+
+    def __init__(self, settled: _SettledToolResult, error: RealtimeError | UsageLimitExceeded) -> None:
+        super().__init__('The tool result could not be sent.')
+        self.settled = settled
+        self.error = error
 
 
 def _unsettled_call_return(call: ToolCallPart, error: BaseException) -> ToolReturnPart:
@@ -625,9 +703,7 @@ def _tool_lookalikes(
     tool_texts = [*_item_texts(tool_items), *(file.identifier for file in result_part.files)]
     found: _LiveLookalikes = []
     if tags := lookalike_tags('\n\n'.join([*tool_texts, *_file_item_texts(tool_items)])):
-        found.append(
-            ('tool', tags, LookalikeNaming(tool_name=call_part.tool_name, tool_call_id=call_part.tool_call_id))
-        )
+        found.append(('tool', tags, LookalikeNaming(tool_name=call_part.tool_name)))
     if tags := lookalike_tags('\n\n'.join(_item_texts(user_items))):
         found.append(('user', tags, LookalikeNaming()))
     if tags := lookalike_tags('\n\n'.join(_file_item_texts(user_items))):
@@ -720,15 +796,27 @@ def _rendered_pending_parts(
     for message in pending.messages:
         if not isinstance(message, ModelRequest):
             raise error
-        for part in message.parts:
-            if not isinstance(part, CapabilityPart):
-                yield part, True
-                continue
-            # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths.
-            rendered = render_capability_part(neutralized_structured_body(part))
-            lookalikes.extend((source, tags, rendered.naming) for source, tags in rendered.lookalikes)
-            for rendered_part in rendered.parts:
-                yield rendered_part, False
+        yield from _rendered_parts(message.parts, lookalikes)
+
+
+def _rendered_parts(
+    parts: Sequence[ModelRequestPart], lookalikes: _LiveLookalikes
+) -> Iterator[tuple[ModelRequestPart, bool]]:
+    """`parts` as the live channel gets them, each with whether the user wrote it.
+
+    A capability part is rendered to the parts it stands for, which aren't the user's text, and the text in its body
+    that resembles an application frame is added to `lookalikes` with who wrote it.
+    """
+    for part in parts:
+        if not isinstance(part, CapabilityPart):
+            yield part, True
+            continue
+        # A structured body's tags can't be named in a note, so they're neutralized as on the other live paths. The
+        # live channel sends every mid-conversation system message as a `<system>` block in the user turn.
+        rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
+        lookalikes.extend((source, found.tags, rendered.naming) for source, found in rendered.lookalikes)
+        for rendered_part in rendered.parts:
+            yield rendered_part, False
 
 
 def _pending_message_record(pending: PendingMessage) -> list[ModelRequestPart] | None:
@@ -792,6 +880,11 @@ class _RealtimePendingMessages(PendingMessageQueue):
     def has_priority(self, priority: PendingMessagePriority) -> bool:
         with self._lock:
             return any(pending.priority == priority for pending in self)
+
+    def enqueue_ids(self, priority: PendingMessagePriority) -> list[str]:
+        """The `enqueue_id`s of the queued messages with `priority`, in queue order."""
+        with self._lock:
+            return [pending.enqueue_id for pending in self if pending.priority == priority]
 
 
 @dataclass
@@ -914,6 +1007,7 @@ class RealtimeSession:
         _resolve_instructions: Callable[[RunContext[Any], AbstractToolset[Any]], Awaitable[list[InstructionPart]]]
         | None = None,
         _appending_system_prompts: Mapping[str, _system_prompt.SystemPromptRunner[Any]] | None = None,
+        _step_context_values: ContextValues = (),
     ) -> None:
         self._connection = connection
         self._tool_manager = tool_manager
@@ -987,6 +1081,8 @@ class RealtimeSession:
         # the instruction parts the connection was opened with, which the changes are folded onto.
         self._resolve_instructions = _resolve_instructions
         self._appending_system_prompts = dict(_appending_system_prompts or {})
+        # What the session's `wrap_run` and `before_run` set, applied again around each event it handles.
+        self._step_context_values: ContextValues = _step_context_values
         self._instruction_prefix: list[InstructionPart] = list(
             model_request_parameters.instruction_parts or [] if model_request_parameters is not None else []
         )
@@ -1137,6 +1233,8 @@ class RealtimeSession:
         # In-flight tool tasks keyed by tool call id, so a `ToolCallCancelled` can cancel the specific
         # calls the model abandoned (e.g. on barge-in) without touching the others.
         self._pending_tool_calls: dict[str, tuple[asyncio.Task[None], ToolCallPart]] = {}
+        # Who answered each running call's deferral, by call ID, until the call settles.
+        self._calls_answered_by: dict[str, str] = {}
         # Tool execution is gated inside each task so the receive pump remains free to deliver audio,
         # transcripts, and cancellations. A barrier snapshots every unfinished predecessor; an ordinary
         # call only waits for the latest barrier. Completion events are released from `_run_tool`'s
@@ -1297,8 +1395,11 @@ class RealtimeSession:
                 run_context = replace(ctx, run_step=max(ctx.run_step, self._tool_run_step))
             try:
                 # The refresh can start from whatever context processed the response, so a run an instruction or
-                # system prompt function starts is bound to the session's user here.
-                with _run_user.bind_user_id(run_context.user_id):
+                # system prompt function starts is bound to the session's user here, with the session's context current.
+                with (
+                    _run_user.bind_user_id(run_context.user_id),
+                    run_step_scope(run_context, self._step_context_values),
+                ):
                     current = await resolve_instructions(run_context, tool_manager.toolset)
                     statements = await _system_prompt.reevaluate_dynamic_system_prompts(
                         list(history), self._appending_system_prompts, run_context
@@ -1414,10 +1515,10 @@ class RealtimeSession:
             self._apply_core(Closed())
             self._end_chat_spans_left_open()
             # The teardown runs in a copy of the caller's context, so its end-of-session and hang-up requests
-            # stay under the caller's span. Only `_CURRENT_RUN_CONTEXT` is cleared: the finished task keeps its
+            # stay under the caller's span. Only the current run context is cleared: the finished task keeps its
             # context, and that run context holds the session (via `realtime_session`) and its deps.
             teardown_context = contextvars.copy_context()
-            teardown_context.run(_CURRENT_RUN_CONTEXT.set, None)
+            teardown_context.run(CURRENT_RUN_CONTEXT_VAR.set, None)
             self._teardown = asyncio.create_task(self._finish_teardown(), context=teardown_context)
         elif asyncio.current_task() in self._background_tasks:
             # A tool closing the session is cancelled by the teardown, at the wait below of its own
@@ -1525,6 +1626,7 @@ class RealtimeSession:
             transcript_items_dropped=self._transcript_tap_drops,
             queue_dropped_deltas=self._queue_dropped_deltas,
             queue_dropped_structural=self._queue_dropped_structural,
+            capability_ids=self._capability_ids(),
         )
         self._loop = None
         for watchdog in (*self._transcript_watchdogs.values(), *self._barge_in_watchdogs.values()):
@@ -1559,6 +1661,7 @@ class RealtimeSession:
         # The instruction resolver closes over that run context too, and the last refresh over the session.
         self._resolve_instructions = None
         self._appending_system_prompts = {}
+        self._step_context_values = ()
         self._instruction_refresh = None
 
     async def _record_final_usage(self) -> None:
@@ -2185,9 +2288,7 @@ class RealtimeSession:
                 tags=tags,
                 system_role=system_role,
                 tool_name=naming.get('tool_name'),
-                tool_call_id=naming.get('tool_call_id'),
                 author_name=naming.get('author_name'),
-                frame_tag=naming.get('frame_tag'),
             )
             for source, tags, naming in lookalikes
         ]
@@ -2250,8 +2351,8 @@ class RealtimeSession:
             placement: Accepted for parity with
                 [`RunContext.enqueue`][pydantic_ai.tools.RunContext.enqueue], with the same restriction:
                 `'before_prompt'` takes only [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-                kinds. A realtime session has no prompt request to place content in, so it's delivered as
-                `'append'` delivers it.
+                kinds and [`StatePart`][pydantic_ai.messages.StatePart]s. A realtime session has no prompt
+                request to place content in, so it's delivered as `'append'` delivers it.
 
         Returns:
             The `enqueue_id` of the queued message, or `None` when there was nothing to enqueue.
@@ -2259,7 +2360,7 @@ class RealtimeSession:
         Raises:
             UserError: If the session has not been entered or is closed, the content cannot be
                 delivered over the live input channel, or content placed `'before_prompt'` is anything
-                but data capability parts.
+                but data capability parts and statements of state.
         """
         if not self._entered:
             raise UserError('Enter the realtime session with `async with` before enqueuing content.')
@@ -2922,6 +3023,7 @@ class RealtimeSession:
         call_part: ToolCallPart,
         result_part: ToolReturnPart,
         content: str | Sequence[UserContent] | None = None,
+        user_parts: Sequence[ModelRequestPart] = (),
         tools_added: Sequence[str] = (),
     ) -> list[RealtimeEvent]:
         request_parts: list[ModelRequestPart] = [result_part]
@@ -2930,8 +3032,7 @@ class RealtimeSession:
             request_parts.append(
                 ToolAvailabilityDeltaPart(tools_added=list(tools_added), tool_call_id=call_part.tool_call_id)
             )
-        if content:
-            request_parts.append(UserPromptPart(content=content))
+        request_parts.extend(user_parts)
         if self._unrecorded_unloads:
             request_parts.append(CapabilityLoadDeltaPart(unloaded=sorted(self._unrecorded_unloads)))
             self._unrecorded_unloads.clear()
@@ -3000,6 +3101,8 @@ class RealtimeSession:
                 tool_kind=call_part.tool_kind,
                 ui_visibility=call_part.ui_visibility,
                 outcome='interrupted',
+                # Still held: the call's own task only lets it go once the cancellation reaches it.
+                answered_by=self._calls_answered_by.get(call_part.tool_call_id),
             )
             events.extend(self._complete_tool_call(call_part, cancelled_part))
         return events
@@ -3079,6 +3182,22 @@ class RealtimeSession:
 
     # --- instrumentation --------------------------------------------------------------------------
 
+    def _capability_ids(self) -> list[str]:
+        """The ids of the session's capabilities, whose state statements the spans export with their ids.
+
+        Without content, an id a capability took from run content is left out, so its statements' id is withheld, as
+        the run span of a standard run withholds it.
+        """
+        if self._run_context is None:
+            return []
+        settings = self._session_instrumentation.settings
+        include_content = settings is not None and settings.include_content
+        return [
+            capability_id
+            for capability_id, capability in self._run_context.capabilities.items()
+            if include_content or not capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
+        ]
+
     def _final_result_text(self) -> str | None:
         """The most recent assistant reply's text, for the session span's `final_result`.
 
@@ -3139,7 +3258,8 @@ class RealtimeSession:
                 await prerequisite.wait()
             await slot.take(tool_manager)
 
-        answered_by: dict[str, str] = {}
+        # Kept on the session, so the return `_run_tool` records for a call that raises names who answered it too.
+        answered_by = self._calls_answered_by
 
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
             answered_by.update(results.answered_by)
@@ -3186,6 +3306,7 @@ class RealtimeSession:
         except ToolRetryError as e:
             result_part = tool_bound_retry_part(e)
             user_content = None
+            user_parts = []
             tools_added = []
         except ToolFailedError as e:
             # A tool that raised `ToolFailed` yields a `failed` result rather than a retry. Send it
@@ -3194,13 +3315,17 @@ class RealtimeSession:
             # providers have no native failed-tool flag.
             result_part = e.tool_failed
             user_content = None
+            user_parts = []
             tools_added = []
         except (ApprovalRequired, CallDeferred, RunCancelled) as e:
             result_part = _unsettled_call_return(call_part, e)
             user_content = None
+            user_parts = []
             tools_added = []
         else:
-            result_part, user_content, tools_added = _build_session_tool_return(tool_result, call_part, tool_manager)
+            result_part, user_content, user_parts, tools_added = _build_session_tool_return(
+                tool_result, call_part, tool_manager
+            )
         finally:
             # The call has settled: on success `handle_call` has already recorded it on
             # `usage.tool_calls` in this same event-loop segment (so no limit check can observe the
@@ -3212,34 +3337,88 @@ class RealtimeSession:
 
         result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
-        if isinstance(user_content, str):
-            wire_content.append(user_content)
-        elif user_content:
-            wire_content.extend(user_content)
+        wire_user = _wire_user_content(user_parts)
+        wire_content.extend(wire_user.content)
         if self._closed:
             # The session closed while the tool ran: it hung up with `close()` and then swallowed the
             # `CancelledError`. Its call already has an interrupted return in history and there is no
             # provider left to send to, so the result goes nowhere (`_run_tool` drops it too).
-            return result_part, user_content, []
-        if not response_usage_follows:
-            # A message the tool enqueued goes out ahead of its result. A response that went on past the call isn't
-            # waited for: the result ends it.
-            await self._drain_pending_messages('asap', ending=call_part.tool_call_id if response_continues else None)
+            return result_part, user_content, user_parts, []
+        # Content a capability lowered goes out framed, after the note naming that capability, with its own lookalikes
+        # (`_wire_user_content`), so only content no capability lowered is the user's to scan.
+        lowered = any(isinstance(part, CapabilityPart) for part in user_parts)
+        lookalikes = [
+            *_tool_lookalikes(call_part, result_part, None if lowered else user_content),
+            *wire_user.lookalikes,
+        ]
+        try:
+            recorded = await self._deliver_tool_result(
+                call_part,
+                result_part,
+                output,
+                wire_content,
+                tool_manager,
+                lookalikes=lookalikes,
+                framed=wire_user.framed,
+                tools_added=tools_added,
+                response_usage_follows=response_usage_follows,
+                response_continues=response_continues,
+            )
+        except _DeliveryFailed as e:
+            # The tool settled; only its delivery failed. History records what it returned, not a failure.
+            raise _ResultNotSent((result_part, user_content, user_parts, e.tools_added), e.error) from e.error
+        return result_part, user_content, user_parts, recorded
+
+    async def _deliver_tool_result(
+        self,
+        call_part: ToolCallPart,
+        result_part: ToolReturnPart,
+        output: str,
+        wire_content: list[UserContent],
+        tool_manager: ToolManager[Any],
+        *,
+        lookalikes: _LiveLookalikes,
+        framed: bool,
+        tools_added: list[str],
+        response_usage_follows: bool,
+        response_continues: bool,
+    ) -> list[str]:
+        """Send a settled call's result, with what goes out ahead of it; the tool names its reveal records.
+
+        The tool has returned by now, so a failure to deliver its result raises `_DeliveryFailed`, after which history
+        still records what it returned. A reveal the session refuses, such as a load that would give tools a gate tool,
+        isn't a delivery failure: it's raised as it is, and fails the call.
+        """
         failed = result_part.outcome in ERROR_OUTCOMES
-        lookalikes = _tool_lookalikes(call_part, result_part, user_content)
-        # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
-        await self._refresh_instructions()
-        if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
-            await self._send_tool_result(call_part, output, wire_content, failed=failed, lookalikes=lookalikes)
-            return result_part, user_content, []
+        try:
+            if not response_usage_follows:
+                # A message the tool enqueued goes out ahead of its result. A response that went on past the call
+                # isn't waited for: the result ends it.
+                await self._drain_pending_messages(
+                    'asap', ending=call_part.tool_call_id if response_continues else None
+                )
+            # The result asks for the next response, so what the tool changed in the instructions goes out ahead of it.
+            await self._refresh_instructions()
+            if not tools_added and not isinstance(result_part, ToolSearchReturnPart):
+                await self._send_tool_result(
+                    call_part, output, wire_content, failed=failed, lookalikes=lookalikes, framed=framed
+                )
+                return []
+        except _UNDELIVERABLE as e:
+            raise _DeliveryFailed(e, []) from e
         # So do the tools it revealed, in the same send as the result, so the model never hears of a tool it can't call
-        # yet.
+        # yet. A reveal the session refuses is raised as it is, outside the delivery.
         async with self._reveal_lock:
             recorded, update = await self._reveal_tools(call_part, result_part, tools_added, tool_manager)
-            await self._send_tool_result(
-                call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes
-            )
-        return result_part, user_content, recorded
+            try:
+                await self._send_tool_result(
+                    call_part, output, wire_content, failed=failed, update=update, lookalikes=lookalikes, framed=framed
+                )
+            except _UNDELIVERABLE as e:
+                # The session already counts these as revealed, so history records them, as a standard run continuing
+                # it needs them.
+                raise _DeliveryFailed(e, recorded) from e
+        return recorded
 
     async def _advance_tool_manager(self, ctx: RunContext[Any], run_step: int) -> None:
         """Prepare the tool manager for `run_step`, as the graph does ahead of each step; held under `_tool_manager_lock`."""
@@ -3316,18 +3495,23 @@ class RealtimeSession:
 
         Prepared with what the call revealed already in force, as the graph prepares the next request's tools: a
         capability `load_capability` just loaded is active, so its `prepare_tools` hook has its say over its own tools.
+
+        Raises for a load that gives tools a gate tool, as the session refuses gated tools when it opens: a capability
+        whose tools are only known to be gated once listed after the load gets past that check. The error answers the
+        load as a failed call, so the model isn't told the capability loaded, and is raised to the application.
         """
         ctx = tool_manager.ctx
         assert ctx is not None, 'A session tool runs with the run context its manager was prepared with.'
         loaded = call_part.capability_id if isinstance(call_part, LoadCapabilityCallPart) else None
+        revealed_ctx = replace(
+            ctx,
+            loaded_capability_ids=ctx.loaded_capability_ids | ({loaded} if loaded else set()),
+            discovered_tool_names=ctx.discovered_tool_names | names,
+        )
         async with self._tool_manager_lock:
-            prepared = await tool_manager.for_run_step(
-                replace(
-                    ctx,
-                    loaded_capability_ids=ctx.loaded_capability_ids | ({loaded} if loaded else set()),
-                    discovered_tool_names=ctx.discovered_tool_names | names,
-                )
-            )
+            prepared = await tool_manager.for_run_step(revealed_ctx)
+        if loaded is not None:
+            reject_realtime_gates(group.name for group, _, _ in await gate_catalogs(prepared.toolset, revealed_ctx))
         parameters = resolve_realtime_request_tools(
             ModelRequestParameters(
                 function_tools=prepared.tool_defs,
@@ -3347,7 +3531,13 @@ class RealtimeSession:
         failed: bool = False,
         update: UpdateTools | None = None,
         lookalikes: _LiveLookalikes | None = None,
+        framed: bool = False,
     ) -> None:
+        """Send a tool's result, with a note ahead of it for each lookalike in it, and the announcement if it's due.
+
+        `framed` is whether its content holds a capability part's framed body, which the announcement is for even with
+        no lookalike.
+        """
         lookalikes = lookalikes or []
         if lookalikes and not self._profile.get('context_reaches_tool_result_reply', True):
             # Context sent ahead of the result wouldn't reach the response it asks for, and would wait for the next
@@ -3355,6 +3545,7 @@ class RealtimeSession:
             # for the next note sent as context: inside a tool's result, it would be the tool's text.
             wire_content = [*wire_content, *self._lookalike_notes(lookalikes, preceding=True)]
             lookalikes = []
+            framed = False
         result = ToolResult(
             tool_call_id=call_part.tool_call_id, output=output, content=wire_content or None, failed=failed
         )
@@ -3363,7 +3554,7 @@ class RealtimeSession:
         await self._send_frame(
             *([update] if update is not None else []),
             result,
-            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes)),
+            ahead=lambda: self._notes_ahead(lookalikes, needs_announcement=bool(lookalikes) or framed),
         )
 
     async def _send_failed_result(
@@ -3426,17 +3617,20 @@ class RealtimeSession:
                 # `when_idle` follows every queued `asap` item: the `asap` drain delivers those and
                 # starts a reply, and this priority is retried once that reply completes.
                 return
-            selected = self._pending_messages.pop_priority(priority)
-            for pending in selected:
-                live = _pending_message_text(pending)
-                request = await self._send_text(
-                    live.text,
-                    respond=True,
-                    parts=_pending_message_record(pending),
-                    lookalikes=live.lookalikes,
-                    framed=live.framed,
-                )
-                self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
+            # Each message leaves the queue only as its own send is attempted, so a failed send leaves the ones after it
+            # queued, where the application can still dequeue them or a later drain delivers them.
+            # One dequeued, or given another priority, while an earlier one was sent is no longer taken.
+            for enqueue_id in self._pending_messages.enqueue_ids(priority):
+                for pending in self._pending_messages.pop_priority(priority, (enqueue_id,)):
+                    live = _pending_message_text(pending)
+                    request = await self._send_text(
+                        live.text,
+                        respond=True,
+                        parts=_pending_message_record(pending),
+                        lookalikes=live.lookalikes,
+                        framed=live.framed,
+                    )
+                    self._queue_put(EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=(request,)))
             if priority == 'asap':
                 self._asap_drain_deferred = False
 
@@ -3516,7 +3710,7 @@ class RealtimeSession:
     ) -> None:
         """Run a tool and feed its completion (or failure) back through the queue."""
         try:
-            result_part, content, tools_added = await self._execute_tool(
+            result_part, content, user_parts, tools_added = await self._execute_tool(
                 call_part,
                 validation_done=validation_done,
                 execution_prerequisites=execution_prerequisites,
@@ -3528,8 +3722,22 @@ class RealtimeSession:
         except asyncio.CancelledError:
             # Whatever cancelled it settled the call (see `_stop_tool_calls`).
             raise
+        except _ResultNotSent as e:
+            # The tool returned, but its result didn't go out: history records what it returned, as a standard run
+            # does, and the connection is told the call is unanswered. No failure is sent in its place: the tool
+            # didn't fail.
+            # The application gets the result event as for any return, and the error. With `parallel_ordered_events`,
+            # the event waits for its batch, so the error comes first, as a parked error does ahead of siblings.
+            self._emit_tool_events(
+                self._complete_tool_call(call_part, *e.settled), order_index=order_index, ordered_events=ordered_events
+            )
+            self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
+            self._park_error(e.error)
+            return
         except BaseException as e:
-            result_part = _unsettled_call_return(call_part, e)
+            result_part = replace(
+                _unsettled_call_return(call_part, e), answered_by=self._calls_answered_by.get(call_part.tool_call_id)
+            )
             # Sent before the call is recorded as settled, so the core takes it as a result that went out.
             sent = await self._send_failed_result(call_part, result_part, e)
             self._complete_tool_call(call_part, result_part)
@@ -3546,12 +3754,22 @@ class RealtimeSession:
             self._tool_completion_events.discard(completion)
             # Settled (completed, failed, or cancelled): no longer cancellable by `ToolCallCancelled`.
             self._pending_tool_calls.pop(call_part.tool_call_id, None)
+            self._calls_answered_by.pop(call_part.tool_call_id, None)
         if self._closed:
             # The session closed while this tool ran, so its call already has an interrupted return
             # in history. Reached by a tool that hung up with `close()` and then swallowed the
             # `CancelledError`: recording its result too would leave two returns for one call.
             return
-        events = self._complete_tool_call(call_part, result_part, content, tools_added)
+        self._emit_tool_events(
+            self._complete_tool_call(call_part, result_part, content, user_parts, tools_added),
+            order_index=order_index,
+            ordered_events=ordered_events,
+        )
+        if self._asap_drain_deferred:
+            await self._drain_pending_messages('asap')
+
+    def _emit_tool_events(self, events: list[RealtimeEvent], *, order_index: int, ordered_events: bool) -> None:
+        """Put a settled call's events on the queue, or hold them for `parallel_ordered_events`."""
         if ordered_events:
             # Held until nothing is still running, then released in call order — the graph waits for a
             # whole segment (`ALL_COMPLETED`) and replays it by index for the same reason. The release
@@ -3561,8 +3779,6 @@ class RealtimeSession:
         else:
             for event in events:
                 self._queue_put(event)
-        if self._asap_drain_deferred:
-            await self._drain_pending_messages('asap')
 
     def _tool_task_done(self, task: asyncio.Task[None]) -> None:
         self._background_tasks.discard(task)
@@ -3594,14 +3810,23 @@ class RealtimeSession:
         event: RealtimeCodecEvent,
     ) -> bool:
         """Process one upstream event onto the queue; return `True` to stop the pump (a limit tripped)."""
-        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user.
-        with self._bind_session_user():
+        # Bound for this event alone, so a run a hook or tool it triggers starts inherits the session's user, and the
+        # hooks and tools it runs see the session's context.
+        with self._bind_session_step():
             return await self._handle_pump_event_bound(event)
 
-    def _bind_session_user(self) -> AbstractContextManager[None]:
-        """Make the session's user what a run started in the block inherits."""
+    @contextmanager
+    def _bind_session_step(self) -> Generator[None]:
+        """Make the session's user what a run started in the block inherits, and its context and `wrap_run` values current.
+
+        A session without a context of its own leaves the current run context as it is.
+        """
         ctx = self._tool_manager.ctx
-        return _run_user.bind_user_id(ctx.user_id if ctx is not None else None)
+        with (
+            _run_user.bind_user_id(ctx.user_id if ctx is not None else None),
+            run_step_scope(ctx, self._step_context_values),
+        ):
+            yield
 
     async def _handle_pump_event_bound(
         self,
@@ -3829,11 +4054,15 @@ class RealtimeSession:
         """End the `chat` spans of responses that ended while their close wasn't streamed (receiving stopped mid-frame)."""
         for response_id in list(self._session_instrumentation.chat_spans):
             message, input_messages = self._core.recorded_response(response_id)
-            self._session_instrumentation.end_chat_span(response_id, input_messages, message)
+            self._session_instrumentation.end_chat_span(
+                response_id, input_messages, message, capability_ids=self._capability_ids()
+            )
 
     def _response_closed(self, effect: ResponseClosed) -> None:
         self._frame_lost_response = self._frame_lost_response or effect.status == 'lost'
-        self._session_instrumentation.end_chat_span(effect.response_id, effect.input_messages, effect.message)
+        self._session_instrumentation.end_chat_span(
+            effect.response_id, effect.input_messages, effect.message, capability_ids=self._capability_ids()
+        )
         if effect.message is None:
             return
         # A run step here is one model response, as on a standard run (see `_execute_tool`).
@@ -4007,8 +4236,9 @@ class RealtimeSession:
         source = self._queue_events()
         stream: AsyncIterable[RealtimeEvent] = source
         # The consumer drives this iterator, so the event listeners and stream wrappers it runs are bound to the
-        # session's user while they advance or close, and never across a `yield` to the consumer.
-        with self._bind_session_user():
+        # session's user, with the session's context current, while they advance or close, and never across a
+        # `yield` to the consumer.
+        with self._bind_session_step():
             if self._wrap_event_stream is not None:
                 # The wrapper vocabulary is the `AgentStreamEvent` superset, but a wrapper applied to a
                 # realtime stream must yield the `RealtimeEvent` subset exposed by the session.
@@ -4016,7 +4246,7 @@ class RealtimeSession:
             stream_iterator = aiter(stream)
         try:
             while True:
-                with self._bind_session_user():
+                with self._bind_session_step():
                     try:
                         event = await anext(stream_iterator)
                     except StopAsyncIteration:
@@ -4027,7 +4257,7 @@ class RealtimeSession:
             # cleanup runs, however long that takes.
             self._iterator_active = False
             self._trim_queue()
-            with self._bind_session_user():
+            with self._bind_session_step():
                 await aclose_all((stream_iterator, stream, source))
 
     async def _queue_events(self) -> AsyncIterator[RealtimeEvent]:

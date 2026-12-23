@@ -109,10 +109,16 @@ class Selection:
         The surface supplies the selectable rows: normally just the transcript, or the question
         widget too while it owns the panel. Ordinary editor and status rows remain excluded.
         After a double- or triple-click, both ends widen to the word or line under them; `joins`
-        says which rows wrap on from the row above, as `url_at` reads it. One on an excluded row
-        selects nothing.
+        says which rows wrap on from the row above, as `url_at` reads it. A drag wholly on excluded
+        rows, or a multi-click on one, selects nothing.
         """
-        if self.anchor is None or self.head is None or (self.clicks > 1 and self.anchor[0] >= rows):
+        if (
+            self.anchor is None
+            or self.head is None
+            or rows <= 0
+            or min(self.anchor[0], self.head[0]) >= rows
+            or (self.clicks > 1 and self.anchor[0] >= rows)
+        ):
             return range(0)
         width = frame.width
 
@@ -123,9 +129,7 @@ class Selection:
             return max(row, 0) * width + min(max(column, 0), width - 1)
 
         start, end = (index(cell) for cell in sorted((self.anchor, self.head)))
-        if start % width and frame.chars[start] == WIDE_TAIL:
-            start -= 1  # The right half of a double-width character holds no text; its left half does.
-        span = range(start, end + 1)
+        span = range(_text_cell(frame, start), end + 1)
         if self.clicks > 1:
             return widen(frame, span, rows=rows, joins=joins, within=in_word if self.clicks == 2 else lambda _: True)
         return span
@@ -246,14 +250,13 @@ def url_at(frame: ScreenBuffer, cell: Cell, *, rows: int, joins: Sequence[bool])
     width = frame.width
     if not (0 <= row < rows and 0 <= column < width):
         return None
-    first, last = row, row
-    while first > 0 and _joined(joins, first):
-        first -= 1
-    while last + 1 < rows and _joined(joins, last + 1):
-        last += 1
-    cells = frame.chars[first * width : (last + 1) * width]
-    text = ''.join(cells)
-    offset = len(''.join(cells[: (row - first) * width + column]))
+    clicked = _text_cell(frame, row * width + column)
+    if _padding(frame, clicked, joins):
+        return None
+    first, last = _line_rows(row, rows=rows, joins=joins)
+    before = _text(frame, range(first * width, clicked), joins)
+    text = before + _text(frame, range(clicked, (last + 1) * width), joins)
+    offset = len(before)
     for match in URL.finditer(text):
         url = trim_url(match[0])
         if match.start() <= offset < match.start() + len(url):
@@ -261,6 +264,26 @@ def url_at(frame: ScreenBuffer, cell: Cell, *, rows: int, joins: Sequence[bool])
             below = match.end() == len(text) and last == rows - 1 and _joined(joins, rows)
             return None if above or below else url
     return None
+
+
+def _text_cell(frame: ScreenBuffer, index: int) -> int:
+    """The cell holding the text at `index`: a double-width character's left half for its right half."""
+    return index - 1 if index % frame.width and frame.chars[index] == WIDE_TAIL else index
+
+
+def _line_rows(row: int, *, rows: int, joins: Sequence[bool]) -> tuple[int, int]:
+    """The first and last of the top `rows` that `row`'s line wraps over."""
+    first, last = row, row
+    while first > 0 and _joined(joins, first):
+        first -= 1
+    while last + 1 < rows and _joined(joins, last + 1):
+        last += 1
+    return first, last
+
+
+def _text(frame: ScreenBuffer, cells: range, joins: Sequence[bool]) -> str:
+    """The characters at `cells`, without the blanks wraps before double-width characters leave."""
+    return ''.join(frame.chars[index] for index in cells if not _padding(frame, index, joins))
 
 
 def _joined(joins: Sequence[bool], index: int) -> bool:

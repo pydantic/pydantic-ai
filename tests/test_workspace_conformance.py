@@ -15,7 +15,7 @@ from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
     WorkspaceBackend,
     WorkspaceRef,
-    _host as host_module,
+    _host as host_module,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from tests._timeouts import READINESS_WAIT_TIMEOUT

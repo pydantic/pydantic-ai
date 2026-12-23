@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from collections.abc import Callable
 from typing import overload
 
@@ -34,6 +33,8 @@ else:
 
 class CerebrasProvider(_OpenAISDKProvider):
     """Provider for Cerebras API."""
+
+    credential_env_vars = ('CEREBRAS_API_KEY',)
 
     @property
     def name(self) -> str:
@@ -150,7 +151,7 @@ class CerebrasProvider(_OpenAISDKProvider):
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('CEREBRAS_API_KEY')
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `CEREBRAS_API_KEY` environment variable or pass it via `CerebrasProvider(api_key=...)` '

@@ -29,7 +29,7 @@ from pydantic_ai._utils import get_function_type_hints
 
 from . import _function_schema, _utils, messages as _messages
 from ._json_schema_validation import VALIDATING_PARTIAL_OUTPUT
-from ._run_context import AgentDepsT, RunContext
+from ._run_context import AgentDepsT, RunContext, tool_function_scope
 from .exceptions import ModelRetry, ToolRetryError, UnexpectedModelBehavior, UserError
 from .output import (
     DEFAULT_OUTPUT_TOOL_NAME,
@@ -581,7 +581,10 @@ async def execute_output_function(
         ModelRetry: When `wrap_validation_errors` is False and a `ModelRetry` occurs
     """
     try:
-        return await function_schema.call(args, run_context)
+        # A run the function starts, such as a handoff to another agent, isn't asked about by this run's
+        # `resolve_model_settings`, as with a tool function.
+        with tool_function_scope():
+            return await function_schema.call(args, run_context)
     except ModelRetry as r:
         if wrap_validation_errors:
             # Only text, native and prompted output wrap here: an output *tool* call reaches this
@@ -1144,8 +1147,11 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
             )
             validation_type_adapter = TypeAdapter(response_validation_typed_dict)
 
-        # Really a PluggableSchemaValidator, but it's API-compatible
-        self.validator = cast(SchemaValidator, validation_type_adapter.validator)
+        # Really a PluggableSchemaValidator, but it's API-compatible. The model chose the value, so a `FileUrl` in it
+        # gets the `force_download` that `sanitize_messages` gives one a client submits.
+        self.validator = _function_schema.resetting_file_url_force_download(
+            cast(SchemaValidator, validation_type_adapter.validator)
+        )
         raw_json_schema = json_schema_type_adapter.json_schema(schema_generator=GenerateToolJsonSchema)
         # `Annotated[Model, Field(...)]` renders as a `$ref` to the model with the annotation's own keywords (`title`,
         # `description`, `examples`, ...) beside it, so keep them when `check_object_json_schema` swaps the `$ref`
@@ -1171,7 +1177,7 @@ class ObjectOutputProcessor(BaseObjectOutputProcessor[OutputDataT]):
         validation_context: Any | None = None,
     ) -> dict[str, Any]:
         if isinstance(data, str):
-            data = _utils.strip_markdown_fences(data)
+            data = _utils.strip_markdown_fences(data, allow_partial=allow_partial)
         pyd_allow_partial: Literal['off', 'trailing-strings'] = 'trailing-strings' if allow_partial else 'off'
         token = VALIDATING_PARTIAL_OUTPUT.set(allow_partial)
         try:
@@ -1701,6 +1707,8 @@ class TextFunctionOutputProcessor(TextOutputProcessor[OutputDataT]):
 @dataclass(init=False)
 class OutputToolset(AbstractToolset[AgentDepsT]):
     """A toolset that contains output tools for agent output types."""
+
+    _telemetry_internal = True
 
     _tool_defs: list[ToolDefinition]
     """The tool definitions for the output tools in this toolset."""

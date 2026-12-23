@@ -89,13 +89,13 @@ from ..messages import (
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models import (
-    _conversation_summary_text,  # pyright: ignore[reportPrivateUsage]
     _within_request_download_budget,  # pyright: ignore[reportPrivateUsage]
 )
 from ..models._speech import assistant_speech_text
 from ..models._tool_choice import ResolvedToolChoice
 from ..profiles import DEFAULT_THINKING_TAGS
 from ..tools import ToolDefinition
+from . import _websocket
 from ._utils import (
     SeededNote,
     read_rejected_upgrade,
@@ -605,6 +605,7 @@ async def _seed_request_items(
                 | ModelSettingsDeltaPart()
                 # Rendered into the parts below by `wrap_seeded_system_prompts` before seeding.
                 | CapabilityPart()
+                | CompactionPart()
             ):
                 # System prompts are seeded through session instructions, and tool-availability news
                 # from a prior standard run is stale here: the session advertises its own tools.
@@ -617,11 +618,6 @@ async def _seed_request_items(
                 items.extend(
                     await _seed_user_prompt_items(part, provider_name=provider_name, supports_images=supports_images)
                 )
-            case CompactionPart():
-                if part.content:
-                    items.append(
-                        _message_item('user', [_text_content('input_text', _conversation_summary_text(part.content))])
-                    )
             case SpeechPart():
                 items.extend(
                     _seed_speech_items(
@@ -1221,7 +1217,7 @@ async def connect_openai_protocol(
         if cm is not None:
             previous, cm = cm, None
             await previous.__aexit__(None, None, None)
-        opening = websockets.connect(dial_url(), additional_headers=await dial_headers())
+        opening = _websocket.RealtimeConnect(dial_url(), additional_headers=await dial_headers())
         ws = await opening.__aenter__()
         cm = opening
         created = await expect_event(ws, SESSION_CREATED_EVENT, timeout=handshake_timeout)

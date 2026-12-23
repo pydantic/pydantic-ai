@@ -4,8 +4,6 @@ Give an executor model a way to consult a separate advisor model before it answe
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/advisor/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Advisor: let the model consult a second model
@@ -118,7 +116,7 @@ Pass `local=False` when the consultation must stay inside the executor provider,
 
 The earlier `mode` option still works until pydantic-ai-harness 1.0, with a `HarnessDeprecationWarning`: `mode='native'` is `local=False`, `mode='local'` is `native=False`, and `mode='auto'` is the default.
 
-`max_uses` has the same per-request scope as Anthropic's native tool and resets on the next request. On the local path, a call counts once its arguments validate, even if the consultation then fails. Parallel calls cannot exceed the cap. Without `max_uses`, the run's usage limits bound local consultations within one request.
+`max_uses` has the same per-request scope as Anthropic's native tool and resets on the next request. On the local path, a call counts once its arguments validate, even if the consultation then fails; a call that another capability's hooks stop first doesn't count. A call over the limit gets the limit message as its result without consulting, and the run's usage still counts it as a tool call. Parallel calls cannot exceed the cap. The count is kept per run, and under durable execution in workflow code, so it holds when the calls run in separate activities and is rebuilt when the run is replayed. Without `max_uses`, the run's usage limits bound local consultations within one request.
 
 A callable `max_uses` takes the `RunContext` and returns the limit for each executor request, so a budget shared by several runs can live in `deps`, as in `max_uses=lambda ctx: 5 - ctx.deps.consulted`. The native tool is sent with that limit. The local tool reads it once per request, when the tool is prepared. Below `1`, the native tool is omitted from the request, and the local tool stays visible and returns its limit message. A callable is Python-only, like `output_type`, and should be cheap and deterministic, since it runs for each request and, under durable execution, in workflow code.
 
@@ -173,7 +171,7 @@ During streaming, the executor stream pauses while an advisor consultation runs 
 
 Native advice is compatible with durable execution because it remains part of the executor model request. Local execution cannot yet preserve the same semantics across every durable backend. Temporal and Prefect can checkpoint the returned advice, but changes to the activity-local or task-local `RunUsage` do not merge back into the outer run. DBOS checkpoints each local consultation, so workflow replay reuses the recorded advice.
 
-Under Temporal and Prefect, pass `local=False` with a supported provider. Local execution there, including the default fallback, is unsupported. `Advisor` cannot detect durable runs, because Pydantic AI does not yet expose a public durable-context contract, so it does not reject local execution in them.
+Under Temporal and Prefect, local consultations run and `max_uses` holds, but their usage doesn't count toward the run's usage or its usage limits. Pass `local=False` with a supported provider when consultation usage must count toward the run's usage limits.
 
 ## Pydantic AI references
 

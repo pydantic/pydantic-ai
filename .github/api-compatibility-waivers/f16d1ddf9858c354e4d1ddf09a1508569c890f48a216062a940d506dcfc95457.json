@@ -1,5 +1,0 @@
-{
-  "against": "v2.80.0",
-  "reason": "`ModelFeature` gains `'function_tools'`, so `ModelFeatureUnsupportedError.feature` can name it when a model's profile sets `supports_tools=False`. Adding a member widens the `Literal`: every existing value stays valid, and only code that matches `feature` exhaustively sees a new case.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/14867"
-}

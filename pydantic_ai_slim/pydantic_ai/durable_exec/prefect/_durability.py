@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, cast
@@ -11,12 +11,10 @@ from prefect import task
 from prefect.context import FlowRunContext, TaskRunContext
 from prefect.utilities.hashing import hash_objects
 
+from pydantic_ai._request_settings import resolve_request_settings
 from pydantic_ai._utils import now_utc
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities.abstract import (
-    WrapRunHandler,
-    _RunIdInputsFactory,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.capabilities.abstract import _RunIdInputsFactory  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability, conversation_id_from_run_id
 from pydantic_ai.durable_exec._codec import IDENTITY_CODEC
 from pydantic_ai.durable_exec._operation import (
@@ -27,10 +25,9 @@ from pydantic_ai.durable_exec._operation import (
 )
 from pydantic_ai.durable_exec._operation_backend import DurableOperationBackend
 from pydantic_ai.durable_exec._spec import DurabilityEngineSpec
-from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model
-from pydantic_ai.run import AgentRunResult
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import ToolsetTool
 
@@ -38,6 +35,7 @@ from ._cache_policies import _cacheable_value  # pyright: ignore[reportPrivateUs
 from ._external_events import PrefectExternalEventWaiter
 from ._model import _stamp_response_provenance  # pyright: ignore[reportPrivateUsage]
 from ._operation_backend import PrefectOperationBackend, PrefectOperationConfig
+from ._request_settings import dispatch_request_settings, dispatched_request_settings
 from ._sequence import next_flow_sequence
 from ._toolset import with_non_retryable_errors
 from ._types import TaskConfig, default_task_config
@@ -194,10 +192,9 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
             key, sequence
         )
 
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Wait for external events in the flow, durably, instead of refusing them."""
-        with external_event_scope(PrefectExternalEventWaiter(self.name)) if self.in_durable_context else nullcontext():
-            return await super().wrap_run(ctx, handler=handler)
+    def external_event_waiter(self) -> PrefectExternalEventWaiter:
+        """Wait for external events durably, with a flow run input the flow polls for."""
+        return PrefectExternalEventWaiter(self.name)
 
     async def _replay_stable_token(self, ctx: RunContext[AgentDepsT]) -> str | None:
         # Only a `DurableWorkspace` asks, and it exists only inside a flow.
@@ -249,3 +246,16 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _stamp_response(self, response: ModelResponse, messages: list[ModelMessage]) -> None:
         _stamp_response_provenance(response, messages)
+
+    @asynccontextmanager
+    async def _model_request_dispatch_scope(self, ctx: RunContext[AgentDepsT], model: Model) -> AsyncGenerator[None]:
+        # Prefect computes the task's cache key before the task runs, so the settings are resolved here, in the flow,
+        # for the key to include their digest, and handed to the task without becoming one of its parameters.
+        with dispatch_request_settings(await resolve_request_settings(ctx, model)):
+            yield
+
+    async def _unit_request_settings(self, ctx: RunContext[AgentDepsT], model: Model) -> ModelSettings | None:
+        dispatched = dispatched_request_settings()
+        # Every model request task is dispatched in `_model_request_dispatch_scope`, in the flow's process.
+        assert dispatched is not None
+        return dispatched.settings

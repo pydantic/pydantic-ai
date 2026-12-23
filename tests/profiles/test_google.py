@@ -323,6 +323,7 @@ def test_model_profile_image_model():
         ('gemini-4-carbon', False),
         ('gemini-4-hydrogen', False),
         ('gemini-4-neon', False),
+        ('gemini-helium', True),
         # `gemini-3.1-flash-lite-image` does accept `MINIMAL` — its levels are `minimal, high`.
         ('gemini-3.1-flash-lite-image', True),
         ('gemini-3-flash-preview', True),
@@ -353,6 +354,7 @@ def test_model_profile_minimal_thinking_level_matches_model_prefix():
         ('gemini-4-carbon', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
         ('gemini-4-hydrogen', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
         ('gemini-4-neon', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+        ('gemini-helium', frozenset(('MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
         ('gemma-4-31b-it', frozenset(('MINIMAL', 'HIGH'))),
         ('gemma-4-26b-a4b-it', frozenset(('MINIMAL', 'HIGH'))),
         # Models supporting the default levels carry no level set.

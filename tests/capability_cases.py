@@ -8,9 +8,11 @@ or why it can't run offline (`Unbuildable`). The suites that run over every capa
 here: `tests/test_history_append_only.py` and `tests/test_capability_combine.py`, and their Harness twins. A case
 whose `calls` run its tools is also run by the `CONTRACTS` at the end of this module, which
 `tests/harness/test_capability_contracts.py` checks, and under each durable engine, by
-`tests/harness/test_durable_tool_io.py` (DBOS) and `tests/harness/test_durable_temporal_replay.py` (Temporal),
-which check the units its calls record against its `durable_steps`. A case whose capability contributes a toolset
-or a tool hook declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
+`tests/harness/test_durable_tool_io.py` (DBOS), `tests/harness/test_durable_temporal_replay.py` (Temporal),
+`tests/harness/test_durable_prefect.py` (Prefect), `tests/harness/test_durable_aws_lambda.py` (AWS Lambda),
+`tests/harness/test_durable_absurd.py` (Absurd) and `tests/harness/test_durable_pgtask.py` (pgtask), which check the
+units its calls record against its `durable_steps`. A case whose capability contributes a toolset or a tool hook
+declares `calls`, or an exemption from `DECLARES_CALLS` with its reason. A public capability's calls
 are defined once, in `pydantic_ai.capabilities.conformance.CALLS` (`pydantic_ai_harness.conformance.CALLS` for
 Pydantic AI Harness), which a third-party durable engine's suite runs, and its case refers to them; only a case
 whose calls need a stand-in from the tests defines its calls here.
@@ -29,10 +31,11 @@ import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
+from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, TypeGuard, cast, get_args
+from typing import Any, Literal, TypeGuard, assert_never, cast, get_args
 from unittest.mock import patch
 
 import httpx2
@@ -52,6 +55,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelFromCredentials,
     ModelInstructions,
     NativeCompaction,
     NativeTool,
@@ -75,10 +79,12 @@ from pydantic_ai.capabilities import (
     XSearch,
     conformance,
 )
+from pydantic_ai.capabilities._context_state import ContextState
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.conformance import CALLS, Calls, ScenarioRun
 from pydantic_ai.durable_exec.conformance import Recovery, Support
 from pydantic_ai.messages import (
+    Authority,
     BinaryContent,
     FileUrl,
     ModelMessage,
@@ -204,10 +210,11 @@ class Unbuildable:
 class DurableSteps:
     """The durable units a case's calls record under each engine, in the order they record them.
 
-    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS` and
-    `DURABLE_TEMPORAL` fail when a case records anything else. The run's own model requests are left out, as
-    every case makes one per call, one per follow-up its calls' `follow_ups` counts, and one to answer. A case
-    whose tools do no I/O through a durable unit records nothing, which is checked too.
+    The names are persisted: a workflow recorded by one release replays by them in the next, so `DURABLE_DBOS`,
+    `DURABLE_TEMPORAL`, `DURABLE_PREFECT`, `DURABLE_AWS_LAMBDA`, `DURABLE_ABSURD` and `DURABLE_PGTASK` fail when a case
+    records anything else. The run's own model requests are left out, as every case makes one per call, one per
+    follow-up its calls' `follow_ups` counts, and one to answer. A case whose tools do no I/O through a durable unit
+    records nothing, which is checked too.
     """
 
     dbos: tuple[str, ...] = ()
@@ -217,6 +224,23 @@ class DurableSteps:
     """Temporal activity names, without the `agent__<agent name>__` prefix: `toolset__<toolset id>__call_tool` for a
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
+    prefect: tuple[str, ...] = ()
+    """Prefect task names, without the `<agent name>__` prefix of a task named after the agent (such as a workspace's
+    `workspace_create_token`): `Call Tool: <tool name>` for a function tool, `Capability: <id>.<operation>` for a
+    `durable_operation`, and `Get MCP Tools: <toolset id>`, `Get MCP Instructions: <toolset id>` and
+    `Call MCP Tool: <tool name>` for an MCP server."""
+    aws_lambda: tuple[str, ...] = ()
+    """AWS Lambda step names, without the `<agent name>__` prefix: `function_toolset__<toolset id>.call_tool:<tool
+    name>` for a function tool, `capability__<id>.<operation>` for a `durable_operation` or a workspace call, and
+    `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    absurd: tuple[str, ...] = ()
+    """Absurd step names, without the `<agent name>__` prefix or the `#<n>` that tells a step's repeats apart:
+    `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
+    `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
+    pgtask: tuple[str, ...] = ()
+    """pgtask step names, without the `<agent name>__` prefix or the occurrence that tells a step's repeats apart:
+    `function_toolset__<toolset id>.call_tool:<tool name>` for a function tool, `capability__<id>.<operation>` for a
+    `durable_operation` or a workspace call, and `mcp_server__<toolset id>.<operation>` for an MCP server."""
     streams: bool = False
     """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
     are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
@@ -224,6 +248,53 @@ class DurableSteps:
     requests: tuple[str, ...] = ()
     """The requests the calls make, as the built-in engines' suites count them in `REQUESTS`, one entry per time made:
     a case's stand-in that stops making its request then fails its cells, instead of passing with nothing to repeat."""
+
+    def for_engine(
+        self, engine: Literal['dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask']
+    ) -> tuple[str, ...]:
+        """The units the calls record under `engine`."""
+        match engine:
+            case 'dbos':
+                return self.dbos
+            case 'temporal':
+                return self.temporal
+            case 'prefect':
+                return self.prefect
+            case 'aws_lambda':
+                return self.aws_lambda
+            case 'absurd':
+                return self.absurd
+            case 'pgtask':
+                return self.pgtask
+            case _:
+                assert_never(engine)
+
+
+Channel = Literal['instructions', 'tool_definitions', 'tool_returns', 'capability_parts']
+"""Where a stream reaches the model: the instruction blocks, the tools it is offered, the returns of the tools it
+called, or the capability parts enqueued into the conversation."""
+
+SourceKind = Literal['operator', 'workspace', 'tool-result', 'user', 'model', 'imported', 'capability']
+"""Who wrote a stream's text, as a `CapabilityPartSource`'s `source_kind` names them. Text a capability sends in
+a channel other than `'capability_parts'` has the author the channel gives it: the application's own code for
+instructions and tool definitions, a tool for a tool return."""
+
+
+@dataclass(frozen=True)
+class Stream:
+    """One kind of text a capability writes to the model, and the authority it carries by default.
+
+    Every field but `unsent` is required, so an incomplete declaration is a type error rather than a gap C7 finds.
+    """
+
+    channel: Channel
+    author: SourceKind
+    authority: Authority
+    """The most authority the stream reaches the model with when nothing is configured, which C7 checks."""
+    override: str | None
+    """The `__init__` argument that sets `authority`, such as `'feedback_authority'`, or `None` while it has none."""
+    unsent: str | None = None
+    """Why a plain run of the case's calls can't send the stream, which C7 then doesn't require it to."""
 
 
 @dataclass(frozen=True)
@@ -241,6 +312,9 @@ class CapabilityCase:
     calls: conformance.Calls | None = None
     """Calls that run its tools, for the contracts and suites that call them: the public ones, from `CALLS`, unless
     they need a stand-in from the tests."""
+    streams: tuple[Stream, ...] | None = None
+    """Every kind of text it writes to the model, for C7: `()` for a capability that writes none, `None` while its
+    streams are undeclared, which `DECLARES_STREAMS` exempts until they are."""
     durable_steps: DurableSteps = DurableSteps()
     """What the calls record under each durable engine, run one per response."""
     foreground_under: tuple[Engine, ...] = ()
@@ -376,14 +450,50 @@ def _mcp_server() -> FastMCP[None]:
     return server
 
 
+def lowered(calls: Calls) -> Calls:
+    """`calls` as they run when their capability is lowered to `'none'`, which can offer its tools through a different
+    tool, such as `MCP`'s bridge: the public `CALLS` run them as they're named natively."""
+    return next(
+        (LOWERED_CALLS[name] for name, public in CALLS.items() if public is calls and name in LOWERED_CALLS), calls
+    )
+
+
+def _lowerable_mcp(_: Path) -> list[AbstractCapability[None]]:
+    """`CALLS['MCP']`'s server, with the capability `id` that names its bridge tool at `'none'`."""
+    server: FastMCP[None] = FastMCP('extra', instructions='Extra server instructions.')
+
+    @server.tool()
+    def extra_tool() -> str:
+        return 'extra'
+
+    return [MCP(local=MCPToolset(server, id='extra'), id='extra')]
+
+
+LOWERED_CALLS: dict[str, Calls] = {
+    'MCP': replace(
+        CALLS['MCP'],
+        made=(('call_mcp_c8dee78f_tool', {'tool_name': 'extra_tool', 'args_json': '{}'}),),
+        build=_lowerable_mcp,
+    ),
+}
+"""The public calls that run differently once lowered to `'none'`, by capability: the tests' own, so the public `CALLS`
+stay as they are."""
+
+
 def _no_op_tool() -> str:
     """Do nothing."""
     return 'ok'  # pragma: no cover
 
 
-ECHO_STEPS = DurableSteps(temporal=('toolset__echo__call_tool',))
-"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only Temporal's activity
-for it."""
+ECHO_STEPS = DurableSteps(
+    temporal=('toolset__echo__call_tool',),
+    prefect=('Call Tool: echo',),
+    aws_lambda=('function_toolset__echo.call_tool:echo',),
+    absurd=('function_toolset__echo.call_tool:echo',),
+    pgtask=('function_toolset__echo.call_tool:echo',),
+)
+"""What a call to the `echo` tool records under each durable engine: `echo` does no I/O, so only the activity Temporal
+runs it in, the task Prefect does, and the step AWS Lambda, Absurd and pgtask do."""
 
 
 def _keep_history(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -555,6 +665,7 @@ CASES: dict[str, CapabilityCase] = {
         ),
         calls=CALLS['Instrumentation'],
         durable_steps=ECHO_STEPS,
+        streams=(),
     ),
     'ReinjectSystemPrompt': CapabilityCase(
         Combines(
@@ -679,7 +790,18 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             dbos=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
             temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
+            prefect=('Get MCP Tools: extra', 'Call MCP Tool: extra_tool'),
+            aws_lambda=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            absurd=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
+            pgtask=('mcp_server__extra.get_tools', 'mcp_server__extra.call_tool'),
         ),
+    ),
+    'ContextState': CapabilityCase(
+        Anonymous(
+            'internal: `@agent.state` builds one per key; two with different keys state two streams, and with the '
+            'same key the later one wins'
+        ),
+        build=lambda _: ContextState(key='ui_state', value=lambda ctx: {'items': ['milk']}, authority='user'),
     ),
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),
@@ -709,13 +831,28 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('receives the lower-precedence model; chaining is designed'),
         build=lambda _: SelectModel(_keep_model),
     ),
+    'ModelFromCredentials': CapabilityCase(
+        Anonymous('each instance walks its own chain of usable candidates, as `ModelFallback` does'),
+        # A `Model` instance is always usable; the step's model answers, so it's never sent anything.
+        build=lambda _: ModelFromCredentials(TestModel()),
+        # It only chooses the step's model: no text reaches the model from it.
+        streams=(),
+    ),
     'ModelFallback': CapabilityCase(
         Anonymous('each instance walks its own chain; the innermost handles a failure first'),
         # Built alone, the step's model answers, so this fallback model is never sent anything. Its `calls` make
         # the step's model unavailable for the first request, so their fallback makes the call.
         build=lambda _: ModelFallback(TestModel()),
         calls=CALLS['ModelFallback'],
-        durable_steps=ECHO_STEPS,
+        # Prefect, AWS Lambda, Absurd and pgtask name a model request's unit after its model, so the fallback model's
+        # request is a unit of its own.
+        durable_steps=DurableSteps(
+            temporal=ECHO_STEPS.temporal,
+            prefect=('Model Request: conformance:fallback', *ECHO_STEPS.prefect),
+            aws_lambda=('model.request.conformance:fallback', *ECHO_STEPS.aws_lambda),
+            absurd=('model.request.conformance:fallback', *ECHO_STEPS.absurd),
+            pgtask=('model.request.conformance:fallback', *ECHO_STEPS.pgtask),
+        ),
     ),
     'RetryOnModelErrors': CapabilityCase(
         Anonymous(
@@ -750,11 +887,13 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per `ToolSelector`; several selectors compose'),
         calls=CALLS['SetToolMetadata'],
         durable_steps=ECHO_STEPS,
+        streams=(),
     ),
     'IncludeToolReturnSchemas': CapabilityCase(
         Anonymous('one per `ToolSelector`; several selectors compose'),
         calls=CALLS['IncludeToolReturnSchemas'],
         durable_steps=ECHO_STEPS,
+        streams=(Stream('tool_definitions', 'operator', 'operator', None),),
     ),
     'DeferredCapabilityLoader': CapabilityCase(Anonymous('auto-injected only when absent')),
     'PendingMessageDrainCapability': CapabilityCase(Anonymous('auto-injected only when absent')),
@@ -969,6 +1108,53 @@ vacuously. An exemption says why the tools can't run offline; one whose reason s
 case still to be backfilled, which `test_pending_calls_backfill` counts.
 """
 
+PENDING_STREAMS = 'pending: C7 backfill'
+"""How an exemption from `declares_streams` starts: the capability's streams are still to be declared."""
+
+_PENDING_STREAMS = tuple(
+    """
+    Advisor AnnounceCurrentTime AnnounceWorkingDirectory AnthropicCompaction ApprovalReviewer AskUser
+    AzureDurableTaskDurability BackgroundTools BenchmarkInstructions BoxLiteSandbox BoxdSandbox BrowserUse
+    BubblewrappedWorkspace Caching Capability CapabilityCreation Citations ClampOversizedMessages ClearToolResults
+    CodeMode Coder CombinedCapability CompactOnRequest CompactionThreshold ComputerUse ConversationSearch
+    ConvertFiles DayAI DaytonaSandbox DeduplicateFileReads DelegatedTask DelegationReports DenyUnanswered DetectLoops
+    DockerContainer DynamicCapability DynamicOutput E2BSandbox ExaAgent ExaSearch FallbackCompaction FileSystem
+    FileUnderstanding GitHub Goal Grain HandleDeferredToolCalls Hooks IPythonCodeMode ImageGeneration
+    InContextCompaction InputGuardrail KeenableSearch KubernetesSandbox LabelCrossModelHistory Linear LocalStack
+    LocalWorkspace LogfireMCP MCP Macroscope ManagedPrompt ModalSandbox ModelFallback ModelInstructions
+    NativeCompaction NativeTool Notion OpenAICompaction OpenSandbox Ordinal OutputGuardrail Peers Permissions
+    Pixeltable PlanMode PlanModeGuard PlaywrightBrowser PostHog PrefixTools PrepareOutputTools PrepareTools
+    ProcessEventStream ProcessHistory PromptInjectionDefender PruneToolResults PydanticAIDocs Pylon
+    RaiseContentFilterError ReinjectSystemPrompt RelevanceCompaction RenderSandbox RepairToolArguments RepoContext
+    ReportContextUsage ReportStaleFiles ReportToolErrors RequireVerification Researcher ResetCompaction
+    ResolveModelId RetryOnModelErrors SelectModel Shell ShellJobReports Skills Slack SlidingWindowCompaction
+    SmartSearch SmolSandbox SpendLimits SpritesSandbox StackOne StepPersistence StreamGuardrail SubAgents
+    SummarizingCompaction Thinking TieredCompaction Timers ToolBridge ToolBudgets ToolCallJudge ToolGuardrail
+    ToolOutputLimits ToolSearch Toolset TrajectoryJudge UseThreadExecutor WarnNearLimits WarnOnCacheBusts WebFetch
+    WebSearch WorkLog WrapUpAtLimits WrapperCapability XSearch YouResearch YouSearch
+    """.split()
+)
+"""The cases whose `streams` are still to be declared: a PR that declares one removes it from here."""
+
+DECLARES_STREAMS = Contract(
+    'declares_streams',
+    applies=_buildable,
+    exempt=dict.fromkeys(_PENDING_STREAMS, Exempt(PENDING_STREAMS)),
+)
+"""C7: every capability declares `streams`, the kinds of text it writes to the model and the authority of each.
+
+`()` says it writes none. One whose reason starts with `PENDING_STREAMS` is a case still to be declared, which
+`test_pending_streams_backfill` counts.
+"""
+
+SENDS_ONLY_ITS_STREAMS = Contract('sends_only_its_streams', applies=lambda _, case: case.streams is not None)
+"""C7: a run of the case's `calls` (one plain turn for a case without) sends the model nothing in a channel, or from
+an author, its `streams` doesn't declare, and nothing with more authority than the stream declares.
+
+A part no channel covers, such as plain user text the capability enqueues or a system prompt a hook adds only to the
+request, fails too. So does a declared stream the run never sends, unless it carries an `unsent` reason.
+"""
+
 SINK = Contract('sink', applies=lambda _, case: case.calls is not None)
 """C2: lowered to `with_authority('none')`, a capability's calls send none of its text as a system message, leave no
 system message in the history, and every `ModelResponse` in the history is one the model returned.
@@ -1017,15 +1203,7 @@ generator (`scripts/durable_exec_support.py`) read them. An engine that doesn't 
 measured elsewhere. Importing a table imports its engine's SDK, through its package.
 """
 
-PENDING_ENGINES: tuple[Engine, ...] = (
-    'prefect',
-    'aws_lambda',
-    'absurd',
-    'pgtask',
-    'azure_durable_task',
-    'render',
-    'hatchet',
-)
+PENDING_ENGINES: tuple[Engine, ...] = ('azure_durable_task', 'render', 'hatchet')
 """The engines that don't run `DurableEngineSuite` yet, whose tables list only what is measured elsewhere.
 
 It may only shrink, which `test_every_durability_capability_has_a_suite` pins: a new engine joins with a suite.
@@ -1038,6 +1216,7 @@ UNTESTED_ISSUE = 12291
 Scenario = Literal[
     'BackgroundTools.runs_in_background',
     'BackgroundTools.survives_approval_wait',
+    'BackgroundTools.reports_in_call_order',
     'RunContext.emit_from_tool',
     'RunContext.enqueue_from_tool',
     'RunContext.emit_in_unit',
@@ -1056,6 +1235,8 @@ table has a cell for each that it doesn't support. What each scenario checks:
 - `BackgroundTools.survives_approval_wait`: while that call is still running, the model calls a tool that needs
   approval, which a `HandleDeferredToolCalls` handler that takes a resume token answers mid-run. The call keeps
   running across the wait, without the run suspending, and its result arrives.
+- `BackgroundTools.reports_in_call_order`: the model calls two background tools in one response, and the second
+  finishes first. Their results still arrive in the order the model called them.
 - `RunContext.*`: `ctx.emit` and `ctx.enqueue` from a function tool, from inside a durable unit (a
   `@durable_operation`), and from a hook. What the run observes, its custom and capability events and enqueued
   messages, must be the same after recovery or replay, each once. The public `SCENARIO_RUNS`
@@ -1279,6 +1460,54 @@ Temporal runs a function tool in an activity named after its toolset's `id`, whi
 replays is the workflow code around it: hooks, instructions and workflow-side tools.
 """
 
+DURABLE_PREFECT = Contract(
+    'durable_prefect', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('prefect')
+)
+"""D1: in a Prefect flow, a case's calls run the tasks its `durable_steps.prefect` lists, and retrying the flow run
+returns their recorded results, without a request. `TestPrefect` (`tests/harness/test_durable_prefect.py`) checks it.
+Its exemptions are the cases Prefect's support table marks `refused` or `broken`.
+
+Prefect runs a function tool in a task named after the tool (`Call Tool: <tool name>`), and only for a toolset with an
+`id`, which is what makes its tools durable. What a retry runs again is the flow code around the tasks: hooks,
+instructions and flow-side tools.
+"""
+
+DURABLE_AWS_LAMBDA = Contract(
+    'durable_aws_lambda', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('aws_lambda')
+)
+"""D1: in an AWS Lambda durable execution, a case's calls record the steps its `durable_steps.aws_lambda` lists, and
+replaying the recorded checkpoints, as a re-invocation does, serves their results without a request. `TestAWSLambda`
+(`tests/harness/test_durable_aws_lambda.py`) checks it. Its exemptions are the cases AWS Lambda's support table marks
+`refused` or `broken`.
+
+AWS Lambda runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what
+a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers.
+"""
+
+DURABLE_ABSURD = Contract(
+    'durable_absurd', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('absurd')
+)
+"""D1: in an Absurd task, a case's calls record the checkpoints its `durable_steps.absurd` lists, and a retry of the
+task, which Absurd runs again from its stored checkpoints, serves their results without a request. `TestAbsurd`
+(`tests/harness/test_durable_absurd.py`) checks it. Its exemptions are the cases Absurd's support table marks
+`refused` or `broken`.
+
+Absurd runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what a
+retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
+"""
+
+DURABLE_PGTASK = Contract(
+    'durable_pgtask', applies=lambda _, case: case.calls is not None, exempt=_EngineExemptions('pgtask')
+)
+"""D1: in a pgtask task, a case's calls record the checkpoints its `durable_steps.pgtask` lists, and a retry of the
+task, which pgtask runs again from its stored checkpoints, serves their results without a request. `TestPGTask`
+(`tests/harness/test_durable_pgtask.py`) checks it. Its exemptions are the cases pgtask's support table marks
+`refused` or `broken`.
+
+pgtask runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what a
+retry runs again is the task handler's code around the steps: hooks, instructions and event handlers.
+"""
+
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
 """A capability's class declares a default `id`, as `_declares_default_id` reads it, exactly when its `combine`
 policy says two of it are one: `Combines` and `Narrows` declare one, so two meet and `combine` resolves them;
@@ -1299,6 +1528,12 @@ CONTRACTS = (
     SINK,
     DURABLE_DBOS,
     DURABLE_TEMPORAL,
+    DURABLE_PREFECT,
+    DURABLE_AWS_LAMBDA,
+    DURABLE_ABSURD,
+    DURABLE_PGTASK,
     DEFAULT_ID_MATCHES_COMBINE,
+    DECLARES_STREAMS,
+    SENDS_ONLY_ITS_STREAMS,
 )
 """Every contract, so a meta-test can check each one's exemptions."""

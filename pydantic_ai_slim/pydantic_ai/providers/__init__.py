@@ -7,6 +7,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import functools
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from types import TracebackType
@@ -91,6 +92,18 @@ class Provider(ABC, Generic[InterfaceClient]):
         # it's first used; deferring creation until first access ensures it binds to the correct
         # running loop and avoids issues with Temporal's workflow sandbox.
         return anyio.Lock()
+
+    credential_env_vars: ClassVar[tuple[str, ...]] = ()
+    """The environment variables this provider reads its API key from, in order.
+
+    Declared only when the key alone is enough to use the provider. Empty when it also needs an endpoint or account,
+    or authenticates another way, like a cloud credential chain or a local server.
+    """
+
+    @classmethod
+    def credential_from_env(cls) -> str | None:
+        """The value of the first of `credential_env_vars` that's set and non-empty."""
+        return next((value for name in cls.credential_env_vars if (value := os.getenv(name))), None)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -297,9 +310,16 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
     # Gateway URL route value (e.g. `google-vertex`) is a separate concern
     # handled by `_gateway_route` in `providers/gateway.py`.
     if provider.startswith('gateway/'):
-        from .gateway import normalize_gateway_provider
+        from .gateway import (
+            _openai_provider_cls,  # pyright: ignore[reportPrivateUsage]
+            normalize_gateway_provider,
+        )
 
+        route = provider
         provider = normalize_gateway_provider(provider)
+        if provider == 'openai-chat':
+            # An OpenAI Chat route can have its own provider class, like `doubleword` with its model profiles.
+            return _openai_provider_cls(route)
 
     match provider:
         case 'openai' | 'openai-chat' | 'openai-responses' | 'openai-decisions':
@@ -314,10 +334,18 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .openai_chatgpt import OpenAIChatGPTProvider
 
             return OpenAIChatGPTProvider
+        case 'claude-agent':
+            from .claude_agent import ClaudeAgentProvider
+
+            return ClaudeAgentProvider
         case 'deepseek':
             from .deepseek import DeepSeekProvider
 
             return DeepSeekProvider
+        case 'deepgram':
+            from .deepgram import DeepgramProvider
+
+            return DeepgramProvider
         case 'openrouter' | 'openrouter-decisions':
             from .openrouter import OpenRouterProvider
 

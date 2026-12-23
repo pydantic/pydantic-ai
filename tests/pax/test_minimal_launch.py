@@ -282,7 +282,7 @@ class TestMinimal:
         def rebuild(factory: Callable[[], object]) -> object:
             return factory()
 
-        monkeypatch.setattr('pydantic_ai_pax.app.reload_clai', rebuild)
+        monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', rebuild)
         store = SettingsStore(tmp_path / 'config.db')
         store.save_plugin(SCANNER)
         text = await _start(

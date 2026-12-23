@@ -70,7 +70,7 @@ def check_installed(name: str) -> None:
             # Core imports the chat model's OpenAI SDK only when it builds the model; `cloudflare-decisions:` needs none.
             import_module('pydantic_ai.models.cloudflare')
     except ValueError:
-        return  # Not a core provider, like Pax's own `vllm:`; the turn resolves or reports it.
+        return  # Not a core provider, like Pax's own `openai-compatible:`; the turn resolves or reports it.
     except ImportError as exc:
         where = f'the Python Pax runs on ({sys.executable})'
         # Core's error names the `pydantic-ai-slim` extra, which differs from the prefix for `gateway/groq` and the like.

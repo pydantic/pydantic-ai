@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Generator
-from contextlib import closing, contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from functools import cache
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from keyring.errors import InitError, KeyringError, KeyringLocked, NoKeyringError, PasswordDeleteError, PasswordSetError
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_pax.config.private_files import write_private as _write_private
+from pydantic_ai_pax.config.private_files import file_lock, write_private as _write_private
 from pydantic_ai_pax.paths import config_dir
 
 _SERVICE = 'pydantic-ai-pax'
@@ -146,7 +146,7 @@ def has_credentials(*, account: str) -> bool:
     if '@' in account or account in _NO_OLDER_ENTRY:
         return False
     try:
-        found = load_codex_credentials(account=account) is not None
+        found = load_credentials(account=account) is not None
     except (KeyringError, UserError):
         return False  # A locked keyring or a lost key: look again next time.
     if not found:
@@ -160,16 +160,26 @@ PLUGIN_KEY_PREFIX = 'plugin-key-'
 
 def profile_accounts() -> list[str]:
     """Saved `PROVIDER@PROFILE` accounts, read from file names alone; nothing is decrypted."""
-    paths = credentials_path(account='').parent.glob('credentials-*@*')
-    names = {path.stem.removeprefix('credentials-') for path in paths if path.suffix in ('.enc', '.json')}
-    return sorted(name.replace(_SLASH, '/') for name in names)
+    return _accounts('*@*')
 
 
 def plugin_key_accounts() -> list[str]:
     """Saved third-party `KeySlot` accounts, read from file names alone; nothing is decrypted."""
-    paths = credentials_path(account='').parent.glob(f'credentials-{PLUGIN_KEY_PREFIX}*')
+    return _accounts(f'{PLUGIN_KEY_PREFIX}*')
+
+
+def _accounts(pattern: str) -> list[str]:
+    paths = credentials_path(account='').parent.glob(f'credentials-{pattern}')
     names = {path.stem.removeprefix('credentials-') for path in paths if path.suffix in ('.enc', '.json')}
-    return sorted(names)
+    return sorted(name.replace(_SLASH, '/') for name in names)
+
+
+def storage_summary(*, account: str) -> str:
+    """Where `account`'s credentials were just saved, as a sentence. Blocking."""
+    # A keyring save removes the file, so its presence means the fallback was used.
+    if (path := credentials_path(account=account)).exists():
+        return f'No OS keyring is available; credentials are saved in plaintext at {path}.'
+    return 'Credentials saved in the OS credential store.'
 
 
 def write_private(*, path: Path, value: str, replace: bool = True) -> None:
@@ -179,20 +189,33 @@ def write_private(*, path: Path, value: str, replace: bool = True) -> None:
     _write_private(path, value, replace=replace)
 
 
+_held = threading.local()
+"""The accounts this thread holds the lock for, so a save inside a caller's lock does not wait on itself."""
+
+
 @contextmanager
 def credential_lock(*, account: str, busy: str) -> Generator[None]:
     """Serialize one account's read-modify-write across processes; the SQLite lock file holds no secrets.
 
-    `busy` is the error shown when the lock cannot be taken, so it can name what to close.
+    Reentrant per thread. `busy` is the error shown when the lock cannot be taken, so it can name what to close.
     """
-    path = credentials_path(account=account).with_suffix('.lock')
-    path.parent.mkdir(parents=True, exist_ok=True)
+    held: set[str] = _held.__dict__.setdefault('accounts', set())
+    if account in held:
+        yield
+        return
     try:
-        with closing(sqlite3.connect(path, timeout=20)) as connection, connection:
-            connection.execute('BEGIN IMMEDIATE')
-            yield
+        with file_lock(credentials_path(account=account).with_suffix('.lock')):
+            held.add(account)
+            try:
+                yield
+            finally:
+                held.discard(account)
     except sqlite3.Error:
         raise UserError(busy) from None
+
+
+def _account_lock(account: str) -> AbstractContextManager[None]:
+    return credential_lock(account=account, busy=f'Another Pax process is updating the {account} login. Try again.')
 
 
 @cache
@@ -255,10 +278,11 @@ def _decrypt(path: Path) -> str:
     )
 
 
-def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
+def load_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None) -> str | None:
     """Read the encrypted file, a login saved per keyring entry by an older Pax, or the plaintext fallback."""
     encrypted, plaintext = _files(account=account, fallback=fallback)
     reason: Exception | None = None
+    seen = _modified(plaintext)
     try:
         if encrypted.is_file():
             return _decrypt(encrypted)
@@ -266,7 +290,7 @@ def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = N
     except _NO_KEYRING as exc:
         root, reason = None, exc
     if root is not None:
-        return _migrate(root=root, account=account, encrypted=encrypted, plaintext=plaintext)
+        return _migrate(root=root, account=account, encrypted=encrypted, plaintext=plaintext, seen=seen)
     if reason is not None and encrypted.is_file():
         _warn_once(
             _ENCRYPTED_SKIPPED_WARNED,
@@ -280,19 +304,23 @@ def load_codex_credentials(*, account: str = _ACCOUNT, fallback: Path | None = N
     return plaintext.read_text(encoding='utf-8')
 
 
-def save_codex_credentials(*, value: str, account: str = _ACCOUNT, fallback: Path | None = None) -> None:
-    """Encrypt to a file and drop any other copy; write the plaintext file only when no usable keyring exists."""
+def save_credentials(*, value: str, account: str = _ACCOUNT, fallback: Path | None = None) -> None:
+    """Encrypt to a file and drop any other copy; write the plaintext file only when no usable keyring exists.
+
+    Holds the account's lock, so a save in another storage mode cannot delete the copy this one writes.
+    """
     encrypted, plaintext = _files(account=account, fallback=fallback)
-    try:
-        cipher = _create_cipher()
-    except _NO_KEYRING as exc:
-        _warn_plaintext_fallback(exc)
-        write_private(path=plaintext, value=value)
-        encrypted.unlink(missing_ok=True)  # Loads read it first once the keyring unlocks.
-        return
-    write_private(path=encrypted, value=cipher.encrypt(value.encode()).decode())
-    _delete_keyring(account=account)
-    plaintext.unlink(missing_ok=True)
+    with _account_lock(account):
+        try:
+            cipher = _create_cipher()
+        except _NO_KEYRING as exc:
+            _warn_plaintext_fallback(exc)
+            write_private(path=plaintext, value=value)
+            encrypted.unlink(missing_ok=True)  # Loads read it first once the keyring unlocks.
+            return
+        write_private(path=encrypted, value=cipher.encrypt(value.encode()).decode())
+        _delete_keyring(account=account)
+        plaintext.unlink(missing_ok=True)
 
 
 def replace_credentials(*, value: str, account: str) -> bool:
@@ -302,11 +330,11 @@ def replace_credentials(*, value: str, account: str) -> bool:
     after a sign-out cannot sign the account back in: it either saves first and is then deleted, or
     finds nothing to replace.
     """
-    with credential_lock(account=account, busy=f'Another Pax process is updating the {account} login. Try again.'):
+    with _account_lock(account):
         encrypted, plaintext = _files(account=account, fallback=None)
         if not (encrypted.is_file() or plaintext.is_file()):
             return False
-        save_codex_credentials(value=value, account=account)
+        save_credentials(value=value, account=account)
         return True
 
 
@@ -321,23 +349,36 @@ def delete_credentials(*, account: str = _ACCOUNT, fallback: Path | None = None)
     plaintext.unlink(missing_ok=True)
 
 
-def _migrate(*, root: str, account: str, encrypted: Path, plaintext: Path) -> str:
-    """Move an older per-entry login into its encrypted file, so the next session reads no entry but the key."""
+def _modified(path: Path) -> int | None:
+    with suppress(FileNotFoundError):  # A concurrent save may remove it.
+        return path.stat().st_mtime_ns
+    return None
+
+
+def _migrate(*, root: str, account: str, encrypted: Path, plaintext: Path, seen: int | None) -> str:
+    """Move an older per-entry login into its encrypted file, so the next session reads no entry but the key.
+
+    `seen` is the plaintext file's modification time when the entry was read: a login saved since then is newer.
+    """
     value = _join_chunks(root=root, account=account)
-    try:
-        cipher = _create_cipher()
-    except _NO_KEYRING as exc:
-        _warn_plaintext_fallback(exc)
-        write_private(path=plaintext, value=value)
+    with _account_lock(account):
+        if plaintext.is_file() and _modified(plaintext) != seen:
+            _delete_entries(root=root, account=account)
+            return plaintext.read_text(encoding='utf-8')
+        try:
+            cipher = _create_cipher()
+        except _NO_KEYRING as exc:
+            _warn_plaintext_fallback(exc)
+            write_private(path=plaintext, value=value)
+            _delete_entries(root=root, account=account)
+            return value
+        try:
+            write_private(path=encrypted, value=cipher.encrypt(value.encode()).decode(), replace=False)
+        except (FileExistsError, FileNotFoundError):
+            # Another process saved or moved it first; its stale-file sweep may even have taken this staging file.
+            return _decrypt(encrypted) if encrypted.is_file() else value
         _delete_entries(root=root, account=account)
         return value
-    try:
-        write_private(path=encrypted, value=cipher.encrypt(value.encode()).decode(), replace=False)
-    except (FileExistsError, FileNotFoundError):
-        # Another process saved or moved it first; its stale-file sweep may even have taken this staging file.
-        return _decrypt(encrypted) if encrypted.is_file() else value
-    _delete_entries(root=root, account=account)
-    return value
 
 
 def _chunk_services(*, value: str, account: str) -> list[str]:
