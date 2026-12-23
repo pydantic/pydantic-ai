@@ -5,6 +5,7 @@ commands; `test_image_clipboard_native.py` round-trips the real ones on desktop 
 """
 
 import io
+import os
 import sys
 import threading
 from pathlib import Path
@@ -18,13 +19,13 @@ from pydantic_ai_pax.ui.prompt.text_clipboard import ClipboardCommand, LatestCop
 
 @pytest.fixture
 def installed(monkeypatch: pytest.MonkeyPatch) -> set[str]:
-    """Commands `shutil.which` finds, each under `/bin`."""
+    """Commands `absolute_program` finds, each under `/bin`."""
     names: set[str] = set()
 
     def which(name: str) -> str | None:
         return f'/bin/{name}' if name in names else None
 
-    monkeypatch.setattr(text_clipboard.shutil, 'which', which)
+    monkeypatch.setattr(text_clipboard, 'absolute_program', which)
     monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
     monkeypatch.delenv('DISPLAY', raising=False)
     return names
@@ -64,6 +65,26 @@ def test_linux_prefers_wayland_then_x11_tools(installed: set[str], monkeypatch: 
 
 
 @pytest.mark.subprocess(reason='runs a Python script as the clipboard command')
+@pytest.mark.skipif(sys.platform == 'win32', reason='Windows copies through the system PowerShell, not `PATH`')
+def test_a_clipboard_command_in_a_relative_path_entry_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `PATH` entry such as `.` would pick up a program the working directory planted (#19766)."""
+    planted, trusted = tmp_path / 'repo', tmp_path / 'bin'
+    for directory in (planted, trusted):
+        directory.mkdir()
+        program = directory / 'xclip'
+        program.write_text('')
+        program.chmod(0o755)
+    monkeypatch.chdir(planted)
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    monkeypatch.setenv('DISPLAY', ':0')
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', '']))
+    assert copy_command(platform='linux') is None
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(trusted)]))
+    assert copy_command(platform='linux') == ClipboardCommand(argv=(str(trusted / 'xclip'), '-selection', 'clipboard'))
+
+
 def test_run_copy_feeds_utf8_text_and_the_command_environment(tmp_path: Path) -> None:
     path = tmp_path / 'clipboard'
     script = f'import os, sys; open({str(path)!r}, "wb").write(os.environ["MARK"].encode() + sys.stdin.buffer.read())'
