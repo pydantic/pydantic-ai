@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, uuid5
 from anyio.to_thread import run_sync
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai_harness.peers._network import _EndpointOutbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
@@ -26,6 +27,7 @@ from pydantic_ai_harness.peers._types import (
     PeerInfo,
     PeerMessage,
     PeerMessageBatch,
+    PeerOutbox,
     PeerSender,
     PeerStatus,
 )
@@ -315,6 +317,10 @@ class SqlitePeerNetwork:
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address`. Pure and non-blocking."""
         return _SqliteEndpoint(network=self, address=address)
+
+    def outbox(self, address: str) -> PeerOutbox:
+        """Return a send-only `PeerOutbox` bound to `address` for `OutboundPeers`."""
+        return _EndpointOutbox(endpoint=self.endpoint(address))
 
     async def register(
         self,

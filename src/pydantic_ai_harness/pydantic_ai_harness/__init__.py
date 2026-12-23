@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     from .notion import Notion
     from .opensandbox_sandbox import OpenSandbox, OpenSandboxBackend
     from .ordinal import Ordinal
-    from .peers import Peers
+    from .peers import OutboundPeers, Peers
     from .permissions import DEFAULT_ASK_COMMANDS, Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
@@ -296,6 +296,7 @@ __all__ = [
     'OpenSandbox',
     'OpenSandboxBackend',
     'Ordinal',
+    'OutboundPeers',
     'OutputBlocked',
     'OutputGuardrail',
     'OutputGuardrailFunc',
@@ -488,6 +489,7 @@ _LAZY_EXPORTS = {
     'OpenSandbox': 'opensandbox_sandbox',
     'OpenSandboxBackend': 'opensandbox_sandbox',
     'Ordinal': 'ordinal',
+    'OutboundPeers': 'peers',
     'OutputBlocked': 'guardrails',
     'OutputGuardrail': 'guardrails',
     'OutputGuardrailFunc': 'guardrails',

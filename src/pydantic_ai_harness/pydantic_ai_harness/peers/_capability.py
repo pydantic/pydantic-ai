@@ -6,11 +6,10 @@ import asyncio
 import copy
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Self
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from anyio import CancelScope
-from typing_extensions import TypeVar
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai._agent_graph import AgentNode, SetFinalResult
@@ -52,11 +51,9 @@ if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
 
 PEER_TOOL_NAMES: tuple[str, ...] = ('list_peers', 'send_message')
-"""Tool names registered by `Peers` by default."""
+"""Tool names registered by `Peers` and `OutboundPeers` by default."""
 
 _ALL_TOOLS: frozenset[str] = frozenset(PEER_TOOL_NAMES)
-
-_SendDepsT = TypeVar('_SendDepsT', default=object)
 
 _RELEASE_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:peers_release_on_deactivate'
 """The durable replay patch for releasing a copy loaded mid-run's mailbox in `on_deactivate`, a new durable step at its
@@ -116,16 +113,6 @@ def _resolve_tools(tools: Sequence[str]) -> frozenset[str]:
     return frozenset(tools)
 
 
-def _peer_instructions(enabled_tools: frozenset[str]) -> str | None:
-    if not enabled_tools:
-        return None
-    if enabled_tools == _ALL_TOOLS:
-        return _INSTRUCTIONS
-    if 'list_peers' in enabled_tools:
-        return _INSTRUCTIONS_LIST_ONLY
-    return _INSTRUCTIONS_SEND_ONLY
-
-
 def _describe_peer(peer: PeerInfo) -> str:
     status = peer.status
     if peer.status == 'waiting' and peer.waiting_for:
@@ -169,36 +156,30 @@ def _is_durable_suspension(ctx: RunContext[object], exc: BaseException) -> bool:
     return not durability.keeps_tasks_across_waits and isinstance(exc, asyncio.CancelledError)
 
 
-@dataclass
-class _SendOnlyPeers(AbstractCapability[AgentDepsT]):
-    """Send-only peer capability backed by a scalable `PeerOutboxNetwork` (constructed via `Peers.send_only`)."""
+@dataclass(kw_only=True)
+class _PeersCommon(Generic[AgentDepsT]):
+    """Shared address resolution, tool validation, and run-scoped limits for `Peers` and `OutboundPeers`."""
 
-    network: PeerOutboxNetwork
-    _: KW_ONLY
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
+    """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
     tools: Sequence[str] = PEER_TOOL_NAMES
+    """Peer tools to register, from `PEER_TOOL_NAMES`. Defaults to all."""
     deduplicate_in_run: bool = True
+    """Prevent sending the exact same `(recipient, text)` twice in one run."""
     max_messages_per_run: int = 10
+    """Maximum outbound `send_message` deliveries per run."""
     max_message_bytes: int = MAX_MESSAGE_BYTES
     max_listed: int = 30
-    id: str | None = 'peers'
     _agent_name: str | None = field(default=None, init=False, repr=False, compare=False)
     _bound_static_address: str | None = field(default=None, init=False, repr=False, compare=False)
     _enabled_tools: frozenset[str] = field(default=_ALL_TOOLS, init=False, repr=False, compare=False)
 
     _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
 
-    def __post_init__(self) -> None:
+    def _validate_base(self) -> None:
         if min(self.max_messages_per_run, self.max_message_bytes, self.max_listed) < 1:
             raise UserError('Peers limits must be positive.')
         self._enabled_tools = _resolve_tools(self.tools)
-        if not self._enabled_tools:
-            raise UserError('`Peers.send_only` requires at least one tool in `tools`.')
-        if not isinstance(self.network, PeerOutboxNetwork):
-            raise UserError(
-                '`Peers.send_only` requires a `PeerOutboxNetwork` implementing `outbox(address)`; '
-                'for a `PeerNetwork`, use `Peers(network, receive=False)`.'
-            )
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -210,21 +191,19 @@ class _SendOnlyPeers(AbstractCapability[AgentDepsT]):
         """Not spec-serializable: the capability holds a live network."""
         return None
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        return self
-
-    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
+    def _bind_agent_copy(self, agent: AbstractAgent[AgentDepsT, object]) -> tuple[Self, str | None]:
         copied = copy.copy(self)
         copied._agent_name = agent.name
         if callable(self.address):
-            return copied
+            return copied, None
         static_addr = self.address or agent.name
         if not static_addr:
             raise UserError('`Peers` needs a static `address`, a per-run `address=` resolver, or an agent `name`.')
         copied._bound_static_address = static_addr
-        return copied
+        return copied, static_addr
 
     def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
+        assert isinstance(self, AbstractCapability)
         state = self._send_state(ctx)
         if state.address is not None:
             return state.address
@@ -239,17 +218,80 @@ class _SendOnlyPeers(AbstractCapability[AgentDepsT]):
         state.address = addr
         return addr
 
+    def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
+        if not self._enabled_tools:
+            return None
+        if self._enabled_tools == _ALL_TOOLS:
+            return _INSTRUCTIONS
+        if 'list_peers' in self._enabled_tools:
+            return _INSTRUCTIONS_LIST_ONLY
+        return _INSTRUCTIONS_SEND_ONLY
+
+    def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
+        if not self._enabled_tools:
+            return None
+        assert isinstance(self, (Peers, OutboundPeers))
+        return _PeerTools(self)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
+        assert isinstance(self, AbstractCapability)
+        if self._send_state(ctx).address is None:
+            self._resolve_address(ctx)
+
+    async def _list_for_tool(self, ctx: RunContext[AgentDepsT], address: str, query: str) -> str:
+        raise NotImplementedError  # pragma: no cover
+
+    async def _resolve_for_tool(self, ctx: RunContext[AgentDepsT], address: str, to: str) -> PeerInfo:
+        raise NotImplementedError  # pragma: no cover
+
+    async def _deliver_for_tool(
+        self,
+        ctx: RunContext[AgentDepsT],
+        address: str,
+        recipient: str,
+        text: str,
+        key: str,
+        reply_to: str | None,
+    ) -> PeerDelivery | None:
+        raise NotImplementedError  # pragma: no cover
+
+
+@dataclass
+class OutboundPeers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
+    """Send-only peer discovery and messaging over a `PeerOutboxNetwork`, without claiming or reading an inbox.
+
+    Use `OutboundPeers` when outbound tools should be deferred (`defer_loading=True`) independently
+    of an always-on receiving `Peers(network, tools=())`, or on scalable multi-tenant servers whose
+    host drains incoming peer messages through its own unified inbox (constructing parts with
+    `PeerMessagePart.from_message`). Both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement
+    `PeerOutboxNetwork` alongside `PeerNetwork`.
+
+    Defaults to `id='outbound_peers'` so it pairs cleanly with `Peers(network, tools=())` (whose
+    default `id` is `'peers'`) on the same agent without an id conflict.
+    """
+
+    network: PeerOutboxNetwork
+    """Shared `PeerOutboxNetwork` providing one bound `PeerOutbox` per authenticated address."""
+    _: KW_ONLY
+    id: str | None = 'outbound_peers'
+
+    def __post_init__(self) -> None:
+        self._validate_base()
+        if not self._enabled_tools:
+            raise UserError('`OutboundPeers` requires at least one tool in `tools`.')
+        if not isinstance(self.network, PeerOutboxNetwork):
+            raise UserError('`OutboundPeers` requires a `PeerOutboxNetwork`, which implements `outbox(address)`.')
+
+    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
+        copied, _ = self._bind_agent_copy(agent)
+        return copied
+
     def _get_outbox(self, address: str) -> PeerOutbox:
         outbox = self.network.outbox(address)
         if not isinstance(outbox, PeerOutbox):
-            raise UserError('`Peers.send_only` requires `network.outbox(address)` to return a `PeerOutbox`.')
+            raise UserError('`OutboundPeers` requires `network.outbox(address)` to return a `PeerOutbox`.')
         return outbox
-
-    def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        return _peer_instructions(self._enabled_tools)
-
-    def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        return _PeerTools(self)
 
     @durable_operation(name='search_peers')
     async def _search_peers(self, ctx: RunContext[AgentDepsT], address: str, query: str, limit: int) -> list[PeerInfo]:
@@ -304,23 +346,18 @@ class _SendOnlyPeers(AbstractCapability[AgentDepsT]):
         self._resolve_address(ctx)
         return await handler()
 
-    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
-        if self._send_state(ctx).address is None:
-            self._resolve_address(ctx)
-
 
 @dataclass
-class Peers(AbstractCapability[AgentDepsT]):
+class Peers(_PeersCommon[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Let an agent discover, send, and receive messages over a shared `PeerNetwork`.
 
     Pass a `PeerNetwork` (such as `InMemoryPeerNetwork`, `SqlitePeerNetwork`, or a host's Postgres
     network). For static agents, `Peers(network)` uses `address` or the agent's `name`. For one
     `Agent` serving many conversations or tenants concurrently, pass `address=lambda ctx: ...` to
     resolve a tenant-scoped address per run. Pass `tools=()` for receive-only agents that accept
-    host-delivered messages without exposing peer tools to the model, `receive=False` for send-only
-    or deferred tools on a `PeerNetwork`, or use `Peers.send_only(outbox_network, ...)` for scalable
-    outbound-only servers implementing `PeerOutboxNetwork`.
+    host-delivered messages without exposing peer tools to the model, or pair `Peers(network,
+    tools=())` with `OutboundPeers(network, defer_loading=True)` to keep peer tools out of cold
+    prompts while still receiving messages.
 
     `Peers` records peer discovery, sends, inbox reads, acknowledgements, and releases through
     `@durable_operation` so it works across durable execution engines. Whether an incoming message
@@ -330,86 +367,21 @@ class Peers(AbstractCapability[AgentDepsT]):
     network: PeerNetwork
     """Shared `PeerNetwork` providing one bound `PeerEndpoint` per authenticated address."""
     _: KW_ONLY
-    address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
-    """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
-    tools: Sequence[str] = PEER_TOOL_NAMES
-    """Peer tools to register, from `PEER_TOOL_NAMES`. Defaults to all; pass `()` for receive-only."""
-    receive: bool = True
-    """Whether to claim and drain the peer inbox during runs. Pass `False` for send-only or deferred peer tools."""
-    deduplicate_in_run: bool = True
-    """Prevent sending the exact same `(recipient, text)` twice in one run."""
     max_received_per_request: int | None = 10
     """Maximum number of incoming peer messages delivered into a single model request (`None` for unlimited)."""
-    max_messages_per_run: int = 10
-    """Maximum outbound `send_message` deliveries per run."""
-    max_message_bytes: int = MAX_MESSAGE_BYTES
-    max_listed: int = 30
     id: str | None = 'peers'
-    _agent_name: str | None = field(default=None, init=False, repr=False, compare=False)
-    _bound_static_address: str | None = field(default=None, init=False, repr=False, compare=False)
-    _enabled_tools: frozenset[str] = field(default=_ALL_TOOLS, init=False, repr=False, compare=False)
 
-    _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
     _read_state: ClassVar[CapabilityState[_ReadState]] = CapabilityState(_ReadState)
 
-    @staticmethod
-    def send_only(
-        network: PeerOutboxNetwork,
-        *,
-        address: str | Callable[[RunContext[_SendDepsT]], str] | None = None,
-        tools: Sequence[str] = PEER_TOOL_NAMES,
-        deduplicate_in_run: bool = True,
-        max_messages_per_run: int = 10,
-        max_message_bytes: int = MAX_MESSAGE_BYTES,
-        max_listed: int = 30,
-        id: str | None = 'peers',
-        description: str | None = None,
-        defer_loading: bool = False,
-    ) -> AbstractCapability[_SendDepsT]:
-        """Build a send-only peer capability backed by a scalable `PeerOutboxNetwork`.
-
-        Uses bounded `PeerOutbox.search` and `PeerOutbox.resolve` lookups and request-based
-        `PeerOutbox.send(PeerSendRequest)` without claiming or reading any inbox. Ideal for
-        multi-tenant servers with a unified inbox (delivering peer messages via
-        `PeerMessagePart.from_message`) or paired with a receive-only
-        `Peers(network, tools=(), id='peers-inbox')`.
-        """
-        return _SendOnlyPeers[_SendDepsT](
-            network,
-            address=address,
-            tools=tools,
-            deduplicate_in_run=deduplicate_in_run,
-            max_messages_per_run=max_messages_per_run,
-            max_message_bytes=max_message_bytes,
-            max_listed=max_listed,
-            id=id,
-            description=description,
-            defer_loading=defer_loading,
-        )
-
     def __post_init__(self) -> None:
-        if min(self.max_messages_per_run, self.max_message_bytes, self.max_listed) < 1:
-            raise UserError('Peers limits must be positive.')
+        self._validate_base()
         if self.max_received_per_request is not None and self.max_received_per_request < 1:
             raise UserError('`max_received_per_request` must be positive.')
-        self._enabled_tools = _resolve_tools(self.tools)
-        if not self.receive and not self._enabled_tools:
-            raise UserError('`Peers(receive=False)` requires at least one tool in `tools`.')
         if not isinstance(self.network, PeerNetwork):
             raise UserError(
                 '`Peers` requires a `PeerNetwork`, which implements `endpoint(address)`; '
-                'for a send-only `PeerOutboxNetwork`, use `Peers.send_only(network, ...)`.'
+                'for a send-only `PeerOutboxNetwork`, use `OutboundPeers(network, ...)`.'
             )
-
-    @classmethod
-    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
-        """Two networks under one id must agree: merging recipients would widen the agent's access."""
-        return one_per_id(capabilities)
-
-    @classmethod
-    def get_serialization_name(cls) -> str | None:
-        """Not spec-serializable: the capability holds a live network."""
-        return None
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
         """Per-run state lives in `CapabilityState`, so one capability instance serves concurrent runs."""
@@ -417,15 +389,8 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
         """Bind static agent identity on `InMemoryPeerNetwork` or capture `agent.name` as the default address."""
-        copied = copy.copy(self)
-        copied._agent_name = agent.name
-        if callable(self.address):
-            return copied
-        static_addr = self.address or agent.name
-        if not static_addr:
-            raise UserError('`Peers` needs a static `address`, a per-run `address=` resolver, or an agent `name`.')
-        copied._bound_static_address = static_addr
-        if isinstance(self.network, InMemoryPeerNetwork):
+        copied, static_addr = self._bind_agent_copy(agent)
+        if static_addr is not None and isinstance(self.network, InMemoryPeerNetwork):
             copied._register_in_memory(self.network, static_addr, agent)
         return copied
 
@@ -452,57 +417,20 @@ class Peers(AbstractCapability[AgentDepsT]):
     ) -> None:
         memberships = _memberships.setdefault(network, {})
         if self._check_existing_membership(network, memberships, address, agent):
-            existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
-            if self.receive and existing is not None and existing.auto_send_only:
-                existing.auto_send_only = False
-                existing.inbox.accepting = True
-                existing.info = replace(existing.info, accepts_messages=True)
             return
         existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if existing is None:
-            network._register_sync(  # pyright: ignore[reportPrivateUsage]
-                address, handle=address, accepting=self.receive, auto_send_only=not self.receive
-            )
+            network._register_sync(address, handle=address)  # pyright: ignore[reportPrivateUsage]
         elif not existing.registered:
-            # An unregistered mailbox keeps its messages; if a lone send-only `Peers(receive=False)` binds it,
-            # disable incoming messages so peers get `refused` rather than queueing into an undrained mailbox.
-            was_accepting = existing.inbox.accepting
-            accepting = was_accepting if self.receive else False
-            network._register_sync(  # pyright: ignore[reportPrivateUsage]
-                address, handle=address, accepting=accepting, auto_send_only=not self.receive and was_accepting
-            )
+            # An unregistered mailbox, such as one the host delivered to first, keeps its messages and `accepting` flag.
+            network._register_sync(address, handle=address, accepting=existing.inbox.accepting)  # pyright: ignore[reportPrivateUsage]
         memberships[address] = ref[object](agent)
-
-    def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
-        state = self._send_state(ctx)
-        if state.address is not None:
-            return state.address
-        if callable(self.address):
-            resolved = self.address(ctx)
-            if not resolved:
-                raise UserError('`Peers(address=...)` resolver returned an empty address.')
-            state.address = resolved
-            return resolved
-        addr = self._bound_static_address or self.address or self._agent_name
-        assert addr is not None
-        state.address = addr
-        return addr
 
     def _get_endpoint(self, address: str) -> PeerEndpoint:
         return self.network.endpoint(address)
 
-    def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        return _peer_instructions(self._enabled_tools)
-
-    def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
-        if not self._enabled_tools:
-            return None
-        return _PeerTools(self)
-
     def durable_traits(self) -> DurableTraits:
         # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
-        if not self.receive:
-            return DurableTraits()
         return DurableTraits(deferred_replay_patches=(_RELEASE_ON_DEACTIVATE_PATCH,))
 
     @durable_operation(name='list_peers')
@@ -586,8 +514,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         # Resolve and cache the run's address once in hook code so resumed parallel tool calls (e.g. two
         # concurrent `list_peers` calls before the first model request) only read `_send_state`.
         self._resolve_address(ctx)
-        if not self.receive:
-            return await handler()
         self._read_state(ctx).held_by_run = True
         run_exc: BaseException | None = None
         try:
@@ -614,11 +540,6 @@ class Peers(AbstractCapability[AgentDepsT]):
                         if run_exc is None:
                             raise
 
-    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
-        if self._send_state(ctx).address is None:
-            self._resolve_address(ctx)
-
     async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
         """Release the mailbox a copy loaded mid-run claimed, when the run ends or the copy is unloaded.
 
@@ -627,8 +548,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         this releases nothing here (see `_RELEASE_ON_DEACTIVATE_PATCH`), as it didn't then: `claim_ttl_seconds`
         recovers the claim.
         """
-        if not self.receive:
-            return
         state = self._read_state(ctx)
         run_error = ctx.run_error
         if state.held_by_run or not state.reading or ctx.run_id is None:
@@ -652,7 +571,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         # Runs inside request wrappers, after input guards allow the request. Core drains enqueued parts
         # into this same request, so queued peer context neither bypasses guards nor costs a call.
-        if self.receive and not resumes_suspended_response(request_context):
+        if not resumes_suspended_response(request_context):
             await self._take(ctx, phase='before', attempt=request_context.attempt)
         return request_context
 
@@ -663,8 +582,6 @@ class Peers(AbstractCapability[AgentDepsT]):
         node: AgentNode[AgentDepsT],
         result: AgentNode[AgentDepsT] | End[Any],
     ) -> AgentNode[AgentDepsT] | End[Any]:
-        if not self.receive:
-            return result
         if isinstance(node, (ModelRequestNode, SetFinalResult)):
             # `ModelRequestNode` completes after every capability's `after_model_request` accepts the response.
             # `SetFinalResult` covers `agent.run_stream()`, which skips `after_node_run(ModelRequestNode)` and
@@ -711,8 +628,6 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
-        if not self.receive:
-            return
         state = self._read_state(ctx)
         message_id = state.delivering.pop(event.enqueue_id, None)
         if message_id is not None:
@@ -722,7 +637,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 class _PeerTools(FunctionToolset[AgentDepsT]):
     """Static toolset registered once on the agent; all per-run counters live in `CapabilityState`."""
 
-    def __init__(self, capability: Peers[AgentDepsT] | _SendOnlyPeers[AgentDepsT]) -> None:
+    def __init__(self, capability: Peers[AgentDepsT] | OutboundPeers[AgentDepsT]) -> None:
         super().__init__(id=capability.id)
         self.capability = capability
         if 'list_peers' in capability._enabled_tools:  # pyright: ignore[reportPrivateUsage]

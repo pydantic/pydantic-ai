@@ -18,6 +18,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.peers import (
     InMemoryPeerNetwork,
+    OutboundPeers,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -554,7 +555,7 @@ async def test_send_only_records_only_outbox_durable_ops_and_never_calls_outbox_
 
     durability = RecordingDurability()
     group = CombinedCapability(
-        [Peers.send_only(_CountingOutboxNet(), address='alice')],
+        [OutboundPeers(_CountingOutboxNet(), address='alice')],
         id='paxies',
         description='Peer tools.',
         defer_loading=True,
@@ -566,7 +567,7 @@ async def test_send_only_records_only_outbox_durable_ops_and_never_calls_outbox_
     )
     res = await agent.run('go')
     assert res.output == 'done'
-    peer_ops = [(name, args) for name, args in durability.calls if '__capability__peers.' in name]
+    peer_ops = [(name, args) for name, args in durability.calls if '__capability__outbound_peers.' in name]
     assert [name.rsplit('.', 1)[-1] for name, _ in peer_ops] == ['search_peers', 'resolve_peer', 'send_request']
     # Every `network.outbox(address)` call happened strictly inside those 3 durable operations.
     assert len(outbox_calls) == 3

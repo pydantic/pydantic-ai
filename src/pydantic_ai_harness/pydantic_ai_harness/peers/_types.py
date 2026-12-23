@@ -120,10 +120,10 @@ class PeerMessageBatch:
 class PeerOutbox(Protocol):
     """One authenticated address's outbound handle for bounded peer lookup and sending, without inbox reading.
 
-    Used with `Peers.send_only(outbox_network, ...)` for scalable multi-tenant servers or hosts that
-    drain incoming messages through their own unified inbox. Unlike `PeerEndpoint`, implementations do
-    not need to load all peers via `list_peers()` or implement inbox methods (`take`, `acknowledge`,
-    `release`).
+    Used with `OutboundPeers` for scalable multi-tenant servers, deferred outbound tools, or hosts
+    that drain incoming messages through their own unified inbox. Unlike `PeerEndpoint`,
+    implementations do not need to load all peers via `list_peers()` or implement inbox methods
+    (`take`, `acknowledge`, `release`).
     """
 
     async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
@@ -148,9 +148,7 @@ class PeerOutbox(Protocol):
 
         Check authorization before looking up `request.recipient` so unauthorized callers cannot probe
         existence or queue depth. Deduplicate retries with `request.idempotency_key`, return the delivery
-        result, and raise `LookupError` if an authorized recipient has disappeared. Hosts that wake idle
-        recipients should commit wake signals atomically with the message write so crashes cannot drop a
-        wakeup.
+        result, and raise `LookupError` if an authorized recipient has disappeared.
         """
         ...
 
@@ -159,10 +157,10 @@ class PeerOutbox(Protocol):
 class PeerOutboxNetwork(Protocol):
     """A shared outbound-only peer network returning one bound `PeerOutbox` per authenticated address.
 
-    Pass to `Peers.send_only(outbox_network, address=...)` for scalable servers or hosts that drain
-    incoming peer messages through their own unified inbox (and deliver them with
-    `PeerMessagePart.from_message`). A network can also implement `PeerNetwork` alongside
-    `PeerOutboxNetwork` without method collision.
+    Pass to `OutboundPeers(network, address=...)` for deferred send tools, scalable servers, or
+    hosts that drain incoming peer messages through their own unified inbox (delivering them via
+    `PeerMessagePart.from_message`). Both `InMemoryPeerNetwork` and `SqlitePeerNetwork` implement
+    this protocol alongside `PeerNetwork`.
     """
 
     def outbox(self, address: str) -> PeerOutbox:
@@ -201,8 +199,8 @@ class PeerEndpoint(Protocol):
 
         The first call for a given `(run_id, read_key)` selects up to `limit` untaken, unacknowledged
         messages (oldest first) and atomically records that batch, including an empty batch. Retrying
-        the same `(run_id, read_key)` while the claim and batch remain live and unacknowledged returns
-        the exact same ordered messages. While another run holds an unexpired claim, return an empty batch.
+        the same `(run_id, read_key)` after a crash returns the exact same ordered messages. While
+        another run holds an unexpired claim, return an empty batch.
         """
         ...
 
@@ -211,12 +209,7 @@ class PeerEndpoint(Protocol):
         ...
 
     async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
-        """End `run_id`'s claim if `claim_token` still owns the inbox; unacknowledged messages stay pending.
-
-        Hosts that wake idle recipients must check for remaining pending messages after `release`
-        (and sweep expired claims after crashes): a message arriving after a run's final `take`
-        and before `release` still sees the held claim and is not read by the ending run.
-        """
+        """End `run_id`'s claim if `claim_token` still owns the inbox; unacknowledged messages stay pending."""
         ...
 
 

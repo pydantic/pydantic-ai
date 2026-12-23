@@ -23,7 +23,9 @@ from pydantic_ai_harness.peers._types import (
     PeerInfo,
     PeerMessage,
     PeerMessageBatch,
+    PeerOutbox,
     PeerSender,
+    PeerSendRequest,
     PeerStatus,
 )
 
@@ -46,7 +48,6 @@ class _Mailbox:
     info: PeerInfo
     inbox: InMemoryInbox
     registered: bool = True
-    auto_send_only: bool = False
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     owner_run_id: str | None = None
     owner_epoch: int = 0
@@ -86,6 +87,37 @@ class _InMemoryEndpoint:
 
     async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
         await self.network._release(self.address, run_id, claim_token=claim_token)  # pyright: ignore[reportPrivateUsage]
+
+
+@dataclass(kw_only=True)
+class _EndpointOutbox:
+    """Adapts a `PeerEndpoint` to `PeerOutbox` for `OutboundPeers`."""
+
+    endpoint: PeerEndpoint
+
+    async def search(self, query: str, *, limit: int) -> Sequence[PeerInfo]:
+        peers = await self.endpoint.list_peers()
+        if not query:
+            return peers[:limit]
+        q = query.casefold()
+        return [
+            peer for peer in peers if q in ' '.join((peer.handle, peer.title, peer.workspace, peer.branch)).casefold()
+        ][:limit]
+
+    async def resolve(self, to: str, *, limit: int) -> Sequence[PeerInfo]:
+        peers = await self.endpoint.list_peers()
+        exact = next((peer for peer in peers if peer.id == to), None)
+        if exact is not None:
+            return (exact,)
+        return [peer for peer in peers if peer.handle == to][:limit]
+
+    async def send(self, request: PeerSendRequest) -> PeerDelivery:
+        return await self.endpoint.send(
+            request.recipient,
+            request.text,
+            idempotency_key=request.idempotency_key,
+            reply_to=request.reply_to,
+        )
 
 
 class InMemoryPeerNetwork:
@@ -172,7 +204,6 @@ class InMemoryPeerNetwork:
         waiting_for: str = '',
         status_since: datetime | None = None,
         accepting: bool = True,
-        auto_send_only: bool = False,
     ) -> PeerEndpoint:
         resolved_handle = address if handle is None else handle
         existing = self._members.get(address)
@@ -194,15 +225,9 @@ class InMemoryPeerNetwork:
         if existing is not None:
             existing.info = info
             existing.registered = True
-            existing.auto_send_only = auto_send_only
             existing.inbox.accepting = accepting
         else:
-            self._members[address] = _Mailbox(
-                info=info,
-                inbox=self._new_inbox(accepting=accepting),
-                registered=True,
-                auto_send_only=auto_send_only,
-            )
+            self._members[address] = _Mailbox(info=info, inbox=self._new_inbox(accepting=accepting), registered=True)
         self._by_handle[resolved_handle] = address
         return _InMemoryEndpoint(network=self, address=address)
 
@@ -220,6 +245,10 @@ class InMemoryPeerNetwork:
     def endpoint(self, address: str) -> PeerEndpoint:
         """Return a `PeerEndpoint` bound to `address`. Pure and non-blocking; does not expose unregistered peers."""
         return _InMemoryEndpoint(network=self, address=address)
+
+    def outbox(self, address: str) -> PeerOutbox:
+        """Return a send-only `PeerOutbox` bound to `address` for `OutboundPeers`."""
+        return _EndpointOutbox(endpoint=self.endpoint(address))
 
     async def register(
         self,
@@ -271,8 +300,6 @@ class InMemoryPeerNetwork:
                 self._by_handle.pop(member.info.handle, None)
                 self._by_handle[new_handle] = address
             new_accepting = member.inbox.accepting if isinstance(accepts_messages, _UnsetType) else accepts_messages
-            if not isinstance(accepts_messages, _UnsetType):
-                member.auto_send_only = False
             member.inbox.accepting = new_accepting
             member.info = replace(
                 member.info,
@@ -294,7 +321,6 @@ class InMemoryPeerNetwork:
             if member.registered:
                 self._by_handle.pop(member.info.handle, None)
                 member.registered = False
-            member.auto_send_only = False
             member.owner_run_id = None
             member.claimed_at = None
             member.taken_by.clear()

@@ -45,6 +45,7 @@ from pydantic_ai_harness.peers import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
     InMemoryPeerNetwork,
+    OutboundPeers,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -1629,8 +1630,8 @@ def _script_model(calls: Sequence[ToolCallPart]) -> FunctionModel:
     return FunctionModel(fn, stream_function=stream)
 
 
-class TestPeersServerSeams:
-    async def test_send_only_bounded_search_resolve_and_request_send(self) -> None:
+class TestOutboundPeers:
+    async def test_bounded_search_resolve_and_request_send(self) -> None:
         peers = [
             PeerInfo(id='team  7', handle='ops', title='Two spaces'),
             PeerInfo(id='team 7', handle='ops', title='One space'),
@@ -1652,11 +1653,9 @@ class TestPeersServerSeams:
             ToolCallPart('send_message', {'to': 'team 7', 'text': 'gone'}, tool_call_id='c6'),
             ToolCallPart('send_message', {'to': 'team-9', 'text': 'alias match'}, tool_call_id='c7'),
         ]
-        agent = Agent(
-            _script_model(calls),
-            retries=5,
-            capabilities=[Peers.send_only(net, address='me', max_listed=2)],
-        )
+        cap = OutboundPeers(net, address='me', max_listed=2)
+        assert cap.network is net and cap.id == 'outbound_peers'
+        agent = Agent(_script_model(calls), retries=5, capabilities=[cap])
         res = await agent.run('go')
         outputs = tool_results(res.all_messages())
         # Opaque addresses with repeated spaces are preserved verbatim so sending routes to the exact peer.
@@ -1680,7 +1679,7 @@ class TestPeersServerSeams:
         ]
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-    async def test_send_only_deferred_group_with_dynamic_address_and_dedup_disabled(self) -> None:
+    async def test_deferred_group_with_dynamic_address_and_dedup_disabled(self) -> None:
         peers = [PeerInfo(id='thread-111', handle='travel', title='Trip planning')]
         sent: list[PeerSendRequest] = []
         outbox = _FakeOutbox(peers, sent, status='queued')
@@ -1689,10 +1688,9 @@ class TestPeersServerSeams:
         def resolve_addr(ctx: RunContext[str]) -> str:
             return f'{ctx.deps}:run'
 
-        # Dependency type is inferred from the `address` resolver without needing `Peers[str].send_only(...)`.
         group = CombinedCapability[str](
             [
-                Peers.send_only(
+                OutboundPeers(
                     net,
                     address=resolve_addr,
                     deduplicate_in_run=False,
@@ -1715,39 +1713,36 @@ class TestPeersServerSeams:
         assert sent[0].idempotency_key != sent[1].idempotency_key
         assert set(net.addresses) == {'user-7:run'}
 
-    async def test_send_only_validation_static_name_and_combine(self) -> None:
+    async def test_validation_static_name_and_combine(self) -> None:
         outbox = _FakeOutbox([], [])
         net = _FakeOutboxNetwork(outbox)
-        in_mem = InMemoryPeerNetwork()
 
         with pytest.raises(UserError, match='limits must be positive'):
-            Peers.send_only(net, max_listed=0)
+            OutboundPeers(net, max_listed=0)
         with pytest.raises(UserError, match='at least one tool'):
-            Peers.send_only(net, tools=())
+            OutboundPeers(net, tools=())
         with pytest.raises(UserError, match='PeerOutboxNetwork'):
-            Peers.send_only(in_mem)  # type: ignore[arg-type]
+            OutboundPeers(object())  # type: ignore[arg-type]
         with pytest.raises(UserError, match='PeerNetwork'):
             Peers(net)  # type: ignore[arg-type]
-        with pytest.raises(UserError, match='at least one tool'):
-            Peers(in_mem, receive=False, tools=())
         with pytest.raises(UserError, match='needs a static `address`'):
-            Agent(TestModel(call_tools=[]), capabilities=[Peers.send_only(net)])
+            Agent(TestModel(call_tools=[]), capabilities=[OutboundPeers(net)])
 
-        cap = Peers.send_only(net, address='me')
+        cap = OutboundPeers(net, address='me')
         assert cap.get_serialization_name() is None
         assert cap.get_instructions() is not None
-        assert type(cap).combine([cap, cap]) is cap
-        assert Peers.send_only(net, address='me', tools=['list_peers']).get_instructions() is not None
-        assert Peers.send_only(net, address='me', tools=['send_message']).get_instructions() is not None
+        assert OutboundPeers.combine([cap, cap]) is cap
+        assert OutboundPeers(net, address='me', tools=['list_peers']).get_instructions() is not None
+        assert OutboundPeers(net, address='me', tools=['send_message']).get_instructions() is not None
 
-        empty_addr = Agent(TestModel(call_tools=[]), capabilities=[Peers.send_only(net, address=lambda _ctx: '')])
+        empty_addr = Agent(TestModel(call_tools=[]), capabilities=[OutboundPeers(net, address=lambda _ctx: '')])
         with pytest.raises(UserError, match='empty address'):
             await empty_addr.run('go')
 
         named = Agent(
             _script_model([ToolCallPart('list_peers', {}, tool_call_id='c1')]),
             name='static-me',
-            capabilities=[Peers.send_only(net)],
+            capabilities=[OutboundPeers(net)],
         )
         await named.run('go')
         assert net.addresses == ['static-me']
@@ -1759,10 +1754,56 @@ class TestPeersServerSeams:
         bad_agent = Agent(
             _script_model([ToolCallPart('list_peers', {}, tool_call_id='c1')]),
             name='bad',
-            capabilities=[Peers.send_only(_BadOutboxNet())],
+            capabilities=[OutboundPeers(_BadOutboxNet())],
         )
         with pytest.raises(UserError, match='return a `PeerOutbox`'):
             await bad_agent.run('go')
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_pairs_with_receive_only_peers_using_default_ids_on_built_in_networks(self, tmp_path: Path) -> None:
+        # Both built-in networks implement `PeerOutboxNetwork` alongside `PeerNetwork`, and default IDs
+        # (`'peers'` and `'outbound_peers'`) pair without an ID conflict.
+        in_mem = InMemoryPeerNetwork()
+        assert isinstance(in_mem, PeerOutboxNetwork)
+        await in_mem.register('bob', title='Worker')
+        await in_mem.deliver(
+            sender=PeerSender(id='bob', handle='bob'), recipient='alice', text='incoming', idempotency_key='k0'
+        )
+        calls = [
+            ToolCallPart('load_capability', {'id': 'outbound_peers'}, tool_call_id='c0'),
+            ToolCallPart('list_peers', {'query': ''}, tool_call_id='c1'),
+            ToolCallPart('list_peers', {'query': 'work'}, tool_call_id='c2'),
+            ToolCallPart('send_message', {'to': 'bob', 'text': 'hello bob'}, tool_call_id='c3'),
+        ]
+        alice = Agent(
+            _script_model(calls),
+            name='alice',
+            capabilities=[
+                Peers(in_mem, tools=()),
+                OutboundPeers(in_mem, defer_loading=True, description='Find and message peers.'),
+            ],
+        )
+        res = await alice.run('go')
+        assert [
+            pm.text
+            for m in res.all_messages()
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if (pm := read_peer_message(p)) is not None
+        ] == ['incoming']
+        assert [m.text for m in await in_mem.list_pending('bob')] == ['hello bob']
+
+        # `SqlitePeerNetwork` also exposes `outbox(address)` cleanly, including exact-id resolution.
+        sqlite_net = SqlitePeerNetwork(tmp_path / 'outbox.sqlite')
+        assert isinstance(sqlite_net, PeerOutboxNetwork)
+        await sqlite_net.register('alice')
+        await sqlite_net.register('bob-id', handle='bob')
+        outbox = sqlite_net.outbox('alice')
+        assert [p.id for p in await outbox.resolve('bob-id', limit=5)] == ['bob-id']
+        assert [p.id for p in await outbox.resolve('bob', limit=5)] == ['bob-id']
+        delivery = await outbox.send(PeerSendRequest(recipient='bob-id', text='from sqlite', idempotency_key='sk1'))
+        assert delivery.status == 'queued'
+        assert [m.text for m in await sqlite_net.list_pending('bob-id')] == ['from sqlite']
 
     async def test_deduplicate_in_run_false_on_peer_network(self) -> None:
         net = InMemoryPeerNetwork()
@@ -1779,131 +1820,13 @@ class TestPeersServerSeams:
         await alice.run('go')
         assert [m.text for m in await net.list_pending('bob')] == ['continue', 'continue']
 
-    async def test_receive_false_skips_inbox_and_replay_patches_even_when_sibling_receives(self) -> None:
-        taken: list[str] = []
-
-        class _SpyEndpoint:
-            async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
-                return []
-
-            async def send(
-                self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-            ) -> PeerDelivery:  # pragma: no cover
-                raise AssertionError('not reached')
-
-            async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
-                taken.append(read_key)
-                if read_key.startswith('1:before:'):
-                    return PeerMessageBatch(messages=(message('hello', id='m-spy'),), claim_token='tok')
-                return PeerMessageBatch(messages=(), claim_token='tok')
-
-            async def acknowledge(
-                self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None
-            ) -> None:
-                pass
-
-            async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
-                pass
-
-        class _SpyNet:
-            def endpoint(self, address: str) -> PeerEndpoint:
-                return _SpyEndpoint()
-
-        net = _SpyNet()
-        sender_cap = Peers(net, address='a', receive=False, id='peers-sender')
-        assert sender_cap.durable_traits().deferred_replay_patches == ()
+    async def test_peer_message_part_from_message_and_round_trip_and_network_typing(self) -> None:
+        net = InMemoryPeerNetwork()
         # Static type check: `Peers.network` stays `PeerNetwork`, so `.endpoint(...).take(...)` stays valid.
-        endpoint: PeerEndpoint = sender_cap.network.endpoint('a')
+        peers_cap: Peers[None] = Peers(net, address='a')
+        endpoint: PeerEndpoint = peers_cap.network.endpoint('a')
         assert isinstance(endpoint, PeerEndpoint)
 
-        agent = Agent(
-            TestModel(call_tools=[]),
-            capabilities=[
-                Peers(net, address='a', tools=(), id='peers-inbox'),
-                sender_cap,
-            ],
-        )
-        await agent.run('hi')
-        assert len(taken) == 2
-
-    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-    async def test_deferred_receive_false_on_deactivate_skips_release(self) -> None:
-        net = InMemoryPeerNetwork()
-        sender = Peers(net, address='alice', receive=False, defer_loading=True, description='Send messages.')
-        calls = [ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='c0')]
-        agent = Agent(_script_model(calls), name='alice', capabilities=[sender])
-        res = await agent.run('go')
-        assert res.output == 'done'
-
-    async def test_in_memory_static_receive_false_refuses_unless_paired_and_preserves_host_disable(self) -> None:
-        net = InMemoryPeerNetwork()
-        await net.register('alice')
-        # A lone static `Peers(..., receive=False)` registers with `accepts_messages=False` instead of a black hole.
-        Agent(TestModel(call_tools=[]), name='sender', capabilities=[Peers(net, receive=False)])
-        assert (await net.endpoint('alice').send('sender', 'hello', idempotency_key='k1')).status == 'refused'
-
-        # Even if a host pre-delivered before binding, a lone send-only `Peers` refuses further sends.
-        await net.deliver(
-            sender=PeerSender(id='alice', handle='alice'), recipient='pre', text='early', idempotency_key='k0'
-        )
-        Agent(TestModel(call_tools=[]), name='pre', capabilities=[Peers(net, receive=False)])
-        assert (await net.endpoint('alice').send('pre', 'later', idempotency_key='k2')).status == 'refused'
-
-        # Pairing send-only first and receive-only second on the same agent enables receiving.
-        dual = Agent(
-            TestModel(call_tools=[]),
-            name='dual',
-            capabilities=[
-                Peers(net, receive=False, id='peers-sender'),
-                Peers(net, tools=(), id='peers-inbox'),
-            ],
-        )
-        assert (await net.endpoint('alice').send('dual', 'welcome', idempotency_key='k3')).status == 'queued'
-        dual_res = await dual.run('check')
-        assert [
-            pm.text
-            for m in dual_res.all_messages()
-            if isinstance(m, ModelRequest)
-            for p in m.parts
-            if (pm := read_peer_message(p)) is not None
-        ] == ['welcome']
-
-        # Rebinding an agent whose mailbox the host explicitly disabled must preserve `accepts_messages=False`,
-        # including after `update(accepts_messages=False)` or `unregister()` + `register(accepts_messages=False)`.
-        bob = Agent(TestModel(call_tools=[]), name='bob', capabilities=[Peers(net)])
-        await net.update('bob', accepts_messages=False)
-        await bob.run('rebind', capabilities=[Peers(net)])
-        assert (await net.endpoint('alice').send('bob', 'blocked', idempotency_key='k4')).status == 'refused'
-
-        upd = Agent(TestModel(call_tools=[]), name='send-upd', capabilities=[Peers(net, receive=False, id='s1')])
-        await net.update('send-upd', accepts_messages=False)
-        await upd.run('rebind', capabilities=[Peers(net, tools=(), id='r1')])
-        assert (await net.endpoint('alice').send('send-upd', 'blocked', idempotency_key='k5')).status == 'refused'
-
-        unreg = Agent(TestModel(call_tools=[]), name='send-unreg', capabilities=[Peers(net, receive=False, id='s2')])
-        await net.unregister('send-unreg')
-        await net.register('send-unreg', accepts_messages=False)
-        await unreg.run('rebind', capabilities=[Peers(net, tools=(), id='r2')])
-        assert (await net.endpoint('alice').send('send-unreg', 'blocked', idempotency_key='k6')).status == 'refused'
-
-        # Retained unregistered mailbox already disabled by the host must stay refused in BOTH binding orders.
-        for addr, sender_first in (('retained-sr', True), ('retained-rs', False)):
-            await net.register(addr)
-            await net.deliver(
-                sender=PeerSender(id='alice', handle='alice'),
-                recipient=addr,
-                text='pending',
-                idempotency_key=f'p-{addr}',
-            )
-            await net.update(addr, accepts_messages=False)
-            await net.unregister(addr)
-            caps = [Peers(net, receive=False, id='s'), Peers(net, tools=(), id='r')]
-            if not sender_first:
-                caps.reverse()
-            Agent(TestModel(call_tools=[]), name=addr, capabilities=caps)
-            assert (await net.endpoint('alice').send(addr, 'new', idempotency_key=f'k-{addr}')).status == 'refused'
-
-    async def test_peer_message_part_from_message_and_round_trip(self) -> None:
         msg = PeerMessage(
             id='m1',
             sender=PeerSender(id='alice-id', handle='alice'),
