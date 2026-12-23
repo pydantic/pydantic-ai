@@ -1322,23 +1322,12 @@ def test_opus_5_6_fast_speed_by_client_kind():
     direct_5_5 = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test'))
     assert direct_5_5.profile.get('anthropic_supports_fast_speed') is True
 
-    # Explicit stub credentials, so constructing the client never falls back to ADC / the metadata server.
-    from google.auth.credentials import Credentials
-
-    class _StubCredentials(Credentials):
-        token = 'test-token'
-
-        @property
-        def expired(self) -> Literal[False]:  # pragma: no cover
-            return False
-
-        def refresh(self, request: Any) -> None: ...  # pragma: no cover
-
+    # `skip_auth=True`, so constructing the client never falls back to ADC / the metadata server.
     google_cloud = AnthropicModel(
         'claude-opus-5-6',
         provider=AnthropicProvider(
             anthropic_client=AsyncAnthropicGoogleCloud(
-                project='test-project', location='us-east5', workspace_id='ws-test', credentials=_StubCredentials()
+                project='test-project', location='us-east5', workspace_id='ws-test', skip_auth=True
             )
         ),
     )
