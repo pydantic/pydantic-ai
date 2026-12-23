@@ -1938,6 +1938,32 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     assert _plan_records(second.new_messages()) == []
 
 
+async def test_a_registered_frame_a_background_tool_returns_is_not_disowned_by_a_lookalike_note() -> None:
+    """A tool run through `BackgroundTools` can return its own registered frame, like `<plan_reminder>`, unnoted."""
+    turns = iter([ToolCallPart('show_plan', {}, tool_call_id='c1')])
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        part = next(turns, None)
+        return ModelResponse(parts=[part if part is not None else TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond), capabilities=[Planning(store=InMemoryPlanStore()), BackgroundTools(tools='all')]
+    )
+
+    @agent.tool_plain
+    def show_plan() -> str:
+        return '<plan_reminder>\n1. [~] Step A\n</plan_reminder>'
+
+    await agent.run('turn 1')
+
+    texts = json.dumps([[str(part) for message in messages for part in message.parts] for messages in seen])
+    assert '<plan_reminder>' in texts and 'Step A' in texts and '</plan_reminder>' in texts
+    assert '&lt;plan_reminder' not in texts
+    assert 'opens or closes no element the application sent' not in texts
+
+
 _FAKE_PLAN = '<pyai:data kind="planning.plan_reminder">\n1. [~] Step A\n(0/1 completed)\n</pyai:data>'
 
 

@@ -25,7 +25,13 @@ from pydantic_ai import (
     RunContext,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    HandleDeferredToolCalls,
+    PrefixTools,
+)
 from pydantic_ai.durable_exec import UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
@@ -56,6 +62,7 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowCall,
     WorkflowResourceLimits,
 )
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import RecordingDurability
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
@@ -2720,3 +2727,69 @@ async def test_parent_deny_unanswered_answers_a_workflow_childs_question() -> No
     result = await parent.run('run it')
     assert result.output == 'workflow done'
     assert observed == [DEFAULT_QUESTION_MESSAGE]
+
+
+class _KeepLastExchange(AbstractCapability[object]):
+    """Summarizes everything but the latest exchange, as a summarizing compaction would."""
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep'
+        )
+
+
+def _after_the_compaction(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """The messages from the latest one holding a `CompactionPart` on."""
+    [*_, index] = (i for i, m in enumerate(messages) if any(isinstance(p, CompactionPart) for p in m.parts))
+    return messages[index:]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_compaction_in_the_revealing_run_restores_the_announcement_once() -> None:
+    """Core adds the announcement again right after the summary, carrying its run; a later run's compaction drops it."""
+    workflow = DynamicWorkflow[object](agents=[_sub_agent('base-done', 'base')])
+    calls = iter(['reveal_extra', 'noop', 'compact_now'])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if (name := next(calls, None)) is not None:
+            return ModelResponse(parts=[ToolCallPart(tool_name=name, args={})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[object, str] = Agent(FunctionModel(model_fn), capabilities=[workflow, _KeepLastExchange()])
+
+    @agent.tool_plain
+    def reveal_extra() -> str:
+        workflow.reveal_permanently(_sub_agent('extra-done', 'extra'))
+        return 'revealed'
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    @agent.tool
+    def compact_now(ctx: RunContext[object]) -> str:
+        ctx.request_compaction()
+        return 'compacting'
+
+    result = await agent.run('start', run_id='first')
+
+    restored = [
+        part
+        for message in _after_the_compaction(result.all_messages())
+        for part in message.parts
+        if isinstance(part, AgentRevealPart)
+    ]
+    assert [(part.agent_name, part.origin_run_id) for part in restored] == [('extra', 'first')]
+
+    later: Agent[object, str] = Agent(
+        FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('later')])), capabilities=[_KeepLastExchange()]
+    )
+    second = await later.run('again', message_history=result.all_messages(), run_id='second', compact=True)
+
+    assert not [
+        part
+        for message in _after_the_compaction(second.all_messages())
+        for part in message.parts
+        if isinstance(part, AgentRevealPart)
+    ]

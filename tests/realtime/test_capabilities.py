@@ -3597,6 +3597,31 @@ async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_se
     assert log == ['audit: activate', 'audit: deactivate']
 
 
+@pytest.mark.parametrize('fails', [False, True], ids=['closes', 'fails'])
+async def test_on_deactivate_sees_how_the_session_ended(fails: bool) -> None:
+    """`ctx.run_error` is the error the session left with, or `None` when it closed normally (#19527)."""
+    seen: list[BaseException | None] = []
+
+    @dataclass
+    class _SeesRunError(_ActivationLog):
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.run_error)
+
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_SeesRunError(log=[], id='audit')])
+    session = agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session()
+
+    if fails:
+        with pytest.raises(LookupError, match='boom'):
+            async with session:
+                raise LookupError('boom')
+        [error] = seen
+        assert isinstance(error, LookupError) and str(error) == 'boom'
+    else:
+        async with session:
+            pass
+        assert seen == [None]
+
+
 async def test_model_instructions_match_a_realtime_model() -> None:
     """A realtime model has no `Model.profile`, but its name is matched like any other model's."""
     agent = Agent(instructions='Be helpful.')

@@ -14,7 +14,15 @@ from anyio import CancelScope
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai._agent_graph import AgentNode, SetFinalResult
 from pydantic_ai._enqueue import resumes_suspended_response
-from pydantic_ai.capabilities import AbstractCapability, CapabilityState, WrapRunHandler, durable_operation, on_event
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    DurableTraits,
+    WrapRunHandler,
+    durable_operation,
+    on_event,
+)
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
 from pydantic_ai.output import PendingModelResponse
@@ -43,6 +51,10 @@ PEER_TOOL_NAMES: tuple[str, ...] = ('list_peers', 'send_message')
 """Tool names registered by `Peers` by default."""
 
 _ALL_TOOLS: frozenset[str] = frozenset(PEER_TOOL_NAMES)
+
+_RELEASE_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:peers_release_on_deactivate'
+"""The durable replay patch for releasing a copy loaded mid-run's mailbox in `on_deactivate`, a new durable step at its
+deactivation: a run a durable engine recorded before it replays without the release, as it ran then."""
 
 _INSTRUCTIONS = (
     'Other agent sessions can be found with `list_peers` and messaged with `send_message`. '
@@ -83,6 +95,8 @@ class _ReadState:
     """Enqueue IDs of taken messages awaiting delivery into history, mapped to their message IDs."""
     pending_ack: list[str] = field(default_factory=list[str])
     """Message IDs delivered into a model request and awaiting acknowledgement once the node completes."""
+    held_by_run: bool = False
+    """Whether `wrap_run` holds this run, and releases the mailbox at its end, as for a copy active from the start."""
 
 
 def _history_peer_message_ids(messages: Sequence[ModelMessage]) -> set[str]:
@@ -253,6 +267,10 @@ class Peers(AbstractCapability[AgentDepsT]):
             return None
         return _PeerTools(self)
 
+    def durable_traits(self) -> DurableTraits:
+        # A copy loaded mid-run first asks the patch in `on_deactivate`; the run asks it as it starts instead.
+        return DurableTraits(deferred_replay_patches=(_RELEASE_ON_DEACTIVATE_PATCH,))
+
     @durable_operation(name='list_peers')
     async def _list_peers(self, ctx: RunContext[AgentDepsT], address: str) -> list[PeerInfo]:
         return list(await self._get_endpoint(address).list_peers())
@@ -301,6 +319,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         # Resolve and cache the run's address once in hook code so resumed parallel tool calls
         # (e.g. two concurrent `list_peers` calls before the first model request) only read it.
         self._resolve_address(ctx)
+        self._read_state(ctx).held_by_run = True
         run_exc: BaseException | None = None
         try:
             return await handler()
@@ -325,6 +344,37 @@ class Peers(AbstractCapability[AgentDepsT]):
                         # recovers the claim if a cancelled durable engine refused to start the release step.
                         if run_exc is None:
                             raise
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Resolve the run's address for a copy loaded mid-run with `defer_loading=True`, as `wrap_run` does."""
+        if not self._read_state(ctx).held_by_run:
+            self._resolve_address(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Release the mailbox a copy loaded mid-run claimed, when the run ends or the copy is unloaded.
+
+        A copy active from the start is released by `wrap_run` instead. Like it, this skips a durable suspension and
+        doesn't let a release failure replace the error the run is ending with. A run a durable engine recorded before
+        this releases nothing here (see `_RELEASE_ON_DEACTIVATE_PATCH`), as it didn't then: `claim_ttl_seconds`
+        recovers the claim.
+        """
+        state = self._read_state(ctx)
+        run_error = ctx.run_error
+        if state.held_by_run or not state.reading or ctx.run_id is None:
+            return
+        if run_error is not None and _is_durable_suspension(ctx, run_error):
+            return
+        if not await replay_patched(ctx, _RELEASE_ON_DEACTIVATE_PATCH):
+            return
+        try:
+            await self._release_inbox(ctx, self._resolve_address(ctx), ctx.run_id, state.claim_token)
+        except Exception:
+            if run_error is None:
+                raise
+        finally:
+            # Loaded again in the same run, it claims the mailbox afresh at its next request.
+            state.reading = False
+            state.claim_token = None
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
