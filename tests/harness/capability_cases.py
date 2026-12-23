@@ -1377,6 +1377,9 @@ CASES: dict[str, CapabilityCase] = {
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'ServingModelRecorder': CapabilityCase(Anonymous('one per sub-agent run, added by the delegating toolset')),
+    '_ReadOnlyOwnWorkspace': CapabilityCase(
+        Anonymous('one per read-only sub-agent run without a parent workspace, added by the delegating toolset')
+    ),
     '_ParentLimits': CapabilityCase(
         Anonymous('one per sub-agent run with its own budget, added by the delegating toolset')
     ),
