@@ -150,6 +150,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    Runner,
     dispatched_from,
     preview,
     reject_acceptance_receipt,
@@ -283,6 +284,31 @@ class _ParentLimits(AbstractCapability[Any]):
             except UsageLimitExceeded as exc:
                 raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
         return request_context
+
+
+_RUN_STOPPERS: tuple[type[Exception], ...] = (UserError, UsageLimitExceeded)
+"""What a task under an owner raises to stop the delegating run, rather than failing as a report: a misconfiguration,
+and a usage limit the child doesn't settle softly as its own budget, which leaves the whole tree out of budget."""
+
+
+def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
+    """`run`, keeping a `_RUN_STOPPERS` error it raises, which the owner still records as the task's failure."""
+    raised: list[Exception] = []
+
+    async def watched(record: DelegationTask) -> str:
+        try:
+            return await run(record)
+        except _RUN_STOPPERS as exc:
+            raised.append(exc)
+            raise
+
+    return watched, raised
+
+
+def _raise_run_stopper(raised: list[Exception]) -> None:
+    """Raise what a foreground task kept, right as its result comes back, before a later failure could arrive."""
+    if raised:
+        raise raised[0]
 
 
 def delegation_depth() -> int:
@@ -1236,21 +1262,24 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
+            watched, raised = _watching_run_stoppers(run)
             with dispatched_from(ctx):
-                return await owner.delegate(
+                output = await owner.delegate(
                     agent_name=agent_name,
                     prompt=task,
                     conversation_id=ctx.conversation_id or ctx.run_id or '',
                     model=key,
                     background=background,
                     resume=resume,
-                    run=run,
+                    run=watched,
                     backgroundable=_backgroundable(workspace),
                     resumable=sub_agent.resumable,
                     working_directory=directory,
                     in_flight=in_flight,
                     task_authority=sub_agent.task_authority,
                 )
+            _raise_run_stopper(raised)
+            return output
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1509,6 +1538,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             workspace=workspace,
         )
 
+        watched, raised = _watching_run_stoppers(run)
         after = self._auto_background_after
         async with task_group() as group:
             if after is not None and not background and backgroundable:
@@ -1522,7 +1552,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                         model=key,
                         background=background,
                         resume=resume,
-                        run=run,
+                        run=watched,
                         backgroundable=backgroundable,
                         task_id=task_id,
                         resumable=resumable,
@@ -1530,6 +1560,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                         in_flight=in_flight,
                         task_authority=start.steering_authority,
                     )
+                # A foreground task's result is in: a task released to the background fails later, as a report.
+                _raise_run_stopper(raised)
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'

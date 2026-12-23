@@ -2569,6 +2569,22 @@ class TestInFlight:
             ('started', 'drain', 'running'),
         ]
 
+    async def test_a_misconfigured_foreground_task_stops_the_run(self) -> None:
+        # A `UserError` is a misconfiguration, not a task outcome the model can act on: under an owner as without, it
+        # stops the delegating run. The owner still settles the task as failed.
+        async def boom() -> str:
+            """Fail."""
+            raise UserError('misconfigured')
+
+        recorder = Recorder()
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Go.'), echo_last_return),
+            capabilities=[controlled(researcher(Agent(scripted(call('boom')), tools=[boom]))), recorder],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UserError, match='misconfigured'):
+            await parent.run('Go.')
+        assert len(recorder.of(TaskFailedEvent)) == 1
+
     async def test_a_failing_task_cancels_its_own_background_task(self) -> None:
         gate = Gate()
         inner = Agent(scripted(call('pause'), text('unreachable')), tools=[gate.pause], name='inner')

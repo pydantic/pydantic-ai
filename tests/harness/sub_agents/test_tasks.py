@@ -24,7 +24,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import ReinjectSystemPrompt
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
     AgentStreamEvent,
@@ -2100,8 +2100,6 @@ async def test_close_drains_many_children_concurrently(caplog: pytest.LogCapture
 
 
 async def test_child_budget_cannot_hide_parent_usage() -> None:
-    from pydantic_ai.exceptions import UsageLimitExceeded
-
     owner = DelegationTasks()
     child = Agent(TestModel(custom_output_text='evidence'), deps_type=object, name='worker')
     usage = RunUsage()
@@ -2279,11 +2277,13 @@ async def test_child_counts_inherited_tokens_before_its_request_when_its_model_c
                 CountingModel(parent_model()),
                 capabilities=[SubAgents(agents=[SubAgent(child)], agent_folders=None)],
             )
-            await parent.run(
-                'go',
-                conversation_id='root',
-                usage_limits=UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000),
-            )
+            # The child shares the parent's limits, so reaching one stops the parent run too, under an owner as without.
+            with pytest.raises(UsageLimitExceeded, match='per_request_input_tokens_limit'):
+                await parent.run(
+                    'go',
+                    conversation_id='root',
+                    usage_limits=UsageLimits(count_tokens_before_request=True, per_request_input_tokens_limit=1_000),
+                )
             (record,) = owner.records.values()
             assert record.outcome == 'failed'
             assert record.output.startswith('UsageLimitExceeded: ')
