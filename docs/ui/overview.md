@@ -327,7 +327,7 @@ When a response's [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEn
 - a response the agent rejects afterwards (see [rejected responses](../agent.md#rejected-responses)) has its tool calls answered with a `'failed'` result when its [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] arrives, as the run doesn't execute them either;
 - a `'superseded'` response's tool calls are left alone, as the next execution streams the same response again.
 
-The Vercel AI adapter answers these calls with `tool-input-error` on AI SDK v6 and later. AI SDK v5 has no such chunk, and a result for a call whose input was never announced would need a `tool-input-available` first, which has the client run the call through `onToolCall`. So on v5 these calls are left as streamed, unannounced.
+The Vercel AI adapter answers these calls with `tool-input-error` on AI SDK v6 and later. AI SDK v5 has no such chunk, and a result for a call whose input was never announced would need a `tool-input-available` first, which has the client run the call through `onToolCall`. So on v5 these calls are left as streamed, unannounced, unless the run then fails with an error: the error closeout still announces them ([#16482](https://github.com/pydantic/pydantic-ai/issues/16482)).
 
 ## Trust model for client-submitted messages
 

@@ -510,7 +510,8 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         if self.sdk_version < 6:
             # SDK v5 has no `tool-input-error`, so a result for a call that was never made available needs a
             # backfilled `tool-input-available` first, and that has the client run the call through `onToolCall`.
-            # These are the calls the run won't execute, so they stay unannounced.
+            # These are the calls the run won't execute, so they stay unannounced here; the error closeout of a run
+            # that then fails still announces them (#16482).
             self._response_tool_calls = {}
             return
         async for chunk in super()._answer_response_tool_calls(cancelled=cancelled, content=content):
