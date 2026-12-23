@@ -17,7 +17,14 @@ import pytest
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, CompactionThreshold, PrefixTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    PrefixTools,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -3367,6 +3374,61 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         ]
         # The compaction dropped the part sent with the first request; the second request puts it back.
         assert [part.content for part in parts] == ['repo rules']
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_a_compaction_restores_an_ancestor_for_its_run_only(self, tmp_path: Path) -> None:
+        """Core adds the ancestor's part again right after the summary, carrying its run; a later run sends its own."""
+        working_dir = self._repo(tmp_path)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir)), authority='none')
+
+        class KeepLastExchange(AbstractCapability[object]):
+            async def compact_history(
+                self, ctx: RunContext[object], request: CompactionRequest
+            ) -> CompactionResult | None:
+                part = CompactionPart(content='summary')
+                return CompactionResult(
+                    messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep'
+                )
+
+        def after_the_compaction(messages: list[ModelMessage]) -> list[ContextFilePart]:
+            [*_, index] = (i for i, m in enumerate(messages) if any(isinstance(p, CompactionPart) for p in m.parts))
+            return [part for message in messages[index:] for part in message.parts if isinstance(part, ContextFilePart)]
+
+        calls = iter(['compact_now', None, 'look', None])
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if (name := next(calls)) is not None:
+                yield {0: DeltaToolCall(name=name, json_args='{}', tool_call_id=name)}
+            else:
+                yield 'done'
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[KeepLastExchange(), RepoContext(home_dir=str(tmp_path), nested_traversal=False)],
+        )
+
+        @agent.tool
+        def compact_now(ctx: RunContext[object]) -> str:
+            ctx.request_compaction()
+            return 'compacting'
+
+        @agent.tool_plain
+        def look() -> str:
+            return 'looked'
+
+        first = await agent.run('go', workspace=workspace, run_id='first')
+        assert [(part.content, part.origin_run_id) for part in after_the_compaction(first.all_messages())] == [
+            ('repo rules', 'first')
+        ]
+
+        second = await agent.run(
+            'again', message_history=first.all_messages(), workspace=workspace, run_id='second', compact=True
+        )
+        # The compaction at its start drops the first run's part, and the second run's next request sends the file
+        # itself, unmarked.
+        assert [(part.content, part.origin_run_id) for part in after_the_compaction(second.all_messages())] == [
+            ('repo rules', None)
+        ]
 
     async def test_a_lower_copy_does_not_drop_an_operator_file(self, tmp_path: Path) -> None:
         # Identical files are deduped broadest first, but only against files at the same level: a repository author

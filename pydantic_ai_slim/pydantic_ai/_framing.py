@@ -225,6 +225,16 @@ _json_data_tag_openers: re.Pattern[str] = _json_tag_openers(*_BUILTIN_TAGS)
 _VOICE_TAG_OPENERS: Final = _tag_openers(SYSTEM_TAG)
 
 
+def escape_prefix_slack() -> int:
+    """The base slack past a cut when escaping only the prefix a cut keeps: the longest tag name, a boundary, and `![CDATA[`, with a margin of one.
+
+    The patterns' whitespace, backslash and slash runs are unbounded, so the caller extends the prefix through the
+    run after the last `<` it keeps (`_finished` in `_history_data`), slash included; this covers the bounded
+    lookaheads past it.
+    """
+    return max((len(tag) for tag in (*_BUILTIN_TAGS, *_registered_tags)), default=0) + 10
+
+
 def register_tag(name: str) -> RegisteredTag:
     """Register `name` as a data tag, so `wrap` and `neutralize_tags` escape it.
 
