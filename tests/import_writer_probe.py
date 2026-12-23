@@ -6,7 +6,9 @@ https://github.com/pydantic/pydantic-ai/issues/18347: a `pytester` test's teardo
 in another thread while pytester's `SysModulesSnapshot.restore` scans `sys.modules`.
 
 A `sys.meta_path` finder at the front of the path notes every module load made off the main thread into a short
-in-memory buffer (with the calling frames outside `importlib._bootstrap`), then returns `None` so the next finder loads
+in-memory buffer (with the calling frames outside `importlib._bootstrap`), plus main-thread loads made while a
+`pytester` frame is on the stack — a GC finalizer importing inline during the scan is the one main-thread writer
+that can land mid-scan — then returns `None` so the next finder loads
 the module as usual. When a test phase fails with either `RuntimeError` raised in `pytester`, the plugin writes
 one record: every live non-main thread with its full stack, whether it is inside `importlib._bootstrap` and
 which module it is loading, plus the buffered loads. The controller
@@ -54,15 +56,29 @@ _main_ident = threading.get_ident()
 
 
 class _LoadFinder:
-    """Notes each off-main-thread load, then declines so the next finder loads the module as usual."""
+    """Notes each off-main-thread load, and each main-thread load under a `pytester` frame, then declines."""
 
     def find_spec(self, fullname: str, path: Sequence[str] | None = None, target: ModuleType | None = None) -> None:
         with suppress(Exception):
             ident = threading.get_ident()
-            if ident != _main_ident:
-                names = {thread.ident: thread.name for thread in threading.enumerate()}
-                phase = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
+            phase = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
+            if ident == _main_ident:
+                # A GC finalizer importing inline during `SysModulesSnapshot.restore`'s scan lands mid-scan on
+                # this thread, so note main-thread loads only while a `pytester` frame is on the stack.
                 calling: list[tuple[str, int, str]] = []
+                frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]
+                while frame is not None:
+                    filename = frame.f_code.co_filename.replace('\\', '/')
+                    if filename.endswith('_pytest/pytester.py'):
+                        calling.reverse()
+                        _loads.append((time.monotonic(), phase, fullname, 'main thread', tuple(calling)))
+                        break
+                    if not _is_bootstrap(frame):
+                        calling.append((filename, frame.f_lineno, frame.f_code.co_name))
+                    frame = frame.f_back
+            else:
+                names = {thread.ident: thread.name for thread in threading.enumerate()}
+                calling = []
                 frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]
                 while frame is not None:
                     if not _is_bootstrap(frame):
@@ -106,7 +122,7 @@ def _failure_text(nodeid: str, when: str, message: str) -> str:
         suffix = f' inside `importlib._bootstrap` loading `{module}`' if module else ''
         lines.append(f'Thread `{label}` (ident {ident}){suffix}:')
         lines.extend(entry.rstrip('\n') for entry in traceback.format_stack(frame))
-    lines.append('Recent off-main-thread loads:')
+    lines.append('Recent loads:')
     for loaded_at, phase, module, thread_name, calling in list(_loads):
         lines.append(f'- `{thread_name}` started loading `{module}` during {phase} ({now - loaded_at:.3f}s before):')
         lines.extend(f'  File "{filename}", line {lineno}, in {function}' for filename, lineno, function in calling)

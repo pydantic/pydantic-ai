@@ -71,7 +71,9 @@ def _scan_raiser(tmp_path: Path) -> ModuleType:
         'def raise_other():\n'
         "    raise RuntimeError('a different runtime error')\n"
         'def raise_value():\n'
-        "    raise ValueError('dictionary keys changed during iteration')\n",
+        "    raise ValueError('dictionary keys changed during iteration')\n"
+        'def scan_import(importer):\n'
+        '    return importer()\n',
         encoding='utf-8',
     )
     spec = importlib.util.spec_from_file_location('probe_scan_raiser', path)
@@ -106,6 +108,35 @@ def test_the_finder_notes_only_off_main_thread_loads(tmp_path: Path, monkeypatch
     assert phase.startswith('tests/test_import_writer_probe.py::test_the_finder_notes_only_off_main_thread_loads')
     assert module == 'probe_thread_module'
     assert thread_name == 'ProbeThread'
+
+
+@pytest.mark.usefixtures('unowned')
+def test_the_finder_notes_main_thread_loads_under_pytester(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, pytester: pytest.Pytester
+) -> None:
+    """A main-thread load under a `pytester` frame (a GC finalizer importing mid-scan) is buffered and recorded.
+
+    The main-thread load outside any `pytester` frame is covered by `test_the_finder_notes_only_off_main_thread_loads`.
+    """
+    config = pytester.parseconfig()
+    probe.pytest_configure(config)
+    monkeypatch.setattr(sys, 'path', [str(tmp_path), *sys.path])
+    _generated_module(tmp_path, 'probe_main_guarded_module')
+
+    def import_as_finalizer() -> None:
+        importlib.import_module('probe_main_guarded_module')
+
+    try:
+        _scan_raiser(tmp_path).scan_import(import_as_finalizer)
+        [entry] = [item for item in probe._loads if item[2] == 'probe_main_guarded_module']  # pyright: ignore[reportPrivateUsage]
+        assert entry[3] == 'main thread'
+        assert [frame[2] for frame in entry[4]] == ['import_as_finalizer', 'import_module']
+        _report(request.node, _scan_raiser(tmp_path).raise_keys_changed)
+        [record] = probe._records_directory.records(config)  # pyright: ignore[reportPrivateUsage]
+        assert '`main thread` started loading `probe_main_guarded_module`' in record
+        assert 'in import_as_finalizer' in record
+    finally:
+        probe.pytest_unconfigure(config)
 
 
 @pytest.mark.usefixtures('unowned')
