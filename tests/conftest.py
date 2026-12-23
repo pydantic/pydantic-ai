@@ -1415,7 +1415,7 @@ _PREFECT_HARNESS_ATTEMPTS = 3
 
 
 @contextmanager
-def _started_prefect_harness() -> Iterator[None]:
+def _started_prefect_harness() -> Generator[None]:
     """`prefect_test_harness`, started again on a new port when its server exited before it could serve.
 
     `reserve_loopback_port` keeps the harness's port from another `bind(0)`, but a server that binds it explicitly

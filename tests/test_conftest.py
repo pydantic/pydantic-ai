@@ -5,7 +5,7 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -274,7 +274,7 @@ class _Harness:
     entered: int = 0
 
     @contextmanager
-    def __call__(self, server_startup_timeout: int | None = 30) -> Iterator[None]:
+    def __call__(self, server_startup_timeout: int | None = 30) -> Generator[None]:
         displaced = len(self.servers) < self.failures
         server = _HarnessServer(_ServerProcess(self.exit_code if displaced else None))
         self.defaults.append(self.instances.get(None))
