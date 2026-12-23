@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelSelectionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionToolset
 from pydantic_graph import End
 
 from .restart_replay import MODEL_NAME, Cut, SentRequest, Turn, assert_restart_reproduces_every_request, restart_at
@@ -327,6 +328,54 @@ async def test_a_refused_call_does_not_use_up_the_tools_retries() -> None:
             pass
 
     assert _returns(run.all_messages())['c3'] == 'Second done.'
+
+
+@pytest.mark.parametrize('kind', ['external', 'unapproved'])
+async def test_an_unload_queued_while_calls_run_refuses_the_deferred_calls_of_the_response(kind: str) -> None:
+    """A call to an external or approval tool of a capability unloaded while calls run isn't handed to the application."""
+    if kind == 'external':
+        toolset: AbstractToolset[None] = ExternalToolset([ToolDefinition(name='ext_op', kind='external')])
+    else:
+        function_toolset = FunctionToolset[None]()
+
+        # Never called: the call is refused.
+        @function_toolset.tool_plain(requires_approval=True)
+        def ext_op() -> str:  # pragma: no cover
+            return 'Done externally.'
+
+        toolset = function_toolset
+    ext = Capability[None](id='ext', description='External tools.', toolsets=[toolset], defer_loading=True)
+    holder: dict[str, AgentRun[None, str | DeferredToolRequests]] = {}
+    model = Model([[_call('work', 'c1'), _call('ext_op', 'c2')]])
+    agent = Agent[None, str | DeferredToolRequests](
+        FunctionModel(model), deps_type=type(None), output_type=[str, DeferredToolRequests], capabilities=[ext]
+    )
+
+    @agent.tool_plain
+    def work() -> str:
+        """Do some work."""
+        assert holder['run'].unload_capability('ext', reloadable=False) is True
+        return 'Worked.'
+
+    async with agent.iter('Hello') as run:
+        holder['run'] = run
+        assert run.load_capability('ext') is True
+        async for _ in run:
+            pass
+
+    returns = _returns(run.all_messages())
+    assert returns['c1'] == 'Worked.'
+    refusal = next(
+        part
+        for message in run.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'c2'
+    )
+    # Refused as a function tool's call would be, rather than left for the application to resolve.
+    assert _REFUSAL in str(refusal.content)
+    assert refusal.retry is not None and refusal.retry.cause == 'unavailable_tool'
+    assert run.result is not None and run.result.output == 'Done.'
 
 
 @dataclass

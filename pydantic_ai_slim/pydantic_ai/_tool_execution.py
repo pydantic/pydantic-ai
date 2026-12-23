@@ -1895,6 +1895,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
             if validated.args_valid:
+                # A call the application changed capabilities after is refused as a function tool's call would be,
+                # rather than handed to the application for a capability it may have unloaded.
+                refuse = self.tool_manager._refuse_if_capabilities_changed  # pyright: ignore[reportPrivateUsage]
+                try:
+                    refuse(validated, wrap_validation_errors=True)
+                except ToolRetryError as e:
+                    yield _messages.FunctionToolResultEvent(self._record_invalid_deferred_call(e))
+                    continue
                 self._route_deferred_call(validated)
                 continue
             # Call execute_tool_call to raise the validation error inside a trace span;
@@ -1905,7 +1913,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 yield _messages.FunctionToolResultEvent(self._record_invalid_deferred_call(e))
 
     def _record_invalid_deferred_call(self, error: ToolRetryError | ToolFailedError) -> _messages.ToolReturnPart:
-        """Record the retry or failure part of a deferred call whose arguments failed validation, and return it."""
+        """Record the retry or failure part of a deferred call that failed validation or was refused, and return it."""
         part = tool_bound_retry_part(error) if isinstance(error, ToolRetryError) else error.tool_failed
         self.output_parts.append(part)
         return part
