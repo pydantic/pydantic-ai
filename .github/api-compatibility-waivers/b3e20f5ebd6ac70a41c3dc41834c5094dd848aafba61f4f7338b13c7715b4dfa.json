@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "Harness 1.x: changes the `'PlanModeGuard'` entry's `build` in `pydantic_ai_harness.conformance.CALLS` to load the now-deferred guard as `PlanMode` does, so `DurableEngineSuite` still measures it. Every other `CALLS` entry is unchanged.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19588"
+}

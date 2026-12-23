@@ -1,5 +1,0 @@
-{
-  "against": "v2.83.0",
-  "reason": "Harness 0.x: carries forward the `CALLS` waivers from #18887 (`'Freehand'`) and #19261 (`'Peers'`), and changes the `'PlanModeGuard'` entry's `build` to load the now-deferred guard as `PlanMode` does, so `DurableEngineSuite` still measures it. Every other `CALLS` entry is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19588"
-}
