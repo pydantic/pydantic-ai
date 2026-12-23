@@ -449,15 +449,17 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         self.expose_inventory_tool = None
 
     def durable_traits(self) -> DurableTraits:
-        return DurableTraits(replay_patches=(_PREPARE_ON_ACTIVATE_PATCH, _NESTED_AUTHORITY_PATCH, _GITMODULES_PATCH))
+        # A copy loaded mid-run asks these at the load, so the run asks them as it starts whenever the copy is deferred,
+        # also through a wrapper or a group: on pgtask, a load after the run suspended then finds the answers the first
+        # attempt recorded, rather than asking them first in a later attempt, which takes the old path. A copy that's
+        # always on asks them in `before_run`.
+        return DurableTraits(
+            deferred_replay_patches=(_PREPARE_ON_ACTIVATE_PATCH, _NESTED_AUTHORITY_PATCH, _GITMODULES_PATCH)
+        )
 
     def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
-        # A deferred copy asks these at the load, so it declares them to have the run ask them as it starts: on pgtask,
-        # a load after the run suspended then finds the answers the first attempt recorded, rather than asking them
-        # first in a later attempt, which takes the old path. A copy that's always on asks them in `before_run`.
-        if patch_id == _PREPARE_ON_ACTIVATE_PATCH:
-            return self.defer_loading
-        return self.defer_loading and self.nested_traversal
+        # The nested-traversal patches are only asked with nested traversal on.
+        return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
         """Return a fresh per-run instance with isolated traversal/cache state."""
