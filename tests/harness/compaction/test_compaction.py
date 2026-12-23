@@ -123,6 +123,7 @@ from pydantic_ai_harness.compaction import (
     CompactionReceiptPart,
     DeduplicateFileReads,
     FallbackCompaction,
+    InContextCompaction,
     LimitWarningPart,
     PinnedPart,
     RelevanceCompaction,
@@ -164,7 +165,6 @@ from pydantic_ai_harness.compaction._summary import (
     SUMMARY_METADATA_KEY,
     SUMMARY_TIME_METADATA_KEY,
     is_summary_part,
-    migrate_legacy_summaries,
     summary_request,
 )
 from pydantic_ai_harness.memory import InMemoryMemoryStore, MemorySnapshotPart
@@ -2884,9 +2884,17 @@ class TestIncrementalSummarization:
         assert '<previous-summary>\nNewest.\n</previous-summary>' in prompts[0]
         assert not any('Oldest.' in prompt for prompt in prompts)
         assert _summary_text(sent[-1]) == 'Summary 1.'
-        shapes = _request_shapes(sent[-1])
-        assert shapes[0][0] == 'system-prompt: Be terse.'
-        assert not any(SUMMARY_PREFIX in shape for request in shapes for shape in request)
+        assert _request_shapes(sent[-1]) == snapshot(
+            [
+                [
+                    'system-prompt: Be terse.',
+                    'system-prompt: Be terse.',
+                    'system-prompt: Be terse.',
+                    'compaction: Summary 1.',
+                    'user-prompt: turn 5',
+                ]
+            ]
+        )
 
     async def test_recompaction_keeps_one_receipt(self):
         agent, sent = _recording_agent(_summarizing(receipts=True), system_prompt='Be terse.')
@@ -6761,6 +6769,24 @@ def _recording_streaming_summarizer(prompts: list[str]) -> FunctionModel:
     return FunctionModel(stream_function=stream_fn)
 
 
+def _non_compacting_strategy(name: str) -> list[AbstractCapability[None]]:
+    """The capabilities running the compaction strategy *name*, set up so a short run never compacts."""
+    if name == 'reset':
+        work_log = WorkLog(InMemoryWorkLogStore())
+        return [work_log, ResetCompaction(work_log, keep_messages=100)]
+    strategies: dict[str, Callable[[], AbstractCapability[None]]] = {
+        'clear-tool-results': lambda: ClearToolResults(),
+        'deduplicate-file-reads': lambda: DeduplicateFileReads(file_key=_file_key),
+        'fallback': lambda: FallbackCompaction(fallback_chain=[SlidingWindowCompaction(keep_messages=100)]),
+        'in-context': lambda: InContextCompaction(),
+        'relevance': lambda: RelevanceCompaction(TestModel()),
+        'sliding-window': lambda: SlidingWindowCompaction(keep_messages=100),
+        'summarizing': lambda: SummarizingCompaction(model=_recording_summarizer([]), keep_messages=100),
+        'tiered': lambda: TieredCompaction(tiers=[SlidingWindowCompaction(keep_messages=100)], target_tokens=1_000_000),
+    }
+    return [strategies[name]()]
+
+
 class TestStructuralFeaturesThroughAgent:
     """The four structural features driven through `Agent(..., capabilities=[...])`.
 
@@ -7624,8 +7650,7 @@ ends with &lt;/pyai:tool_result</summary_part>
 
         assert '<previous-summary>\nOLD SUMMARY\n</previous-summary>' in prompts[0]
         assert _summary_text(result.all_messages()) == 'NEW SUMMARY'
-        shapes = _request_shapes(result.all_messages())
-        assert not any(SUMMARY_PREFIX in shape for request in shapes for shape in request)
+        assert _request_shapes(result.all_messages()) == snapshot([['compaction: NEW SUMMARY'], ['user-prompt: go']])
 
     async def test_a_lowered_strategy_leaves_a_legacy_summary_as_it_is(self):
         """A strategy below `'operator'` can't add a `CompactionPart` its compaction didn't write, so it doesn't migrate.
@@ -7642,38 +7667,79 @@ ends with &lt;/pyai:tool_result</summary_part>
         assert result.output == 'done'
         assert _request_shapes(seen[0])[0][0] == f'system-prompt: {SUMMARY_PREFIX}Newest.'
 
-    def test_migrating_legacy_summaries_keeps_the_newest_as_data(self):
-        """The first legacy summary is the newest; a request holding only older ones goes, and a reminder stays."""
+    async def test_the_newest_legacy_summary_is_kept_as_data_and_the_older_ones_go(self):
+        """The first legacy summary is the newest; a request holding only older ones goes, and a reminder stays.
+
+        The newest goes after its request's leading system prompts. A request-scoped reminder opening with the same
+        sentence isn't a summary: it stays in the history, as a system prompt. Not a VCR test: what's under test is
+        the history the model is handed and the one stored, which a `FunctionModel` records exactly.
+        """
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(_recording_model(seen), capabilities=[SlidingWindowCompaction(keep_messages=100)])
         reminder = SystemPromptPart(content=f'{SUMMARY_PREFIX}a reminder', scope='request')
-        messages: list[ModelMessage] = [
-            ModelRequest(parts=[SystemPromptPart(content='Be terse.'), SystemPromptPart(content=f'{SUMMARY_PREFIX}N')]),
+        history: list[ModelMessage] = [
+            ModelRequest(
+                parts=[
+                    SystemPromptPart(content='Be terse.'),
+                    SystemPromptPart(content=f'{SUMMARY_PREFIX}N'),
+                    *_user('a').parts,
+                ]
+            ),
+            _assistant('b'),
             ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}O')]),
-            ModelRequest(parts=[reminder, *_user('a').parts]),
+            _assistant('c'),
+            ModelRequest(parts=[reminder, *_user('d').parts]),
+            _assistant('e'),
         ]
 
-        migrated = migrate_legacy_summaries(messages)
+        result = await agent.run('go', message_history=history)
 
-        assert _request_shapes(migrated) == [
-            ['system-prompt: Be terse.', 'compaction: N'],
-            [f'system-prompt: {SUMMARY_PREFIX}a reminder', 'user-prompt: a'],
-        ]
-        assert _summary_text(migrated) == 'N'
-        unchanged = migrate_legacy_summaries(migrated)
-        assert unchanged is migrated
+        assert _request_shapes(seen[0]) == snapshot(
+            [
+                ['system-prompt: Be terse.', 'compaction: N', 'user-prompt: a'],
+                ['user-prompt: d'],
+                ['user-prompt: go'],
+            ]
+        )
+        assert _summary_text(seen[0]) == 'N'
+        assert _request_shapes(result.all_messages()) == snapshot(
+            [
+                ['system-prompt: Be terse.', 'compaction: N', 'user-prompt: a'],
+                [
+                    """\
+system-prompt: Summary of previous conversation:
 
-    @pytest.mark.parametrize('strategy', ['clear-tool-results', 'sliding-window'])
+a reminder\
+""",
+                    'user-prompt: d',
+                ],
+                ['user-prompt: go'],
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        'strategy',
+        [
+            'clear-tool-results',
+            'deduplicate-file-reads',
+            'fallback',
+            'in-context',
+            'relevance',
+            'reset',
+            'sliding-window',
+            'summarizing',
+            'tiered',
+        ],
+    )
     async def test_a_summary_saved_by_an_earlier_release_is_sent_as_data_after_a_round_trip(self, strategy: str):
-        """Any compaction strategy rewrites the old system-prompt summary, before it compacts anything.
+        """Every compaction strategy rewrites the old system-prompt summary, before it compacts anything.
 
         The model is sent the summary as data, not as the application's words, and a history stored and loaded again
         sends it the same way. Not a VCR test: what's under test is the history the model is handed, which a
         `FunctionModel` records exactly.
         """
-        capability: AbstractCapability[Any] = (
-            ClearToolResults() if strategy == 'clear-tool-results' else SlidingWindowCompaction(keep_messages=100)
-        )
         seen: list[list[ModelMessage]] = []
-        agent = Agent(_recording_model(seen), capabilities=[capability])
+        agent = Agent(_recording_model(seen), deps_type=type(None), capabilities=_non_compacting_strategy(strategy))
         legacy = ModelRequest(
             parts=[
                 SystemPromptPart(content='Be terse.'),
@@ -7687,10 +7753,16 @@ ends with &lt;/pyai:tool_result</summary_part>
         stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.all_messages()))
         await agent.run('again', message_history=stored)
 
-        for sent in seen:
-            shapes = _request_shapes(sent)
-            assert shapes[0][:2] == ['system-prompt: Be terse.', 'compaction: Newest.']
-            assert not any(SUMMARY_PREFIX in shape or 'Oldest.' in shape for request in shapes for shape in request)
+        assert [_request_shapes(sent) for sent in seen] == snapshot(
+            [
+                [['system-prompt: Be terse.', 'compaction: Newest.', 'user-prompt: a'], ['user-prompt: go']],
+                [
+                    ['system-prompt: Be terse.', 'compaction: Newest.', 'user-prompt: a'],
+                    ['user-prompt: go'],
+                    ['user-prompt: again'],
+                ],
+            ]
+        )
         assert _summary_text(stored) == 'Newest.'
 
 
