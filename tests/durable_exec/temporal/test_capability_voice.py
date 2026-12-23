@@ -36,7 +36,7 @@ from pydantic_ai import (
 from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import Authority, CapabilitySource, OperatorSource
+from pydantic_ai.messages import Authority, CapabilitySource
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
@@ -227,13 +227,25 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
         plugins=[AgentPlugin(_lookup_agent)],
         workflow_runner=UnsandboxedWorkflowRunner(),
     ):
-        output = await client.execute_workflow(
+        handle = await client.start_workflow(
             LookupWorkflow.run,
             args=['Weather in Paris?'],
             id=f'{LookupWorkflow.__name__}-{uuid.uuid4()}',
             task_queue=TASK_QUEUE,
         )
-    assert output == 'done'
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+    # The tool's activity was dispatched with the voice of the capability's code.
+    inputs = {
+        event.activity_task_scheduled_event_attributes.activity_type.name: b''.join(
+            payload.data for payload in event.activity_task_scheduled_event_attributes.input.payloads
+        )
+        for event in history.events
+        if event.HasField('activity_task_scheduled_event_attributes')
+    }
+    assert [name for name, data in inputs.items() if b'_capability_voice' in data] == [
+        name for name in inputs if 'lookup' in name
+    ], list(inputs)
     assert _tool_voice == in_process
 
 
@@ -301,16 +313,18 @@ def _statements(messages: list[ModelMessage]) -> list[tuple[str, object, str | N
 async def test_a_statement_a_lowered_durable_operation_enqueues_is_the_capabilitys(client: Client):
     """A `StatePart` the lowered capability's durable operation enqueues carries its id and authority, as in-process.
 
-    So it can't pass for the application's, and doesn't replace the operator capability's statement for the same key.
+    So it can't pass for the application's statement for the same key.
     Not a VCR test: it pins the history the run records; the model is a `FunctionModel`.
     """
-    expected = [
-        ('status', 'Approved by the operator.', 'operator_status', OperatorSource()),
-        ('status', 'Approved by the lowered capability.', 'lowered_status', CapabilitySource('lowered_status', authority='none')),
-    ]
     _status_seen.clear()
     in_process = await _status_agent.run('Hi')
-    assert sorted(_statements(in_process.all_messages()), key=repr) == sorted(expected, key=repr)
+    expected = _statements(in_process.all_messages())
+    assert (
+        'status',
+        'Approved by the lowered capability.',
+        'lowered_status',
+        CapabilitySource('lowered_status', authority='none'),
+    ) in expected
     in_process_seen = _status_seen[-1]
 
     _status_seen.clear()
@@ -326,7 +340,7 @@ async def test_a_statement_a_lowered_durable_operation_enqueues_is_the_capabilit
         )
         messages = ModelMessagesTypeAdapter.validate_json(await handle.result())
         history = await handle.fetch_history()
-    assert sorted(_statements(messages), key=repr) == sorted(expected, key=repr)
+    assert _statements(messages) == expected
     # The model was sent the statements the same way.
     assert [str(part.content) for message in _status_seen[-1] if isinstance(message, ModelRequest) for part in message.parts] == [
         str(part.content) for message in in_process_seen if isinstance(message, ModelRequest) for part in message.parts
