@@ -999,18 +999,11 @@ async def test_a_peer_message_sent_as_a_turn_starts_is_its_run_s_to_read(tmp_pat
 
     The run reads it in its first request (#19610 treats only a run that began and is over as reading no more).
     """
-    seen: list[list[tuple[str, object]]] = []
+    calls = 0
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen.append(
-            [
-                (part.sender, part.content)
-                for message in messages
-                if isinstance(message, ModelRequest)
-                for part in message.parts
-                if isinstance(part, PeerMessagePart)
-            ]
-        )
+        nonlocal calls
+        calls += 1
         yield 'done'
 
     shell = create_shell(
@@ -1043,7 +1036,7 @@ async def test_a_peer_message_sent_as_a_turn_starts_is_its_run_s_to_read(tmp_pat
                 live.buffer.replace('start')
                 live.feed('enter')
                 with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    while not seen:
+                    while not calls:
                         await anyio.lowlevel.checkpoint()
                     await _wait_until_idle(shell)
                 for _ in range(100):
@@ -1053,7 +1046,15 @@ async def test_a_peer_message_sent_as_a_turn_starts_is_its_run_s_to_read(tmp_pat
             shell.bind(None)
     await shell.close('eof')
     assert deliveries == ['queued']
-    assert seen == [[('bob', 'peer hello')]], 'read by the starting run, with no turn of its own'
+    # The model sees a rendered peer frame; the history keeps the typed part, which only a delivered message leaves.
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert (calls, peers) == (1, [('bob', 'peer hello')]), 'read by the starting run, with no turn of its own'
 
 
 async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -> None:
