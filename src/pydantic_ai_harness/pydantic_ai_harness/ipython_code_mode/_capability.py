@@ -10,6 +10,7 @@ from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
 from pydantic_ai.tools import AgentDepsT, ToolSelector
 from pydantic_ai_harness._code_tools import check_native_capabilities
+from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness.ipython_code_mode._kernel import IPythonKernel
@@ -100,6 +101,12 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     it and shut it down.
     """
 
+    id: str | None = field(default='ipython_code_mode', kw_only=True)
+    """Fixed, so two `IPythonCodeMode` on one agent that agree are one, and two that differ raise when it's built.
+
+    Both register `run_code`. To keep two, give each its own `id` and wrap them in `PrefixTools`.
+    """
+
     # Core reads this signature to generate the spec's JSON schema. Inherited, core falls back to the variadic base
     # `from_spec`, because the `ToolSelector` hint on `tools` refers to `ToolDefinition`, which this module doesn't
     # import, and publishes only the bare `'IPythonCodeMode'`. Reading `__init__` would not help: generating the
@@ -110,7 +117,7 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         max_retries: int = 3,
         *,
-        id: str | None = None,
+        id: str | None = 'ipython_code_mode',
         description: str | None = None,
         defer_loading: bool = False,
         native_capabilities: tuple[()] = (),
@@ -130,6 +137,15 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
             timeout=timeout,
             kernel=kernel,
         )
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge.
+
+        Merging field by field would keep one of two `kernel`s silently, and union what two `tools` selectors move
+        behind `run_code`.
+        """
+        return one_per_id(capabilities)
 
     def __post_init__(self) -> None:
         check_native_capabilities(self.native_capabilities)
