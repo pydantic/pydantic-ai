@@ -8,6 +8,7 @@ It backports two changes to `coverage/bytecode.py` and `coverage/sysmon.py`:
 
 Delete this directory and the steps that use it once `uv.lock` has a coverage release with both changes.
 For a release without both, regenerate the patch against it: `action.yml` accepts only the version named above.
+Either way, raise the coverage minimum in `pyproject.toml` to that release too: `test-lowest-versions` installs it.
 
 diff --git a/coverage/bytecode.py b/coverage/bytecode.py
 index f7952576..ec202359 100644

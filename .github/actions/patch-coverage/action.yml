@@ -13,7 +13,7 @@ runs:
         set -euo pipefail
         version=$(.venv/bin/python -c 'import coverage; print(coverage.__version__)')
         if [[ "$version" != 7.17.0 ]]; then
-          echo "::error::sysmon-memory.patch is for coverage 7.17.0, but $version is installed. If $version has both changes the patch describes, delete .github/actions/patch-coverage and the steps that use it. Otherwise regenerate the patch against $version."
+          echo "::error::sysmon-memory.patch is for coverage 7.17.0, but $version is installed. If $version has both changes the patch describes, delete .github/actions/patch-coverage and the steps that use it. Otherwise regenerate the patch against $version. Either way, raise the coverage minimum in pyproject.toml to $version too, because test-lowest-versions installs that one."
           exit 1
         fi
         site_packages=$(.venv/bin/python -c 'import coverage, pathlib; print(pathlib.Path(coverage.__file__).parent.parent)')
