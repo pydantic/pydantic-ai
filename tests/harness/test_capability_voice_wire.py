@@ -156,7 +156,7 @@ async def test_capability_parts_reach_each_provider_in_their_voice(
 ) -> None:
     native = await run_native(case_calls(name), tmp_path / 'native')
     stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
-    checked = False
+    skipped: list[str] = []
     for provider in CAPTURED_PROVIDERS:
         known = KNOWN.get((name, provider))
         try:
@@ -168,11 +168,10 @@ async def test_capability_parts_reach_each_provider_in_their_voice(
                     assert violations, f'{name}-{provider} unexpectedly passed; remove KNOWN entry: {known}'
                 else:
                     assert violations == []
-            checked = True
-        except pytest.skip.Exception:  # pragma: lax no cover
-            continue
-    if not checked:  # pragma: lax no cover
-        pytest.skip('no captured provider extras installed')
+        except pytest.skip.Exception as exc:  # pragma: lax no cover
+            skipped.append(f'{provider}: {exc}')
+    if skipped:  # pragma: lax no cover
+        pytest.skip('; '.join(skipped))
 
 
 async def test_the_probes_give_the_check_a_part(tmp_path: Path) -> None:

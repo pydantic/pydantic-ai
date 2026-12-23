@@ -374,10 +374,12 @@ async def test_calls_reach_the_model_the_same_on_every_route(
 ) -> None:
     native_cache: dict[Authority, tuple[RouteRun, Path]] = {}
     ui_ok = ui_imports_successful()
+    skipped: list[str] = []
     for route in routes:
         if (name, route) in INAPPLICABLE:
             continue
         if route in ('vercel_ai', 'ag_ui') and not ui_ok:  # pragma: lax no cover
+            skipped.append(f'{route}: ui extras not installed')
             continue
         with warnings.catch_warnings():
             if route == 'ag_ui':
@@ -392,8 +394,10 @@ async def test_calls_reach_the_model_the_same_on_every_route(
             else:
                 try:
                     await _assert_same(name, route, tmp_path, native_cache=native_cache)
-                except pytest.skip.Exception:
-                    continue
+                except pytest.skip.Exception as exc:
+                    skipped.append(f'{route}: {exc}')
+    if skipped:
+        pytest.skip('; '.join(skipped))
 
 
 @pytest.fixture(scope='module')

@@ -133,7 +133,7 @@ collect_ignore = [
 ]
 if not (Path(__file__).parent / 'ui_roundtrip' / 'node_modules').is_dir() and not os.environ.get(
     'UI_ROUNDTRIP_REQUIRED'
-):
+):  # pragma: no branch
     collect_ignore.append('ui_roundtrip')
 
 __all__ = (
