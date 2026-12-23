@@ -64,6 +64,7 @@ from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .._tool_calls import call_tool, scripted_model
+from ._context import bounded_until, parse_command_id as _parse_command_id
 
 
 def _env_toolset(
@@ -176,11 +177,6 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
         result = result.return_value
     assert isinstance(result, str)
     return result
-
-
-def _parse_command_id(result: str) -> str:
-    assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
-    return result.split('ID: ')[1].strip()
 
 
 async def _check_until(ts: ShellToolset[None], working_dir: Path, command_id: str, expected: str) -> str:
@@ -442,6 +438,17 @@ class TestCommandValidation:
             allow_interactive=False,
         )
         assert ts._first_denied_operator('echo hello') is None  # pyright: ignore[reportPrivateUsage]
+
+    def test_empty_denied_operator_does_not_mask_others(self) -> None:
+        ts = Shell[None](denied_operators=['', ';']).get_toolset()
+        with pytest.raises(PermissionError, match="';' is not allowed"):
+            ts._check_command('echo a; echo b')  # pyright: ignore[reportPrivateUsage]
+        ts._check_command('echo a')  # pyright: ignore[reportPrivateUsage]
+
+    def test_only_empty_denied_operators_deny_nothing(self) -> None:
+        ts = Shell[None](denied_operators=['', '']).get_toolset()
+        assert ts._first_denied_operator('echo a; echo b > out') is None  # pyright: ignore[reportPrivateUsage]
+        ts._check_command('echo a; echo b > out')  # pyright: ignore[reportPrivateUsage]
 
     def test_first_denied_operator_empty_list(self, toolset: ShellToolset[None]) -> None:
         assert toolset._first_denied_operator('echo hi | cat') is None  # pyright: ignore[reportPrivateUsage]
@@ -831,14 +838,14 @@ class TestSameRunConcurrentCwd:
         async def run_a() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-a; while [ ! -f release-a ]; do sleep 0.01; done; cd subdir'
+                    ctx, f'touch started-a; {bounded_until("[ -f release-a ]")}; cd subdir'
                 )
             )
 
         async def run_b() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-b; while [ ! -f started-a ]; do sleep 0.01; done; cd other'
+                    ctx, f'touch started-b; {bounded_until("[ -f started-a ]")}; cd other'
                 )
             )
             b_finished.set()
@@ -1768,7 +1775,6 @@ class TestEdgeCases:
 class TestShellCapability:
     def test_default_construction(self) -> None:
         shell = Shell()
-        assert shell.cwd is None
         assert shell.default_timeout == 30.0
         assert 'rm' in shell.denied_commands
 
@@ -1967,10 +1973,10 @@ class _RecordingKill(LocalWorkspaceBackend):
 
 
 class _NeverReady(LocalWorkspaceBackend):
-    """A local backend whose launcher never tells the wrapper to start the command.
+    """A local backend whose wrapper waits for a `release` file the launcher never creates, instead of `handle`.
 
     With `launcher_alive`, the wrapper is handed a PID that outlives the launcher (this process),
-    so it keeps waiting; otherwise the launcher exits like one cancelled before `launch.ready`.
+    so it keeps waiting; otherwise the launcher exits before the wrapper starts the command, as a cancelled one does.
     """
 
     def __init__(self, working_dir: str | Path, *, launcher_alive: bool = True) -> None:
@@ -1986,7 +1992,7 @@ class _NeverReady(LocalWorkspaceBackend):
         timeout: float | None = None,
     ) -> CommandResult:
         assert not isinstance(command, str)  # the launch and the signals, each `sh -c <script> ...`
-        script = command[2].replace(': > "$dir/launch.ready"\n', '')
+        script = command[2].replace('"$dir/handle" ]', '"$dir/release" ]')
         if self.launcher_alive:
             script = script.replace('"$limit" $$ <', f'"$limit" {os.getpid()} <')
         command = [*command[:2], script, *command[3:]]
@@ -2014,7 +2020,7 @@ class TestSignalling:
         await _wait_for_exit(job.pid)
 
     async def test_stop_before_the_command_starts_never_starts_it(self, shell_dir: Path) -> None:
-        # Without `launch.ready` the wrapper waits forever, so the stop always lands before the command.
+        # Without `release` the wrapper waits forever, so the stop always lands before the command.
         backend = _NeverReady(shell_dir)
         ts = _shell_toolset(shell_dir)
         ctx = _run_context(Workspace(backend))
@@ -2031,7 +2037,7 @@ class TestSignalling:
         command_id = _parse_command_id(await ts.start_command(ctx, 'echo started'))
         job = await _job(ts, ctx, command_id)
         (Path(job.directory) / 'stop').touch()
-        (Path(job.directory) / 'launch.ready').touch()
+        (Path(job.directory) / 'release').touch()
         with anyio.fail_after(30):
             while (status := await job.status())[0]:
                 await anyio.sleep(0.05)  # pragma: lax no cover
@@ -2040,7 +2046,7 @@ class TestSignalling:
         await job.cleanup()
 
     async def test_a_launcher_gone_before_start_never_starts_the_command(self, shell_dir: Path) -> None:
-        # A launch cancelled before `launch.ready` must not leave its detached wrapper waiting forever.
+        # A launch cancelled before it publishes `handle` must not leave its detached wrapper waiting forever.
         ts = _shell_toolset(shell_dir)
         ctx = _run_context(Workspace(_NeverReady(shell_dir, launcher_alive=False)))
         command_id = _parse_command_id(await ts.start_command(ctx, 'echo started'))
@@ -2914,7 +2920,100 @@ class _WindowsCommandsBackend:
         raise NotImplementedError
 
 
+_POWERSHELL_SINGLE_QUOTES = ("'", '\u2018', '\u2019', '\u201a', '\u201b')
+
+
+def _read_powershell_literal(text: str) -> tuple[str, str]:
+    """The value of the single-quoted PowerShell string `text` starts with, and the text after that string.
+
+    PowerShell ends a single-quoted string at any of `_POWERSHELL_SINGLE_QUOTES` not followed by another one.
+    """
+    assert text[0] in _POWERSHELL_SINGLE_QUOTES
+    value: list[str] = []
+    index = 1
+    while True:
+        if text[index] in _POWERSHELL_SINGLE_QUOTES:
+            if text[index + 1 : index + 2] not in _POWERSHELL_SINGLE_QUOTES:
+                break
+            index += 1
+        value.append(text[index])
+        index += 1
+    return ''.join(value), text[index + 1 :]
+
+
+class _RecordsLaunchers(_WindowsCommandsBackend):
+    """A `'windows'` workspace in `root` that records each job launcher and reports it failed, without running it.
+
+    Every other command, the file operations that set up the job base directory, succeeds.
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.launchers: list[str] = []
+
+    async def working_dir(self) -> str:
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        return path
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        if isinstance(command, str) and command.startswith('$dir = '):
+            self.launchers.append(command)
+            return CommandResult(exit_code=1, stdout='', stderr='not run')
+        return CommandResult(exit_code=0, stdout='', stderr='')
+
+
 class TestShellOnWindowsWorkspace:
+    @pytest.mark.parametrize('quote', _POWERSHELL_SINGLE_QUOTES)
+    async def test_the_launcher_keeps_any_single_quote_inside_its_strings(self, quote: str) -> None:
+        """PowerShell ends a single-quoted string at a typographic single quote too, so the launcher doubles each kind.
+
+        It reads the launcher script instead of running it, so the quoting is checked on every platform: the end-to-end
+        test in `tests/harness/coder/test_windows.py` runs only in the Windows CI job.
+        """
+        command = f'Write-Output "it{quote}s {quote}{quote}"; exit 3'
+        backend = _RecordsLaunchers(f'C:\\it{quote}s')
+        await call_tool(
+            [Shell[None](tools=['start_command'])], 'start_command', {'command': command}, workspace=backend
+        )
+        [launcher] = backend.launchers
+        directory, rest = _read_powershell_literal(launcher.removeprefix('$dir = '))
+        assert directory.startswith(f'C:\\it{quote}s') and rest.startswith('\n$exclusive = ')
+        script, rest = _read_powershell_literal(rest.split('\n$script = ', 1)[1])
+        assert command in script and rest.startswith('\n$supervisor = ')
+
+    async def test_the_wrapper_starts_the_command_only_once_the_handle_is_published(self) -> None:
+        """A launch killed between a separate start signal and the handle left a running command no retry could find.
+
+        It reads the launcher script instead of running it, as the test above does; the end-to-end tests in
+        `tests/harness/coder/test_windows.py` start, attach to and stop jobs through it in the Windows CI job.
+        """
+        backend = _RecordsLaunchers('C:\\work')
+        await call_tool(
+            [Shell[None](tools=['start_command'])], 'start_command', {'command': 'Write-Output hi'}, workspace=backend
+        )
+        [launcher] = backend.launchers
+        supervisor, rest = _read_powershell_literal(launcher.split('\n$supervisor = ', 1)[1])
+        _, launch_body = _read_powershell_literal(rest.split('\n$stop = ', 1)[1])
+        assert 'launch.ready' not in launcher
+        assert "$handle = Join-Path $dir 'handle'" in supervisor
+        assert 'while (-not (Test-Path -LiteralPath $handle))' in supervisor
+        publish = launch_body.index('Move-Item -LiteralPath "$handle.tmp" -Destination $handle')
+        # The wrapper has published its status, and every other job file is written, before the handle is renamed in.
+        assert launch_body.index("'status.json'") < publish
+        assert launch_body.rindex('[IO.File]::WriteAllText((Join-Path $dir') < publish
+        assert launch_body.index('[IO.File]::WriteAllText("$handle.tmp"') < publish
+        # Printed before the command can start, so nothing it writes into the launcher's output comes first.
+        assert launch_body.index('[Console]::Out.Write("$($wrapper.Id) -")') < publish
+
     async def test_tools_name_powershell_and_leave_out_run_command(self) -> None:
         """`run_command` wraps commands in `sh`, and the `shell` description would otherwise teach `tail` and `kill`."""
         offered: dict[str, str | None] = {}

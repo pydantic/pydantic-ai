@@ -10,12 +10,13 @@ and source edge cases are exercised through the public
 from __future__ import annotations
 
 import re
-import warnings
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
+import anyio.lowlevel
 import pytest
 from inline_snapshot import snapshot
 from pydantic_core import ErrorDetails
@@ -40,6 +41,7 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryInfo,
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -48,14 +50,16 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
+    UserSource,
+    sanitize_messages,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.compaction._summarizing_compaction import SUMMARY_PREFIX
@@ -71,8 +75,10 @@ from pydantic_ai_harness.conversation_search import (
     SnapshotHistorySource,
     SnapshotStore,
     SqliteIndexedHistorySource,
+    _toolset as conversation_search_toolset,
 )
 from pydantic_ai_harness.conversation_search._source import message_hash
+from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     FileStepStore,
@@ -87,6 +93,7 @@ from pydantic_ai_harness.system_reminders import ReminderPart
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.conftest import legacy_retry_prompt_part
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._recording_durability import RecordingDurability
 from tests.harness.compaction._compact import CompactPastMessages
 
 
@@ -704,6 +711,75 @@ class TestSnapshotHistorySource:
         rendered = await _search(SnapshotHistorySource(store), 'IBIS', scope='conversation', conversation_id='c1')
         assert rendered.count('[score:') == 1
 
+    def test_an_input_guardrails_screening_record_does_not_change_a_requests_identity(self) -> None:
+        """Only the guard's record is left out of the key: the request's own metadata still distinguishes it."""
+        record = {'input_guardrail': {'policy': [['_CapabilityInstructionPart', 'r1', '', 'digest']]}}
+        plain = _user('hello')
+        with_app = replace(plain, metadata={'app': 1})
+        other_framework = replace(plain, metadata={'__pydantic_ai__': {'other': True}})
+
+        assert message_hash(replace(plain, metadata={'__pydantic_ai__': record})) == message_hash(plain)
+        assert message_hash(replace(plain, metadata={'app': 1, '__pydantic_ai__': record})) == message_hash(with_app)
+        both = replace(plain, metadata={'__pydantic_ai__': {**record, 'other': True}})
+        assert message_hash(both) == message_hash(other_framework)
+        assert message_hash(with_app) != message_hash(plain)
+        assert message_hash(with_app) != message_hash(replace(plain, metadata={'app': 2}))
+        assert message_hash(other_framework) != message_hash(plain)
+
+        # The guard writes its record in place, so taking it out gives back the metadata as it was.
+        framework_first = replace(plain, metadata={'__pydantic_ai__': {'other': True}, 'app': 1})
+        recorded_in_place = replace(plain, metadata={'__pydantic_ai__': {'other': True, **record}, 'app': 1})
+        assert message_hash(framework_first) == message_hash(recorded_in_place)
+
+    def test_a_request_without_a_screening_record_keeps_the_key_it_had(self) -> None:
+        """Metadata without a record is hashed as it is: `SqliteIndexedHistorySource` stores these keys.
+
+        The digest is the one earlier releases compute for this request.
+        """
+        request = ModelRequest(
+            parts=[UserPromptPart('hello', timestamp=datetime(2026, 1, 1, tzinfo=UTC))],
+            metadata={'zeta': 1, '__pydantic_ai__': {'other': True}, 'app': {'b': 1, 'a': 2}},
+        )
+        assert message_hash(request) == snapshot('67e82df8027f627c08d62087f876f7e19c327c82563274721333f5e86f3fc102')
+
+    @pytest.mark.parametrize('metadata', [None, {'zeta': 1, 'app': 2}], ids=['no-metadata', 'app-metadata'])
+    async def test_a_request_an_input_guardrail_screens_after_a_frontier_snapshot_does_not_duplicate_the_run(
+        self, metadata: dict[str, int] | None
+    ) -> None:
+        """The guard records what it screened on a supplied request the frontier snapshot already saved."""
+        store = InMemoryStepStore()
+
+        def allow(prompt: str) -> GuardrailResult:
+            return GuardrailResult.allow()
+
+        agent = Agent(
+            TestModel(custom_output_text='ok'),
+            deps_type=type(None),
+            capabilities=[
+                StepPersistence[None](store=store, capture_frontier=True),
+                InputGuardrail[None](guard=allow, id='policy'),
+            ],
+        )
+        with pytest.warns(UserWarning, match='lowered'):
+            history = sanitize_messages(
+                [ModelRequest(parts=[SystemPromptPart('client rule')], metadata=metadata), _reply('noted')],
+                max_authority='user',
+            )
+        result = await agent.run('next', message_history=history, conversation_id='c1')
+        run_id = (await store.list_runs())[0].run_id
+        snapshots = await store.list_snapshots(run_id=run_id, include_interrupted=True)
+
+        copies = [snapshot.messages[0] for snapshot in snapshots]
+        screened = ['__pydantic_ai__' in (copy.metadata or {}) for copy in copies]
+        # Saved before the guard screened it, then with its record.
+        assert False in screened and True in screened
+        assert len({message_hash(copy) for copy in copies}) == 1
+
+        run_history = await SnapshotHistorySource(store).run_history(run_id=run_id)
+        assert [message_hash(message) for message in run_history] == [
+            message_hash(message) for message in result.all_messages()
+        ]
+
 
 class TestConversationSearch:
     async def test_cross_run_recall_through_shared_store(self) -> None:
@@ -1145,51 +1221,22 @@ class TestSearchScope:
         )
         assert 'ZEBRA' not in detached_returned
 
-    def test_unset_scope_resolves_to_conversation_and_warns(self) -> None:
-        """The default moved from `all` to `conversation`, and nothing else would say so.
-
-        A caller who relied on the old default keeps working with a narrower corpus rather
-        than erroring, so the change is invisible without the warning.
-        """
+    def test_scope_defaults_to_conversation(self) -> None:
         source = SnapshotHistorySource(InMemoryStepStore())
-        with pytest.warns(HarnessDeprecationWarning) as record:
-            capability = ConversationSearch(source)
-        assert capability.scope is None
-        assert capability.effective_scope == 'conversation'
-        message = str(record[0].message)
-        assert "scope='all'" in message
-        assert "scope='conversation'" in message
-        assert 'warning will be removed in the next breaking release' in message
-
-    def test_unset_scope_warns_once_per_instance(self) -> None:
-        """Per instance, not per search: warning on every tool invocation would be noise."""
-        source = SnapshotHistorySource(InMemoryStepStore())
-        with pytest.warns(HarnessDeprecationWarning) as record:
-            capability = ConversationSearch(source)
-            capability.get_toolset()
-            capability.get_toolset()
-            capability.get_instructions()
-        assert len(record) == 1
-
-    def test_unset_toolset_scope_warns(self) -> None:
-        """The toolset is public and its default moved too, so it announces the same change."""
-        source = SnapshotHistorySource(InMemoryStepStore())
-        with pytest.warns(HarnessDeprecationWarning):
-            ConversationSearchToolset[None](
-                source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75
-            )
-
-    def test_explicit_scope_never_warns(self) -> None:
-        """Choosing either value opts out of the warning; neither value is deprecated."""
-        source = SnapshotHistorySource(InMemoryStepStore())
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')  # any warning at all fails this test
-            assert ConversationSearch(source, scope='conversation').effective_scope == 'conversation'
-            assert ConversationSearch(source, scope='all').effective_scope == 'all'
-            ConversationSearch(source, scope='conversation').get_toolset()
-            ConversationSearchToolset[None](
-                source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75, scope='all'
-            )
+        toolset = ConversationSearchToolset[None](
+            source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75
+        )
+        assert ConversationSearch(source).scope == 'conversation'
+        # The description intro mentions conversations at either scope; only the scope note is specific to the default.
+        assert 'covers only the current conversation' in (
+            toolset.tools['search_conversation_history'].description or ''
+        )
+        all_toolset = ConversationSearchToolset[None](
+            source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75, scope='all'
+        )
+        assert 'covers only the current conversation' not in (
+            all_toolset.tools['search_conversation_history'].description or ''
+        )
 
     async def test_explicit_all_scope_still_searches_store_wide(self) -> None:
         """The opt-out has to actually restore the old behavior, not just silence the warning."""
@@ -1588,8 +1635,166 @@ def _tool_returns(messages: list[ModelMessage]) -> list[str]:
     ]
 
 
+def _search_mango(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('search_conversation_history', {'query': 'mango'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _search_results(durability: RecordingDurability) -> list[object]:
+    """The value the engine journaled for each `search` operation, without its usage delta."""
+    values: list[object] = []
+    for name, result in durability.results:
+        if name.endswith('__capability__conversation_search.search'):
+            assert isinstance(result, dict)
+            values.append(cast(dict[str, object], result)['value'])
+    return values
+
+
+class _YieldingSource(_StubSource):
+    """A `_StubSource` that yields to the event loop on each read, as a real store's thread call does."""
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+        await anyio.lowlevel.checkpoint()
+        return await super().run_history(run_id=run_id)
+
+
 class TestSearchBounds:
     """Ranking runs on the event loop, so the query and the scanned corpus are both bounded."""
+
+    async def test_a_search_past_its_deadline_stops_without_reading_as_a_miss(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search that runs out of time returns a result instead of hanging, and says it isn't a miss."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        assert await _search(source, 'mango') == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def test_a_run_search_past_its_deadline_does_not_suggest_narrowing_to_a_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A search already narrowed to one run is told that run is too large, not to pass `run_id` again."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        assert await _search(source, 'mango', run_id='r1') == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "This run's history is too large to search in full."
+        )
+
+    async def test_a_searchable_source_past_its_deadline_says_the_search_did_not_answer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When a searchable source's own search runs out of time, the corpus size isn't the reason given."""
+
+        class _YieldingIndex:
+            async def search(
+                self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+            ) -> list[HistoryMatch]:
+                await anyio.lowlevel.checkpoint()
+                return []  # pragma: no cover
+
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        assert await _search(_YieldingIndex(), 'mango', max_scanned_messages=2_000) == snapshot(
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            'The history search did not answer in time.'
+        )
+
+    async def test_a_search_after_one_that_stopped_finds_its_matches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        toolset: ConversationSearchToolset[None] = ConversationSearchToolset(
+            source, tool_id='conversation-search', max_matches=10, context_lines=5, scope='all'
+        )
+        with monkeypatch.context() as patched:
+            patched.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+            stopped = await toolset.search_conversation_history(_run_context(), 'mango')
+        assert stopped.startswith('The search stopped after 0 seconds')
+        rendered = await toolset.search_conversation_history(_run_context(), 'mango')
+        assert 'mango answer' in rendered
+
+    async def test_a_source_error_is_not_reported_as_a_stopped_search(self) -> None:
+        class _FailingSource(_StubSource):
+            async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+                raise RuntimeError('store unavailable')
+
+        with pytest.raises(RuntimeError, match='store unavailable'):
+            await _search(_FailingSource({'r1': []}), 'mango')
+
+    async def test_a_search_cancelled_from_outside_is_not_reported_as_stopped(self) -> None:
+        """Only the search's own deadline turns into a result; a caller's cancellation still cancels."""
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        returned: str | None = None
+        with anyio.move_on_after(0) as outer:
+            returned = await _search(source, 'mango')
+        assert outer.cancelled_caught
+        assert returned is None
+
+    async def test_a_durable_search_past_its_deadline_journals_the_stopped_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On an engine that runs tools inline, the deadline runs inside the `search` operation, which records it."""
+        monkeypatch.setattr(conversation_search_toolset, 'SEARCH_DEADLINE_SECONDS', 0)
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[ConversationSearch(source, scope='all'), RecordingDurability()],
+        )
+
+        result = await agent.run('find it')
+
+        stopped = (
+            'The search stopped after 0 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+        assert _tool_returns(result.all_messages()) == [stopped]
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert _search_results(bound) == [stopped]
+
+    async def test_a_replayed_stopped_search_returns_the_journaled_result(self) -> None:
+        """Replay returns what the recorded model request saw, even though the source would now answer at once."""
+
+        class _UnreadableSource(_StubSource):
+            async def list_runs(self) -> list[RunRecord]:
+                raise AssertionError('a replayed search must not read the store')  # pragma: no cover
+
+        stopped = (
+            'The search stopped after 60 seconds without finishing, so this is not evidence that nothing matches. '
+            "The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[
+                ConversationSearch(_UnreadableSource({'r1': [_user('mango answer')]}), scope='all'),
+                RecordingDurability(
+                    journal={'searcher__capability__conversation_search.search': {'value': stopped, 'usage_delta': {}}}
+                ),
+            ],
+        )
+
+        result = await agent.run('find it')
+
+        assert _tool_returns(result.all_messages()) == [stopped]
+
+    async def test_a_durable_search_in_time_journals_its_matches(self) -> None:
+        source = _YieldingSource({'r1': [_user('mango question'), _reply('mango answer')]})
+        agent: Agent[None, str] = Agent(
+            FunctionModel(_search_mango),
+            name='searcher',
+            capabilities=[ConversationSearch(source, scope='all'), RecordingDurability()],
+        )
+
+        result = await agent.run('find it')
+
+        [returned] = _tool_returns(result.all_messages())
+        assert 'mango answer' in returned
+        bound = RecordingDurability.from_agent(agent)
+        assert bound is not None
+        assert _search_results(bound) == [returned]
 
     async def test_an_over_long_query_is_retried(self) -> None:
         store = InMemoryStepStore()
@@ -2114,6 +2319,86 @@ status FINISHED
             assert (await _search(source, query, context_lines=0)).count('[score:') == 1
 
 
+def _secret(value: str) -> StatePart:
+    return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+
+class TestRewrittenStateIsNotRecalled:
+    """A value `on_change='rewrite'` replaced is left off the agent's requests, so a search doesn't bring it back."""
+
+    async def test_a_value_a_later_run_replaced_is_not_found(self) -> None:
+        store = InMemoryStepStore()
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
+        await _seed_run(store, 'r1', first, conversation_id='c1')
+        await _seed_run(store, 'r2', later, conversation_id='c1')
+        source = SnapshotHistorySource(store)
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0)).startswith('No matches')
+        # The rest of the request that held it is still found.
+        assert (await _search(source, 'start', context_lines=0, run_id='r1')).startswith('Found 1 match')
+        # Narrowed to the run that holds it, the replacement in the later run still leaves it out.
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+        # A later run that inherits the current value unchanged repeats it, and the copy doesn't replace it.
+        await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
+
+    async def test_runs_without_a_conversation_count_as_one(self) -> None:
+        """A store written outside `Agent.run` can hold runs with no conversation id, and one may continue another."""
+        store = InMemoryStepStore()
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
+        await _seed_run(store, 'r1', first)
+        await _seed_run(store, 'r2', later)
+        other: list[ModelMessage] = [_user('other'), ModelRequest(parts=[_secret('LATEST token')])]
+        await _seed_run(store, 'r3', other, conversation_id='c2')
+        source = SnapshotHistorySource(store)
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
+
+    async def test_another_conversations_statement_does_not_replace_a_value(self) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(
+            store, 'r1', [_user('start'), ModelRequest(parts=[_secret('OLDSECRET token')])], conversation_id='c1'
+        )
+        await _seed_run(
+            store, 'r2', [_user('other'), ModelRequest(parts=[_secret('NEWSECRET token')])], conversation_id='c2'
+        )
+
+        source = SnapshotHistorySource(store)
+
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
+        # Narrowed to one run, the other conversation's runs aren't loaded to decide replacements.
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')
+
+    async def test_a_value_stored_by_a_kind_this_process_has_not_imported_is_replaced(self) -> None:
+        """A statement of a `StatePart` kind this process hasn't imported loads as an unknown part, and still counts."""
+
+        def unloaded(value: str) -> ModelRequest:
+            dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[_secret(value)])], mode='json')
+            dumped[0]['parts'][0]['kind'] = 'elsewhere.secret'
+            with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.secret'"):
+                [message] = ModelMessagesTypeAdapter.validate_python(dumped)
+            assert isinstance(message, ModelRequest) and isinstance(message.parts[0], UnknownCapabilityPart)
+            return message
+
+        store = InMemoryStepStore()
+        first: list[ModelMessage] = [_user('start'), unloaded('OLDSECRET token'), _reply('x')]
+        await _seed_run(store, 'r1', first, conversation_id='c1')
+        source = SnapshotHistorySource(store)
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
+
+        later = [*first, unloaded('NEWSECRET token'), _reply('y')]
+        await _seed_run(store, 'r2', later, conversation_id='c1')
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0)).startswith('No matches')
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+
+
 class TestExcerptRendering:
     async def test_tool_return_files_are_named_not_spelled_out(self) -> None:
         file = BinaryContent(data=b'\x89PNG\r\n' + b'\x00' * 4096, media_type='image/png', identifier='chart.png')
@@ -2188,12 +2473,3 @@ Found 1 match(es) for 'required' in 1 persisted messages:
         rendered = await _search(_StubSource({'r1': [_user(text)]}), 'ENDTERM')
         excerpt = rendered.split('[0] User: ', 1)[1]
         assert excerpt == '...' + text[-500:]
-
-
-def test_unset_toolset_scope_warning_points_at_the_constructing_code() -> None:
-    """A subscripted-generic construction adds a `typing` frame the warning must skip."""
-    source = SnapshotHistorySource(InMemoryStepStore())
-    for build in (ConversationSearchToolset[None], ConversationSearchToolset):
-        with pytest.warns(HarnessDeprecationWarning) as record:
-            build(source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75)
-        assert record[0].filename == __file__

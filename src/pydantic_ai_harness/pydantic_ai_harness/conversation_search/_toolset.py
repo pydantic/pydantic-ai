@@ -10,17 +10,18 @@ within that scope, while context windows around a match stay within the match's 
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
-import typing
 import warnings
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
+import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
+from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -35,11 +36,13 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     error_details_ta,
 )
@@ -47,7 +50,6 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
-from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatches,
@@ -57,6 +59,7 @@ from pydantic_ai_harness.conversation_search._source import (
     inherited_count,
     part_hashes,
 )
+from pydantic_ai_harness.step_persistence import RunRecord
 
 _DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
@@ -134,13 +137,6 @@ before acting, which costs more per task, and the tool description then drops it
 the current conversation context" reason not to search.
 """
 
-SCOPE_DEFAULT_CHANGE_IMPACT = (
-    "Searches are now limited to the calling run's conversation instead of every run in the store, "
-    'so a caller relying on the old default stops seeing other conversations without an error. '
-    'This transitional warning will be removed in the next breaking release; the conversation-scoped default will remain.'
-)
-"""Why the `scope` default change matters, for the deprecation warning both public entry points emit."""
-
 _EXCERPT_CHARS = 500
 """Display cap for conversational text: prompts, replies, tool returns, retries, transcripts."""
 
@@ -149,6 +145,14 @@ _SHORT_EXCERPT_CHARS = 200
 
 _ECHOED_QUERY_CHARS = 200
 """How much of the query the result header repeats back."""
+
+SEARCH_DEADLINE_SECONDS = 60.0
+"""How long one search may run before it stops and the tool result says so.
+
+Over a `HistorySource`, a search loads every in-scope run's snapshots before it scores the newest
+`max_scanned_messages`, so a long conversation in a large store can take minutes. The deadline is
+checked at each await, so a store read already in progress finishes first.
+"""
 
 DEFAULT_MAX_SCANNED_MESSAGES = 2_000
 """How many of the newest indexed messages one search scores by default.
@@ -266,6 +270,9 @@ def format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> st
 
     `terms=None` keeps content full-length so the BM25 index matches terms past the display
     cutoff; otherwise each part is clipped for display around the first of `terms` it contains.
+
+    A message's text is its parts' lines joined, with nothing rendered for the message as a whole:
+    `SqliteIndexedHistorySource` caches words part by part and relies on it.
     """
     lines: list[str] = []
 
@@ -394,27 +401,11 @@ def rank_windows(
     return bool(ranked), windows
 
 
-def _searched_note(searched: int, total: int) -> str:
+def _searched_note(searched: int, total: int | None) -> str:
     """Say the corpus was cut, so the model never reads "no matches" as "never said"."""
+    if total is None:
+        return f'the newest {searched} persisted messages the search reached; older messages were not searched'
     return f'the newest {searched} of {total} persisted messages; older messages were not searched'
-
-
-def _construction_stacklevel() -> int:
-    """The `warn_default_changed` stacklevel that reaches the code constructing the toolset.
-
-    Called from `ConversationSearchToolset.__init__`. Constructing through a subscripted
-    generic (`ConversationSearchToolset[Deps](...)`) adds a `typing` frame between `__init__`
-    and that code, which a fixed level would blame instead.
-    """
-    # 1 is `warn_default_changed`, 2 is `__init__`, 3 is whatever called `__init__`.
-    level = 3
-    frame = inspect.currentframe()
-    caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
-    while caller is not None and caller.f_code.co_filename == typing.__file__:
-        level += 1
-        caller = caller.f_back
-    del frame, caller
-    return level
 
 
 def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: float) -> None:
@@ -429,6 +420,87 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
 
 
+class _ConversationStatements:
+    """Each statement of a conversation once, in order, as the `history` `drop_rewritten_state` decides against.
+
+    A run's record repeats the statements it inherited, with their `record_id`: a repeated copy would read as a later
+    statement that replaced the earlier one. Only the statements are kept, so deciding for each run or match doesn't
+    rescan the conversation, and the records they came from needn't be kept.
+    """
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+        self._parts: list[ModelRequestPart] = []
+
+    def add(self, messages: Iterable[ModelMessage]) -> None:
+        """Take the statements of `messages`, the next messages of the conversation, that weren't taken before."""
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id not in self._seen:
+                    self._seen.add(part.record_id)
+                    self._parts.append(part)
+
+    def history(self) -> list[ModelMessage]:
+        """The statements taken so far, as one request."""
+        return [ModelRequest(parts=list(self._parts))]
+
+
+def _drop_rewritten_state_each(
+    groups: Sequence[Sequence[ModelMessage]], history: list[ModelMessage]
+) -> list[list[ModelMessage]]:
+    """Each of `groups` without the statements `history` replaced, deciding which those are once for all."""
+    dropped = drop_rewritten_state([message for group in groups for message in group], history=history)
+    each: list[list[ModelMessage]] = []
+    start = 0
+    for group in groups:
+        each.append(dropped[start : start + len(group)])
+        start += len(group)
+    return each
+
+
+async def _searched_statements(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str | None, _ConversationStatements]:
+    """The statements of each conversation a run in `histories` is in, reading its other runs from `source`."""
+    searched = {run.conversation_id for run in runs if run.run_id in histories}
+    statements: dict[str | None, _ConversationStatements] = {}
+    for run in runs:
+        if run.conversation_id not in searched:
+            continue
+        messages = histories.get(run.run_id)
+        if messages is None:
+            messages = await source.run_history(run_id=run.run_id)
+        statements.setdefault(run.conversation_id, _ConversationStatements()).add(messages)
+    return statements
+
+
+async def without_rewritten_state(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str, list[ModelMessage]]:
+    """`histories` without the statements of `on_change='rewrite'` keys that a later statement replaced.
+
+    The agent's requests leave those values off (`StatePart.on_change`), so a search must not put them back in front of
+    the model. Which ones are replaced is decided against each conversation's whole history, from every run in `runs`
+    that shares it, since the statement that replaces a value is usually in a later run than the one searched. Runs with
+    no conversation id, which only a store written outside `Agent.run` holds, count as one conversation: a run can
+    continue another without saying so, and leaving out a value a run that didn't continue it replaced loses recall,
+    where keeping one a continuing run replaced would leak it. The other runs are only loaded when a searched one may
+    hold a statement, and only their statements are kept. Each statement counts once, where it first appears, so
+    `histories` may hold each run's whole record or only the messages it added.
+    """
+    if not any(may_hold_state(messages) for messages in histories.values()):
+        return histories
+
+    kept: dict[str, list[ModelMessage]] = {}
+    for conversation, taken in (await _searched_statements(source, runs, histories)).items():
+        members = [run.run_id for run in runs if run.conversation_id == conversation and run.run_id in histories]
+        each = _drop_rewritten_state_each([histories[run_id] for run_id in members], taken.history())
+        kept.update(zip(members, each))
+    return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
+
+
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
     """A single `search_conversation_history` tool over a history source."""
 
@@ -441,24 +513,10 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         context_lines: int,
         bm25_k1: float = DEFAULT_BM25_K1,
         bm25_b: float = DEFAULT_BM25_B,
-        scope: SearchScope | None = None,
+        scope: SearchScope = 'conversation',
         max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
         search_when: SearchWhen = 'when_needed',
     ) -> None:
-        # `None` means the caller did not choose. It resolves to `conversation` and warns once
-        # here, for the same reason `ConversationSearch` does: this default was `all`, and the
-        # change is invisible to a store-wide caller who keeps working with a narrower corpus.
-        # `ConversationSearch` always passes a resolved scope, so it never double-warns.
-        if scope is None:
-            warn_default_changed(
-                owner='ConversationSearchToolset',
-                option='scope',
-                old='all',
-                new='conversation',
-                impact=SCOPE_DEFAULT_CHANGE_IMPACT,
-                stacklevel=_construction_stacklevel(),
-            )
-            scope = 'conversation'
         super().__init__(id=tool_id)
         check_scope(scope)
         check_search_when(search_when)
@@ -532,6 +590,26 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         return await self.search_conversation_history(ctx, query, run_id)
 
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+        # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
+        # operation, so it runs inside that operation and the engine journals the stopped result. Around the
+        # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
+            return await self._search_within_deadline(ctx, query, run_id)
+        # Not an error: the model gets a result it can act on, and the next turn is unaffected.
+        stopped = (
+            f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
+            'evidence that nothing matches.'
+        )
+        if isinstance(self._source, SearchableHistorySource):
+            # The time went to the source's own search, not to rebuilding the corpus.
+            return f'{stopped} The history search did not answer in time.'
+        if run_id is not None:
+            return f"{stopped} This run's history is too large to search in full."
+        return (
+            f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def _search_within_deadline(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
@@ -585,7 +663,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             context_lines=self._context_lines,
         )
         cut: str | None = None
-        if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
+        if isinstance(matches, HistoryMatches) and (
+            matches.total_messages is None or matches.searched_messages < matches.total_messages
+        ):
             cut = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [
@@ -658,18 +738,22 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         runs = await source.list_runs()
         if conversation_id is not None:
             runs = [run for run in runs if run.conversation_id == conversation_id]
-        if run_id is not None:
-            runs = [run for run in runs if run.run_id == run_id]
-        loaded: list[tuple[str, list[ModelMessage], int]] = []
+        searched = runs if run_id is None else [run for run in runs if run.run_id == run_id]
+        added: dict[str, list[ModelMessage]] = {}
+        inherited: dict[str, int] = {}
         # Without this, each inherited message would be indexed once per later run, crowding `max_matches` with
         # copies. An inherited request that core gave a new instruction change in this run counts as new, and is
         # indexed whole: its other parts repeat once.
         seen: set[str] = set()
-        for run in runs:
+        for run in searched:
             messages = await source.run_history(run_id=run.run_id)
-            inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
-            messages = messages[inherited:]
-            if not messages:
-                continue
-            loaded.append((_section_label(run.run_id, run.conversation_id), messages, inherited))
+            keys = [[*part_hashes(message), *delta_keys(message)] for message in messages]
+            inherited[run.run_id] = inherited_count(keys, seen)
+            added[run.run_id] = messages[inherited[run.run_id] :]
+        added = await without_rewritten_state(source, runs, added)
+        loaded = [
+            (_section_label(run.run_id, run.conversation_id), added[run.run_id], inherited[run.run_id])
+            for run in searched
+            if added[run.run_id]
+        ]
         return newest_sections(loaded, self._max_scanned_messages)

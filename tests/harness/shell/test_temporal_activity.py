@@ -23,6 +23,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 
 from .._tool_calls import call_tool
+from ._context import bounded_until
 
 with try_import() as imports_successful:
     from temporalio.activity import ActivityCancellationDetails
@@ -37,6 +38,9 @@ pytestmark = [
 ]
 
 
+_HELD = f'echo launch >> launches.txt; {bounded_until("[ -e release ]", sleep="0.05")}; echo finished'
+
+
 class LaunchWatch(LocalWorkspaceBackend):
     """Lets a test wait until a job has written its `handle`, so it knows the call is waiting on its command."""
 
@@ -48,6 +52,27 @@ class LaunchWatch(LocalWorkspaceBackend):
         # real-wait: a real subprocess writes the handle, which sets no event
         while not list(self.root.glob('.pydantic-ai-harness/shell/*/handle')):
             await anyio.sleep(0.01)
+
+
+_PUBLISH_HANDLE = 'mv "$dir/handle.tmp" "$dir/handle" || { echo unpublished; exit 125; }\n'
+
+
+class HeldAfterRelease(LaunchWatch):
+    """Holds each launcher right after it lets the wrapper start the command, until the test creates `release`."""
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        if not isinstance(command, str) and 'cmd=$1' in command[2]:  # the launch, not a signal or a read
+            assert _PUBLISH_HANDLE in command[2]
+            held = command[2].replace(_PUBLISH_HANDLE, f'{_PUBLISH_HANDLE}{bounded_until("[ -e release ]")}\n')
+            command = [*command[:2], held, *command[3:]]
+        return await super().run(command, shell=shell, env=env, timeout=timeout)
 
 
 class SlowReads(LocalWorkspaceBackend):
@@ -207,7 +232,7 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     toolset = _toolset()
     backend = LaunchWatch(tmp_path)
     env = None if started_ago is None else _activity(timedelta(minutes=5), started_ago=started_ago)
-    command = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
+    command = _HELD
     await _cancel_while_waiting(backend, toolset, command, details, env)
     jobs = list((tmp_path / '.pydantic-ai-harness' / 'shell').iterdir())
     assert len(jobs) == 1
@@ -220,6 +245,24 @@ async def test_an_abandoned_attempt_leaves_the_command_for_the_retry(
     assert _pid(returned.return_value) == pid
     # The retry did not launch the job, so no launcher saw its exit: the output is read, the exit code is not.
     assert 'finished' in returned.return_value and returned.return_value.endswith('"exit_code": null}')
+    assert (tmp_path / 'launches.txt').read_text() == 'launch\n'
+
+
+async def test_an_attempt_cancelled_as_its_command_starts_leaves_a_handle_for_the_retry(tmp_path: Path) -> None:
+    # The launcher once let the wrapper start the command before it wrote the handle, so an attempt cancelled in
+    # between left the command running with an empty handle: the retry could not attach and failed every time.
+    toolset = _toolset()
+    backend = HeldAfterRelease(tmp_path)
+    await _cancel_while_waiting(backend, toolset, _HELD, {'timed_out': True})
+    (job,) = (tmp_path / '.pydantic-ai-harness' / 'shell').iterdir()
+    pid = int((job / 'handle').read_text().split()[0])
+    os.kill(pid, 0)
+
+    (tmp_path / 'release').touch()
+    returned = await _activity(timedelta(minutes=5)).run(toolset.shell, _ctx(backend), _HELD, timeout=200)
+    assert isinstance(returned.return_value, str)
+    assert _pid(returned.return_value) == pid
+    assert 'finished' in returned.return_value
     assert (tmp_path / 'launches.txt').read_text() == 'launch\n'
 
 
@@ -295,9 +338,6 @@ async def test_foreground_wait_makes_the_same_calls_however_slow_the_workspace(t
         assert returned.metadata == {'exit_code': None}
         calls.append(workspace.calls)
     assert calls[0] == calls[1]
-
-
-_HELD = 'echo launch >> launches.txt; while [ ! -e release ]; do sleep 0.05; done; echo finished'
 
 
 async def test_a_retry_in_an_activity_with_no_timeout_counts_its_wait(tmp_path: Path) -> None:

@@ -22,12 +22,12 @@ from pydantic_ai.workspaces import SupportsCommands, Workspace, WorkspaceBackend
 from pydantic_ai_pax.runtime.git_command import git_command
 from pydantic_ai_pax.runtime.processes import git_executable
 
-_SEED_REFS = 'refs/clai-seed/'
+_SEED_REFS = 'refs/pax-seed/'
 """Where `_bundle` names the commit it bundles, one ref per call, so concurrent snapshots of linked worktrees never share one."""
 _GITHUB = re.compile(
     r'^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$'
 )
-GITHUB_TOKEN_FILE = '.config/clai/github-token'
+GITHUB_TOKEN_FILE = '.config/pax/github-token'
 """Where, under the sandbox's home, a provider without a proxy to sign requests puts the GitHub token."""
 _SEED_TIMEOUT = 900.0
 """Seconds the sandbox may take to clone and rebuild the checkout; a large repository clones slowly."""
@@ -113,10 +113,10 @@ def _work_commit(root: Path, head: str | None) -> str | None:
         env = {
             **os.environ,
             'GIT_INDEX_FILE': str(Path(scratch) / 'index'),
-            'GIT_AUTHOR_NAME': 'clai',
-            'GIT_AUTHOR_EMAIL': 'clai@localhost',
-            'GIT_COMMITTER_NAME': 'clai',
-            'GIT_COMMITTER_EMAIL': 'clai@localhost',
+            'GIT_AUTHOR_NAME': 'pax',
+            'GIT_AUTHOR_EMAIL': 'pax@localhost',
+            'GIT_COMMITTER_NAME': 'pax',
+            'GIT_COMMITTER_EMAIL': 'pax@localhost',
         }
         if head is not None:
             _git(root, 'read-tree', head, env=env)
@@ -241,7 +241,7 @@ async def seed(backend: SandboxBackend, snapshot: Snapshot) -> None:
 
 def _bundle_path(ref: str) -> str:
     """Where the bundle for `ref` goes in the sandbox, named after the ref so each copy has its own."""
-    return f'/tmp/clai-seed-{ref.removeprefix(_SEED_REFS)}.bundle'
+    return f'/tmp/pax-seed-{ref.removeprefix(_SEED_REFS)}.bundle'
 
 
 async def _run(backend: SandboxBackend, script: str) -> str:

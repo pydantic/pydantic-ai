@@ -775,3 +775,22 @@ def test_footer_fits_the_width_and_keeps_the_close_hint(mode: str) -> None:
     widget.mode = mode
     footer = widget.frame(width=81, height=24)[-1]
     assert visible_length(footer) <= 80 and footer.endswith('close')
+
+
+@pytest.mark.parametrize('height', [3, 4])
+def test_short_frames_keep_the_footer(height: int) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
+    widget, _ = browser()
+    widget.mode = 'sessions'
+    frame = widget.frame(width=200, height=height)
+    assert frame[-1] == widget.footer(width=199)
+    assert 'SELECT SESSION' in plain('\n'.join(frame[1:-1]))
+
+
+def test_tags_survive_a_long_subtitle_beside_the_location() -> None:
+    """Not a VCR test: card layout is local rendering with no model request."""
+    widget, _ = browser()
+    widget.entries[0] = replace(widget.entries[0], subtitle='race ' * 40)
+    widget.mode = 'sessions'
+    widget.query = 'Fix'
+    assert any('#tests' in line for line in widget.frame(width=80, height=12))

@@ -15,6 +15,7 @@ On Windows, which locks the files of a running program, the install runs in a ne
 Pax exits.
 """
 
+import atexit
 import os
 import re
 import secrets
@@ -25,6 +26,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cache, partial
 from importlib import metadata
@@ -56,7 +58,6 @@ if TYPE_CHECKING:
 
 PACKAGES = (
     'pydantic-ai-pax',
-    'pydantic-clai2',
     'pydantic-ai-harness[coder,skills]',
     'pydantic-ai-slim[anthropic,google,mcp,openai]',
     'pydantic-graph',
@@ -206,7 +207,7 @@ def checked_latest(*, transport: 'httpx.BaseTransport | None' = None) -> str | N
     try:
         with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
             response = client.get(
-                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent()}
+                _version_check.VERSION_CHECK_URL, headers={'User-Agent': _version_check.user_agent(pax=True)}
             ).raise_for_status()
         body = response.json()
         _version_check.record_response(checked_at, body)
@@ -288,16 +289,10 @@ class Update:
 
 
 def _requires(name: str, extras: set[str]) -> 'list[Requirement]':
-    """What the installed `name` requires with `extras`, or nothing when it is not installed.
-
-    The `pydantic-clai2` shim is installed only in its own environment.
-    """
+    """What the installed `name` requires with `extras`."""
     from packaging.requirements import Requirement
 
-    try:
-        requires = metadata.requires(name) or []
-    except metadata.PackageNotFoundError:
-        return []
+    requires = metadata.requires(name) or []
     active = {'', *extras}
     return [
         requirement
@@ -438,6 +433,7 @@ class Relaunch(SystemExit):
         launch_plugins: Sequence[str] = (),
         only_plugins: Collection[str] | None = None,
         workspace: str | None = None,
+        model: str | None = None,
     ) -> None:
         """Resume `session_id` when set, or else start the new conversation under `new_session_id`; serve `web` again.
 
@@ -445,6 +441,8 @@ class Relaunch(SystemExit):
         `only_plugins` are the plugins a `--minimal` launch may load by now, with those enabled or added since, which
         the new build's `--minimal` launch may load too.
         `workspace` is the directory to start in, when the session may have left the one Pax started in.
+        `model` replaces the launch's `--model` flag with the model the session switched to, and only when the
+        launch passed `--model`.
         """
         super().__init__(0)
         self.executable = executable
@@ -454,6 +452,7 @@ class Relaunch(SystemExit):
         self.launch_plugins = tuple(launch_plugins)
         self.only_plugins = None if only_plugins is None else frozenset(only_plugins)
         self.workspace = workspace
+        self.model = model
 
 
 async def _tool_dir(uv: str, *options: str) -> Path | None:
@@ -488,6 +487,9 @@ async def tool_build(uv: str) -> Installed | None:
 RUNNING = 'clai2-running'
 """The folder in a `uv tool` environment where each `pax` running from it locks a `PID-NAMESPACE-TOKEN.lock` file."""
 
+_PENDING_MAX_AGE = 60.0
+"""Seconds after which a `.pending` file is one a process left when it crashed before locking it."""
+
 
 def _process_prefix() -> str:
     # Containers sharing the environment can reuse a PID; on Linux, their PID namespaces tell them apart.
@@ -499,7 +501,8 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     """Mark this process as running from the `uv tool` environment at `prefix` while the returned file stays open.
 
     `None` outside a `uv tool` environment, on Windows (whose install waits for Pax to exit), or where the lock
-    cannot be taken. The kernel releases the lock however the process ends; `running_elsewhere` then removes the file.
+    cannot be taken. A normal interpreter exit removes the file; after a crash or the `/update` restart's `execv`, the
+    kernel releases the lock and `running_elsewhere` removes it.
     """
     if sys.platform == 'win32' or not (prefix / RECEIPT).is_file():
         return None
@@ -515,12 +518,19 @@ def hold_environment(prefix: Path = Path(sys.prefix)) -> IO[bytes] | None:
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Named `.lock` only once locked, so `running_elsewhere` never takes it for one left behind.
-        pending.rename(pending.with_suffix('.lock'))
+        lock = pending.with_suffix('.lock')
+        pending.rename(lock)
     except OSError:
         file.close()
         pending.unlink(missing_ok=True)
         return None
+    atexit.register(_release, file, lock)
     return file
+
+
+def _release(file: IO[bytes], lock: Path) -> None:
+    lock.unlink(missing_ok=True)
+    file.close()
 
 
 def running_elsewhere(environment: Path) -> list[str]:
@@ -529,9 +539,15 @@ def running_elsewhere(environment: Path) -> list[str]:
         return []
     import fcntl
 
+    running = environment / RUNNING
+    stale = time.time() - _PENDING_MAX_AGE
+    for path in running.glob('*.pending'):
+        with suppress(OSError):
+            if path.stat().st_mtime < stale:
+                path.unlink()
     pids: list[str] = []
     own = _process_prefix()
-    for path in (environment / RUNNING).glob('*.lock'):
+    for path in running.glob('*.lock'):
         if path.name.startswith(own):
             continue
         try:
@@ -819,8 +835,7 @@ class Updates:
             shown = powershell(command) if self.windows else shlex.join(command)
             return update.by_hand(shown)
         if self.windows:
-            # The script removes the overrides file once uv has read it.
-            self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
+            await self._hand_off(command, overrides)
             self.restart_required = True
             return _with_notice(
                 f'Installing Pax {update.label} ({channel}) in a new window once Pax exits. '
@@ -845,9 +860,7 @@ class Updates:
                 await tell('installing')
                 code = await self.run(command, line if report is not None and self.capture() else None)
         finally:
-            if overrides is not None:
-                with CancelScope(shield=True):
-                    await to_thread.run_sync(partial(overrides.unlink, missing_ok=True))
+            await _remove(overrides)
             if code != 0:  # Also when uv could not run at all.
                 await tell('failed')
         if code != 0:
@@ -862,6 +875,20 @@ class Updates:
             return _with_notice(f'{done} Exiting; start {COMMAND} again to use it.')
         # The CLI tells the person about the move to `pax` as it restarts, once it knows the conversation to resume.
         return f'{done} Restarting...'
+
+    async def _hand_off(self, command: Sequence[str], overrides: Path | None) -> None:
+        try:
+            # The script removes the overrides file once uv has read it.
+            self.hand_off(after_exit_script(command, pid=os.getpid(), overrides=overrides))
+        except BaseException:
+            await _remove(overrides)
+            raise
+
+
+async def _remove(overrides: Path | None) -> None:
+    if overrides is not None:
+        with CancelScope(shield=True):
+            await to_thread.run_sync(partial(overrides.unlink, missing_ok=True))
 
 
 def _with_notice(result: str) -> str:

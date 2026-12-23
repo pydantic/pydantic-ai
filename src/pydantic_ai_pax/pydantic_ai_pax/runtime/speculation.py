@@ -88,8 +88,13 @@ class Speculation:
 
     @property
     def enabled(self) -> bool:
-        """Read the saved setting each time, so `/set` and the chord agree."""
-        return self.context.settings.speculative_code_mode
+        """Read the effective setting each time, so `/set` and the chord agree."""
+        return self.context.setting(SETTING) is True
+
+    @property
+    def code_mode(self) -> bool:
+        """The effective `run.code_mode`: off while a plugin such as `freehand` holds off the context."""
+        return self.context.setting('run.code_mode') is True
 
     @property
     def _pending(self) -> bool:
@@ -108,7 +113,10 @@ class Speculation:
     def toggle(self) -> str:
         """Flip and persist the switch; return the footer notice."""
         enabled = not self.enabled
-        self.context.set_setting([SETTING, 'true' if enabled else 'false'])
+        try:
+            self.context.set_setting([SETTING, 'true' if enabled else 'false'])
+        except ValueError as exc:
+            return str(exc)
         state = 'on' if enabled else 'off'
         if self.context.settings.code_mode_backend == 'ipython':
             return (
@@ -136,6 +144,11 @@ class Speculation:
         if kernel is not None:
             await kernel.close()
 
+    async def close_unused(self) -> None:
+        """Shut down the IPython kernel once code mode is off or runs on another backend."""
+        if not (self.code_mode and self.context.settings.code_mode_backend == 'ipython'):
+            await self.close()
+
     def capabilities(
         self, granted: Sequence[AgentCapability[AgentDepsT]] | None
     ) -> 'list[AbstractCapability[AgentDepsT]]':
@@ -145,7 +158,7 @@ class Speculation:
         and nothing when they are unknown (`None`).
         """
         if self.context.settings.code_mode_backend == 'ipython':
-            if not self.context.settings.code_mode:
+            if not self.code_mode:
                 return []
             try:
                 from pydantic_ai_pax.runtime.ipython_mode import SessionIPythonKernel, ipython_capabilities
@@ -163,7 +176,7 @@ class Speculation:
                 session_kernel=self._ipython_kernel,
                 permission_mode=lambda: self.context.settings.permissions,
             )
-        if not (self.enabled or self.context.settings.code_mode):
+        if not (self.enabled or self.code_mode):
             return []
         try:
             from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities

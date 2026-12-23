@@ -48,7 +48,7 @@ parent picks one per call:
 
 | Control | `DynamicWorkflow` | `SubAgents` |
 |---|---|---|
-| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `tool_retries` |
+| Retries of the parent's tool | `max_retries`, like other script tools such as `CodeMode` | `max_retries` |
 | Number of sub-agent runs | `max_agent_calls`, across the catalog | `SubAgent.max_calls`, per delegate |
 | Usage limits of one sub-agent run | `sub_agent_usage_limits`, for every run | `SubAgent.usage_limits`, per delegate |
 | Shared usage accounting | `forward_usage` | `forward_usage` |
@@ -105,9 +105,8 @@ await summarizer(task='Summarize these review findings:\n' + '\n\n'.join(reports
 ```
 
 Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently
-(except in a DBOS workflow where a sub-agent
-[carries `DBOSDurability`](#running-under-other-durable-engines)); the last expression supplies the
-tool result.
+(except in the cases under [Running under other durable engines](#running-under-other-durable-engines));
+the last expression supplies the tool result.
 
 Each call is an isolated `Agent.run` with its own model loop, history, tools, and output.
 Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens;
@@ -376,8 +375,7 @@ DynamicWorkflow(agents=[...], resource_limits={'max_duration_seconds': 30})
 default duration cap. A CPU-bound loop that never awaits is not stopped by sub-agent budgets. Set
 `max_duration_seconds` to stop such loops, except in Temporal workflow code (see below). A partial
 limits dict overrides only the named caps. Pass `'unlimited'` to remove sandbox resource limits; the
-separate 10 MiB print cap remains. `max_duration_secs` is the deprecated name of
-`max_duration_seconds` and still works, with a warning.
+separate 10 MiB print cap remains.
 
 ### Workflows do not nest
 
@@ -412,18 +410,18 @@ DynamicWorkflow(
 Now the model calls `check(task=...)` instead of `reviewer(task=...)`. Passing a bare agent is just
 shorthand for wrapping it in a `WorkflowAgent` with no overrides.
 
-## Adding sub-agents while a run is going: `reveal()`
+## Adding sub-agents while a run is going: `reveal_permanently()`
 
 The catalog is fixed when a run starts, which keeps it in the prompt-cache prefix across turns. To
 make a new sub-agent available during a run (say once a fixer agent has been provisioned), keep a
-reference to the `DynamicWorkflow` instance and call `reveal()`:
+reference to the `DynamicWorkflow` instance and call `reveal_permanently()`:
 
 ```python
 workflow = DynamicWorkflow(agents=[reviewer])
 orchestrator = Agent('openai:gpt-5', capabilities=[workflow])
 
 # later, from the host or from another tool:
-workflow.reveal(fixer)
+workflow.reveal_permanently(fixer)
 ```
 
 The new agent becomes callable on the next step, announced by an `AgentRevealPart` (a capability
@@ -431,10 +429,10 @@ part whose `agent_name` field names the sub-agent) containing its signature. The
 stays fixed to preserve the prompt-cache prefix. If compaction or a history processor removes the
 announcement, it is sent again.
 
-`reveal()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions
+`reveal_permanently()` is append-only. Missing names, invalid identifiers, reserved keywords, and collisions
 raise `UserError` immediately.
 
-When one `DynamicWorkflow` instance is shared across concurrent runs, `reveal()` reaches every
+When one `DynamicWorkflow` instance is shared across concurrent runs, `reveal_permanently()` reaches every
 in-flight run and joins the baseline for later runs.
 
 ## Loading it only when needed: `defer_loading`
@@ -466,10 +464,9 @@ The script runs in Monty, a subset of Python:
   unseeded `random` fail. `time.sleep` and `asyncio.sleep` really wait; with `max_duration_seconds` set,
   a script may sleep for at most that long in total.
 - `asyncio.gather(...)` takes positional awaitables but no keyword arguments, including
-  `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently, except in a
-  DBOS workflow where a sub-agent [carries `DBOSDurability`](#running-under-other-durable-engines),
-  where sub-agent calls and sleeps run one at a time. Other task creation and wait APIs are
-  unavailable.
+  `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently, except in the
+  cases under [Running under other durable engines](#running-under-other-durable-engines). Other task
+  creation and wait APIs are unavailable.
 
 Before a script runs, it is statically type-checked against the sub-agent signatures. An ordinary,
 statically provable mistake such as a misspelled function, a positional `task`, or a wrong-typed
@@ -552,19 +549,25 @@ orchestrator code, where nothing stops one that computes forever, so `run_workfl
 
 ## Running under other durable engines
 
-When any sub-agent in the catalog carries `DBOSDurability`, the script's sub-agent calls, and any
-`asyncio.sleep` it gathers, run one at a time inside a DBOS workflow, so recovery replays each
-call's steps in order. An `asyncio.gather` over sub-agents then takes the sum of their run times
-rather than the longest. A sub-agent that carries `DBOSDurability` checkpoints its model requests,
-MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
-tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
-recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no
-checkpoints, so recovery runs its model requests again.
+Inside a DBOS workflow, each call to a sub-agent that carries `DBOSDurability` runs in a
+[workflow of its own](https://pydantic.dev/docs/ai/harness/dbos/#parallel-tool-execution), so concurrent calls' steps
+recover apart. The same goes for `AbsurdDurability` and `PGTaskDurability`, whose steps are named
+after each call. That takes the orchestrator carrying the same durability: when it doesn't, or in a
+DBOS workflow recorded before units existed, calls to those sub-agents run one at a time, and the
+`call_scheduler` factory isn't called. A sub-agent that carries `DBOSDurability` checkpoints its model
+requests, MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those
+`@DBOS.step` tools require, and recovery runs on from its last checkpoint. Its other function tools run
+again on recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability`
+keeps no checkpoints, so recovery runs its model requests again.
 
 When sub-agents carry `AWSLambdaDurability`, the calls a script makes before it next waits run as
 branches of one Lambda `parallel` operation, so they still run concurrently and each keeps its own
 checkpoints. Recovery returns each finished branch's recorded output and resumes an unfinished one
 from its checkpoints.
+
+Hatchet also identifies a durable task's child tasks by the order they start, and has no units, so
+inside a Hatchet durable task, calls to sub-agents that carry `HatchetDurability` run one at a time,
+and the `call_scheduler` factory isn't called.
 
 Under other engines, sub-agents run concurrently.
 
@@ -613,8 +616,9 @@ has to release them in `flush`. Under `AWSLambdaDurability`, the calls that have
 `flush` returns run as one `parallel` operation, so a released call has to await `call.start()`
 without suspending first: one that waits on something else first, such as a concurrency limit,
 misses the operation and the script waits on it indefinitely. An exception that `run` raises
-itself reaches the script as a `RuntimeError` naming only its type. Under `DBOSDurability` the
-calls already start one at a time in dispatch order, and the `call_scheduler` factory is not called.
+itself reaches the script as a `RuntimeError` naming only its type.
+Under `DBOSDurability`, `AbsurdDurability` or `PGTaskDurability`, each call is named in the order the scheduler
+starts it, so a scheduler has to start calls in the same order on every execution of the workflow.
 
 ## API
 
@@ -635,7 +639,7 @@ DynamicWorkflow(  # all parameters are keyword-only
     defer_loading=False,
 )
 
-workflow.reveal(agent)  # AbstractAgent | WorkflowAgent; validates before appending
+workflow.reveal_permanently(agent)  # AbstractAgent | WorkflowAgent; validates before appending
 
 WorkflowAgent(
     agent,  # AbstractAgent, required, positional

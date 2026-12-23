@@ -252,10 +252,12 @@ async def test_provider_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert [item.value for item in menu.items()] == [name]
     assert menu.items()[0].label.endswith('(current)')
     assert 'provider  github-copilot' in menu.details(menu.items()[0])
+    marker = menu.settings_marker(object(), MenuItem(name, value=name))
+    assert marker is not None
     script = Script(
         lists=[
             pick('github-copilot'),
-            menu.settings_marker(object(), MenuItem(name, value=name)),
+            marker,
             pick('max_tokens'),
             MenuResult(cancelled=True),
             pick(name),
@@ -315,7 +317,7 @@ async def test_login_command(
     assert store.overrides()['model'] == selected
     assert 'Added 3 GitHub Copilot models.' in output.getvalue()
     assert (f'Selected {selected}.' in output.getvalue()) is (current is None)
-    assert 'Usage: /login [openai-codex|github-copilot]' in output.getvalue()
+    assert 'Usage: /login [openai-codex|github-copilot|claude-agent]' in output.getvalue()
     assert 'fake-access' not in output.getvalue()
 
 

@@ -9,9 +9,10 @@ import builtins
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeAlias
 
 from pydantic_ai import ToolDefinition
+from pydantic_ai._tool_execution import NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
 from pydantic_ai.computer_use import COMPUTER_KIND
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, UsageLimitExceeded, UserError
@@ -30,6 +31,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
+from pydantic_ai_harness.guardrails._exceptions import GuardrailError
 
 FOLD_INTO_CODE_MODE = 'fold_into_code_mode'
 """Tool metadata key that, set to `True`, lets `CodeMode` and `IPythonCodeMode` fold a code-execution tool into
@@ -74,8 +76,13 @@ def can_be_sandboxed(tool_def: ToolDefinition) -> bool:
     restricted. A local fallback (`unless_native`) has to stay native so `Model.prepare_request`
     can drop it when the provider supports the native tool; and a tool that is itself a code-execution sandbox (e.g.
     DynamicWorkflow's `run_workflow`) is a peer of `run_code`, not something to fold inside it, and neither is a tool
-    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`.
+    whose metadata sets `NATIVE_IN_CODE_MODE`, unless it also sets `FOLD_INTO_CODE_MODE`. A tool whose definition was
+    written below `'operator'` authority (`description_authority`) stays native too: `run_code`'s description is the
+    application's, and the text of such a definition never goes in it. The agent's gate tool offers it, and states its
+    catalog as data.
     """
+    if tool_def.description_authority != 'operator':
+        return False
     metadata = tool_def.metadata or {}
     model_facing = tool_def.annotations.model_facing if tool_def.annotations is not None else None
     if model_facing is None:
@@ -178,6 +185,13 @@ def partition_callable_tools(
     return callable_defs, sanitized_to_original
 
 
+RunEndingError: TypeAlias = UsageLimitExceeded | GuardrailError | WorkspaceUnavailableError
+"""An error from inside the sandbox that ends the run, re-raised once the code stops even if the code caught it."""
+
+BLOCKED_CALL_REFUSAL = 'A guardrail blocked a call this code made, so it cannot call more functions.'
+"""What the sandbox gets for a call after a guardrail blocked one: the block ends the run, as it does outside it."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class NestedCallOutcome:
     """How one sandbox-dispatched tool call settled, before it is recorded against a `run_code` call.
@@ -195,14 +209,17 @@ class NestedCallOutcome:
     user_content: str | Sequence[UserContent] | None = None
     """`ToolReturn.content` when the tool returned a `ToolReturn`: model-facing content outside the sandbox."""
 
+    capability_id: str | None = None
+    """The run id of the capability that contributed the called tool, whose authority `user_content` is held to."""
+
     error: Exception | None = None
     """The exception the sandbox sees at the call site."""
 
     denied_message: str | None = None
     """Set when a handler denied the call, so the history records `outcome='denied'`."""
 
-    run_ending_error: UsageLimitExceeded | WorkspaceUnavailableError | None = None
-    """Set, along with `error`, when the call failed in a way that must end the run (e.g. `tool_calls_limit` or `WorkspaceUnavailableError`)."""
+    run_ending_error: RunEndingError | None = None
+    """Set, along with `error`, when the call failed in a way that must end the run (e.g. `tool_calls_limit`, a guardrail or `WorkspaceUnavailableError`)."""
 
     tool_kind: ToolPartKind | None = None
     """The called tool's `tool_kind`, so the history records the same typed parts a direct call would."""
@@ -245,29 +262,11 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
     try:
         reserved = reserve_nested_call(ctx)
     except UsageLimitExceeded as exc:
-        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
+        return _failed_call_outcome(exc, call_part, tool_kind, before_running=True)
     try:
         result = await tool_manager.handle_call(call_part, wrap_validation_errors=False)
-    except (CallDeferred, ApprovalRequired) as exc:
-        # No handler resolved the deferral. The sandbox can't round-trip to the caller, so the
-        # error propagates through Monty -> MontyRuntimeError -> ModelRetry.
-        error = UserError(
-            f'Tool {call_part.tool_name!r} raised {type(exc).__name__} inside code mode, '
-            'but no `HandleDeferredToolCalls` capability resolved it. Add a handler '
-            'capability on the agent so deferred and approval-required calls can '
-            'be resolved inline.'
-        )
-        error.__cause__ = exc
-        return NestedCallOutcome(error=error, tool_kind=tool_kind)
-    except WorkspaceUnavailableError as exc:
-        # A lost workspace ends the run rather than leaking backend details to the sandbox or model.
-        return NestedCallOutcome(
-            error=RuntimeError('The workspace is no longer available.'),
-            run_ending_error=exc,
-            tool_kind=tool_kind,
-        )
     except Exception as exc:
-        return NestedCallOutcome(error=exc, tool_kind=tool_kind)
+        return _failed_call_outcome(exc, call_part, tool_kind)
     finally:
         ctx.usage.tool_calls -= reserved
 
@@ -282,9 +281,51 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
 
     if isinstance(result, ToolReturn):
         return NestedCallOutcome(
-            content=result.return_value, metadata=result.metadata, user_content=result.content, tool_kind=tool_kind
+            content=result.return_value,
+            metadata=result.metadata,
+            user_content=result.content,
+            capability_id=tool_def.capability_id if tool_def is not None else None,
+            tool_kind=tool_kind,
         )
     return NestedCallOutcome(content=result, tool_kind=tool_kind)
+
+
+def _failed_call_outcome(
+    exc: Exception, call_part: ToolCallPart, tool_kind: ToolPartKind | None, *, before_running: bool = False
+) -> NestedCallOutcome:
+    """Decide what an exception from a nested call means: raised in the sandbox, or ending the run.
+
+    `before_running` marks the `tool_calls_limit` check refusing the call before the tool ran; that ends the run,
+    while a `UsageLimitExceeded` the tool itself raises reaches the sandbox like any tool error, as it always has.
+    Other run-ending errors reach the sandbox only as a short generic error, so code that catches them learns
+    nothing about why, and the run re-raises the original once the code stops, as it would for a direct call.
+    """
+    if before_running and isinstance(exc, UsageLimitExceeded):
+        return NestedCallOutcome(error=exc, run_ending_error=exc, tool_kind=tool_kind)
+    if isinstance(exc, CallDeferred | ApprovalRequired):
+        # No handler resolved the deferral. The sandbox can't round-trip to the caller, so the
+        # error propagates through Monty -> MontyRuntimeError -> ModelRetry.
+        error = UserError(
+            f'Tool {call_part.tool_name!r} raised {type(exc).__name__} inside code mode, '
+            'but no `HandleDeferredToolCalls` capability resolved it. Add a handler '
+            'capability on the agent so deferred and approval-required calls can '
+            'be resolved inline.'
+        )
+        error.__cause__ = exc
+        return NestedCallOutcome(error=error, tool_kind=tool_kind)
+    if isinstance(exc, WorkspaceUnavailableError):
+        # A lost workspace ends the run rather than leaking backend details to the sandbox or model.
+        return NestedCallOutcome(
+            error=RuntimeError('The workspace is no longer available.'), run_ending_error=exc, tool_kind=tool_kind
+        )
+    if isinstance(exc, GuardrailError):
+        # A guardrail that raises (e.g. `ToolBlocked`) fails the run, as it does outside the sandbox.
+        return NestedCallOutcome(
+            error=RuntimeError(f'Tool {call_part.tool_name!r} was blocked by a guardrail.'),
+            run_ending_error=exc,
+            tool_kind=tool_kind,
+        )
+    return NestedCallOutcome(error=exc, tool_kind=tool_kind)
 
 
 def record_nested_call(
@@ -293,12 +334,13 @@ def record_nested_call(
     *,
     calls: dict[str, ToolCallPart],
     returns: dict[str, ToolReturnPart],
-    user_content: dict[str, list[UserContent]],
+    user_content: dict[str, NestedCallSegment | None],
 ) -> None:
     """Record a nested call and how it settled with the typed parts a direct call would leave in history.
 
     A call that failed gets no return part unless a handler denied it. `user_content` gets the call's
-    `ToolReturn.content`, which reaches the model on the enclosing `run_code` return, not inside the code.
+    `ToolReturn.content` with its tool's capability, which reaches the model on the enclosing `run_code` return,
+    not inside the code.
     """
     tool_call_id = call_part.tool_call_id
     tool_kind = outcome.tool_kind
@@ -323,9 +365,10 @@ def record_nested_call(
         )
     )
     # Like core, empty content sends the model nothing.
-    if outcome.user_content:
-        content = outcome.user_content
-        user_content[tool_call_id] = [content] if isinstance(content, str) else list(content)
+    if content := outcome.user_content:
+        user_content[tool_call_id] = NestedCallSegment(
+            capability_id=outcome.capability_id, content=[content] if isinstance(content, str) else list(content)
+        )
 
 
 def schema_arg_names(tool_def: ToolDefinition, kwargs: dict[str, Any]) -> dict[str, Any]:

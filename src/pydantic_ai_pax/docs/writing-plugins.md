@@ -95,20 +95,20 @@ contributes nothing:
 | `get_logins()` | sign-ins added to `/login` |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
-| `configure()` | opens the declared menu; call it, but overriding it is deprecated and ignored from 1.0 |
-| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
+| `configure()` | opens the declared menu; call it, but don't override it: overriding it raises `TypeError` |
+| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_history_replaced` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
 saved settings, the prompt through `send_input`/`interrupt`/`complete`, the
-saved `sessions`, and the session's folder, `workspace`. Set up state in `__init__`;
+saved `sessions`, and the session's folder, `directory`. Set up state in `__init__`;
 call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
 
-### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
+### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, `on_transcript_selection`
 
-Twelve `async` methods fire outside the agent run, in the shell:
+Thirteen `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
@@ -117,13 +117,16 @@ Twelve `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
-| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `workspace`, `repository` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused`, `directory`, `repository` | no |
+| `on_history_replaced` | the current conversation's saved history changed other than by a turn adding to its end | `conversation_id` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
 | `on_fork_end` | a background `/fork` finished, failed, or was cancelled | `fork`, `output`, `error` | no |
 | `on_install_progress` | `/update now` started installing a newer Pax, uv printed a line, or the install ended | `stage`, `target`, `text` | no |
 | `on_transcript_selection` | the user selected assistant text with the mouse; a handler still running when the session closes is cancelled | `block`, `start`, `end`, `text` | no |
+
+Every event but `TurnStart` is frozen: assigning to its fields raises `FrozenInstanceError`.
 
 `SessionStart.reason` says why the plugin loaded: `startup` with the session; `enabled` by
 `/plugins enable` or `add`, another session's change, or a plugin that included it being
@@ -156,7 +159,7 @@ never for a background `/fork`, and a name from background naming waits until no
 command is running.
 
 `on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id`,
-`reason`, `workspace`, and `repository`. The workspace is the deleted conversation's `Path` for `'deleted'`,
+`reason`, `directory`, and `repository`. The directory is the deleted conversation's `Path` for `'deleted'`,
 the claiming session's for `'reused'`, or `None` if unknown. `repository` is the deleted conversation's saved
 common Git directory, or `None`. Pax sends `'deleted'`
 after a saved conversation is deleted in `/resume` (once the browser closes) or through
@@ -164,6 +167,11 @@ after a saved conversation is deleted in `/resume` (once the browser closes) or 
 explicit ID claims an unused ID (after startup plugins load when `--session-id` ran before them),
 so a plugin that keeps state per conversation can drop any rows left under that ID while plugins
 tracking real deletions can check `event.reason == 'deleted'`. A failure is printed and Pax goes on.
+
+`on_history_replaced` receives a `HistoryReplaced` event with the `conversation_id` whose saved history
+changed other than by a turn adding to its end: after `/compact`, a turn whose compaction replaced older
+messages, the terminal's rewind, a terminal `!` line, and any other `host.conversation.commit_messages`.
+Read `host.conversation.messages` for the history now saved. The web UI uses it to redraw open pages.
 
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`
@@ -211,8 +219,16 @@ Ctrl+C during an agent run keeps the prompt and captured partial messages in
 conversation history for the next turn. Cancellation still reaches the running
 tools for cleanup; it does not undo completed side effects or retry the run.
 Retained failed turns and restored interrupted sessions are marked interrupted so
-core can close unanswered tool calls on the next prompt without replaying them.
+core can close unanswered tool calls on the next prompt without replaying them. A
+call the turn left running instead gets a result from Pax saying its outcome is
+unknown (or what its recorded tool effect says), so it never runs again.
 A prompt cancelled by `on_turn_start` never starts an agent run and is not retained.
+For a batched post-interrupt turn, `on_turn_start` fires once per entry (primary plus
+each batched follow-up) and `on_turn_end` fires once with `TurnEnd.text` holding the
+accepted entries joined by `\n`; any extra entry whose `TurnStart` fired but that does
+not join the batch (cancelled, failed, blank, overridden, or edited/removed while hooks
+awaited) gets a matching `TurnEnd(outcome='cancelled')` and, if still queued, runs on
+its own turn later.
 `/fork` fires both handlers for its background run too: an `on_turn_start` that cancels
 the prompt refuses the fork, and `on_turn_end` runs when the fork finishes.
 
@@ -469,7 +485,10 @@ prompt the keyboard does:
   A process-scoped host resolves both services in the session being handled.
 - `self.host.interrupt()` cancels the running turn or command as Esc does, and returns
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
-  it, as it does for Ctrl+C; a headless `-p` run is not cancelled.
+  it, as it does for Ctrl+C; a headless `-p` run is not cancelled. As after Esc, automated
+  wake-ups and peer messages then wait for the next prompt; `interrupt(hold=False)` leaves them
+  running, so the next peer message starts a turn. A standalone host without
+  `interrupt_without_hold=` cancels for `interrupt(hold=False)` with its `interrupt=`, which holds them.
 - `await self.host.complete(text)` returns what Tab offers for `text`: termflow `Completion`s
   for command names (with their descriptions), their arguments, and `@` paths. As in the
   editor, they are computed in a worker thread, at most 100 of them, and none when a completer
@@ -492,13 +511,13 @@ prompt the keyboard does:
   conversation fires `on_conversation_changed` at once, even while a turn runs, unlike background
   naming; deleting one fires `on_conversation_deleted`.
   `follows_workspace` says whether `/resume ID` moves the session into the directory it was saved
-  in (its `host.workspace`; the process's working directory never changes), as under
+  in (its `host.directory`; the process's working directory never changes), as under
   `pax --web`, rather than refusing a session saved elsewhere.
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
   `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status,
   `included_in` the plugin that includes it, `yielded_to` the one it yields a capability to, error,
-  `notice` about saved settings this build ignored, what it provides, whether it has a settings menu
-  (`has_menu`) and whether it declares one (`settings_menu`), and, while it is on, its settings model
+  `notice` about saved settings this build ignored, what it provides, whether it declares a settings
+  menu (`settings_menu`), and, while it is on, its settings model
   and saved settings); `enable(NAME)`, `disable(NAME)`, and `reload(NAME)` act as the `/plugins`
   subcommands do, saved at once, but `enable` opens no settings menu; and
   `save_settings(NAME, SETTINGS)` saves a loaded plugin's settings, an instance of its own settings
@@ -508,8 +527,7 @@ prompt the keyboard does:
   `await edit_settings(NAME, edit)` runs `edit(menu)` (apply or reset a row through its
   `source`, or run one of its `actions` with your own `Dialogs`), then loads the plugin again if
   its settings changed; it refuses while that plugin's menu is open elsewhere. Adding and removing
-  declarations, and a menu a plugin did not declare, go through the prompt:
-  `send_input('/plugins configure NAME')`.
+  declarations go through the prompt: `send_input('/plugins add ...')`.
 - `self.host.tasks` is what `/tasks` shows: the tasks the agent delegated in the current
   conversation. It is a property, `None` while no task owner runs them: before the prompt opens,
   such as in `on_session_start`, and after it closes, such as in `on_session_end`; in a headless
@@ -584,7 +602,6 @@ running somewhere else. A plain function works too; the wrapper only rules that
 case out.
 
 ### Draw an event yourself: `render(event)`
-
 
 Built-in tool rendering shows one summary line per call by default, clipped to
 the terminal width, then any result row, then a blank line. Tool names are pink; arguments
@@ -669,17 +686,23 @@ A widget opened from inside a tool call, including the inline `ask_user` picker,
 has to wait for streamed text to finish and the editor and status row to
 get out of the way. `host.full_screen()` flushes pending output, suspends the
 editor's input reader, and restores the editor and its draft when the block exits.
-The editor remains active during agent turns. By default, Enter queues a separate
-turn with its own `turn_start` and `turn_end` hooks. Opt-in
-`input.busy_delivery=next-checkpoint` instead steers new busy composer prompts
-through the same native enqueue path described below. The configured queue key (F4 by default) shows the saved delivery
+The editor remains active during agent turns. By default
+(`input.busy_delivery=next-checkpoint`), Enter steers a busy composer prompt into the
+active run through the same native enqueue path described below, whatever is already
+queued; the steer key (Alt+Enter by default) queues it as a separate turn with its own
+`on_turn_start` and `on_turn_end` hooks instead. `input.busy_delivery=after-turn` swaps the two.
+After an interrupted turn, Pax announces `Interrupted. Sending N queued message(s)...`
+and sends consecutive plain queued prompts in one turn as separate user parts (stopping
+at a command, `!` line, `$MODEL`/`+EFFORT` override, held edit, or `on_turn_start`
+cancellation); a stray Esc within 1.5 seconds of starting that queued turn warns instead
+of cancelling it, and prompts cancelled before `Session.prompt` finishes are still
+persisted as interrupted history.
+The configured queue key (F4 by default) shows the saved delivery
 mode; `m` changes it, including when no input is queued. Current tool work finishes
 before the next feasible model request receives that input. It never answers
-questions or grants approval. With saved edits or older queued entries, Send opens
-a delivery choice: `s` Steer/promote only the eligible draft at the next checkpoint,
-explicitly bypassing older entries, or `q` Keep queue position for after-turn delivery
-(a separate turn once work ends). Esc/Ctrl+C cancels the choice without moving the
-draft/edit. If steering fails, the choice and draft remain; there is no silent fallback.
+questions or grants approval. A prompt the run does not take (it has ended or is not
+accepting steering) is queued once after older entries, with the reason in the footer
+until the turn ends; no menu opens and nothing is dropped.
 Commands and shell lines keep their explicit routing and are never steered. Changing
 the mode does not promote existing entries. Accepted checkpoint input joins the
 active run and transcript, not the editable after-turn queue. Plugin `send_input`
@@ -688,14 +711,13 @@ and browser submissions keep their existing queue behavior. See
 
 A held queue edit shows **Editing - won't send while you edit it** and is left out
 of the terminal's pending count; `LiveSession.queue` still lists it at its place.
-Save/requeue in after-turn mode, or Keep queue position in the delivery choice,
-restores its stable ID and reserved ordering slot. Stop editing (Esc) restores the
+Save/requeue restores its stable ID and reserved ordering slot. Stop editing (Esc) restores the
 unchanged entry, or removes it if cleared; explicit Steer/send is a different action.
 
-Alt+M (Option+M when the terminal sends Option as Alt) or
-Alt+Enter (Ctrl+Enter on Windows) sends the typed
-draft, or with an empty draft the oldest queued follow-up, to the active run
-through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
+Enter (or, with `input.busy_delivery=after-turn`, Alt+M, Option+M when the terminal sends
+Option as Alt, or Alt+Enter, Ctrl+Enter on Windows) sends the typed
+draft to the active run, and the steer key with an empty draft sends the oldest queued
+follow-up, through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
 steers the oldest queued follow-up while preserving the draft, and its hint
 appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
@@ -792,7 +814,8 @@ call, say) waits for the first block to exit. Do not nest it inside itself.
 ### Declare your settings: `Plugin[Model]`
 
 The JSON passed to `plugins add` is validated against the model named as the
-class's first type parameter, and the result is `self.settings`:
+class's first type parameter, and the result is `self.settings`. A parameter that is not a
+pydantic `BaseModel` raises `TypeError` when the class is defined:
 
 ```python
 from pydantic import BaseModel
@@ -926,14 +949,12 @@ class MyPlugin(Plugin[MySettings]):
 
 `SavedKey` is a capability `auth` function. It looks the key up on every run and
 raises with `setup` when the key is missing, so a deleted key fails closed rather
-than falling back to something else. To let the user choose a key, call `prompt_api_key(prompt=..., label=...)`: it
-returns a `KeyReference` to a saved key, a masked new value for you to
-`save_key(name=..., value=...)`, or `None` when cancelled. Then call
-`self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.current_settings()` (or
-`self.host.settings(Model)`) returns the new
-values from then on. From a settings menu, `choose_key` (below) asks through the
-menu's `Dialogs` and saves the new value for you.
+than falling back to something else. To let the user choose a key, call
+`choose_key` (below): it returns a `KeyReference` to a saved key or to a new one
+it saved, or `None` when cancelled. Then call `self.host.save_settings(settings)`
+with the new reference. It saves your plugin's declaration as `plugins add`
+would, and `self.current_settings()` (or `self.host.settings(Model)`) returns the
+new values from then on.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -991,8 +1012,10 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
 - `menus`, for rows that open another `SettingsMenu`, such as each saved model's
   settings in `/model`'s menu: the row's key maps to a zero-argument callable that
   builds it when it opens. Leaving it returns to this menu, in the terminal and in
-  the web UI, which shows it beneath the row. The keys are read as the menu opens, so
-  a row an action adds meanwhile opens its menu once the menu opens again.
+  the web UI, which shows it beneath the row. `actions` and `menus` are looked up each
+  time a row is chosen: a plain `dict` keeps the rows it was built with, so a row an
+  action adds meanwhile opens its menu once the menu is built again, while a `Mapping`
+  that computes its keys when read gives that row its menu at once.
 - `searchable`, whether the terminal list can be filtered (default `True`): `/`
   starts search when the list offers Space cycling; otherwise, typing filters.
 
@@ -1055,14 +1078,13 @@ so a fresh instance is built from them. The built-in `compaction` plugin is a
 complete example. In the terminal the whole menu, its actions' dialogs included,
 keeps the screen to itself until it closes.
 
-Overriding `configure()` for a terminal-only menu is deprecated: it warns when the class
-is defined (Pax hides warnings unless it runs with `-W default` or `PYTHONWARNINGS`; tests
-show them), and an override is ignored from 1.0. Calling `self.configure()` to open the
-declared menu, as a command can, stays supported. Declare every menu with
-`settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
+Declare every menu with `settings_menu()`; an action can open further dialogs through
+the `Dialogs` it is given. Calling `self.configure()` opens the declared menu, as a
+command can. Before 1.0 a plugin could override `configure()` to show a terminal-only
+menu; from 1.0 defining a plugin class that overrides it raises `TypeError`.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
-secret in them: keep it in `/keys` with `prompt_api_key` and `save_key`, save only
+secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
 its name as a `KeyReference`, and call `resolve_key` when connecting, so a key
 replaced in `/keys` applies and a deleted one fails closed. Name a new key with
 the conventional environment-style label (`GITHUB_TOKEN`, `ORDINAL_ACCESS_TOKEN`)
@@ -1073,9 +1095,11 @@ For a token row, `await choose_key(name=..., label=..., dialogs=...)` (from `pyd
 offers the saved `/keys` by name, or a masked input when no keys are saved. Pass
 the `Dialogs` your settings menu action receives, so it asks wherever the menu was
 opened. `check`, if given, raises `ValueError` for a picked or typed value the
-service would reject. It saves a new value under `name` only after confirming a
-replacement, and returns a `KeyReference` to persist in place of the secret, or
-`None` when the user backed out. The built-in `slack` plugin is a complete
+service would reject. It runs in a worker thread, so it must be a blocking,
+thread-safe callable, and it is abandoned if the user cancels. It saves a new
+value under `name` only after confirming a replacement, and returns a
+`KeyReference` to persist in place of the secret, or `None` when the user backed
+out. The built-in `slack` plugin is a complete
 example.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
@@ -1093,7 +1117,13 @@ saved in plugin settings is protected from renames the same way:
 - `.save(ref)` saves a reference under the `/keys` lock.
 - `.clear()` forgets the slot reference without touching `/keys`.
 - `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
-  optional `label` and `check`) and saves the picked reference.
+  optional `label` and `check`, which runs in a worker thread as there) and saves
+  the picked reference.
+- `.pick_action(*, label, chosen, unchanged=(), check=...)` returns a settings menu
+  action that runs `.choose` and answers `[chosen(reference)]`, `unchanged` when the
+  user backed out, or the error when the key was rejected or deleted meanwhile.
+- `.display(*, unset, invalid=...)` returns the chosen key's name for a row, `unset`
+  when none is chosen, or `invalid` when the saved choice cannot be read.
 - `.note(unset=...)` returns a short status line for a settings menu `FieldRow`:
   `unset` (default `''`) when no key is chosen, `''` when the key is present in
   `/keys`, or a short note when the key is missing, invalid, or unreadable.
@@ -1179,6 +1209,36 @@ Changing the app, or asking for scopes the sign-in did not grant, means signing 
 again. Services with Dynamic Client Registration need none of this: add them as
 `/mcp` servers with OAuth.
 
+### Forget them on removal: `Plugin.credentials`
+
+List the `KeySlot`s and `SignInMethod`s your plugin keeps in its `credentials` class
+attribute. `/plugins remove` clears each slot and signs out of each sign-in, unless
+another enabled or loaded plugin lists the same one. `/plugins disable` keeps them, so turning the
+plugin on again needs no new sign-in. Pax reads the list from the loaded plugin, or
+from the class a module declaration names (a built-in, or one added with
+`/plugins add NAME module`), importing it if needed. A drop-in file, a Git checkout
+or a project's declaration that is not loaded is never imported, so removing it
+forgets nothing and, while it is enabled, it keeps nothing; run `/NAME logout`
+first. Removing a drop-in file only disables it, so it keeps them. Removing a
+built-in resets it, so it stays, and forgets them all the same.
+
+```python
+class ExamplePlugin(Plugin):
+    credentials = (KEY_SLOT, sign_in)
+```
+
+### Stay on under `freehand`: `Plugin.shapes_context`
+
+While the `freehand` plugin is on in purist mode, every other plugin that changes what the model is sent (instructions,
+tools, history, requests, or prompts) stays off, shown as `included in freehand (purist mode)`. A plugin counts as one unless its class
+sets `shapes_context = False`, as one that only shows, reports, or records should. A drop-in file or a project's
+declaration is not imported to read it, so it always counts.
+
+```python
+class ExamplePlugin(Plugin):
+    shapes_context = False
+```
+
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
@@ -1210,7 +1270,7 @@ history, never runs the model or replays a tool. Call it between turns, for exam
 `on_session_start`; it raises `RuntimeError` during a run, `LookupError` for an unknown ID,
 and `ValueError` for a conversation saved in another directory or when persistence is not
 configured.
-`resume(conversation_id, allow_other_workspace=True)` continues a conversation saved in another
+`resume(conversation_id, allow_other_directory=True)` continues a conversation saved in another
 directory in this one instead, as confirming it in the `/resume` browser does: tools then run
 in this directory, and the saved conversation keeps its original one. A conversation
 still running in another process is not taken over: the newest unarchived copy Pax made to
@@ -1242,14 +1302,19 @@ or the default `config.db`). A host built outside the shell has `None` unless it
 supplies `settings_database=`. Process-scoped plugins see the same path in every
 session; it does not follow `host.live.current()`.
 
-`host.workspace` is the directory the session works in: where its runs' file and
+`host.default_settings` holds the settings of Pax's built-in declaration with this plugin's id, when its
+factory matches the loaded one: `DEFAULT_PLUGINS`' for custom launchers, `STOCK_PLUGINS`' for the CLI. It is
+never a repository's `.pax/settings.json` declaration, and it is empty for every other plugin. A settings menu can
+reset a row to it rather than to the model's default, as `coder`'s does.
+
+`host.directory` is the directory the session works in: where its runs' file and
 shell tools work, and where its `AGENTS.md`, skills, `.pax/settings.json`, and MCP
 project files are read. Never read `Path.cwd()` or call `os.chdir`: Pax does not
 change the process's working directory after startup, and under `pax --web` each
-session has its own directory. Resolve a relative path against `host.workspace`,
-and start a subprocess with `cwd=host.workspace`. A host built outside the shell,
+session has its own directory. Resolve a relative path against `host.directory`,
+and start a subprocess with `cwd=host.directory`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
-`workspace=`, a function returning another.
+`directory=`, a function returning another.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
 informational notice to `host.console` with Rich markup disabled, so untrusted
@@ -1269,15 +1334,22 @@ tests need no special case. The status row itself is Pax's; a plugin adds to it
 with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
 or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a sub-agent, the row
-shows that sub-agent's figures instead. These fields keep the main conversation's
-values meanwhile and show again when it settles. Plugin fragments stay with the
-main footer's `plugins` field, subject to its visibility and position.
+shows that sub-agent's figures instead, unless the turn is stopping after an interrupt.
+These fields keep the main conversation's values meanwhile and show again when it
+settles. Plugin fragments stay with the main footer's `plugins` field, subject to its
+visibility and position.
+
+`interrupting` says whether the turn is stopping after Esc, Ctrl+C or `interrupt()`:
+`None` when it isn't, `''` before a cleanup stage is named, else the stage
+(`'saving turn'`, `'closing model'` or `'stopping tasks'`). While it is set, `activity`
+reads `interrupting` or `interrupting: <stage>`. The shell owns it: read it, but don't
+call `set_interrupting`, which holds `activity` until the shell releases it.
 
 The shell owns `assistant_age`, the optional time since nonempty main-assistant
 text. Thinking, tools, user messages, and descendants do not reset it, even while
 a sub-agent's figures are focused. `FooterActivity` in `runtime/footer_activity.py`
 persists the locally observed live text time in `ModelResponse.metadata` under
-`clai2_last_text_at` only while `assistant_age` is enabled, without changing the
+`pax_last_text_at` only while `assistant_age` is enabled, without changing the
 response timestamp or provider payload. Disabling the field stops those writes
 without erasing existing metadata.
 Resume, rewind, and conversation switches restore it from the retained textual
@@ -1318,7 +1390,7 @@ from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 class Where(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
-        return (lambda: self.host.workspace.name,)
+        return (lambda: self.host.directory.name,)
 ```
 
 The row is repainted about ten times a second while Pax works and once a second
@@ -1334,7 +1406,7 @@ down.
 Return `StatusLink(text=..., url=...)` from `pydantic_ai_pax.plugins`
 to show a link. The row shows the text followed by `↗`, and a click on it opens
 the `http` or `https` URL in your browser. Other places that show the row, such
-as the line prompt, show only the text. The built-in `sandbox` plugin uses one
+as the line prompt, show only the text. The built-in `workspace` plugin uses one
 for `watch live ↗` while computer use is on.
 
 ```python
@@ -1490,9 +1562,9 @@ and asks you to remove them before saving a native effort value.
 
 ### Add a sign-in to `/login`: `get_logins()`
 
-`/login NAME` signs in to a subscription: `openai-codex` and `github-copilot`
-ship with Pax, named after the model prefix each one unlocks (the earlier `codex`
-and `copilot` still work), and bare `/login` asks which one to run. A plugin whose
+`/login NAME` signs in to a subscription: `openai-codex`, `github-copilot`, and
+`claude-agent` ship with Pax, named after the model prefix each one unlocks (the
+earlier `codex` and `copilot` still work), and bare `/login` asks which one to run. A plugin whose
 models need a sign-in adds its own name next to them, ideally its model prefix:
 
 ```python
@@ -1589,7 +1661,7 @@ keep the default account under that name. Pax checks it before calling you. With
 message saying the plugin has one account.
 
 Each successful `/login NAME` or `/login NAME@PROFILE` puts the account in
-`/accounts`, under your first model's prefix (`claude-code`, not `claude`), so
+`/accounts`, under your first model's prefix, whatever NAME is, so
 users can add, order, and pick your accounts without typing a profile, and
 `PREFIX@*:MODEL` tries them in that order. So does `PREFIX:MODEL` once two or more
 are listed, if the user turns `accounts.pool` on; `PREFIX@default:MODEL`
@@ -1678,11 +1750,13 @@ these rules works the same in both.
    the last five sessions it showed). Only the
    session `pax --web` started with never closes this way. Opening a closed session
    again resumes it in a new session, with new instances.
-2. **Use `host.workspace`, never the process's directory.** Each session works in its
+2. **Use `host.directory`, never the process's directory.** Each session works in its
    own folder. Pax never changes the process's working directory after startup, so
    `Path.cwd()` is the folder Pax started in, not the session's. Never call
    `os.chdir`: it would move every session at once. Resolve a relative path against
-   `self.host.workspace`, and start a subprocess with `cwd=self.host.workspace`.
+   `self.host.directory`, and start a subprocess with `cwd=self.host.directory`. That is for shell-side
+   work, such as commands and status; tool-side work belongs in a capability and uses `ctx`'s workspace,
+   which may be a sandbox.
 3. **No module-level mutable state.** An installed module is imported once per
    process, so a dict, list, cache, or client at module level is shared by every live
    session. A drop-in or Git plugin file runs again for each session, so its module
@@ -1708,8 +1782,9 @@ these rules works the same in both.
 
 Some things should exist once per process, whatever the number of sessions: one
 server on one port, one global tracing setup, one registry every session shares. Set
-`scope = 'process'` on the class. The built-in `web`, `observability`, and `workspaces`
-plugins are process-scoped. Any other plugin should keep the default, `'session'`.
+`scope = 'process'` on the class. The built-in `web`, `observability`, and `worktrees`
+plugins are process-scoped. Any other plugin should keep the default, `'session'`. Any other
+value raises `ValueError` when the class is defined.
 
 ```python
 from collections import Counter
@@ -1728,8 +1803,8 @@ class Turns(Plugin):
         self.finished: Counter[str] = Counter()  # One instance, so every session adds to it.
 
     async def on_turn_end(self, event: TurnEnd) -> None:
-        # Fires for each session's turns; `host.workspace` is the folder of the session that ran it.
-        self.finished[str(self.host.workspace)] += 1
+        # Fires for each session's turns; `host.directory` is the folder of the session that ran it.
+        self.finished[str(self.host.directory)] += 1
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (self._running,)
@@ -1756,7 +1831,7 @@ What changes for a process-scoped plugin:
 - **Other moments come once per session.** `on_turn_start`, `on_turn_end`,
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
-- **The host follows the session being handled.** `self.host.session_id`, `workspace`,
+- **The host follows the session being handled.** `self.host.session_id`, `directory`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`,
   `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
@@ -1781,7 +1856,7 @@ What changes for a process-scoped plugin:
 | `get(live_id)` | the live session with that `LiveSession.id`; raises `LookupError` when none is live |
 | `current()` | the session being handled now, or `None` outside a moment, command, or run |
 | `await open(conversation_id)` | the live session holding that saved conversation; when none does, resumes it in a new live session in the folder it was saved in. Concurrent calls for one conversation get the same session. A conversation another process runs continues in a fork of it, reusing one saved before, so the session's `conversation.conversation_id` differs from the one passed. Raises `LookupError` for an unknown conversation, `ValueError` when its folder is gone, and `RuntimeError` where Pax opens no other sessions |
-| `await new(workspace=None)` | a new live session with a new conversation, in `workspace`, by default the folder Pax started in. Raises `ValueError` unless `workspace` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
+| `await new(directory=None)` | a new live session with a new conversation, in `directory`, by default the folder Pax started in. Raises `ValueError` unless `directory` is an existing absolute folder, and `RuntimeError` where Pax opens no other sessions |
 | `await close(live_id)` | close a live session, cancelling its turn; its plugins end with `'exit'`. Raises `LookupError` when none is live, and `ValueError` for a session its own driver runs: the one the terminal shows, or the one `pax --web` or `pax -p` started with. A host built outside Pax's shell raises `RuntimeError` |
 | `subscribe(listener)` | call `listener()` whenever a session opens or closes, or its running, queued (including an edit of its queue), waiting-for-user, or watched state may change; returns a function that unsubscribes. It is called synchronously, from the session's own loop, so it must be quick and must not raise |
 
@@ -1794,7 +1869,7 @@ A `LiveSession` is one live session:
 |---|---|
 | `id` | its ID, stable while it is live, even when its conversation changes with `/new` or `/resume` |
 | `session_id` | its current saved conversation's ID, as its `host.session_id` reads it |
-| `workspace` | the folder it works in |
+| `directory` | the folder it works in |
 | `conversation` | its history, as its `host.conversation` |
 | `status` | its status row |
 | `sessions` | the saved conversations its `/resume` lists |
@@ -1802,7 +1877,7 @@ A `LiveSession` is one live session:
 | `forks` | its background `/fork` runs, oldest first, each a `ForkInfo` as `/forks` lists it |
 | `running` | whether a turn runs in it now |
 | `busy` | whether it handles input now (a turn, a command, or the terminal's rewind) or has input queued; check it before replacing its history between turns |
-| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, or delegated task, so closing or restarting it loses nothing |
+| `idle` | whether nothing runs or waits in it: no turn, command, queued input, background `/fork`, delegated task, or peer message held after an interrupt, so closing or restarting it loses nothing |
 | `waiting_for` | the most recent open user wait's reason, or `None` when none is open; Pax tracks `ask_user` questions and its built-in approval prompts automatically |
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
@@ -1815,7 +1890,8 @@ A `LiveSession` is one live session:
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
-| `interrupt()` | cancel its running turn or command; `False` when nothing was running |
+| `send_message(text, sender=, steer=False)` | deliver `text` as the peer `sender`'s words with no authority, never as typed input: `'started'` on an idle session that is not paused after a user interrupt, else `'queued'` until its run would end or the user resumes, or `'steered'` into its next model request. Raises `RuntimeError` where it takes no messages (a line-mode or headless prompt, or `sessions.accept_messages` off) and `ValueError` for blank or oversized text or a full queue |
+| `interrupt(hold=True)` | cancel its running turn or command; `False` when nothing was running. As after Esc, automated wake-ups and peer messages then wait for the next prompt, so follow it with `send_input`, not `send_message`, to redirect the session. With `hold=False`, as for an agent that drives the session with `send_message`, they don't: its next message starts a turn |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 
 Process-scoped plugins can read `waiting_for` through `host.live.listing()`, `get(id)`, or

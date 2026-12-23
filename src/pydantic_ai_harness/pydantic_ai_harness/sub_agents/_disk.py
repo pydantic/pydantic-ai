@@ -36,6 +36,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypeGuard
 
+from pydantic_ai.messages import WorkspaceSource
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.settings import ThinkingLevel
 from pydantic_ai.workspaces import Workspace, WorkspaceError
@@ -153,6 +154,20 @@ class DiskDefinition:
 
     name: str
     parsed: ParsedAgent
+    source: WorkspaceSource | None = None
+    """Where a definition at `'user'` [authority][pydantic_ai.workspaces.Workspace.authority_of] was read from, whose
+    body goes in the sub-agent's user turn and whose name and description are listed in the parent's conversation;
+    `None` for one at `'operator'`."""
+
+
+_MAX_USER_DEFINITION_BYTES = 1024 * 1024
+"""The largest definition file read at `'user'` authority: the per-file limit `Coder`'s bundled `Skills` discovery
+applies to a `SKILL.md`. A file known to be over it is skipped unread; a backend that reports no size is read in
+full and checked against it afterwards, as `Skills`' `_read_skill` does."""
+
+_USER_DEFINITION_LABEL = 'agent definition'
+"""How a note names a definition file at `'user'` authority: not by its path, whose stem is usually the agent's name,
+which the user wrote."""
 
 
 def _is_object_list(*, value: object) -> TypeGuard[list[object]]:
@@ -213,33 +228,59 @@ def _warn_unreadable(path: str, exc: Exception) -> None:
     warnings.warn(f'Skipping unreadable disk sub-agent file {path!r}: {exc}', stacklevel=3)
 
 
-async def _read_operator_file(workspace: Workspace, path: str, lowered: list[str]) -> str | None:
-    """The text of a definition file at `'operator'` authority, or `None` for one that isn't loaded.
+def _warn_oversized(path: str, size: int) -> None:
+    warnings.warn(
+        f'Skipping disk sub-agent file {path!r}: {size:,} bytes, over the {_MAX_USER_DEFINITION_BYTES:,}-byte limit.',
+        stacklevel=3,
+    )
 
-    A file below `'operator'` is added to `lowered` unread: its body would become a delegate's instructions, and its
-    description would be listed in the parent's. A file whose authority the workspace can't resolve, such as a link
-    loop on a sandbox shell, or that can't be read, is skipped with a warning.
+
+async def _read_definition_file(
+    workspace: Workspace, path: str, lowered: list[str]
+) -> tuple[str, WorkspaceSource | None] | None:
+    """The text of a definition file at `'operator'` or `'user'` authority, with its source at `'user'`.
+
+    `None` for a file that isn't loaded. A file at `'none'` is added to `lowered` unread: nobody on the application's
+    side wrote it. A file whose authority the workspace can't resolve, such as a link loop on a sandbox shell, or that
+    can't be read, is skipped with a warning.
     """
     try:
-        authority = await workspace.authority_of(path)
+        source = await WorkspaceSource.from_workspace(workspace, path, label=_USER_DEFINITION_LABEL)
     except (WorkspaceError, OSError) as exc:
         _warn_unreadable(path, exc)
         return None
-    if authority != 'operator':
+    if source.authority == 'none':
         lowered.append(path)
         return None
+    at_user = source.authority == 'user'
+    if at_user:
+        # Bound the read before it happens, as bundled `Skills` discovery bounds a `SKILL.md`: a file whose
+        # size is known and over the limit is skipped unread. A backend that reports no size, or a file that
+        # grew since it was statted, is checked again once read and discarded when it is over.
+        try:
+            entry = await stat_or_none(workspace, path)
+        except (WorkspaceError, OSError) as exc:
+            _warn_unreadable(path, exc)
+            return None
+        if entry is not None and entry.size is not None and entry.size > _MAX_USER_DEFINITION_BYTES:
+            _warn_oversized(path, entry.size)
+            return None
     try:
-        return await workspace.read_text(path)
+        text = await workspace.read_text(path)
     except (OSError, UnicodeDecodeError) as exc:
         _warn_unreadable(path, exc)
         return None
+    if at_user and (size := len(text.encode())) > _MAX_USER_DEFINITION_BYTES:
+        _warn_oversized(path, size)
+        return None
+    return text, None if source.authority == 'operator' else source
 
 
 async def _load_folder(workspace: Workspace, folder: str, lowered: list[str]) -> list[DiskDefinition]:
     """Every `.md` or `.toml` definition directly in `folder`, sorted by name; a missing folder has none.
 
-    Sorted order keeps the roster, and so the prompt listing, the same for every run over the same files. A file below
-    `'operator'` authority isn't read: its path is added to `lowered` instead.
+    Sorted order keeps the roster, and so the prompt listing, the same for every run over the same files. A file at
+    `'none'` authority isn't read: its path is added to `lowered` instead.
     """
     folder_entry = await stat_or_none(workspace, folder)
     if folder_entry is None or not folder_entry.is_dir:
@@ -249,9 +290,10 @@ async def _load_folder(workspace: Workspace, folder: str, lowered: list[str]) ->
     for entry in entries:
         if entry.is_dir or not entry.name.endswith(('.md', '.toml')):
             continue
-        text = await _read_operator_file(workspace, entry.path, lowered)
-        if text is None:
+        read = await _read_definition_file(workspace, entry.path, lowered)
+        if read is None:
             continue
+        text, source = read
         try:
             parsed = (
                 _parse_agent_toml(text=text, path=entry.path)
@@ -261,7 +303,7 @@ async def _load_folder(workspace: Workspace, folder: str, lowered: list[str]) ->
         except ValueError as exc:
             warnings.warn(f'Skipping invalid disk sub-agent file {entry.path!r}: {exc}', stacklevel=3)
             continue
-        result.append(DiskDefinition(parsed.name or posixpath.splitext(entry.name)[0], parsed))
+        result.append(DiskDefinition(parsed.name or posixpath.splitext(entry.name)[0], parsed, source))
     return result
 
 
@@ -271,11 +313,12 @@ async def load_definitions(
     """Load definitions through `workspace`, in precedence order, and list the files left out for their authority.
 
     - a `str`: `.agents/<str>/`, `.claude/<str>/`, then `.codex/<str>/` under the working directory.
-      All are scanned; on a name collision the earlier folder wins.
+      All are scanned; on a name collision the earlier folder wins, except that an operator definition always wins
+      over one at `'user'` (see `SubAgents`).
     - a sequence of workspace paths: those folders in order, each read once (by real path).
 
-    A definition file below `'operator'` [authority][pydantic_ai.workspaces.Workspace.authority_of] is left out
-    before names are compared, so it can't shadow an operator's definition of the same name.
+    A definition file at `'none'` [authority][pydantic_ai.workspaces.Workspace.authority_of] is left out before names
+    are compared, so it can't shadow a definition of the same name. One at `'user'` is loaded with its `source`.
     """
     if isinstance(agent_folders, str):
         folders = [posixpath.join(root, agent_folders) for root in ('.agents', '.claude', '.codex')]

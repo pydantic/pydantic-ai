@@ -67,6 +67,7 @@ from pydantic_ai_pax.builtin_plugins.web import (
     service as service_module,
 )
 from pydantic_ai_pax.builtin_plugins.web.app import (
+    FORMER_HEADER,
     HEADER,
     UNBUILT,
     ASGIApp,
@@ -126,8 +127,6 @@ from pydantic_ai_pax.ui.rendering import theme as terminal_theme
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_session_browser import git, repository
 from tests.pax.test_tasks import task
-
-pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
 
 TOKEN = 'secret-token'
 HOSTS = frozenset({'testserver'})
@@ -281,7 +280,8 @@ def test_a_turn_streams_to_the_browser(make_web: 'MakeWeb', monkeypatch: pytest.
         live = [status.run for status in statuses if status.run is not None]
         assert [usage.requests for usage in live][-1] == 1, 'the second request reports only once the run ends'
         assert live[-1].input_tokens > 0
-        settled, _ = receive_until(socket, SessionsChanged)
+        settled, changed = receive_until(socket, SessionsChanged)
+        assert changed.saved_in == str(web_.plugin.service.default().session.directory)
         final = [message.status for message in settled if isinstance(message, StatusChanged)][-1]
         assert final.run is None and final.output_tokens == end.usage.output_tokens
         # A browser connecting now sees the finished turn as history, with its usage line.
@@ -338,7 +338,7 @@ def test_fork_results_and_the_forks_table_reach_the_browser(make_web: 'MakeWeb')
         running = web_.run()
         web_.post('/api/input', {'text': '/forks'})
         _, empty = receive_until(socket, Notice)
-        assert (empty.text, empty.forks) == ('No forks yet. Start one with /fork [@model] PROMPT.', None)
+        assert (empty.text, empty.forks) == ('No forks yet. Start one with /fork [$model] PROMPT.', None)
         web_.post('/api/input', {'text': '/fork look elsewhere'})
         # The fork may finish before its command's notice is sent.
         notices = [receive_until(socket, Notice)[1], receive_until(socket, Notice)[1]]
@@ -461,6 +461,8 @@ def test_a_monty_cell_from_the_browser(make_web: 'MakeWeb') -> None:
         assert (cell.name, cell.by_user) == ('run_code', True)
         assert not any(isinstance(message, TurnStarted | TurnEnded) for message in messages)
         assert all(message.status.run is None for message in messages if isinstance(message, StatusChanged))
+        # Not a turn, so nothing keeps its items for a page that connects mid-turn.
+        assert not web_.plugin.service.default()._turn.items  # pyright: ignore[reportPrivateUsage]
         web_.post('/api/input', {'text': '/exit'})
         running.result(timeout=10)
 
@@ -1253,12 +1255,42 @@ def test_archiving_a_worktree_archives_every_session_in_it(make_web: 'MakeWeb') 
     assert listed() == ['New session']
 
 
+def _install_legacy_git_worktree_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    real_git = shutil.which('git')
+    assert real_git is not None
+    wrapper_dir = tmp_path / 'git-wrapper'
+    wrapper_dir.mkdir()
+    calls = tmp_path / 'git-wrapper.log'
+    wrapper = wrapper_dir / 'git'
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  *"worktree list --porcelain -z")\n'
+        '    printf "%s\\n" "rejected -z" >> "$PAX_GIT_CALLS"\n'
+        '    exit 129\n'
+        '    ;;\n'
+        '  *"worktree list --porcelain")\n'
+        '    printf "%s\\n" "retried without -z" >> "$PAX_GIT_CALLS"\n'
+        '    if [ "${PAX_GIT_REJECT_RETRY:-}" = "1" ]; then exit 129; fi\n'
+        '    ;;\n'
+        'esac\n'
+        'exec "$PAX_REAL_GIT" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv('PAX_REAL_GIT', real_git)
+    monkeypatch.setenv('PAX_GIT_CALLS', str(calls))
+    monkeypatch.setenv('PATH', f'{wrapper_dir}{os.pathsep}{os.environ.get("PATH", "")}')
+    return calls
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='A POSIX shell is required for the planted Git wrapper.')
 def test_new_session_offers_every_worktree_of_a_known_repository(
     make_web: 'MakeWeb', tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """New session lists a known repository's other worktrees before any session runs there; the sidebar does not.
 
     One whose folder was deleted behind Git's back is not offered, nor is any during a search, or when Git fails.
+    Git older than 2.36 rejects `-z`; the same listing is asserted through the retry without it.
     """
     web_ = make_web(Agent(TestModel()))
     repo, feature, deleted = tmp_path / 'repo', tmp_path / 'wt' / 'feature', tmp_path / 'wt' / 'deleted'
@@ -1276,9 +1308,16 @@ def test_new_session_offers_every_worktree_of_a_known_repository(
         return [(w['label'], w['root'], [entry['title'] for entry in w['sessions']]) for w in project['worktrees']]
 
     main = ('main', str(repo.resolve()), ['Main'])
-    assert shown('include_worktrees=true') == [main, ('feature', str(feature.resolve()), [])]
+    offered: list[tuple[str, str, list[str]]] = [main, ('feature', str(feature.resolve()), [])]
+    assert shown('include_worktrees=true') == offered
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert shown('include_worktrees=true') == offered, 'Git older than 2.36 rejects `-z`'
     assert shown('q=') == [main], 'the sidebar lists checkouts with sessions only'
     assert shown('q=Main&include_worktrees=true') == [main]
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
+    monkeypatch.setenv('PAX_GIT_REJECT_RETRY', '1')
+    assert shown('include_worktrees=true') == [main]
+    monkeypatch.delenv('PAX_GIT_REJECT_RETRY')
     monkeypatch.setenv('PATH', '')
     assert shown('include_worktrees=true') == [main]
 
@@ -1329,7 +1368,7 @@ def test_new_session_checks_out_a_new_worktree(make_web: 'MakeWeb', tmp_path: Pa
     assert output('-C', root, 'rev-parse', 'HEAD') == output('-C', str(repo), 'rev-parse', 'HEAD')
     status, root = add({'repo': str(repo)})
     assert status == 200 and re.fullmatch(r'worktree-[0-9a-f]{8}', Path(root).name)
-    assert output('-C', root, 'branch', '--show-current') == f'clai-{Path(root).name}'
+    assert output('-C', root, 'branch', '--show-current') == f'pax-{Path(root).name}'
 
     plain = tmp_path / 'plain'
     plain.mkdir()
@@ -1353,11 +1392,15 @@ def test_new_session_checks_out_a_new_worktree(make_web: 'MakeWeb', tmp_path: Pa
     assert add({'repo': 'relative'}) == (400, "Choose a directory by its absolute path, not 'relative'.")
 
 
-def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_web: 'MakeWeb', tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == 'nt', reason='A POSIX shell is required for the planted Git wrapper.')
+def test_new_session_completes_a_typed_path_with_its_repository_worktrees(
+    make_web: 'MakeWeb', tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """New session completes a typed path to directories, listing each repository's worktrees before any session.
 
     A subfolder of a checkout is offered as itself, hidden folders only when typed, and a relative,
-    unreadable, or empty path offers nothing.
+    unreadable, or empty path offers nothing. Git older than 2.36 rejects `-z`; the same listing is
+    asserted through the retry without it.
     """
     web_ = make_web(Agent(TestModel()))
     fresh, linked = tmp_path / 'fresh', tmp_path / 'fresh-wt'
@@ -1393,6 +1436,11 @@ def test_new_session_completes_a_typed_path_with_its_repository_worktrees(make_w
     for index in range(13):
         (tmp_path / f'z{index:02}').mkdir()
     assert [name for name, _ in completed(at('z'))] == [f'z{index:02}' for index in range(12)]
+    git_calls = _install_legacy_git_worktree_wrapper(tmp_path, monkeypatch)
+    assert completed(at('fr')) == [repo, ('frozen', [('frozen', at('frozen'))])], 'Git older than 2.36 rejects `-z`'
+    assert {'rejected -z', 'retried without -z'} <= set(git_calls.read_text().splitlines())
+    [found] = web_.get(f'/api/directories?path={quote(at("fresh-"))}').json()
+    assert (at('gone'), True) in [(w['root'], w['missing']) for w in found['worktrees']]
 
 
 def test_a_bare_repository_is_not_a_worktree(tmp_path: Path) -> None:
@@ -1521,15 +1569,12 @@ class SampleSettings(BaseModel):
 
 
 class Sample(Plugin[SampleSettings]):
-    \"\"\"A plugin with settings and a menu of its own.\"\"\"
+    \"\"\"A plugin with settings.\"\"\"
 
     def __init__(self, host, settings):
         if settings.label == 'boom':
             raise RuntimeError('boom refused')
         super().__init__(host, settings)
-
-    async def configure(self) -> str:
-        return 'Sample menu closed.'
 
 
 class Plain(Plugin):
@@ -1684,30 +1729,24 @@ def test_the_plugins_panel_lists_every_plugin_with_a_form_for_its_settings(make_
     assert sorted(rows) == ['ask_user', 'broken', 'declared', 'opaque', 'plain', 'sample', 'web']
     sample = rows['sample']
     assert (sample['description'], sample['status'], sample['origin'], sample['source']) == (
-        'A plugin with settings and a menu of its own.',
+        'A plugin with settings.',
         'on',
         'built-in',
         str(tmp_path / 'panel.py'),
     )
-    # A headless Pax has no terminal for the plugin's own menu to open in.
-    assert (sample['has_menu'], sample['terminal'], sample['serving'], sample['provides']) == (
-        True,
-        False,
-        False,
-        'nothing yet',
-    )
+    assert (sample['settings_menu'], sample['serving'], sample['provides']) == (False, False, 'nothing yet')
     assert sample['form'] == {
         'json_schema': SampleSettings_schema(),
         'values': {'mode': 'fast', 'limit': 3, 'label': 'hi'},
     }
     # No settings, settings JSON Schema cannot describe, and a plugin that is off: no form.
-    assert (rows['plain']['form'], rows['plain']['has_menu']) == (None, False)
+    assert (rows['plain']['form'], rows['plain']['settings_menu']) == (None, False)
     assert (rows['opaque']['status'], rows['opaque']['form']) == ('on', None)
     assert (rows['broken']['status'], rows['broken']['form']) == ('off', None)
     assert (rows['ask_user']['status'], rows['ask_user']['included_in']) == ('included', 'web')
-    # A declared menu replaces the schema form; an undeclared one does not count as declared.
+    # A declared menu replaces the schema form.
     declared = rows['declared']
-    assert (declared['has_menu'], declared['settings_menu'], declared['form']) == (True, True, None)
+    assert (declared['settings_menu'], declared['form']) == (True, None)
     assert (sample['settings_menu'], rows['plain']['settings_menu']) == (False, False)
     web_row = rows['web']
     assert web_row['serving'] is True
@@ -1828,20 +1867,6 @@ def test_plugins_turn_on_off_and_reload_from_the_browser(make_web: 'MakeWeb', tm
     assert web_.post('/api/plugins/sample/explode').status_code == 422
 
 
-def test_a_plugins_own_settings_menu_opens_in_the_terminal(make_web: 'MakeWeb', tmp_path: Path) -> None:
-    web_ = make_web(Agent(TestModel()), extra=panel_plugins(tmp_path))
-    with web_.client.websocket_connect(
-        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
-    ) as socket:
-        socket.receive_text()
-        web_.run()
-        assert web_.post('/api/plugins/sample/menu').status_code == 204
-        notice = receive_until(socket, Notice)[1]
-        assert (notice.text, notice.command) == ('Sample menu closed.', '/plugins configure sample')
-        receive_until(socket, PluginsChanged)
-    assert web_.post('/api/plugins/missing/menu').status_code == 404
-
-
 def test_a_host_without_plugins(make_web: 'MakeWeb') -> None:
     web_ = make_web(Agent(TestModel()))
     web_.plugin.host.plugins = None
@@ -1855,6 +1880,9 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get('/api/state').status_code == 403
     assert client.get('/api/state', headers={HEADER: 'wrong'}).status_code == 403
     assert client.get(f'/api/state?token={TOKEN}').status_code == 403, 'the API takes only the header'
+    assert client.get('/api/state', headers={FORMER_HEADER: TOKEN}).status_code == 200, (
+        'as pages from before `pax` send it'
+    )
     assert client.get('/api/state', headers={HEADER: TOKEN, 'host': 'evil.example'}).status_code == 403
     page = client.get('/')
     assert (page.status_code, page.text) == (
@@ -1865,7 +1893,9 @@ def test_access_checks(make_web: 'MakeWeb') -> None:
     assert client.get(f'/?token={TOKEN}', headers={'host': 'evil.example'}).status_code == 403
 
     page = client.get(f'/?token={TOKEN}')
-    assert f'<meta name="clai-token" content="{TOKEN}"></head>' in page.text
+    # Both names, so a bundle built before the rename still finds its token.
+    tags = f'<meta name="pax-token" content="{TOKEN}"><meta name="clai-token" content="{TOKEN}"></head>'
+    assert tags in page.text
     assert "frame-ancestors 'none'" in page.headers['content-security-policy']
     assert 'set-cookie' not in page.headers, 'cookies reach every port of the host'
 
@@ -1888,7 +1918,8 @@ def test_assets_are_versioned_cached_and_compressed(make_web: 'MakeWeb', tmp_pat
     page = client.get(f'/?token={TOKEN}').text
     assert f'src="/assets/app.js?v={version}"' in page
     assert 'href="/assets/index.css"' in page, 'a link to a missing file is left alone'
-    assert TOKEN not in page.replace(f'<meta name="clai-token" content="{TOKEN}">', '')
+    tags = f'<meta name="pax-token" content="{TOKEN}"><meta name="clai-token" content="{TOKEN}">'
+    assert TOKEN not in page.replace(tags, '')
     other = TestClient(
         create_app(service=web_.plugin.service, token='next-launch', hosts=HOSTS, static=tmp_path / 'static')
     )
@@ -2332,7 +2363,7 @@ def test_sessions_continue_in_their_own_directories(
 ) -> None:
     """Under `pax --web`, opening a session moves it to its directory, and a new one asks where it runs.
 
-    The process's working directory stays where Pax started; plugins read the session's from `host.workspace`.
+    The process's working directory stays where Pax started; plugins read the session's from `host.directory`.
     """
     launch, other, gone = tmp_path / 'launch', tmp_path / 'other', tmp_path / 'gone'
     launch.mkdir()
@@ -2376,7 +2407,7 @@ def test_sessions_continue_in_their_own_directories(
         loaded = shell.loader._loaded  # pyright: ignore[reportPrivateUsage]
         assert list(loaded) == ['repo_context', 'web'], 'the page keeps its plugin, still after the others'
         assert (loaded['web'].plugin, loaded['repo_context'] is repo_context) == (plugin, False)
-        assert loaded['repo_context'].plugin.host.workspace == other.resolve()
+        assert loaded['repo_context'].plugin.host.directory == other.resolve()
 
         assert web_.post('/api/sessions/new', {'workspace': str(launch)}).status_code == 200
         snapshot = receive_until(socket, Snapshot)[1]

@@ -45,12 +45,15 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 compiles, with the flags the package compiles them with."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
+    '_unicode_fold.py::_decomposing_runs': ('a class of the characters whose NFKD decomposition has a non-starter',),
     'artifact_scanning/_scanner.py::ArtifactScanner.__post_init__': (
         'a `DEFAULT_ARTIFACT_PATTERNS` entry',
         "the user's `extra_patterns`",
     ),
     'browser_use/_toolset.py::BrowserUseToolset.__init__': ('an alternation of escaped secret placeholders',),
     'file_system/_toolset.py::FileSystemToolset._search_files': ("the model's search pattern",),
+    'freehand/_transcript.py::_CLOSE_ARRAY_RE': ('bytes pattern (not modeled by `StepCounter`)',),
+    'freehand/_transcript.py::_JSON_TOKEN_RE': ('bytes pattern (not modeled by `StepCounter`)',),
     'guardrails/detectors.py::_compile': (
         "a `DEFAULT_SECRET_PATTERNS` or `DEFAULT_PII_PATTERNS` entry, or the user's `extra`",
     ),

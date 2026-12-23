@@ -46,6 +46,7 @@ from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.exa import ExaSearch, ExaSearchToolset
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 def _text(output: ToolReturn[str]) -> str:
@@ -549,24 +550,6 @@ class TestExaSearch:
         with pytest.raises(ValueError, match=f'max_results must be between 1 and 100, got {max_results}'):
             ExaSearch[None](max_results=max_results)
 
-    def test_num_results_is_a_deprecated_alias(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearch\(num_results=\.\.\.\)` has been renamed'):
-            capability = ExaSearch[None](num_results=3)
-        assert (capability.max_results, capability.num_results) == (3, None)
-        with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearch\(num_results=\.\.\.\)` has been renamed'):
-            assert ExaSearch[None].from_spec(num_results=3).max_results == 3
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            ExaSearch[None](max_results=4, num_results=3)
-
-    async def test_toolset_num_results_is_a_deprecated_alias(self) -> None:
-        client = _FakeExaClient(search_response=_response())
-        with pytest.warns(HarnessDeprecationWarning, match=r'`ExaSearchToolset\(num_results=\.\.\.\)`'):
-            toolset = ExaSearchToolset[None](client=client, num_results=2, max_text_chars=10_000)
-        await toolset.web_search('q')
-        assert client.search_calls[0]['num_results'] == 2
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            ExaSearchToolset[None](client=client, max_results=4, num_results=2, max_text_chars=10_000)
-
     @pytest.mark.parametrize('max_text_chars', [0, 10_001])
     def test_max_text_chars_out_of_bounds_rejected(self, max_text_chars: int) -> None:
         with pytest.raises(ValueError, match=f'max_text_chars must be between 1 and 10000, got {max_text_chars}'):
@@ -783,6 +766,16 @@ class TestAgentSpec:
         tools, natives = await _tools_sent(ExaSearch(client=_FakeExaClient()), native_web_search=True)
         assert tools == ['web_search', 'get_page']
         assert natives == []
+
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs Exa's `get_page` for it."""
+        client = _FakeExaClient(contents_response=_response(_result('https://a.dev', title='A', text='alpha')))
+        native, local, returned = await fetch_through_core_web_fetch(
+            ExaSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert [url for url, _ in client.get_contents_calls] == ['https://a.dev']
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
 
     async def test_web_search_tool_is_a_core_web_search_fallback(self) -> None:
         client = _FakeExaClient(search_response=_response(_result('https://a.dev', title='A', highlights=['alpha'])))

@@ -24,6 +24,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Container,
     Generator,
     Iterable,
     Iterator,
@@ -77,7 +78,29 @@ if TYPE_CHECKING:
     from pydantic_graph import GraphRun
 
     from . import messages as _messages
+    from .models import ModelRequestContext
     from .tools import ObjectJsonSchema
+
+
+def validate_model_response(response: _messages.ModelResponse | None) -> _messages.ModelResponse:
+    """Return `response`, raising `UserError` when a model-request hook returned `None` instead of one."""
+    if response is None:
+        raise UserError(
+            'A `wrap_model_request` or `after_model_request` hook returned `None` instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+    return response
+
+
+def validate_before_model_request_context(request_context: ModelRequestContext | None) -> ModelRequestContext:
+    """Return `request_context`, raising `UserError` when a `before_model_request` hook returned `None`."""
+    if request_context is None:
+        raise UserError(
+            'A `before_model_request` hook returned `None` instead of a `ModelRequestContext`. '
+            'Return a `ModelRequestContext`.'
+        )
+    return request_context
+
 
 _P = ParamSpec('_P')
 _R = TypeVar('_R')
@@ -342,16 +365,21 @@ async def gather(*coros: Awaitable[T]) -> list[T]:
     return final_results
 
 
-async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> None:
+async def cancel_and_drain(
+    *tasks: asyncio.Task[Any], msg: object = None, already_cancelled: Container[asyncio.Task[Any]] = ()
+) -> None:
     """Cancel any tasks still running and wait for them to finish unwinding.
 
     Cleanup-only: results and exceptions from `tasks` are intentionally discarded so a
     cancelled child cannot replace an exception already propagating in the caller.
     Use after `asyncio.create_task` when an outer cancel/exception means the spawned
     tasks must be torn down before the caller exits.
+
+    Tasks in `already_cancelled` are only drained: a second native cancel would cut their cleanup, even under an
+    `anyio` shield.
     """
     for task in tasks:
-        if not task.done():
+        if not task.done() and task not in already_cancelled:
             task.cancel(msg=msg)
 
     # Pydantic Graph runs nodes under AnyIO cancel scopes. Once the outer scope
@@ -1100,16 +1128,32 @@ def takes_run_context(callable_obj: Callable[..., Any]) -> bool:
 
     Returns:
         `True` if the callable takes a `RunContext` as first argument, `False` otherwise.
+        A type alias whose value can't be resolved returns `False` and doesn't raise.
 
     Raises:
         UserError: If the callable has annotations that cannot be resolved at runtime.
     """
-    from ._run_context import RunContext
-
     first_param_type = get_first_param_type(callable_obj)
     if first_param_type is None:
         return False
-    return first_param_type is RunContext or get_origin(first_param_type) is RunContext
+    return is_call_ctx(first_param_type)
+
+
+def is_call_ctx(annotation: Any) -> bool:
+    """Return whether the annotation is `RunContext`, parameterized or through a type alias."""
+    from ._run_context import RunContext
+
+    seen_aliases: set[int] = set()
+    while typing_objects.is_typealiastype(alias := get_origin(annotation) or annotation):
+        if id(alias) in seen_aliases:  # A circular alias never resolves to a concrete type.
+            return False
+        seen_aliases.add(id(alias))
+        try:
+            annotation = alias.__value__
+        except Exception:  # We can't tell whether such an alias is a `RunContext`, so we return
+            # False and a callable with an unrelated alias keeps working.
+            return False
+    return annotation is RunContext or get_origin(annotation) is RunContext
 
 
 def get_first_param_type(callable_obj: Callable[..., Any]) -> Any | None:
@@ -1285,7 +1329,7 @@ _MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```
 _MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
-def strip_markdown_fences(text: str) -> str:
+def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
     if text.startswith('{'):
         return text
 
@@ -1297,6 +1341,12 @@ def strip_markdown_fences(text: str) -> str:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
             return match.group(1)
+        # While a still-open fenced response is streaming there is no closing fence yet, so with `allow_partial`
+        # return the partial JSON so consumers can validate it incrementally. Only a single opening counts as a
+        # stream in progress: with more than one, the partial JSON would also capture text after the object, so
+        # leave such text alone.
+        if allow_partial and not _MARKDOWN_FENCE_OPENING_PATTERN.search(text, opening.end()):
+            return text[opening.end() - 1 :]
 
     return text
 
@@ -1343,6 +1393,29 @@ def get_event_loop() -> asyncio.AbstractEventLoop:
         event_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(event_loop)
     return event_loop
+
+
+def json_nesting_exceeds(text: str, limit: int) -> bool:
+    """Whether the JSON in `text` nests objects and arrays deeper than `limit`, read without parsing it."""
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in '[{':
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in ']}':
+            depth -= 1
+    return False
 
 
 def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:

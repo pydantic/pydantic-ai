@@ -404,3 +404,74 @@ def test_pax_config_set_of_a_bare_model_name_from_a_shell_points_to_the_session(
     assert error.value.code == 2
     assert f'/config set {key} system-one:nimble' in capsys.readouterr().err
     assert store.overrides() == {}
+
+
+def test_adopting_another_sessions_setting_holds_the_edit_lock_and_follows_the_store(tmp_path: Path) -> None:
+    """`adopt` takes the same lock as `/set`, and applies the saved value, not the one the saving session holds now.
+
+    So an edit made here is never lost, and two sessions saving at once both end on the last save.
+
+    Not a VCR test: following another session's setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    source, _ = make_context(tmp_path)
+    source.set_setting(['display.thinking', 'false'])
+    source.settings = source.settings.model_copy(update={'thinking': True})
+    held: list[bool] = []
+    context.apply_setting = lambda key, settings: held.append(context.edits.locked())
+    context.adopt('display.thinking')
+    assert (context.settings.thinking, held) == (False, [True])
+
+
+def test_live_sessions_are_told_of_a_save_after_its_lock_is_released(tmp_path: Path) -> None:
+    """Two sessions saving at once each tell the other, so neither may hold its own lock while it does.
+
+    Not a VCR test: saving a setting makes no provider request.
+    """
+    context, _ = make_context(tmp_path)
+    held: list[bool] = []
+    context.saved = lambda key: held.append(context.edits.locked())
+    context.set_setting(['display.thinking', 'false'])
+    context.reset_setting('display.thinking')
+    assert held == [False, False]
+
+
+def test_session_naming_model_is_checked_like_the_other_model_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty name is refused, and a model whose SDK is missing fails when typed, not when naming runs.
+
+    Not a VCR test: the check runs before any request, and a missing SDK can only be produced by raising its import error here.
+    """
+    from pydantic_ai_pax.models import model_catalog
+
+    def missing(provider: str) -> type:
+        raise ImportError('Please install the SDK for groq.')
+
+    context, _ = make_context(tmp_path)
+    with pytest.raises(ValueError, match='takes a model name'):
+        context.validate('sessions.naming_model', '""')
+    monkeypatch.setattr(model_catalog, 'infer_provider_class', missing)
+    with pytest.raises(ValueError, match='Cannot use groq:llama'):
+        context.set_setting(['sessions.naming_model', 'groq:llama'])
+    assert context.store.overrides() == {}
+
+
+def test_config_in_a_session_edits_and_reads_what_set_does(tmp_path: Path) -> None:
+    """In a session, `/config` saves and applies as `/set` does, and reads the session's effective settings.
+
+    Not a VCR test: reading and saving settings makes no provider request.
+    """
+    context, applied = make_context(tmp_path)
+    told: list[str] = []
+    context.saved = told.append
+    context.settings = context.settings.model_copy(update={'model': 'openai:gpt-5'})
+    assert context.config_command(['get', 'model']) == '"openai:gpt-5"'
+    assert json.loads(context.config_command(['show']))['model'] == 'openai:gpt-5'
+    assert context.config_command(['set', 'display.thinking', 'false']).startswith('Saved display.thinking.')
+    assert context.config_command(['reset', 'display.thinking']).startswith('Reset display.thinking.')
+    assert (applied, told) == (['display.thinking'] * 2, ['display.thinking'] * 2)
+    with pytest.raises(ValueError, match='Unknown setting: nope'):
+        context.config_command(['get', 'nope'])
+    with pytest.raises(ValueError, match='Usage: config'):
+        context.config_command(['set', 'model'])

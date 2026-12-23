@@ -56,6 +56,7 @@ from pydantic_ai_pax.ui.menus.footer_menu import FOOTER_SETTING, FooterSource, f
 from pydantic_ai_pax.ui.menus.set_menu import settings_menu
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import TEXT_TIME, Status, StatusLine
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.test_live_prompt import editor
 
@@ -287,6 +288,14 @@ def test_text_age_uses_only_finite_numeric_local_metadata(saved: object, expecte
     assert status.last_text_at == expected
 
 
+def test_text_age_reads_the_key_saved_before_pax() -> None:
+    """A response saved under `clai2_last_text_at` still restores the text age; no model request."""
+    response = ModelResponse(parts=[TextPart('saved text')], metadata={'clai2_last_text_at': 142})
+    status = Status()
+    status.restore_text_age([response])
+    assert status.last_text_at == 142
+
+
 def test_only_nonempty_assistant_text_refreshes_age() -> None:
     now = 100.0
     status = Status(fields=lambda: ['assistant_age'], clock=lambda: now)
@@ -451,7 +460,7 @@ async def test_child_text_never_refreshes_the_main_clock_or_borrows_it(tmp_path:
         nonlocal now
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'child':
             now = 150
             yield 'child text'
