@@ -965,9 +965,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # A directory beneath a nested clone is the workspace's, but not the operator's: its file is data.
         view = _as_data(ctx.workspace) if lowered else ctx.workspace
         source = (
-            None
-            if context_file is None
-            else await _lower_source(view, context_file, self._label(state, context_file))
+            None if context_file is None else await _lower_source(view, context_file, self._label(state, context_file))
         )
         # `_enqueue_context` already skipped a surfaced key, and file events reach `RepoContext` one at a time,
         # so this recheck only guards a future concurrent caller.
