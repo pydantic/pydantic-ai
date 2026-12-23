@@ -27,7 +27,7 @@ import sniffio
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -64,6 +64,7 @@ from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from .._tool_calls import call_tool, scripted_model
 from ._context import bounded_until, parse_command_id as _parse_command_id
@@ -925,6 +926,42 @@ class TestCompletedRunCwd:
         def stop_using_the_shell(ctx: RunContext[None]) -> str:
             ctx.unload_capability('shell')
             return 'unloaded'
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert f'[stdout]\n{(shell_dir / "subdir").resolve()}\n' in result.output
+        assert 'saved working directory was lost' not in result.output
+        assert list(state_dir.iterdir()) == []
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_a_per_step_factory_drops_for_a_step_carries_on_in_its_saved_directory(
+        self, shell_dir: Path
+    ) -> None:
+        """A step without it deactivates it, but the run isn't ending: the directory stays for the step returning it.
+
+        Not a VCR test: scripted model.
+        """
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        shell = Shell[None](id='shell', persist_cwd=True, defer_loading=True)
+        agent = Agent(
+            scripted_model(
+                [
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'cd subdir'}),
+                    ('count_saved', {}),
+                    ('run_command', {'command': 'pwd'}),
+                ]
+            ),
+            deps_type=type(None),
+            # The third request, where the model counts the saved directories, runs without the shell.
+            capabilities=[DynamicCapability(lambda ctx: None if ctx.run_step == 3 else shell, per_run_step=True)],
+        )
 
         @agent.tool_plain
         def count_saved() -> str:
