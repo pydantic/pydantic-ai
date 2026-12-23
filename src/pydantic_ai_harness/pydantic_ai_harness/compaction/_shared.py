@@ -294,6 +294,7 @@ def record_failed_compaction(
 # Safe cutoff logic -- preserves tool-call / tool-return pairs
 # ---------------------------------------------------------------------------
 
+
 def _is_tool_reply(
     part: ModelRequestPart,
 ) -> TypeGuard[ToolReturnPart | RetryPromptPart]:  # pyright: ignore[reportDeprecated]
