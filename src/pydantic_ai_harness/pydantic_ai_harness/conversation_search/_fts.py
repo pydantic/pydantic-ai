@@ -154,8 +154,14 @@ def _keys_fingerprint() -> str:
                 ModelSettingsDeltaPart(settings={}),
                 InstructionBaselinePart(instructions=[]),
                 CompactionPart(content='probe'),
+                # With a payload, so a release that dumps an unknown kind's fields in another order rebuilds the index.
                 UnknownCapabilityPart(
-                    kind='probe.event', source=OperatorSource(), content='probe', timestamp=at, record_id='probe'
+                    kind='probe.event',
+                    source=OperatorSource(),
+                    content='probe',
+                    timestamp=at,
+                    record_id='probe',
+                    data={'probe': 1},
                 ),
                 # Its words are kept apart from its message's, so a release that tells statements apart differently
                 # rebuilds the index.
