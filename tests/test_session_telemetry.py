@@ -115,18 +115,19 @@ def test_reports_memory_fixtures_and_modules(run: RunPytest, step_summary: Path)
 def test_a_fixture_is_not_charged_for_one_it_requests_during_its_setup(
     run: RunPytest, monkeypatch: pytest.MonkeyPatch, step_summary: Path
 ):
-    now = 0.0
-
-    def advance(seconds: float) -> None:
-        nonlocal now
-        now += seconds
-
-    monkeypatch.setattr(session_telemetry, 'perf_counter', lambda: now)
-    monkeypatch.setattr(session_telemetry, 'advance', advance, raising=False)
+    # The inner test module replaces the clock; patching it with itself here restores it afterwards.
+    monkeypatch.setattr(session_telemetry, 'perf_counter', session_telemetry.perf_counter)
     result = run(
         """
         import pytest
-        from tests.session_telemetry import advance
+        from tests import session_telemetry
+
+        now = 0.0
+        session_telemetry.perf_counter = lambda: now
+
+        def advance(seconds):
+            global now
+            now += seconds
 
         @pytest.fixture
         def inner():
