@@ -123,7 +123,7 @@ _GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-so
 """The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
 _GIT_GLOBAL_OPTIONS = tuple(
     re.compile(
-        rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++',
+        rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
     for part in (
@@ -385,8 +385,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
     Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
     asks like `git push`.
 
-    Each is also searched for in the command without the options `git` takes before its subcommand, so
-    `git -C repo push` asks like `git push`.
+    Each is also searched for in the command with the options `git` takes before its subcommand read out, so
+    `git -C repo push` asks like `git push`. A value in a form that reading does not follow, such as an unquoted
+    `$(git rev-parse --show-toplevel)`, can still hide the subcommand.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(

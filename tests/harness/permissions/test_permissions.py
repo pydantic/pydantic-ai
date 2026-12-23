@@ -694,6 +694,14 @@ class TestPermissions:
             ('git --work-tree=tree reset --hard', 'ask'),
             ('git --work-tree tree clean -fd', 'ask'),
             ('git --namespace ns push', 'ask'),
+            ('git --git-dir x push', 'ask'),
+            ('git --config-env x push', 'ask'),
+            ('git --attr-source x push', 'ask'),
+            ('git --shallow-file x push', 'ask'),
+            ('git --super-prefix x push', 'ask'),
+            ('git --bare push', 'ask'),
+            ('git --exec-path push', 'ask'),
+            ('git --help push', 'ask'),
             ('git -C a -C b push', 'ask'),
             ('git --no-pager -c core.pager=cat -C sub clean -fd', 'ask'),
             ('git -C "sub dir" clean -fd', 'ask'),
@@ -715,6 +723,11 @@ class TestPermissions:
             ('git --unknown value push', 'allow'),
             ('ls .git -la push', 'allow'),
             ('git -C sub; echo push', 'allow'),
+            ('git -C x; -c y push', 'allow'),
+            ('git -C x& -c y push', 'allow'),
+            ('git -C x| -c y push', 'allow'),
+            ('git -C x< -c y push', 'allow'),
+            ('git -C x> -c y push', 'allow'),
             ('git -C sub"push', 'allow'),
             ('git -C' + ' a\\ -c\\' * 20 + ' status', 'allow'),
             ('git' + ' -c "a"' * 20 + ' status', 'allow'),
@@ -724,14 +737,16 @@ class TestPermissions:
     async def test_ask_commands_skip_git_global_options(self, command: str, verdict: str) -> None:
         """`git -C sub push` runs `git push`, so the options before git's subcommand are skipped, with their values.
 
-        An option `git` does not document takes no value, so `git --no-pager log push` is still a `git log`. The last
-        three rows repeat an option whose value could be read more than one way, or holds another `git`.
+        An option outside git's value-taking options takes no value, so `git --no-pager log push` is still a `git log`, and
+        `git --unknown value push` is not a push. The last three rows repeat an option whose value could be read more than
+        one way, or holds another `git`.
         """
         assert await _verdict(command, [], 'auto') == verdict
 
     @pytest.mark.parametrize(
         ('ask_commands', 'command', 'verdict'),
         [
+            (['git commit'], 'git -C sub commit -m note', 'ask'),
             (['\\bgit\\s+commit\\b'], 'git -C sub commit -m note', 'ask'),
             (['\\bgit\\s+commit\\b'], 'git -C sub status', 'allow'),
             (['\\bgit\\s+-C\\b'], 'git -C sub status', 'ask'),
