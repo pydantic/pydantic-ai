@@ -1967,7 +1967,8 @@ Locally Pax copies with `pbcopy` on macOS, PowerShell on Windows, and `wl-copy`,
 terminal to copy with OSC 52, which some terminals need enabling first (iTerm2:
 *Applications in terminal may access clipboard*; tmux: `set-clipboard on`).
 `/copy` copies the last response the same way, as its Markdown source rather than
-the rendered text, without thinking or tool calls; `/copy 2` copies the one before it.
+the rendered text, without thinking or tool calls and with control characters escaped as the
+transcript shows them; `/copy 2` copies the one before it.
 It works while a turn runs, copying from the turns before it. In the web UI it
 copies on the machine Pax runs on; with no clipboard command there and no
 terminal to ask over OSC 52, as on a server, it says it couldn't copy.

@@ -1976,8 +1976,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         Without a clipboard command, only the terminal can copy, over OSC 52: a session with no terminal, like one
         the browser opened on a server, has none to ask.
         """
-        # The terminal itself: while the editor is open, the console writes into its transcript instead.
-        output = self.editor.output.output if self.editor is not None else self.console.file
+        # While the editor is open this is its surface, which sends the OSC 52 request to the terminal between frames.
+        output = self.console.file
         if local_copy_command() is None and not output.isatty():
             return False
         copy_text(text, output=output)

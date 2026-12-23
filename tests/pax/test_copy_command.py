@@ -11,6 +11,7 @@ from typing import IO
 import pytest
 from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
+from termflow.ansi import make_clipboard_copy
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
@@ -49,6 +50,8 @@ HISTORY: list[ModelMessage] = [
     ModelResponse(parts=[ThinkingPart('more reasoning'), TextPart('Done: `a.py` is fine.')]),
     ModelRequest(parts=[ToolReturnPart('final_result', 'ok', tool_call_id='2')]),
     ModelResponse(parts=[ToolCallPart('read', {'path': 'b.py'}, tool_call_id='3'), TextPart('  \n')]),
+    ModelRequest(parts=[ToolReturnPart('read', 'more', tool_call_id='3')]),
+    ModelResponse(parts=[ThinkingPart('only thinking'), ToolCallPart('read', {'path': 'c.py'}, tool_call_id='4')]),
 ]
 
 
@@ -72,6 +75,12 @@ class _Terminal(io.StringIO):
 def test_copies_the_latest_response_with_text_without_thinking_or_tool_calls() -> None:
     assert response_texts(HISTORY) == ['Done: `a.py` is fine.', 'Let me **check**.', '# Older\n\n- one']
     assert copied([]) == ('Copied the last response (21 characters).', ['Done: `a.py` is fine.'])
+
+
+def test_copies_control_characters_inert_as_the_transcript_shows_them() -> None:
+    reply, clipboard = copied([], [ModelResponse(parts=[TextPart('run `ls`\x1b[201~\r\n')])])
+    assert clipboard == ['run `ls`\\x1b[201~\\x0d\n']
+    assert reply == 'Copied the last response (22 characters).'
 
 
 def test_copies_the_nth_latest_response() -> None:
@@ -165,7 +174,10 @@ async def test_shell_copies_the_last_completed_response_even_mid_turn(
     monkeypatch.setattr(text_clipboard, 'copy_command', lambda: ClipboardCommand(argv=('/bin/pbcopy',)))
     console.file = terminal
 
-    # The open editor takes the console's output into its transcript; the escape still goes to the terminal.
+    # The open editor takes the console's output into its transcript; the OSC 52 request still reaches the terminal.
+    monkeypatch.setattr(session_runtime, 'copy_text', text_clipboard.copy_text)
+    monkeypatch.setattr(text_clipboard, 'copy_command', lambda: None)
+    console.file = tty = _Terminal()
     shell.editor = LivePrompt(
         history=InMemoryHistory(),
         console=console,
@@ -175,6 +187,5 @@ async def test_shell_copies_the_last_completed_response_even_mid_turn(
         toolbar=lambda: [],
     )
     console.file = shell.editor.output
-    clipboard.clear()
     assert await shell.commands.execute_async('/copy 2') == 'Copied response 2 from the end (22 characters).'
-    assert clipboard == [('## Answer\n\nIt is *42*.', terminal)]
+    assert make_clipboard_copy('## Answer\n\nIt is *42*.') in tty.getvalue()

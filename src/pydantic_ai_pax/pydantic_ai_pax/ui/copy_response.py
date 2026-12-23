@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 
 from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai_pax.ui.rendering.tool_output import PROSE, terminal_text
 
 USAGE = 'Usage: /copy [N]'
 
@@ -22,7 +23,8 @@ NO_CLIPBOARD = 'Pax found no clipboard command here, and no terminal to ask to c
 def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Callable[[str], bool]) -> str:
     """`/copy [N]`: copy the `N`th-latest response's text, by default the last one, and say what was copied.
 
-    `copy` returns whether anything could take the text.
+    Control characters are made inert as the transcript shows them, so pasting the copy can't end a bracketed paste
+    or hide text. `copy` returns whether anything could take the text.
     """
     if len(args) > 1 or (args and not (args[0].isdecimal() and int(args[0]) > 0)):
         raise ValueError(USAGE)
@@ -32,7 +34,7 @@ def copy_command(args: list[str], *, messages: Sequence[ModelMessage], copy: Cal
         return 'No response to copy yet.'
     if nth > len(texts):
         return f'There {"is" if len(texts) == 1 else "are"} only {_count(len(texts), "response")} to copy.'
-    text = texts[nth - 1]
+    text = terminal_text(texts[nth - 1], keep=PROSE)
     which = 'the last response' if nth == 1 else f'response {nth} from the end'
     if not copy(text):
         return f"Couldn't copy {which}: {NO_CLIPBOARD}."
