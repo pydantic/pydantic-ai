@@ -14,6 +14,7 @@ from pydantic_ai.capabilities import (
     CompactionRequest,
     CompactionResult,
     ValidatedToolArgs,
+    WrapperCapability,
 )
 from pydantic_ai.capabilities.abstract import (
     _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
@@ -95,18 +96,31 @@ class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
         return await super().compact_history(ctx, request)
 
     def _another_strategy(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether a capability of the run other than this one, or a wrapper around it, would be asked to compact.
+        """Whether core would ask a capability of the run other than this one, or a wrapper around it, to compact.
 
-        `ctx.capabilities` holds the leaves of the run's capability tree, so a strategy bound next to `Coder`, on the
-        agent or the run, is one of them, while `Coder` itself and other containers are flattened away. A deferred
-        strategy counts once it's loaded, by the same rule core's dispatch applies.
+        It walks the run's root capability the way core's dispatch does, so a deferred strategy counts once it's
+        loaded, including one in a deferred group or behind a deferred wrapper, whose hook core skips until the group
+        or wrapper is loaded.
         """
+        root = ctx.root_capability
+        if root is None:  # pragma: lax no cover
+            return False
+        return self._serving_besides_self(root, ctx)
+
+    def _serving_besides_self(self, capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether `capability`, or what it holds other than this one, would be asked to compact in `ctx`."""
+        if capability is self or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+            return False
+        if not _serves_compaction_for(capability, (self,)):
+            return capability._has_compact_history and capability._handles_compact_history(cap_ctx)
+        # It holds this one, like the run's root, a group or a wrapper around `Coder`: look at what else it holds, in
+        # dispatch order. A `ClearToolResults` holds nothing, so only a wrapper or a combined capability gets here.
+        if isinstance(capability, WrapperCapability):
+            return self._serving_besides_self(capability.wrapped, cap_ctx)
+        assert isinstance(capability, CombinedCapability)
         return any(
-            capability._has_compact_history
-            and not _serves_compaction_for(capability, (self,))
-            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
-            and capability._handles_compact_history(cap_ctx)
-            for capability in ctx.capabilities.values()
+            self._serving_besides_self(child, cap_ctx)
+            for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
         )
 
 

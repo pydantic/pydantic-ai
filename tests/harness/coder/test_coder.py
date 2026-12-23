@@ -24,12 +24,14 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    CombinedCapability,
     CompactionRequest,
     CompactionResult,
     CompactionThreshold,
     LocalWorkspace,
     ModelFallback,
     PrefixTools,
+    WrapperCapability,
     local_workspace,
 )
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded, UserError
@@ -1645,11 +1647,15 @@ async def test_coder_alone_clears_for_any_request(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize('loaded', [pytest.param(False, id='not-loaded'), pytest.param(True, id='loaded')])
+@pytest.mark.parametrize('deferred', ['strategy', 'group', 'wrapper'])
 @_COMPACTS
-async def test_coder_steps_aside_for_a_deferred_strategy_only_once_it_is_loaded(tmp_path: Path, loaded: bool) -> None:
+async def test_coder_steps_aside_for_a_deferred_strategy_only_once_it_is_loaded(
+    tmp_path: Path, loaded: bool, deferred: str
+) -> None:
     """A deferred strategy that isn't loaded can't compact, so Coder's `ClearToolResults` still serves a manual request.
 
-    Once it's loaded, the strategy serves it instead.
+    Once it's loaded, the strategy serves it instead. A strategy in a deferred group or behind a deferred wrapper isn't
+    deferred itself, but core doesn't ask it until the group or wrapper is loaded either.
 
     Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
     for.
@@ -1665,9 +1671,25 @@ async def test_coder_steps_aside_for_a_deferred_strategy_only_once_it_is_loaded(
             return ModelResponse(parts=[ToolCallPart('load_sliding', {})])
         return ModelResponse(parts=[TextPart('done')])
 
-    sliding = SlidingWindowCompaction[object](
-        keep_messages=4, id='sliding', description='Leaves out old messages.', defer_loading=True
-    )
+    sliding: AbstractCapability[object]
+    if deferred == 'strategy':
+        sliding = SlidingWindowCompaction[object](
+            keep_messages=4, id='sliding', description='Leaves out old messages.', defer_loading=True
+        )
+    elif deferred == 'group':
+        sliding = CombinedCapability[object](
+            [SlidingWindowCompaction[object](keep_messages=4)],
+            id='sliding',
+            description='Leaves out old messages.',
+            defer_loading=True,
+        )
+    else:
+        sliding = WrapperCapability[object](
+            SlidingWindowCompaction[object](keep_messages=4),
+            id='sliding',
+            description='Leaves out old messages.',
+            defer_loading=True,
+        )
     agent = Agent[object](FunctionModel(respond), capabilities=[_small_coder(tmp_path), sliding])
 
     @agent.tool_plain
@@ -1684,6 +1706,26 @@ async def test_coder_steps_aside_for_a_deferred_strategy_only_once_it_is_loaded(
 
     assert [record.handler for record in compacted.compactions] == (
         ['sliding_window'] if loaded else ['clear_tool_results']
+    )
+
+
+@pytest.mark.parametrize('chain', [pytest.param(False, id='alone'), pytest.param(True, id='with-chain')])
+@_COMPACTS
+async def test_coder_behind_a_wrapper_steps_aside_only_for_another_strategy(tmp_path: Path, chain: bool) -> None:
+    """Behind a wrapper, Coder's `ClearToolResults` still tells itself apart from a strategy bound next to it.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    others: list[AbstractCapability[object]] = (
+        [FallbackCompaction[object](fallback_chain=[SlidingWindowCompaction[object](keep_messages=4)])] if chain else []
+    )
+    agent = _big_tool_agent(WrapperCapability[object](_small_coder(tmp_path)), *others)
+    history = (await agent.run('go')).all_messages()
+    compacted = await agent.compact_history(history, reason='manual')
+
+    assert [record.handler for record in compacted.compactions] == (
+        ['sliding_window'] if chain else ['clear_tool_results']
     )
 
 
