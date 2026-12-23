@@ -392,10 +392,7 @@ def _with_late_registration(
             return validate_unknown(value)
         if isinstance(value, cls):
             return value
-        adapter = _late_adapter(cls, frozen)
-        if info.mode == 'json':
-            return adapter.validate_json(pydantic_core.to_json([value]))[0]
-        return adapter.validate_python([value])[0]
+        return _validate_as(cls, frozen, value, info)
 
     def serialize(
         value: Any,
@@ -414,6 +411,17 @@ def _with_late_registration(
         unknown_schema,
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize, info_arg=True),
     )
+
+
+def _validate_as(
+    cls: type[Any], config: tuple[tuple[str, Any], ...], value: Any, info: pydantic_core.core_schema.ValidationInfo
+) -> Any:
+    """`value` validated with `cls`'s own schema and the family schema's `config`, in the mode `info` validates in."""
+    adapter = _late_adapter(cls, config)
+    # Passed on, so a validator in the class that reads the caller's context still sees it.
+    if info.mode == 'json':
+        return adapter.validate_json(pydantic_core.to_json([value]), context=info.context)[0]
+    return adapter.validate_python([value], context=info.context)[0]
 
 
 def _dump_as(
@@ -508,10 +516,7 @@ def _loading_as_current(
             return value
         if not is_str_dict(value):
             return validate_built(value)
-        adapter = _late_adapter(current, config)
-        if info.mode == 'json':
-            return adapter.validate_json(pydantic_core.to_json([value]))[0]
-        return adapter.validate_python([value])[0]
+        return _validate_as(current, config, value, info)
 
     return validate
 

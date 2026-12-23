@@ -33,7 +33,9 @@ from pydantic import (
     SerializationInfo,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_serializer,
+    field_validator,
 )
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool, _enqueue, _framing, capture_run_messages
@@ -410,6 +412,15 @@ def _report_part(cls: type[DataCapabilityPart[Any]], **fields: Any) -> DataCapab
     return cls(**arguments)
 
 
+def _note_validator(transform: Callable[[str, ValidationInfo], str]) -> dict[str, object]:
+    """The class body entry giving a `ReportPart` a validator for its `note` field."""
+
+    def validate_note(cls: type[object], value: str, info: ValidationInfo) -> str:
+        return transform(value, info)
+
+    return {'validate_note': field_validator('note')(validate_note)}
+
+
 def _note_serializer(transform: Callable[[str, SerializationInfo], str]) -> dict[str, object]:
     """The class body entry giving a `ReportPart` a serializer for its `note` field."""
 
@@ -543,13 +554,19 @@ def test_a_schema_built_before_a_class_was_redefined_loads_its_kind_as_the_new_c
     adapter = TypeAdapter(list[ModelMessage])
     old = _report_part(old_cls, note='kept', gone='dropped')
     saved = adapter.dump_python([ModelRequest(parts=[old])], mode='json')
-    new_cls = _define_report_part({'note': str, 'count': int}, {'count': 0})
+    # The caller's context reaches the new class's validators.
+    marking = _note_validator(lambda value, info: f'{value}!' if info.context == {'mark': True} else value)
+    new_cls = _define_report_part({'note': str, 'count': int}, {'count': 0, **marking})
     try:
-        loaded = adapter.validate_json(json.dumps(saved)) if mode == 'json' else adapter.validate_python(saved)
+        context = {'mark': True}
+        if mode == 'json':
+            loaded = adapter.validate_json(json.dumps(saved), context=context)
+        else:
+            loaded = adapter.validate_python(saved, context=context)
         [request] = loaded
         [reloaded] = request.parts
         assert type(reloaded) is new_cls
-        assert (getattr(reloaded, 'note'), getattr(reloaded, 'count')) == ('kept', 0)
+        assert (getattr(reloaded, 'note'), getattr(reloaded, 'count')) == ('kept!', 0)
         assert not hasattr(reloaded, 'gone')
 
         # Live instances, of either class, are left as they are.
