@@ -1004,6 +1004,50 @@ async def test_a_run_refuses_a_tool_whose_return_type_does_not_fit_its_kind(func
     assert problem in message
 
 
+@pytest.mark.parametrize(
+    'return_schema',
+    [
+        pytest.param(
+            {'type': 'object', 'properties': {'in_stock': True}, 'required': ['in_stock']},
+            id='boolean property schema',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'in_stock': {'anyOf': [True, {'type': 'boolean'}]}},
+                'required': ['in_stock'],
+            },
+            id='boolean anyOf option',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'in_stock': {'type': 'boolean'}}, 'required': 5},
+            id='required is not a list',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'in_stock': {'anyOf': 5}}, 'required': ['in_stock']},
+            id='anyOf is not a list',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'in_stock': {'type': ['string', 5]}}, 'required': ['in_stock']},
+            id='type is a list containing a non-string',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'in_stock': {'type': 5}}, 'required': ['in_stock']},
+            id='type is neither a string nor a list',
+        ),
+    ],
+)
+async def test_unreadable_return_schema_parts_are_left_unchecked(return_schema: dict[str, Any]) -> None:
+    def with_return_schema(_: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
+        return replace(tool_def, return_schema=return_schema)
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        tools=[Tool(_lookup, tool_kind=lookup_kind, prepare=with_return_schema)],
+    )
+    await agent.run('check stock')
+
+
 class _StockTree(TypedDict):
     in_stock: bool
     parts: list[_StockTree]

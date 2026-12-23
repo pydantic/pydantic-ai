@@ -285,8 +285,12 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
             return (f'it returns {"/".join(sorted(actual))}, not {"/".join(sorted(expected))}',)
         if 'properties' not in schema:
             return ()
-    properties: dict[str, Any] = schema.get('properties') or {}
-    required: list[str] = schema.get('required') or []
+    properties = schema.get('properties') or {}
+    required = schema.get('required') or []
+    if not isinstance(properties, dict):
+        return ()
+    if not isinstance(required, list) or not all(isinstance(name, str) for name in required):
+        required = None
     field = 'parameter' if payload == 'args' else 'field'
     owner = 'its' if payload == 'args' else "its return value's"
     return (
@@ -306,13 +310,15 @@ def _resolve_top_level_ref(schema: dict[str, Any]) -> dict[str, Any]:
 def _required_field_problems(
     declared: dict[str, Any],
     properties: dict[str, Any],
-    required: list[str],
+    required: list[str] | None,
     payload: Literal['args', 'content'],
     *,
     field: str,
     owner: str,
 ) -> list[str]:
     """Each field the declared shape requires that the tool's schema lacks or doesn't require."""
+    if required is None:
+        return []
     problems: list[str] = []
     for name in declared.get('required', []):
         if name not in properties:
@@ -337,17 +343,31 @@ def _field_type_problems(declared: dict[str, Any], properties: dict[str, Any], *
     return problems
 
 
-def _json_types(property_schema: dict[str, Any]) -> set[str]:
+def _json_types(property_schema: Any) -> set[str]:
     """The JSON types a property schema names at its top level or across a top-level `anyOf`; empty if unknown.
 
-    An `anyOf` option without a `type` (a reference to a model, say) makes the types unknown.
+    Non-dict schemas or options, malformed `anyOf` or `type` values, and an `anyOf` option without a `type`
+    (a reference to a model, say) make the types unknown.
     """
+    if not isinstance(property_schema, dict):
+        return set()
+    any_of = property_schema.get('anyOf')
+    options = [property_schema] if any_of is None else any_of
+    if not isinstance(options, list) or not options:
+        return set()
     types: set[str] = set()
-    for option in property_schema.get('anyOf') or [property_schema]:
-        type_ = option.get('type')
-        if not type_:
+    for option in options:
+        if not isinstance(option, dict):
             return set()
-        types.update([type_] if isinstance(type_, str) else type_)
+        type_ = option.get('type')
+        if isinstance(type_, str):
+            if not type_:
+                return set()
+            types.add(type_)
+        elif isinstance(type_, list) and type_ and all(isinstance(item, str) and item for item in type_):
+            types.update(type_)
+        else:
+            return set()
     if 'number' in types:
         types.add('integer')
     return types
