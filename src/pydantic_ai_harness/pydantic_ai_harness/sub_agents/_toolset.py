@@ -232,8 +232,8 @@ def _apply_limits_above(
     `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
     reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
     activity has none. Under limits above it, the child reserves each request and tool call, as a run whose own
-    limits cap them does, so its siblings count what it has in flight against those limits. Returns what undoes all of this, which
-    the caller calls once the child has ended.
+    limits cap them does, so its siblings count what it has in flight against those limits. Returns what undoes all
+    of this, which the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
     reserving = ExitStack()
@@ -272,10 +272,10 @@ class _ParentLimits(AbstractCapability[Any]):
 
     Each limit is checked against the usage of the run it belongs to with what every delegation still running under
     that run has spent so far, concurrent siblings included, and the requests and tool calls they have in flight: the
-    request limit and the token and cost limits before each of the delegate's requests, the token and cost limits again
-    once each response is committed, and the tool call limit before each tool call. A run reserves its request and its batch of
-    tool calls before these hooks run, so siblings checking at once each see the others', and none of them gets past
-    a limit the others have reached.
+    request limit and the token and cost limits before each of the delegate's requests, the token and cost limits
+    again once each response is committed, and the tool call limit before each tool call. A run reserves its request
+    and its batch of tool calls before these hooks run, so siblings checking at once each see the others', and none of
+    them gets past a limit the others have reached.
     """
 
     _telemetry_internal = True
@@ -459,8 +459,8 @@ class SubAgent(Generic[AgentDepsT]):
     usage limits still apply while the child runs: they're checked against the parent's
     usage plus what every delegation still running has spent, before each of the child's
     requests, once each of its responses is committed, and, for `tool_calls_limit`,
-    before each of its tool calls. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
-    is, so a top-level limit stops the whole run. A delegation
+    before each of its tool calls. Reaching one raises `UsageLimitExceeded` up to the
+    delegation whose budget it is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
     isn't counted. Hitting this budget is a soft outcome (steering message), not a

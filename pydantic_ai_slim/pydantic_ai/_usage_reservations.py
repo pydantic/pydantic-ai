@@ -149,8 +149,7 @@ def reserved_tool_calls(usage: RunUsage) -> int:
 
     Only runs with a `tool_calls_limit`, or started inside `reserving_all`, reserve their calls. A run that gives a
     delegate its own budget on top of `usage` starts that budget from `usage.tool_calls + reserved_tool_calls(usage)`,
-    so the calls already in flight,
-    like the one running the delegate, don't come out of it.
+    so the calls already in flight, like the one running the delegate, don't come out of it.
     """
     entry = _reserved.get(id(usage))
     return entry.tool_calls if entry is not None else 0
@@ -161,8 +160,7 @@ def reserved_requests(usage: RunUsage) -> int:
 
     Only runs with a `request_limit`, or started inside `reserving_all`, reserve their requests. A run that gives
     a delegate its own budget on top of `usage` starts that budget from `usage.requests + reserved_requests(usage)`,
-    so the request already in flight,
-    like the one whose hook runs the delegate, doesn't come out of it.
+    so the request already in flight, like the one whose hook runs the delegate, doesn't come out of it.
     """
     entry = _reserved.get(id(usage))
     return entry.requests if entry is not None else 0
