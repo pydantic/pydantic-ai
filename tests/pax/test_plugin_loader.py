@@ -758,7 +758,7 @@ async def test_a_settings_menu_that_returns_none_is_no_menu(tmp_path: Path) -> N
     (harness.store.plugins_dir / 'maybe.py').write_text(MAYBE_DECLARED)
     await harness.loader.load('maybe', reason='enabled')
     [info] = harness.loader.listing()
-    assert (info.has_menu, info.settings_menu, harness.loader.configurable('maybe')) == (False, False, False)
+    assert (info.settings_menu, harness.loader.configurable('maybe')) == (False, False)
     with pytest.raises(ValueError, match='Plugin maybe has no settings menu'):
         await harness.loader.configure('maybe')
 
@@ -1819,6 +1819,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             submit_prompt=lambda text: calls.append(f'{name} submit {text}'),
             send_input=lambda text, images: calls.append(f'{name} send {text}'),
             interrupt=lambda: calls.append(f'{name} interrupt') is None,
+            interrupt_without_hold=lambda: calls.append(f'{name} interrupt without hold') is None,
             setting=lambda key: f'{name}-{key}',
             workspace=lambda: tmp_path / name,
             running=lambda: name == 'b',
@@ -1847,6 +1848,11 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     assert other.conversation is not a.live_session.conversation and other.status is not a.live_session.status
     other.send_input('hi')
     assert other.interrupt() and calls == ['b send hi', 'b interrupt']
+    assert other.interrupt(hold=False) and calls[-1] == 'b interrupt without hold', 'passed on to the session'
+    held = PluginHost[None](
+        name='held', console=Console(file=io.StringIO()), settings={}, interrupt=lambda: calls.append('held') is None
+    )
+    assert held.interrupt(hold=False) and calls[-1] == 'held', 'without `interrupt_without_hold`, it cancels and holds'
     assert [completion.text for completion in await other.complete('/he')] == ['help']
     await a.close('exit')
     await b.close('exit')

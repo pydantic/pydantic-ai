@@ -221,6 +221,31 @@ async def test_capability_instructions_reach_session() -> None:
     assert 'Speak like a pirate.' in model.instructions
 
 
+async def test_session_instructions_read_what_on_activate_set_up() -> None:
+    """A session resolves its instructions after its capabilities activate, as a standard run's first request does.
+
+    Not a VCR test: it's about the order of the session's setup, which a recording model shows without a provider.
+    """
+
+    @dataclass
+    class Ledger(AbstractCapability[None]):
+        entries: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.entries(ctx).append('connected')
+
+        def get_instructions(self) -> Callable[[RunContext[None]], str]:
+            def ledger(ctx: RunContext[None]) -> str:
+                return f'Ledger: {self.entries(ctx)}'
+
+            return ledger
+
+    model = _RecordingModel()
+    await _drain(Agent(), model, capabilities=[Ledger()])
+    assert model.instructions is not None
+    assert "Ledger: ['connected']" in model.instructions
+
+
 async def test_capability_state_ends_with_the_session() -> None:
     """A session's capability state lasts until its run lifecycle ends, as a run's does, and is dropped then."""
 
@@ -3295,6 +3320,41 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
         assert log == ['audit: activate', 'weather: activate']
 
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
+
+
+async def test_a_new_instance_a_per_step_factory_returns_for_a_loaded_capability_is_activated() -> None:
+    """As in a standard run, the new instance a per-step `DynamicCapability` returns for a loaded capability is activated.
+
+    The step's refresh deactivates the instance it replaces. The new one is still loaded, with its hooks and tools live,
+    so it's activated too, and `on_deactivate` ends that activation when the session closes.
+
+    Not a VCR test: the activation order follows the per-step factory and the scripted tool calls, not anything a
+    provider sends, so a scripted connection drives it deterministically.
+    """
+    log: list[str] = []
+
+    def fresh_audit(ctx: RunContext[None]) -> AbstractCapability[None]:
+        return _ActivationLog(log=log, id='audit', description='Audit.', defer_loading=True)
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(fresh_audit, per_run_step=True)]
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        """Check the connection."""
+        return 'pong'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(
+            session,
+            connection,
+            [_call('load_capability', '{"id": "audit"}', call_id='load'), _call('ping', call_id='ping'), _ANSWER],
+        )
+        assert log == ['audit: activate', 'audit: deactivate', 'audit: activate']
+
+    assert log == ['audit: activate', 'audit: deactivate', 'audit: activate', 'audit: deactivate']
 
 
 async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:

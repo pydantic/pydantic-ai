@@ -602,6 +602,37 @@ def retry_feedback_from_payload(payload: object) -> RetryFeedbackPart | None:
         return None
 
 
+def system_prompt_identity_payload(part: SystemPromptPart) -> dict[str, str] | None:
+    """A system prompt's `context_id` and `dynamic_ref`, for a metadata channel; `None` if it has neither.
+
+    Both protocols dump a system prompt as plain text, which loses what links it to the agent's
+    `@agent.system_prompt` function. Without it, a client-held history brings back a withdrawn or replaced
+    `on_change='append'` prompt as a standing one, and a later change to it is no longer recorded as its
+    replacement. So the identity rides alongside the text, in the channel `retry_feedback_payload` uses.
+    """
+    payload = {
+        key: value for key, value in (('context_id', part.context_id), ('dynamic_ref', part.dynamic_ref)) if value
+    }
+    return payload or None
+
+
+def system_prompt_from_payload(content: str, payload: object) -> SystemPromptPart:
+    """A loaded system prompt with the identity its dumped message claims, or a plain one if it claims none.
+
+    The claim is client-echoed, like every claim in that channel.
+    [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] resets a client's `context_id` unless the client
+    owns the system prompt, and an agent honors a `dynamic_ref` only for a prompt it has.
+    """
+    if not is_str_dict(payload):
+        return SystemPromptPart(content=content)
+    context_id, dynamic_ref = payload.get('context_id'), payload.get('dynamic_ref')
+    return SystemPromptPart(
+        content=content,
+        context_id=context_id if isinstance(context_id, str) else None,
+        dynamic_ref=dynamic_ref if isinstance(dynamic_ref, str) else None,
+    )
+
+
 def _warn_on_repeated_client_messages(
     message_history: Sequence[ModelMessage], client_messages: Sequence[ModelMessage]
 ) -> None:
