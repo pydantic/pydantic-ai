@@ -184,7 +184,7 @@ class _Judged:
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class RelevanceCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class RelevanceCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compact by judging each older step of the history: keep it verbatim, reduce it, or drop it.
 
     A *step* is a model response together with the requests that answer it (its tool results, retry

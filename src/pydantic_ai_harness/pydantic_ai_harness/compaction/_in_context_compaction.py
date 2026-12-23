@@ -211,7 +211,7 @@ def _cut(text: str, max_chars: int) -> str:
 
 
 @dataclass
-class InContextCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compacts the history with the conversation's own model, settings and tools, so the request reads the prompt cache.
 
     It sends the history before the turn being answered, the prefix the conversation's last request cached, with

@@ -42,7 +42,7 @@ can. It's above `CompactionThreshold`'s default `0.85`, so past that threshold a
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class ClearToolResults(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of old tool results.
 
     Replaces the content of the oldest tool *results* with a short placeholder while

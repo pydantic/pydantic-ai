@@ -183,7 +183,7 @@ def default_reset_notice(notice: ResetNotice) -> str:
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class ResetCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class ResetCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Clear the conversation down to a small kept shape, and leave a notice pointing the model at its work log.
 
     When compaction is requested, everything is cleared except the first user request, what

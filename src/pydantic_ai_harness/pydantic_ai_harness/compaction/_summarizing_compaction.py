@@ -531,7 +531,7 @@ def _is_valid_summary_prompt(prompt: str) -> bool:
     },
 )
 @dataclass
-class SummarizingCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class SummarizingCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Compact the conversation by summarizing older messages with a model call.
 
     When compaction is requested, older messages are replaced with a structured summary,

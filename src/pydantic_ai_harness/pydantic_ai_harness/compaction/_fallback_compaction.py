@@ -24,7 +24,7 @@ _BACKGROUND_REMOVED = (
     unset={**dict.fromkeys(('background_start', *TRIGGER_FIELDS)), 'fallback_context_window': DEFAULT_CONTEXT_WINDOW},
 )
 @dataclass
-class FallbackCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class FallbackCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Try compaction strategies in order: the first one that compacts wins, and one that raises falls back.
 
     When compaction is requested, each strategy's `compact_history` is asked in turn. One that returns

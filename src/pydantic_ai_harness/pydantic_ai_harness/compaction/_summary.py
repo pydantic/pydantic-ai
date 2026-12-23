@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, TypeGuard, cast
+from typing import Any, Generic, TypeGuard
 
 from typing_extensions import TypeIs
 
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
+    Authority,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -16,12 +18,9 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     SystemPromptPart,
 )
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._provenance import harness_origin
-
-if TYPE_CHECKING:
-    from pydantic_ai.capabilities import AbstractCapability
 
 SUMMARY_METADATA_KEY = 'pydantic-ai-harness.compaction.summary.v1'
 """`CompactionPart.metadata` key marking a summary `SummarizingCompaction` wrote.
@@ -159,7 +158,7 @@ def _migrates(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
     return is_legacy_summary(part) and part.scope != 'request' and part.dynamic_ref is None and part.context_id is None
 
 
-class MigratesLegacySummaries:
+class MigratesLegacySummaries(Generic[AgentDepsT]):
     """Rewrites the summaries earlier releases stored as system prompts, in the run's history, before each request.
 
     Mixed into every compaction strategy, so an agent compacting with any of them stops sending a model-written summary
@@ -168,12 +167,14 @@ class MigratesLegacySummaries:
     that isn't a compaction's result, so it can't rewrite the summary.
     """
 
-    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+    async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
+        # Only ever mixed into a capability; checked rather than cast so the authority reads type-check.
+        assert isinstance(self, AbstractCapability)
         running = ctx._capability  # pyright: ignore[reportPrivateUsage]
-        capabilities = [cast('AbstractCapability[Any]', self), *([running] if running is not None else [])]
-        if any(
-            capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
-            for capability in capabilities
-        ):
+        authorities: list[Authority] = [
+            self._effective_authority,  # pyright: ignore[reportPrivateUsage]
+            *([running._effective_authority] if running is not None else []),  # pyright: ignore[reportPrivateUsage]
+        ]
+        if any(authority != 'operator' for authority in authorities):
             return messages
         return migrate_legacy_summaries(messages)

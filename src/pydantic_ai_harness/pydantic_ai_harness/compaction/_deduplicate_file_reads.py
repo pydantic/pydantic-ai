@@ -27,7 +27,7 @@ from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
 @dataclass
-class DeduplicateFileReads(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class DeduplicateFileReads(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of superseded file reads.
 
     When the same file is read more than once, only the latest read keeps its content;

@@ -32,7 +32,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class TieredCompaction(MigratesLegacySummaries, AbstractCapability[AgentDepsT]):
+class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the
