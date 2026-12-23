@@ -1989,7 +1989,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
             `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
             its unload is already queued, or the model's own `load_capability` call in the response being handled is
             loading it and it isn't loaded yet. Unloading a capability whose load is still queued cancels the load
-            instead, and returns `True`.
+            instead, and returns `True`. A call with `reloadable=False` that finds its unload already queued still
+            makes that unload non-reloadable.
 
         Raises:
             UserError: If the capability isn't registered in this run, if it isn't deferred (an always-on capability,
