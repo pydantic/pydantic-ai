@@ -1604,3 +1604,30 @@ async def test_coder_clears_only_for_its_own_threshold_and_a_context_overflow(tm
         assert (await agent.compact_history(history, reason=reason)).compactions == []
     overflow = await agent.compact_history(history, reason='context_overflow')
     assert [record.handler for record in overflow.compactions] == ['clear_tool_results']
+
+
+async def test_coder_doesnt_clear_on_the_fallback_of_a_threshold_scoped_to_another_strategy(tmp_path: Path) -> None:
+    """A threshold scoped to another strategy, with `fallback=True`, doesn't reach Coder's `ClearToolResults`.
+
+    The strategy declines, so core offers the request to the other capabilities, Coder's `ClearToolResults` among
+    them, which isn't one the request is for.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    # The window keeps every message, so it declines each request.
+    sliding = SlidingWindowCompaction[object](keep_messages=100)
+    coder = Coder[object](working_dir=tmp_path, skills=False, sub_agents=False, repo_context=False)
+    agent = Agent[object](
+        _big_tool_loop(),
+        capabilities=[coder, CompactionThreshold(tokens=3_000, capability=sliding, fallback=True), sliding],
+    )
+
+    @agent.tool_plain
+    def big(i: int) -> str:
+        return f'result {i} ' + 'x ' * 800
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert result.compactions == []
