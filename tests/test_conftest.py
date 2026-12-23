@@ -328,3 +328,7 @@ def test_main_module_guard_fails_and_removes_a_main_the_test_added(monkeypatch: 
     with pytest.raises(pytest.fail.Exception, match='where it found None'):
         _teardown_after(item, lambda: None)
     assert '__main__' not in sys.modules
+
+
+def test_the_suite_runs_with_the_main_module_guard(request: pytest.FixtureRequest) -> None:
+    assert request.config.pluginmanager.has_plugin(main_module_guard.PLUGIN_NAME)
