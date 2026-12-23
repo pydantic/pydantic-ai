@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
@@ -17,7 +18,6 @@ from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
-    _STATE_KEY,  # pyright: ignore[reportPrivateUsage]
     Authority,
     CompactionPart,
     CompactionSurvival,
@@ -103,10 +103,18 @@ _NESTED_PRECEDENCE = (
 )
 _STATE_PREFIX = 'repo_context/'
 """What a `ContextFileState` key starts with, before its directory's path relative to the working directory."""
+_DIGEST_PREFIX = 'repo_context:sha256:'
+"""What a `ContextFileState` key starts with, before a digest of its directory's path, when no key can hold the path.
+
+No directory's key starts with it, as each starts with `_STATE_PREFIX`."""
 _STATE_DESCRIPTION = (
     'The instruction file of a directory in the repository: the one its key names after `repo_context/`, relative to '
     'the working directory.'
 )
+_DIGEST_DESCRIPTION = (
+    'The instruction file of the directory `{directory}` in the repository, relative to the working directory.'
+)
+"""The description of a file stated under a digest key at `'operator'`, which names its directory."""
 _NESTED_AUTHORITY_PATCH = 'pydantic_ai_harness:repo_context_nested_file_authority'
 """The durable replay patch for classifying a nested file by its authority, which added workspace calls per file: a run
 a durable engine recorded before it replays along the earlier path, so its recorded results stay where it recorded
@@ -196,7 +204,10 @@ class ContextFileState(StatePart, namespace='repo_context', name='context_file_s
 
     A statement of [keyed state](https://pydantic.dev/docs/ai/capabilities/custom/#state), one key per surfaced
     directory: `repo_context/` and the directory's path relative to the working directory, such as `repo_context/src`
-    (`repo_context/.` for the working directory). Its `content` is the file as written, and its source is the file's
+    (`repo_context/.` for the working directory). A directory whose path no key can hold (letters, digits and `_.:/-`,
+    up to 128 characters), such as `docs/Design Notes`, is keyed `repo_context:sha256:` and a digest of its path
+    instead, and its `description` names the directory; that's only at `'operator'`, as below it the directory is
+    pointed at. Its `content` is the file as written, and its source is the file's
     `WorkspaceSource`, naming the file, so it reaches the model in the voice the file's own
     [authority][pydantic_ai.workspaces.Workspace.authority_of] gives it: at `'operator'` in the application's voice,
     and below it as repository data, behind a note naming the file's author. A changed file is sent as a change, a
@@ -624,16 +635,18 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         Every file is withdrawn under `nested_inject='pointer'`, which states none. Otherwise a file in a directory
         `nested_exclude` covers, or that Strategy 1 loaded, is withdrawn, and one stated at more authority than the
         workspace gives its file now (`authority_of`) is stated again at the lower level, so a compaction never restates
-        it in a voice the workspace took from its author. Only the workspace's authority for the path the file was found
-        by is checked here, not a link's target: a lowered link target, or a directory that became a nested clone since,
-        which RepoContext lowers itself, is lowered by its directory's next traversal. None of this reads the file: the
-        next traversal of its directory does.
+        it in a voice the workspace took from its author. One under a digest key is withdrawn instead, as its directory
+        is pointed at below `'operator'`, and so is one under a digest key no directory here matches. Only the
+        workspace's authority for the path the file was found by is checked here, not a link's target: a lowered link
+        target, or a directory that became a nested clone since, which RepoContext lowers itself, is lowered by its
+        directory's next traversal. None of this reads the file: the next traversal of its directory does.
         """
         working_dir = await self._working_dir(workspace)
         for key, part in self._stated_files.items():
-            directory = working_dir / key.removeprefix(_STATE_PREFIX)
+            directory = self._stated_directory(key, part)
             if (
-                self.nested_inject != 'contents'
+                directory is None
+                or self.nested_inject != 'contents'
                 or str(directory) in self._loaded_dirs
                 or self._nested_excluded(directory, working_dir)
             ):
@@ -642,7 +655,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 path = part.source.path
                 current = await WorkspaceSource.from_workspace(workspace, path, label=path)
                 if _AUTHORITY_RANK[current.authority] < _AUTHORITY_RANK[part.source.authority]:
-                    self._read_files[key] = ContextFileState(content=part.content, source=current)
+                    # Below `'operator'` a digest key's file is pointed at, which its directory's next traversal does.
+                    lowered = ContextFileState(content=part.content, source=current)
+                    self._read_files[key] = None if key.startswith(_DIGEST_PREFIX) else lowered
 
     async def _discover_autoload(
         self, workspace: Workspace, working_dir: Path
@@ -1047,11 +1062,19 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     def _surface(
         self, ctx: RunContext[AgentDepsT], directory: Path, context_file: ContextFile, source: WorkspaceSource
     ) -> None:
-        """State `context_file` for `directory`, or point at it when it doesn't fit, or its path can't be a key."""
+        """State `context_file` for `directory`, or point at it when it doesn't fit.
+
+        A digest key doesn't tell the model which directory the file applies to, so at `'operator'` the statement's
+        description names it. Below `'operator'` the description, in the application's voice, can't carry the path,
+        and nothing else would name it, so such a file is pointed at, as is one whose path could pass for a frame.
+        """
         label = self._label(context_file)
         content = context_file_part_content(context_file)
         key = self._key(directory)
-        if key is None or not self._fits(directory, len(content)):
+        directory_label = self._directory_label(directory)
+        digest = key.startswith(_DIGEST_PREFIX)
+        unnamed = digest and (source.authority != 'operator' or not _describable(directory_label))
+        if unnamed or not self._fits(directory, len(content)):
             # A file the conversation states for the directory no longer applies once it's a pointer.
             self._withdraw(directory)
             # Until it's in history, where `_surfaced` finds it; a compaction can summarize it away again.
@@ -1059,7 +1082,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             self._pending_pointers.add(str(directory))
             ctx.enqueue(ContextFilePathPart(content=label, source=source, directory=str(directory)))
             return
-        self._read_files[key] = ContextFileState(content=content, source=source)
+        description = _DIGEST_DESCRIPTION.format(directory=directory_label) if digest else None
+        self._read_files[key] = ContextFileState(content=content, source=source, description=description)
 
     async def _file_state(
         self,
@@ -1097,23 +1121,41 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """What `get_state` states: the files read this run, over the ones the history states."""
         return {**self._stated_files, **self._read_files}
 
-    def _key(self, directory: Path) -> str | None:
-        """The key `directory`'s file is stated under, or `None` when its path can't be a key."""
+    def _directory_label(self, directory: Path) -> str:
+        """`directory`'s path relative to the working directory, as the model sees it."""
         assert self._cached_working_dir is not None, 'a file is only surfaced once the directory is resolved'
-        return _state_key(context_file_label(directory, self._cached_working_dir))
+        return context_file_label(directory, self._cached_working_dir)
+
+    def _key(self, directory: Path) -> str:
+        """The key `directory`'s file is stated under."""
+        return _state_key(self._directory_label(directory))
+
+    def _stated_directory(self, key: str, part: ContextFileState) -> Path | None:
+        """The directory whose file `part` states under `key`, or `None` if this working directory has none.
+
+        A digest key is matched to its directory through the file's label, which its source names.
+        """
+        assert self._cached_working_dir is not None, 'a stated file is only matched once the directory is resolved'
+        if key.startswith(_STATE_PREFIX):
+            return self._cached_working_dir / key.removeprefix(_STATE_PREFIX)
+        label = part.source.path if isinstance(part.source, WorkspaceSource) else ''
+        for parent in PurePosixPath(label).parents:
+            directory = self._cached_working_dir / parent
+            if self._key(directory) == key:
+                return directory
+        return None
 
     def _live(self, directory: Path) -> ContextFileState | None:
         """The statement of the file the conversation states for `directory`, if any."""
-        key = self._key(directory)
-        return None if key is None else self._files().get(key)
+        return self._files().get(self._key(directory))
 
     def _withdraw(self, directory: Path, *, beneath: bool = False) -> None:
         """Withdraw the file the conversation states for `directory`, and with `beneath` those of the ones below it."""
-        key = self._key(directory)
-        if key is None:
-            return
         for stated, part in self._files().items():
-            if part is not None and (stated == key or (beneath and stated.startswith(f'{key}/'))):
+            stated_directory = None if part is None else self._stated_directory(stated, part)
+            if stated_directory is not None and (
+                stated_directory == directory or (beneath and stated_directory.is_relative_to(directory))
+            ):
                 self._read_files[stated] = None
 
     def _fits(self, directory: Path, length: int) -> bool:
@@ -1249,13 +1291,24 @@ def _as_data(workspace: Workspace) -> Workspace:
     return AuthorityWorkspace(workspace, authority='none')
 
 
-def _state_key(label: str) -> str | None:
-    """The `ContextFileState` key for the directory `label` names, or `None` when the path can't be a key.
+def _state_key(label: str) -> str:
+    """The `ContextFileState` key for the directory `label` names: `repo_context/` and `label`, like `repo_context/src`.
 
     A key is shown to the model as a frame attribute, so it holds only letters, digits and `_.:/-`, up to 128 of them.
+    A directory whose path no key can hold, such as `docs/Design Notes`, is keyed by a digest of it instead.
     """
     key = _STATE_PREFIX + label
-    return key if _STATE_KEY.fullmatch(key) else None
+    try:
+        # The framework's own key rule decides, so this can't drift from it.
+        ContextFileState(key=key, content='')
+    except UserError:
+        return _DIGEST_PREFIX + hashlib.sha256(label.encode()).hexdigest()[:16]
+    return key
+
+
+def _describable(label: str) -> bool:
+    """Whether a description, in the application's voice, can name the directory `label`: no line break or tag in it."""
+    return label.isprintable() and '<' not in label and '>' not in label
 
 
 def _stated_files(messages: Sequence[ModelMessage]) -> dict[str, ContextFileState]:
@@ -1265,7 +1318,12 @@ def _stated_files(messages: Sequence[ModelMessage]) -> dict[str, ContextFileStat
         if isinstance(message, ModelRequest):
             latest.update((part.key, part) for part in message.parts if isinstance(part, ContextFileState))
     return {
-        key: ContextFileState(content=part.content, source=part.source)
+        # A digest key's description can name its directory, which nothing else tells the model.
+        key: ContextFileState(
+            content=part.content,
+            source=part.source,
+            description=part.description if key.startswith(_DIGEST_PREFIX) else None,
+        )
         for key, part in latest.items()
         if not part.withdrawn
     }

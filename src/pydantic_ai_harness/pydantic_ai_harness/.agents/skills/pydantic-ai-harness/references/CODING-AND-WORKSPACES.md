@@ -837,9 +837,10 @@ authority (`Workspace.authority_of`): a `<pyai:context>` element in the applicat
 frame is data too, and a file in a nested clone is stated at `'none'`). A run's first traversal of a stated file's
 directory reads it again, so a change is sent as a change and a deleted file is withdrawn; each run's start withdraws
 one whose directory is now excluded or walk-up loaded and lowers one whose file lost authority; Pydantic AI states
-every file again after a compaction. Read the latest with `ContextFileState.current(messages, key)`. `'pointer'`, and a file
-whose path no key can hold, enqueue a `ContextFilePathPart` (`<pyai:data kind="repo_context.context_file_path">`)
-event instead, once while it is in the conversation. With it on, the
+every file again after a compaction. Read the latest with `ContextFileState.current(messages, key)`. A directory whose path no key can
+hold (`docs/Design Notes`) is keyed `repo_context:sha256:<digest>`, with a description naming it, at `'operator'`.
+`'pointer'`, and such a directory below `'operator'`, enqueue a `ContextFilePathPart`
+(`<pyai:data kind="repo_context.context_file_path">`) event instead, once while it is in the conversation. With it on, the
 instructions also gain one static sentence: each instruction file applies to its subtree, the deeper file
 wins, and the user's direct instructions win over all of them.
 `nested_max_chars` (32,000 by default) caps the characters of the nested files a conversation states, whatever their

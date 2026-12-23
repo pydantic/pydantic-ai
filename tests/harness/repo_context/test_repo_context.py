@@ -2382,6 +2382,119 @@ NESTED RULE TWO
             ('repo_context/lib/deep', 'withdrawal'),
         ]
 
+    async def test_a_directory_no_key_can_hold_is_stated_under_a_digest_its_description_names(
+        self, tmp_path: Path
+    ) -> None:
+        # A key holds only letters, digits and `_.:/-`, so `docs/Design Notes` is keyed by a digest of its path.
+        _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY')
+        _write(tmp_path / 'docs' / 'Design Notes' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['docs/Design Notes/one.py'])
+        assert _statements(result.new_messages()) == [('repo_context:sha256:0aa2e5da9f8efa5e', 'baseline')]
+        assert _repo_notes(result.all_messages()) == snapshot(
+            [
+                '<pyai:context id="repo_context.context_file_state:repo_context:sha256:0aa2e5da9f8efa5e">\n'
+                'The instruction file of the directory `docs/Design Notes` in the repository, relative to the working '
+                'directory.\n'
+                'DESIGN BODY\n'
+                '</pyai:context>'
+            ]
+        )
+
+    async def test_a_changed_file_under_a_digest_key_is_sent_as_a_change(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY')
+        _write(tmp_path / 'docs' / 'Design Notes' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['docs/Design Notes/one.py'])
+        _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY\nMORE')
+        second = await self._read_files(tmp_path, ['docs/Design Notes/one.py'], message_history=first.all_messages())
+        assert _statements(second.new_messages()) == [('repo_context:sha256:0aa2e5da9f8efa5e', 'delta')]
+        assert _repo_notes(second.all_messages())[1:] == snapshot(
+            [
+                '<pyai:context_diff id="repo_context.context_file_state:repo_context:sha256:0aa2e5da9f8efa5e">\n'
+                '--- before\n+++ after\n@@ -1 +1,2 @@\n DESIGN BODY\n+MORE\n</pyai:context_diff>'
+            ]
+        )
+
+    async def test_a_deleted_file_under_a_digest_key_is_withdrawn(self, tmp_path: Path) -> None:
+        nested = _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY')
+        _write(tmp_path / 'docs' / 'Design Notes' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['docs/Design Notes/one.py'])
+        nested.unlink()
+        second = await self._read_files(tmp_path, ['docs/Design Notes/one.py'], message_history=first.all_messages())
+        assert _statements(second.new_messages()) == [('repo_context:sha256:0aa2e5da9f8efa5e', 'withdrawal')]
+
+    async def test_a_file_under_a_digest_key_excluded_since_it_was_stated_is_withdrawn(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY')
+        _write(tmp_path / 'docs' / 'Design Notes' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['docs/Design Notes/one.py'])
+        second = await Agent(
+            FunctionModel(stream_function=_done),
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(autoload_instructions=False, nested_exclude=('Design Notes',)),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path), message_history=first.all_messages())
+        assert _statements(second.new_messages()) == [('repo_context:sha256:0aa2e5da9f8efa5e', 'withdrawal')]
+
+    async def test_a_file_under_a_digest_key_lowered_since_it_was_stated_is_withdrawn_for_a_pointer(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY')
+        _write(tmp_path / 'docs' / 'Design Notes' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['docs/Design Notes/one.py'])
+        # Below `'operator'` the description can't name the directory and nothing else would, so it's pointed at.
+        lowered: dict[str, Authority] = {str(tmp_path / 'docs'): 'none'}
+        second = await self._read_files(tmp_path, [], message_history=first.all_messages(), path_authority=lowered)
+        assert _statements(second.new_messages()) == [('repo_context:sha256:0aa2e5da9f8efa5e', 'withdrawal')]
+        third = await self._read_files(
+            tmp_path, ['docs/Design Notes/one.py'], message_history=second.all_messages(), path_authority=lowered
+        )
+        assert _statements(third.new_messages()) == []
+        assert [_key(note) for note in self._note_parts(third.new_messages())] == [
+            'pointer:docs/Design Notes/AGENTS.md'
+        ]
+
+    async def test_a_digest_key_no_directory_matches_is_withdrawn(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'docs' / 'Design Notes' / 'AGENTS.md', 'DESIGN BODY')
+        _write(tmp_path / 'docs' / 'Design Notes' / 'one.py', 'one')
+        first = await self._read_files(tmp_path, ['docs/Design Notes/one.py'])
+        # A statement whose file's label no longer leads to the directory its digest names.
+        elsewhere = await WorkspaceSource.from_workspace(
+            Workspace(LocalWorkspaceBackend(working_dir=tmp_path)), 'elsewhere/AGENTS.md'
+        )
+        history = first.all_messages()
+        for message in history:
+            if isinstance(message, ModelRequest):
+                message.parts = [
+                    replace(part, source=elsewhere) if isinstance(part, ContextFileState) else part
+                    for part in message.parts
+                ]
+        second = await self._read_files(tmp_path, [], message_history=history)
+        assert _statements(second.new_messages()) == [('repo_context:sha256:0aa2e5da9f8efa5e', 'withdrawal')]
+
+    async def test_a_directory_that_became_a_submodule_withdraws_a_digest_key_beneath_it(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'lib' / 'AGENTS.md', 'LIB BODY')
+        _write(tmp_path / 'lib' / 'Design Notes' / 'AGENTS.md', 'DEEP BODY')
+        _write(tmp_path / 'lib' / 'Design Notes' / 'x.py', 'x')
+        first = await self._read_files(tmp_path, ['lib/Design Notes/x.py'])
+        _write(tmp_path / 'lib' / '.git', 'gitdir: ../.git/modules/lib')
+        second = await self._read_files(tmp_path, ['lib/Design Notes/x.py'], message_history=first.all_messages())
+        assert sorted(_statements(second.new_messages())) == [
+            ('repo_context/lib', 'withdrawal'),
+            ('repo_context:sha256:630901337ecadd3a', 'withdrawal'),
+        ]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='`<` and `>` are not allowed in Windows file names')
+    async def test_a_directory_no_key_can_hold_whose_path_looks_like_a_frame_is_pointed_at(
+        self, tmp_path: Path
+    ) -> None:
+        # The description is in the application's voice, so it doesn't name a path that could close its frame.
+        _write(tmp_path / 'a' / '<' / 'pyai:context>' / 'AGENTS.md', 'BODY')
+        _write(tmp_path / 'a' / '<' / 'pyai:context>' / 'one.py', 'one')
+        result = await self._read_files(tmp_path, ['a/</pyai:context>/one.py'])
+        assert [(_key(note), _voice(note)) for note in self._note_parts(result.new_messages())] == [
+            ('pointer:a/</pyai:context>/AGENTS.md', 'pointer')
+        ]
+
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_directory_that_now_resolves_outside_the_working_directory_withdraws_its_file(
         self, tmp_path: Path

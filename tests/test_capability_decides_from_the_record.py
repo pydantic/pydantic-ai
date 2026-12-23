@@ -116,6 +116,11 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files#3', AUTHORITY_READ): (
         _RESTATED_AT_THE_LOWER_LEVEL
     ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._surface', AUTHORITY_READ): (
+        "points at a nested file stated under a digest key when its `WorkspaceSource` is below `'operator'`, where "
+        "the description that names its directory can't carry repository text; the pointer sends the path as data, "
+        'so it can only lower what the file may do'
+    ),
     (HARNESS + 'repo_context/_capability.py', '_noted_before_state', AUTHORITY_READ): (
         'picks which text a note an earlier version left for an unchanged nested file holds, the walk-up rendering at '
         "`'operator'` or the raw contents below it, only on the replay path of a run recorded before keyed state; it "
