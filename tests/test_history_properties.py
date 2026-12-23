@@ -22,8 +22,7 @@ import os
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import cache
-from importlib.util import find_spec
-from typing import TYPE_CHECKING, Literal, assert_never
+from typing import Literal, assert_never
 
 import pydantic_core
 import pytest
@@ -45,6 +44,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 
+from .conftest import try_import
 from .history_invariants import (
     WireBlock,
     WireMessage,
@@ -66,37 +66,43 @@ from .history_invariants import (
 )
 from .history_strategies import Damage, histories
 
-if TYPE_CHECKING:
-    from pydantic_ai.models.anthropic import AnthropicModel
+with try_import() as anthropic_imports_successful:
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as bedrock_imports_successful:
     from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+with try_import() as cohere_imports_successful:
     from pydantic_ai.models.cohere import CohereModel
+    from pydantic_ai.providers.cohere import CohereProvider
+
+with try_import() as google_imports_successful:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.models.google_interactions import GoogleInteractionsModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as groq_imports_successful:
     from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.providers.groq import GroqProvider
+
+with try_import() as huggingface_imports_successful:
     from pydantic_ai.models.huggingface import HuggingFaceModel
+    from pydantic_ai.providers.huggingface import HuggingFaceProvider
+
+with try_import() as mistral_imports_successful:
     from pydantic_ai.models.mistral import MistralModel
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.mistral import MistralProvider
 
-
-def _has_module(name: str) -> bool:
-    try:
-        return find_spec(name) is not None
-    except ModuleNotFoundError:  # pragma: lax no cover
-        return False
-
-
-_HAS_ANTHROPIC = _has_module('anthropic')
-_HAS_BEDROCK = _has_module('boto3')
-_HAS_COHERE = _has_module('cohere')
-_HAS_GOOGLE = _has_module('google.genai')
-_HAS_GROQ = _has_module('groq')
-_HAS_HUGGINGFACE = _has_module('huggingface_hub')
-_HAS_MISTRAL = _has_module('mistralai')
-_HAS_OPENAI = _has_module('openai')
-
-
-def google_imports_successful() -> bool:
-    return _HAS_GOOGLE
+with try_import() as openai_imports_successful:
+    from pydantic_ai.models.openai import (
+        OpenAIChatModel,
+        OpenAIChatModelSettings,
+        OpenAIResponsesModel,
+        OpenAIResponsesModelSettings,
+    )
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 # Hypothesis compares the global `random` state before and after each draw and notes this deprecation when it
@@ -158,15 +164,10 @@ def _body(system: object, messages: object) -> Body:
 
 @cache
 def _openai_chat_model() -> OpenAIChatModel:
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openai import OpenAIProvider
-
     return OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(api_key='test-key'))
 
 
 async def _openai_chat_body(history: list[ModelMessage]) -> Body:
-    from pydantic_ai.models.openai import OpenAIChatModelSettings
-
     model = _openai_chat_model()
     parameters, messages = _prepare(model, history)
     mapped = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
@@ -177,15 +178,10 @@ async def _openai_chat_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _openai_responses_model() -> OpenAIResponsesModel:
-    from pydantic_ai.models.openai import OpenAIResponsesModel
-    from pydantic_ai.providers.openai import OpenAIProvider
-
     return OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(api_key='test-key'))
 
 
 async def _openai_responses_body(history: list[ModelMessage]) -> Body:
-    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
-
     model = _openai_responses_model()
     parameters, messages = _prepare(model, history)
     instructions, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
@@ -196,17 +192,12 @@ async def _openai_responses_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _anthropic_model() -> AnthropicModel:
-    from pydantic_ai.models.anthropic import AnthropicModel
-    from pydantic_ai.providers.anthropic import AnthropicProvider
-
     # A model with the native mid-conversation `system` role, which the rejections below were probed against on
     # `claude-sonnet-5-5` before it moved to the sealed `<system>` rendering.
     return AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test-key'))
 
 
 async def _anthropic_body(history: list[ModelMessage]) -> Body:
-    from pydantic_ai.models.anthropic import AnthropicModelSettings
-
     model = _anthropic_model()
     parameters, messages = _prepare(model, history)
     system, mapped = await model._map_message(  # pyright: ignore[reportPrivateUsage]
@@ -217,9 +208,6 @@ async def _anthropic_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _google_model() -> GoogleModel:
-    from pydantic_ai.models.google import GoogleModel
-    from pydantic_ai.providers.google import GoogleProvider
-
     return GoogleModel('gemini-3.5-flash', provider=GoogleProvider(api_key='test-key'))
 
 
@@ -234,9 +222,6 @@ async def _google_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _google_interactions_model() -> GoogleInteractionsModel:
-    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
-    from pydantic_ai.providers.google import GoogleProvider
-
     return GoogleInteractionsModel('gemini-3.8-flash', provider=GoogleProvider(api_key='test-key'))
 
 
@@ -249,9 +234,6 @@ async def _google_interactions_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _bedrock_model() -> BedrockConverseModel:
-    from pydantic_ai.models.bedrock import BedrockConverseModel
-    from pydantic_ai.providers.bedrock import BedrockProvider
-
     return BedrockConverseModel(
         'us.anthropic.claude-sonnet-5', provider=BedrockProvider(api_key='test-key', region_name='us-east-1')
     )
@@ -268,9 +250,6 @@ async def _bedrock_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _groq_model() -> GroqModel:
-    from pydantic_ai.models.groq import GroqModel
-    from pydantic_ai.providers.groq import GroqProvider
-
     return GroqModel('openai/gpt-oss-120b', provider=GroqProvider(api_key='test-key'))
 
 
@@ -282,9 +261,6 @@ async def _groq_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _mistral_model() -> MistralModel:
-    from pydantic_ai.models.mistral import MistralModel
-    from pydantic_ai.providers.mistral import MistralProvider
-
     return MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test-key'))
 
 
@@ -296,9 +272,6 @@ async def _mistral_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _cohere_model() -> CohereModel:
-    from pydantic_ai.models.cohere import CohereModel
-    from pydantic_ai.providers.cohere import CohereProvider
-
     return CohereModel('command-r7b-12-2024', provider=CohereProvider(api_key='test-key'))
 
 
@@ -310,9 +283,6 @@ async def _cohere_body(history: list[ModelMessage]) -> Body:
 
 @cache
 def _huggingface_model() -> HuggingFaceModel:
-    from pydantic_ai.models.huggingface import HuggingFaceModel
-    from pydantic_ai.providers.huggingface import HuggingFaceProvider
-
     return HuggingFaceModel('Qwen/Qwen3-235B-A22B', provider=HuggingFaceProvider(api_key='test-key'))
 
 
@@ -350,8 +320,8 @@ class MapperCase:
     marks: tuple[pytest.MarkDecorator, ...] = ()
 
 
-def _needs(installed: bool, package: str) -> tuple[pytest.MarkDecorator, ...]:
-    return (pytest.mark.skipif(not installed, reason=f'{package} not installed'),)
+def _needs(imports_successful: Callable[[], bool], package: str) -> tuple[pytest.MarkDecorator, ...]:
+    return (pytest.mark.skipif(not imports_successful(), reason=f'{package} not installed'),)
 
 
 _BASELINE: list[ModelMessage] = [
@@ -380,7 +350,7 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='tool'),
         results_follow_their_call=True,
         takes_empty_user_turns=True,
-        marks=_needs(_HAS_OPENAI, 'openai'),
+        marks=_needs(openai_imports_successful, 'openai'),
     ),
     MapperCase(
         'openai-responses',
@@ -395,7 +365,7 @@ MAPPER_CASES = [
         ],
         takes_system_alone=True,
         takes_empty_user_turns=True,
-        marks=_needs(_HAS_OPENAI, 'openai'),
+        marks=_needs(openai_imports_successful, 'openai'),
     ),
     MapperCase(
         'anthropic',
@@ -404,14 +374,14 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='user'),
         results_follow_their_call=True,
         rejects_empty_text=True,
-        marks=_needs(_HAS_ANTHROPIC, 'anthropic'),
+        marks=_needs(anthropic_imports_successful, 'anthropic'),
     ),
     MapperCase(
         'google',
         _google_body,
         google_wire,
         _baseline_turns(assistant='model', results='user'),
-        marks=_needs(_HAS_GOOGLE, 'google-genai'),
+        marks=_needs(google_imports_successful, 'google-genai'),
     ),
     MapperCase(
         'google-interactions',
@@ -424,7 +394,7 @@ MAPPER_CASES = [
             WireMessage('function_result', [WireBlock('result', 'call_1')]),
             WireMessage('model_output', [WireBlock('text', 'Found it')]),
         ],
-        marks=_needs(_HAS_GOOGLE, 'google-genai'),
+        marks=_needs(google_imports_successful, 'google-genai'),
     ),
     MapperCase(
         'bedrock',
@@ -433,7 +403,7 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='user'),
         results_follow_their_call=True,
         rejects_empty_text=True,
-        marks=_needs(_HAS_BEDROCK, 'boto3'),
+        marks=_needs(bedrock_imports_successful, 'boto3'),
     ),
     MapperCase(
         'groq',
@@ -441,7 +411,7 @@ MAPPER_CASES = [
         chat_completions_wire,
         _baseline_turns(assistant='assistant', results='tool'),
         takes_empty_assistant_turns=True,
-        marks=_needs(_HAS_GROQ, 'groq'),
+        marks=_needs(groq_imports_successful, 'groq'),
     ),
     MapperCase(
         'mistral',
@@ -449,14 +419,14 @@ MAPPER_CASES = [
         chat_completions_wire,
         # Mistral takes only 9-character alphanumeric ids, so its profile rewrites `call_1` to a stable hash.
         _baseline_turns(assistant='assistant', results='tool', call_id='RksXkbv4v'),
-        marks=_needs(_HAS_MISTRAL, 'mistralai'),
+        marks=_needs(mistral_imports_successful, 'mistralai'),
     ),
     MapperCase(
         'cohere',
         _cohere_body,
         chat_completions_wire,
         _baseline_turns(assistant='assistant', results='tool'),
-        marks=_needs(_HAS_COHERE, 'cohere'),
+        marks=_needs(cohere_imports_successful, 'cohere'),
     ),
     MapperCase(
         'huggingface',
@@ -465,7 +435,7 @@ MAPPER_CASES = [
         _baseline_turns(assistant='assistant', results='tool'),
         takes_empty_user_turns=True,
         takes_empty_assistant_turns=True,
-        marks=_needs(_HAS_HUGGINGFACE, 'huggingface-hub'),
+        marks=_needs(huggingface_imports_successful, 'huggingface-hub'),
     ),
 ]
 
