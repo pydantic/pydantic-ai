@@ -51,6 +51,8 @@ from anyio import BrokenResourceError, CancelScope, ClosedResourceError, create_
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from typing_extensions import TypeAliasType, TypeVar
+from typing_inspection import typing_objects
+from typing_inspection.introspection import is_union_origin
 
 from pydantic_graph import _utils, exceptions
 from pydantic_graph._utils import UNSET, AbstractSpan, Unset, get_traceparent, infer_obj_name, logfire_span
@@ -1117,9 +1119,10 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             )
         child_fork_stack = fork_stack + (ForkStackItem(node.id, node_run_id, 0),)
         fork_run_id, downstream_fork_stack = self._resolve_join_fork_run(join_id, child_fork_stack)
-        self.active_reducers.setdefault(
-            (join_id, fork_run_id), JoinState(join_node.initial_factory(), downstream_fork_stack)
-        )
+        # Only build the initial value when this run of the parent fork has no state yet: several maps may target the
+        # same join, and constructing the state eagerly would advance a stateful `initial_factory` once per map.
+        if (reducer_key := (join_id, fork_run_id)) not in self.active_reducers:
+            self.active_reducers[reducer_key] = JoinState(join_node.initial_factory(), downstream_fork_stack)
 
     async def _map_async_iterable(
         self,
@@ -1185,25 +1188,41 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 del self.active_reducers[(other_join_id, owner_run_id)]
 
 
+def _matches_type_expression(tp: Any, inputs: Any) -> bool:
+    if typing_objects.is_typealiastype(tp):
+        return _matches_type_expression(tp.__value__, inputs)
+    origin = get_origin(tp)
+    if typing_objects.is_annotated(origin):
+        return _matches_type_expression(get_args(tp)[0], inputs)
+    if is_union_origin(origin):
+        return any(_matches_type_expression(member, inputs) for member in get_args(tp))
+    if tp is None:
+        return inputs is None
+    if tp in {Any, object}:
+        return True
+    if origin is Literal:
+        return _matches_literal(tp, inputs)
+    try:
+        return isinstance(inputs, tp)
+    except TypeError as e:
+        raise RuntimeError(f'Decision branch source {tp} is not a valid type.') from e
+
+
+def _matches_literal(tp: Any, inputs: Any) -> bool:
+    literal_values = get_args(tp)
+    if isinstance(inputs, int):
+        # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
+        literal_values = tuple(
+            v for v in literal_values if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
+        )
+    return inputs in literal_values
+
+
 def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
     if branch.matches is not None:
         return branch.matches(inputs)
 
-    branch_source = unpack_type_expression(branch.source)
-    if branch_source in {Any, object}:
-        return True
-    if get_origin(branch_source) is Literal:
-        literal_values = get_args(branch_source)
-        if isinstance(inputs, int):
-            # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
-            literal_values = tuple(
-                v for v in literal_values if not isinstance(v, int) or isinstance(v, bool) == isinstance(inputs, bool)
-            )
-        return inputs in literal_values
-    try:
-        return isinstance(inputs, branch_source)
-    except TypeError as e:  # pragma: no cover
-        raise RuntimeError(f'Decision branch source {branch_source} is not a valid type.') from e
+    return _matches_type_expression(unpack_type_expression(branch.source), inputs)
 
 
 def _is_any_iterable(x: Any) -> TypeGuard[Iterable[Any]]:

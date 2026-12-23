@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
-
-import anyio
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import replace_no_init
@@ -18,6 +16,7 @@ from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
+    CapabilityState,
     DurableTraits,
     WrapRunHandler,
     durable_operation,
@@ -32,12 +31,6 @@ from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._kept_parts import KeptParts
 from pydantic_ai_harness._report_delivery import enqueue_while_open
-from pydantic_ai_harness._warn import (
-    HarnessDeprecationWarning,
-    positional_args_deprecated,
-    stacklevel_past_positional_shim,
-    warn_argument_renamed,
-)
 from pydantic_ai_harness._workspace import require_workspace, secondary_workspace, workspace_path
 from pydantic_ai_harness.permissions._capability import CarriedLayer, carried_layers
 from pydantic_ai_harness.sub_agents._control import (
@@ -52,11 +45,12 @@ from pydantic_ai_harness.sub_agents._models import ModelOption, as_option, model
 from pydantic_ai_harness.sub_agents._parent_message import TaskAuthority
 from pydantic_ai_harness.sub_agents._parts import SubAgentDefinitionPart, SubAgentListingPart
 from pydantic_ai_harness.sub_agents._tasks import (
-    RUN_OWNER,
-    DelegationTask,
+    DelegationReports,
     DelegationTasks,
     isolated,
     run_owned,
+    task_handle,
+    tasks_of_run,
 )
 from pydantic_ai_harness.sub_agents._toolset import (
     CONTROL_TOOL_NAMES,
@@ -66,6 +60,7 @@ from pydantic_ai_harness.sub_agents._toolset import (
     SELF_AGENT_NAME,
     CountedDelegations,
     RecordedDelegation,
+    RunDelegations,
     SubAgent,
     SubAgentToolset,
     UserSubAgent,
@@ -158,11 +153,6 @@ class _UserDefinition(AbstractCapability[object]):
         return request_context
 
 
-class _Unset:
-    """`SubAgents.tool_retries` when not passed: `None` is one of its values."""
-
-
-_UNSET = _Unset()
 _DEFAULT_MAX_RETRIES = 2
 
 _MERGEABLE_FIELDS = frozenset({'agents', 'models', 'include_self'})
@@ -194,22 +184,6 @@ def _durably_unsupported(capability: SubAgents[Any], spec: DurabilityEngineSpec)
     return [name for name, is_set in found.items() if is_set]
 
 
-@positional_args_deprecated(
-    'agents',
-    'models',
-    'agent_folders',
-    'agent_overrides',
-    'tool_resolver',
-    'forward_usage',
-    'inherit_tools',
-    'shared_capabilities',
-    'event_stream_handler',
-    'tool_name',
-    'tool_retries',
-    'contain_errors',
-    'include_self',
-    'max_depth',
-)
 @dataclass
 class SubAgents(AbstractCapability[AgentDepsT]):
     """Let an agent delegate self-contained tasks to named sub-agents.
@@ -304,15 +278,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     """If `True`, the parent run's `usage` is shared with each sub-agent run, so
     token usage aggregates and usage limits apply across the whole agent tree."""
 
-    inherit_tools: bool = False
-    """Deprecated: setting it to `True` emits a `HarnessDeprecationWarning`.
-
-    If `True`, the parent agent's own tools (registered via `tools=` or `toolsets=`,
-    not those contributed by capabilities) are exposed to each sub-agent run, minus
-    the delegate tool. Bind required tools directly to explicit sub-agents, use
-    `include_self=True` to delegate to an agent with all of the parent's tools and
-    capabilities, or use `tool_resolver` to give disk agents tools."""
-
     shared_capabilities: Sequence[AgentCapability[AgentDepsT]] = ()
     """Capabilities applied to every sub-agent run, in addition to whatever each
     sub-agent already has."""
@@ -342,9 +307,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     not total ones. Defaults to `2` (pydantic-ai's per-tool default is `1`) so a
     repeated flaky sub-agent does not abort the parent run on its first repeat;
     set `None` to inherit the parent agent's default tool retries instead."""
-
-    tool_retries: int | None | _Unset = field(default=_UNSET, repr=False)
-    """Deprecated: renamed to `max_retries`."""
 
     contain_errors: bool = False
     """Default for `SubAgent.contain_errors`: whether an unexpected sub-agent crash
@@ -404,8 +366,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     over, so this capability has to be bound to the `Agent` itself; passing it to `run()`
     raises a `UserError` when the run starts.
 
-    `inherit_tools` does not apply to `self`, whose tools are already the parent's. The
-    delegate can delegate in turn, up to `max_depth`."""
+    The delegate can delegate in turn, up to `max_depth`."""
 
     max_depth: int = DEFAULT_MAX_DEPTH
     """How many levels a delegation tree may have, counting the top-level run as the first.
@@ -431,10 +392,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     )
     """Operator disk delegates built so far, shared with every per-run copy. A definition is built once, so
     runs over unchanged files reuse the same agents and `tool_resolver` is not asked again."""
-
-    _warned_host_folders: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
-    """Whether the no-longer-read host folder warning was given, shared with every per-run copy so it
-    is given once per instance rather than once per run."""
 
     _run_toolset: SubAgentToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """This run's delegate toolset, on a per-run copy only. Built once per run, so every step of the
@@ -483,39 +440,13 @@ class SubAgents(AbstractCapability[AgentDepsT]):
 
     `False` for the whole of a run recorded before over-budget calls were refused in workflow code, so that run keeps
     running the delegate tool's durable unit and refusing inside it, as its recorded history expects."""
-    _calls: Counter[str] = field(default_factory=Counter[str], init=False, repr=False, compare=False)
-    """This run's delegations by sub-agent name, on the instance `for_run` returns. Backs `SubAgent.max_calls`.
-
-    Charged and refunded by the `CountedDelegations` wrapper `get_toolset` returns, which runs in workflow code under
-    durable execution, so a durable engine rebuilds the counts when it replays the run, and none are left on a worker."""
 
     _counted_toolset: CountedDelegations[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
-    """The toolset `get_toolset` last returned, wrapped to count against `_calls`."""
+    """The toolset `get_toolset` last returned, wrapped to count against each delegate's `max_calls`."""
 
-    _created: dict[str, dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]] = field(
-        default_factory=dict[str, 'dict[str, tuple[DynamicAgentSpec, SubAgent[AgentDepsT]]]'],
-        init=False,
-        repr=False,
-        compare=False,
-    )
-    """Run-scoped sub-agents created with `create_agent` (run_id -> name -> spec and sub-agent), shared with the
-    toolset and cleared per run in `wrap_run`."""
+    _run_delegations: ClassVar[CapabilityState[RunDelegations]] = CapabilityState(RunDelegations)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.tool_retries, _Unset):
-            if self.max_retries != _DEFAULT_MAX_RETRIES:
-                raise TypeError('Pass `max_retries` only: `tool_retries` is its deprecated name.')
-            warn_argument_renamed('SubAgents', 'tool_retries', 'max_retries', stacklevel=4)
-            self.max_retries, self.tool_retries = self.tool_retries, _UNSET
-        if self.inherit_tools:
-            warnings.warn(
-                '`SubAgents(inherit_tools=True)` is deprecated and will be removed in a future release. It passes '
-                "only the parent's own tools, not those of its capabilities. Bind required tools directly to "
-                'explicit sub-agents, use `include_self=True` to delegate to a fresh run of the agent with all '
-                'of its tools and capabilities, or use `tool_resolver` to give disk-loaded agents tools.',
-                category=HarnessDeprecationWarning,
-                stacklevel=stacklevel_past_positional_shim(3),
-            )
         self._workspace = secondary_workspace(self.workspace, 'SubAgents')
         if self.deferred_state_store is not None:
             self._deferred_state_store = self.deferred_state_store
@@ -680,7 +611,8 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """
         if at_max_depth(self.max_depth):
             return replace_no_init(self, _delegation_off=True)
-        run = replace_no_init(self, _calls=Counter[str]())
+        # Workers also reconstruct this copy. Only the workflow wrapper can read the run's counters.
+        run = replace_no_init(self, _counted_toolset=None)
         if self._needs_replay_patch(ctx, _REFUSAL_PATCH):
             run._refuse_in_workflow = await replay_patched(ctx, _REFUSAL_PATCH)
         if self.agent_folders is None:
@@ -698,14 +630,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if workspace is None:
             if isinstance(folders, str) and not ctx.workspace.attached:
                 # Convention discovery: a run with no workspace has no project to look in.
-                await self._warn_host_folder_ignored(folders, [await anyio.Path.cwd(), await anyio.Path.home()])
                 return
             require_workspace(ctx.workspace, 'SubAgents', ctx.messages)
             workspace = ctx.workspace
-            home = await anyio.Path.home()
-            if isinstance(folders, str) and str(home) != await workspace.working_dir():
-                # Earlier releases also read the home folder, which the run's workspace does not reach.
-                await self._warn_host_folder_ignored(folders, [home])
         definitions, lowered = await load_definitions(
             workspace, folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders]
         )
@@ -758,53 +685,76 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             self._user_listings.enqueue_missing(ctx)
         return request_context
 
-    async def _warn_host_folder_ignored(self, name: str, roots: Sequence[anyio.Path]) -> None:
-        """Earlier releases read this folder under `roots` on this machine; say so once rather than drop it silently."""
-        if self._warned_host_folders:
-            return
-        for root in roots:
-            for hidden in ('.agents', '.claude'):
-                folder = root / hidden / name
-                if await folder.is_dir():
-                    self._warned_host_folders.add(str(folder))
-                    warnings.warn(
-                        f'`SubAgents` did not load the agent definitions in `{folder}`: definitions are now read '
-                        'through a workspace only. Pass '
-                        f'`SubAgents(workspace=LocalWorkspaceBackend({str(root)!r}))` to keep loading them, or '
-                        '`agent_folders=None` to turn discovery off.',
-                        category=HarnessDeprecationWarning,
-                        stacklevel=2,
-                    )
-                    return
-
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run the parent agent, then drop the agents this run created so they don't accumulate.
+        """Run the parent agent with its task owner.
 
         With `task_control` set, the run gets a `DelegationTasks` owner unless the application bound one, and
-        the task events of its children are published into its event stream.
+        the task events of its children are published into its event stream. A copy loaded mid-run with
+        `defer_loading=True` gets the same in `on_activate`.
+        """
+        self._run_delegations(ctx).held_by_run = True
+        async with AsyncExitStack() as stack:
+            await self._set_up_run(ctx, stack, isolated)
+            return await handler()
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Set up a copy loaded mid-run with `defer_loading=True` as `wrap_run` sets up one active from the start.
+
+        Under durable execution a copy loaded mid-run isn't set up, as before it could be: a run an engine recorded
+        then replays the same way.
+        """
+        scope = self._run_delegations(ctx)
+        if scope.held_by_run or ctx.in_durable_context:
+            return
+        # The task events it publishes are the run's, not those of the `load_capability` call that loaded it.
+        run_ctx = dataclasses.replace(ctx, tool_call_id=None, tool_name=None)
+        async with AsyncExitStack() as stack:
+            await self._set_up_run(run_ctx, stack, lambda _owner: nullcontext())
+            scope.stack = stack.pop_all()
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Undo what `on_activate` set up, stopping any task still running, at the run's end or the copy's unload."""
+        scope = self._run_delegations(ctx)
+        stack, scope.stack = scope.stack, None
+        if stack is not None:
+            await stack.aclose()
+
+    async def _set_up_run(
+        self,
+        ctx: RunContext[AgentDepsT],
+        stack: AsyncExitStack,
+        bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
+    ) -> None:
+        """Set up what the run needs until `stack` closes.
+
+        With `task_control` set, the run gets an owner of its own unless the application bound one or the run is a
+        task, and the task events of its children are published into its event stream. The run's tools read that
+        owner from the run's state, and a task's run reads its owner and task from the `DelegationReports` its delegate
+        tool passed it. `bind` also binds the run's owner, or none, to the execution context, for
+        `DelegationTasks.current()`: `wrap_run` does, around the run, while `on_activate` can't, since its context
+        doesn't last until `on_deactivate`.
         """
         if self.include_self:
             self._require_bound_to(ctx.agent)
-        try:
-            owner = DelegationTasks.current()
-            if ctx.in_durable_context:
-                self._require_durable_support(ctx, owner)
-            task = owner.delegation_of(ctx.run_id) if owner is not None else None
-            if self.task_control is None or self._delegation_off:
-                return await self._run_plain(ctx, handler, owner, task)
-            self._require_single(ctx)
-            if owner is not None and task is not None:
-                with owner.publishing(conversation_id=task.conversation_id, parent_id=task.id, emit=ctx.emit):
-                    return await handler()
-            if owner is not None and DelegationTasks.child_id() is None and not run_owned(owner):
-                # A run of the application that bound the owner.
-                conversation_id = ctx.conversation_id or ctx.run_id or ''
-                with owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit):
-                    return await handler()
+        task = task_handle(ctx)
+        owner = task.owner if task is not None else DelegationTasks.current()
+        if ctx.in_durable_context:
+            self._require_durable_support(ctx, owner)
+        if self.task_control is None or self._delegation_off:
+            self._set_up_plain(ctx, stack, bind, owner, task)
+            return
+        self._require_single(ctx)
+        if task is not None:
+            stack.enter_context(
+                task.owner.publishing(conversation_id=task.conversation_id, parent_id=task.task_id, emit=ctx.emit)
+            )
+        elif owner is not None and DelegationTasks.child_id() is None and not run_owned(owner):
+            # A run of the application that bound the owner.
+            conversation_id = ctx.conversation_id or ctx.run_id or ''
+            stack.enter_context(owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit))
+        else:
             # Any other run, including one that a tool starts, gets an owner of its own.
-            return await self._run_owned(ctx, handler)
-        finally:
-            self._created.pop(ctx.run_id or '', None)
+            await self._open_owner(ctx, stack, bind)
 
     def _require_durable_support(self, ctx: RunContext[AgentDepsT], owner: DelegationTasks | None) -> None:
         if self.forward_deferred_calls:
@@ -827,46 +777,59 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'owner.'
             )
 
-    async def _run_plain(
+    def _set_up_plain(
         self,
         ctx: RunContext[AgentDepsT],
-        handler: WrapRunHandler,
+        stack: AsyncExitStack,
+        bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
         owner: DelegationTasks | None,
-        task: DelegationTask | None,
-    ) -> AgentRunResult[Any]:
-        """Run without task control, as without an owner unless the application bound one or the run is a task."""
+        task: DelegationReports | None,
+    ) -> None:
+        """Set up a run without task control, as without an owner unless the application bound one or it's a task."""
         if owner is None or not run_owned(owner):
-            return await handler()
+            return
         if task is None:
             # A run that a tool of a task-control run started is none of that run's business.
-            with isolated(None):
-                return await handler()
+            stack.enter_context(bind(None))
+            return
         # A task of a task-control run: its delegations' start and end events go to its event stream.
-        with owner.publishing(conversation_id=task.conversation_id, parent_id=task.id, emit=ctx.emit):
-            return await handler()
+        stack.enter_context(
+            owner.publishing(conversation_id=task.conversation_id, parent_id=task.task_id, emit=ctx.emit)
+        )
 
-    async def _run_owned(self, ctx: RunContext[AgentDepsT], handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Run with an owner of the run's own, which stops every task still running when the run ends."""
-        owner = DelegationTasks(max_depth=self.max_depth)
+    async def _open_owner(
+        self,
+        ctx: RunContext[AgentDepsT],
+        stack: AsyncExitStack,
+        bind: Callable[[DelegationTasks | None], AbstractContextManager[None]],
+    ) -> None:
+        """Give the run an owner of its own, which stops every task still running when `stack` closes."""
+        owner = await DelegationTasks._open_for_run(stack, max_depth=self.max_depth)  # pyright: ignore[reportPrivateUsage]
         conversation_id = ctx.conversation_id or ctx.run_id or ''
         # A question waits for an answer, so the model sees it at its next request. Durable tasks ask none, and their
         # reports wait for the run to go idle, a point that replay reaches again however fast a recorded task returns.
         priority: Literal['asap', 'when_idle'] = 'when_idle' if ctx.in_durable_context else 'asap'
-        async with owner.opened():
-            with (
-                isolated(owner),
-                owner.receiving(
-                    conversation_id=conversation_id,
-                    parent_id=None,
-                    enqueue=lambda part: enqueue_while_open(ctx, part, priority=priority),
-                ),
-                owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit),
-            ):
-                token = RUN_OWNER.set((ctx.run_id or '', owner))
-                try:
-                    return await handler()
-                finally:
-                    RUN_OWNER.reset(token)
+        stack.enter_context(bind(owner))
+        stack.enter_context(
+            owner.receiving(
+                conversation_id=conversation_id,
+                parent_id=None,
+                enqueue=lambda part: enqueue_while_open(ctx, part, priority=priority),
+            )
+        )
+        stack.enter_context(owner.publishing(conversation_id=conversation_id, parent_id=None, emit=ctx.emit))
+        scope = self._run_delegations(ctx)
+        scope.owner = owner
+        stack.callback(setattr, scope, 'owner', None)
+
+    def _tasks_of(self, ctx: RunContext[AgentDepsT]) -> DelegationTasks | None:
+        """The owner this run's delegations go to, as the delegate tool finds it.
+
+        Only a `SubAgents` with `task_control` opens one for the run, and its tools run in workflow code, which can read
+        the run's state, so any other doesn't read it: its delegate tool may run in a durable unit, which can't.
+        """
+        opened = None if self.task_control is None else lambda: self._run_delegations(ctx).owner
+        return tasks_of_run(ctx, opened)[0]
 
     def _require_single(self, ctx: RunContext[AgentDepsT]) -> None:
         """Refuse an agent where two `SubAgents` would register the same task-control tools."""
@@ -1014,9 +977,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         if toolset is None:
             return None
         counted = self._counted_toolset
-        if counted is None or counted.delegates is not toolset or counted.counts is not self._calls:
+        if counted is None or counted.delegates is not toolset:
             counted = self._counted_toolset = CountedDelegations(
-                toolset, delegates=toolset, counts=self._calls, refuse_in_workflow=self._refuse_in_workflow
+                toolset,
+                delegates=toolset,
+                run_delegations=self._run_delegations,
+                refuse_in_workflow=self._refuse_in_workflow,
             )
         return counted
 
@@ -1026,7 +992,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         return SubAgentToolset(
             agents=self._by_name,
             forward_usage=self.forward_usage,
-            inherit_tools=self.inherit_tools,
             shared_capabilities=self.shared_capabilities,
             event_stream_handler=self.event_stream_handler,
             tool_name=self.tool_name,
@@ -1038,7 +1003,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             id=self.id,
             task_control=self.task_control,
             dynamic_agents=self.dynamic_agents,
-            created=self._created,
+            _run_delegations=self._run_delegations,
             workspace_resolver=self.workspace_resolver,
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,

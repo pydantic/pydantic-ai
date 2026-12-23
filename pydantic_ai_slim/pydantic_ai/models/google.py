@@ -17,6 +17,11 @@ from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
 from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, files_outside_media_types
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
+from .._http import (
+    LegacyHTTPStatusError as _LegacyHTTPStatusError,
+    LegacyTimeoutException as _LegacyTimeoutException,
+    LegacyTransportError as _LegacyTransportError,
+)
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
 from ..exceptions import (
@@ -173,7 +178,6 @@ from . import _google_computer
 
 if TYPE_CHECKING:
     from .batch import Batch, BatchRequest, BatchResult, BatchResultStatus, EncodedBatchRequest
-
 
 _FILE_SEARCH_QUERY_PATTERN = re.compile(r'file_search\.query\(query=(["\'])((?:\\.|(?!\1)[^\\])*)\1\)')
 
@@ -449,10 +453,14 @@ def _resolve_google_cloud_service_tier(model_settings: GoogleModelSettings) -> G
     return 'pt_then_on_demand'
 
 
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google.genai` lets through unwrapped too.
+# TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
 _MAPPED_API_ERRORS = (
     errors.APIError,
     httpx2.TransportError,
     httpx2.HTTPStatusError,
+    _LegacyTransportError,
+    _LegacyHTTPStatusError,
     GoogleAuthTransportError,
     GoogleAuthRefreshError,
 )
@@ -479,13 +487,15 @@ def _map_api_error(
     e: errors.APIError
     | httpx2.TransportError
     | httpx2.HTTPStatusError
+    | _LegacyTransportError
+    | _LegacyHTTPStatusError
     | GoogleAuthTransportError
     | GoogleAuthRefreshError,
     model_name: str,
     model_id_namespace: str = 'google',
 ) -> ModelAPIError:
     """Map a `google.genai` API error or a transport failure to the pydantic-ai exception to raise in its place."""
-    if isinstance(e, httpx2.HTTPStatusError):
+    if isinstance(e, httpx2.HTTPStatusError | _LegacyHTTPStatusError):
         # A retrying transport raises this for a status it gave up on, and `google.genai` lets it through unwrapped.
         body, status, message = _model_errors.google_transport_error_fields(e.response)
         return _http_error(
@@ -497,9 +507,9 @@ def _map_api_error(
             body=body,
             headers=dict(e.response.headers),
         )
-    if isinstance(e, httpx2.TransportError):
+    if isinstance(e, httpx2.TransportError | _LegacyTransportError):
         # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
-        timeout = isinstance(e, httpx2.TimeoutException)
+        timeout = isinstance(e, httpx2.TimeoutException | _LegacyTimeoutException)
         return _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout)
     if isinstance(e, (GoogleAuthTransportError, GoogleAuthRefreshError)):
         return _map_google_credential_error(model_name, e)
