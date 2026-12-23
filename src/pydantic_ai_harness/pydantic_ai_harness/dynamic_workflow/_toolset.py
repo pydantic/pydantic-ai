@@ -31,6 +31,7 @@ from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature, _is_python_identifier  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
+    CompactionSurvival,
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -508,11 +509,19 @@ def _render_catalog(catalog: Mapping[str, WorkflowAgent[AgentDepsT]], *, max_age
 
 
 @dataclass(kw_only=True)
-class AgentRevealPart(InstructionCapabilityPart, namespace='dynamic_workflow', name='agent_reveal'):
+class AgentRevealPart(
+    InstructionCapabilityPart,
+    namespace='dynamic_workflow',
+    name='agent_reveal',
+    compaction_survival=CompactionSurvival(keep_latest_by=('tool_name', 'agent_name'), lifetime='run'),
+):
     """The notice `DynamicWorkflow` enqueues when `reveal_permanently()` makes a sub-agent callable mid-run.
 
     Its text carries the new function's signature, so the `run_workflow` description stays frozen and the prompt-cache
     prefix doesn't move. Find announcements in history by this type.
+
+    A compaction in the run that revealed the sub-agent adds the latest announcement of it again; a later run lists the
+    sub-agent in the tool description, so the announcement survives only its run.
     """
 
     tool_name: str

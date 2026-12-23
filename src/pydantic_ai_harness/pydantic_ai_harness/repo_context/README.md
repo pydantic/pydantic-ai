@@ -254,7 +254,9 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
 - An ancestor's or extra source's file below `'operator'` is sent as a
   `ContextFilePart` with the run's first request: repository data on
   the user channel, with a note saying who wrote it. It's sent again when its
-  text changed, and put back on the next request when a compaction drops it.
+  text changed. A compaction during the run puts it back where the compaction
+  records what it dropped, and one in a later run, or a history processor that
+  drops it, has it sent again with the next request.
 - When the workspace or an `authority` mapping entry puts any file in the working
   directory below `'operator'`, or the walk-up loads an instruction file below
   it, the instructions leave out the sentence on how nested
