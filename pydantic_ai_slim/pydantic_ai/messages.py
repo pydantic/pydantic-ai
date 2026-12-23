@@ -6511,6 +6511,21 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return self.content
 
+    def frame_overhead(self) -> int:
+        """The number of characters the frame around this part's content adds when it reaches the model.
+
+        That's the `<pyai:data>` opening tag with its attributes, its closing tag, and the line breaks that put a
+        multi-line body on lines of its own. The note isn't counted: it goes in a message of its own.
+
+        A capability that sizes the text it records to a budget, such as a memory snapshot within a token limit,
+        subtracts this rather than a copy of the frame that drifts when the frame changes. To measure it before the
+        content is known, build the part with the attribute values it will carry and a placeholder body: one with a
+        line break for multi-line content, as the line breaks around the body depend on it.
+        """
+        from ._capability_parts import data_frame_overhead
+
+        return data_frame_overhead(self)
+
 
 @dataclass(repr=False, kw_only=True)
 class InstructionCapabilityPart(CapabilityPart, _register=False):
