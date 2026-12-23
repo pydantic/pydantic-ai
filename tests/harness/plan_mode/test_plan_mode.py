@@ -69,6 +69,7 @@ from pydantic_ai_harness.plan_mode import (
     plan_approval_requests,
     plan_mode_guards,
 )
+from pydantic_ai_harness.plan_mode._capability import _PlanApprovedForRunPart  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.planning import InMemoryPlanStore
 from pydantic_ai_harness.sub_agents import DelegationTasks, SubAgent, SubAgents, TaskControl
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
@@ -565,10 +566,15 @@ async def test_planning_merges_with_existing_planning_store(tmp_path: Path) -> N
 
 
 async def test_on_approve_and_active_function(tmp_path: Path) -> None:
-    # 1. An async `on_approve` clears the state `active` reads. Setting it again later in the same run leaves plan mode
-    # off for the rest of that run; the next run switches it on again.
+    # 1. An async `on_approve` clears the state `active` reads, so the approval isn't latched: setting it again later in
+    # the same run switches plan mode back on from the next model request, and it stays on in the next run.
     state = {'active': True}
     events: list[str] = []
+
+    def replan() -> str:
+        # Stands in for the user switching plan mode back on in the application's UI.
+        state['active'] = True
+        return 'replanning'
 
     async def on_approve_async(ctx: RunContext[None]) -> None:
         events.append(f'approved:{ctx.run_id is not None}')
@@ -589,15 +595,17 @@ async def test_on_approve_and_active_function(tmp_path: Path) -> None:
         if step == 2:
             return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'a.txt', 'content': 'ok'})])
         if step == 3:
-            state['active'] = True
-            return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'b.txt', 'content': 'ok'})])
-        if step == 5:
+            return ModelResponse(parts=[ToolCallPart('replan', {})])
+        if step == 4:
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'b.txt', 'content': 'blocked'})])
+        if step == 7:
             return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'c.txt', 'content': 'blocked'})])
         return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent(
         FunctionModel(respond),
         deps_type=type(None),
+        tools=[Tool(replan)],
         capabilities=[
             LocalWorkspace(tmp_path),
             FileSystem(),
@@ -606,18 +614,22 @@ async def test_on_approve_and_active_function(tmp_path: Path) -> None:
         ],
     )
     result = await agent.run('go')
-    assert [part.outcome for part in _returns(result.all_messages())] == ['success', 'success', 'success']
-    assert _plan_mode_records(result.all_messages()) == [_LOADED, _UNLOADED]
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'success', 'success', 'denied']
+    assert 'file writes are disabled' in str(returns[3].content)
+    assert _plan_mode_records(result.all_messages()) == [_LOADED, _UNLOADED, _LOADED]
+    assert _approval_latches(result.all_messages()) == []
     assert events == ['approved:True']
-    assert (tmp_path / 'b.txt').read_text() == 'ok'
+    assert (tmp_path / 'a.txt').read_text() == 'ok'
+    assert not (tmp_path / 'b.txt').exists()
 
-    step = 4
+    step = 6
     followup = await agent.run('again', message_history=result.all_messages())
     assert [part.outcome for part in _returns(followup.new_messages())] == ['denied']
-    assert _plan_mode_records(followup.new_messages()) == [_LOADED]
+    assert _plan_mode_records(followup.new_messages()) == []
     assert not (tmp_path / 'c.txt').exists()
 
-    # 2. A sync observer that leaves `active` returning `True` still ends plan mode for the rest of the run.
+    # 2. A sync observer that leaves `active` returning `True` ends plan mode for the rest of the run, as recorded.
     observed: list[str] = []
     observer_agent = Agent(
         _calls(
@@ -635,8 +647,19 @@ async def test_on_approve_and_active_function(tmp_path: Path) -> None:
     result2 = await observer_agent.run('go')
     assert [part.outcome for part in _returns(result2.all_messages())] == ['success', 'success']
     assert _plan_mode_records(result2.all_messages()) == [_LOADED, _UNLOADED]
+    assert _approval_latches(result2.all_messages()) == [result2.run_id]
     assert observed == ['seen']
     assert (tmp_path / 'd.txt').read_text() == 'allowed'
+
+
+def _approval_latches(messages: Sequence[ModelMessage]) -> list[str | None]:
+    """The run of each approval in `messages` that keeps plan mode off for the rest of its run."""
+    return [
+        part.run_id
+        for message in messages
+        for part in message.parts
+        if isinstance(part, _PlanApprovedForRunPart) and part.kind == 'plan_mode.plan_approved_for_run'
+    ]
 
 
 @pytest.mark.parametrize('plan_first', [True, False])
@@ -1214,6 +1237,53 @@ async def test_static_plan_mode_approval_survives_compaction(tmp_path: Path) -> 
     )
     other_conv = await other_conv_agent.run('new task', conversation_id='conv-2')
     assert _returns(other_conv.all_messages())[-1].outcome == 'denied'
+    assert not (tmp_path / 'third.txt').exists()
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction drops earlier messages mid-run')
+async def test_active_function_approval_stays_latched_across_compaction_in_its_run(tmp_path: Path) -> None:
+    """An approval that leaves `active` returning `True` keeps plan mode off for its run, even once compacted away."""
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    def agent_calling(*calls: tuple[str, Mapping[str, object]]) -> Agent[None, str]:
+        return Agent(
+            _calls(*calls),
+            deps_type=type(None),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(),
+                CompactionThreshold(tokens=1),
+                SlidingWindowCompaction(keep_messages=1),
+                PlanMode(active=lambda _ctx: True, planning=False),
+                HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+            ],
+        )
+
+    result = await agent_calling(
+        (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'Step 1'}),
+        ('write_file', {'path': 'first.txt', 'content': 'ok'}),
+        ('write_file', {'path': 'second.txt', 'content': 'ok'}),
+    ).run('plan and start')
+    assert result.output == 'done'
+    messages = result.all_messages()
+    # Compaction dropped the `exit_plan_mode` exchange, but added the approval's record again, so plan mode stayed off.
+    assert not any(part.tool_kind == EXIT_PLAN_MODE_KIND.id for part in _returns(messages))
+    assert all(part.outcome == 'success' for part in _returns(messages))
+    assert _approval_latches(messages) == [result.run_id]
+    assert _plan_mode_records(messages)[-1] == _UNLOADED
+    assert (tmp_path / 'first.txt').read_text() == 'ok'
+    assert (tmp_path / 'second.txt').read_text() == 'ok'
+
+    # The record lasts only its run: the next run follows `active` and switches plan mode on again.
+    followup = await agent_calling(('write_file', {'path': 'third.txt', 'content': 'blocked'})).run(
+        'continue', message_history=messages
+    )
+    [denied] = _returns(followup.new_messages())
+    assert denied.outcome == 'denied'
+    assert 'file writes are disabled' in str(denied.content)
     assert not (tmp_path / 'third.txt').exists()
 
 

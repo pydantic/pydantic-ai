@@ -92,7 +92,9 @@ plan_mode = PlanMode(
 )
 ```
 
-`PlanMode` reads the function as each run starts and before each model request, switching plan mode on while it returns `True` and off while it returns `False`. A change reaches the next model request: the tool calls of a response the model was already answering run as before. After an approval, plan mode stays off for the rest of that run, even while the function still returns `True`.
+`PlanMode` reads the function as each run starts and before each model request, switching plan mode on while it returns `True` and off while it returns `False`. Switching it off reaches the next model request: the tool calls of a response the model was already answering still run under plan mode. Switching it on denies right away: until plan mode loads, a tool call made while the function returns `True`, such as one of the response it started returning `True` during, is denied as plan mode would deny it.
+
+An approval switches plan mode off. If the function still returns `True` once `on_approve` has run, plan mode stays off for the rest of that run, compaction included, and the next run switches it on again. If `on_approve` made it return `False`, as `leave_plan_mode` above does, plan mode switches back on when the function next returns `True`, in the same run too.
 
 `PlanMode` orders itself outside [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) so active plan-mode denials happen before permission prompts, and normal permissions take over automatically once approved.
 
