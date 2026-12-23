@@ -34,6 +34,7 @@ from pydantic_ai_harness._shell_command import (
 from pydantic_ai_harness._typeguards import is_mapping, is_tool_return
 from pydantic_ai_harness._warn import warn_deferred_control
 from pydantic_ai_harness.file_system._tool_kinds import EDIT_FILE_KIND, WRITE_FILE_KIND
+from pydantic_ai_harness.permissions._capability import _GIT_GLOBAL_OPTIONS, _command_readings  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_harness.require_verification._events import CompletionUnverifiedEvent
 from pydantic_ai_harness.shell._jobs import EXIT_CODE_METADATA_KEY, metadata_exit_code
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -295,7 +296,9 @@ class RequireVerification(AbstractCapability[AgentDepsT]):
 
     def _is_edit_command(self, command: str) -> bool:
         unquoted = _QUOTED.sub('', command)
-        return any(pattern.search(unquoted) for pattern in self._edit)
+        # `git -C sub reset --hard` runs `git reset`, so the edit patterns also see the command without git's options.
+        readings = _command_readings(unquoted, (('git', _GIT_GLOBAL_OPTIONS),))
+        return any(pattern.search(reading) for reading in readings for pattern in self._edit)
 
     def _record_command(
         self, ledger: _Ledger, command: str, edits_before: int | None, result: object, *, background: bool

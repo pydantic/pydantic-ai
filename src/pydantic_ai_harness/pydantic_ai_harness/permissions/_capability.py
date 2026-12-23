@@ -117,10 +117,17 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command,
-ignoring case, and again with the options `git` takes before its subcommand removed, so `git -C repo push` asks.
-A command in a form that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can
-still hide the subcommand. A program's name may end in a Windows suffix such as `.exe`, or be quoted, as in
-`git.exe push`."""
+ignoring case, and again with the options `git` and the install programs take before their subcommands removed, so
+`git -C repo push` and `npm --prefix /tmp install left-pad` ask. A command in a form that removal does not follow,
+such as an unquoted `$(git rev-parse --show-toplevel)` value, can still hide the subcommand. A program's name may
+end in a Windows suffix such as `.exe`, or be quoted, as in `git.exe push`."""
+
+_SHELL_WORDS = (
+    r"""[^\s"'\\;&|<>]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*'""",
+    r"""[^\s"';&|<>]|"[^"]*"|'[^']*'""",
+)
+"""One shell word under two readings of a backslash: escaping the next character, as POSIX shells do, and part of a
+value, as in the Windows path `C:\\repo\\`. Every repeat in a word is possessive, so a word has one reading."""
 
 _GIT_VALUE_OPTIONS = r'-[Cc]|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
 """The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
@@ -129,17 +136,178 @@ _GIT_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bgit{_PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in (
-        r"""[^\s"'\\;&|<>]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*'""",
-        r"""[^\s"';&|<>]|"[^"]*"|'[^']*'""",
-    )
+    for part in _SHELL_WORDS
 )
 """`git` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
 
-The first pattern reads a backslash as escaping the next character, as POSIX shells do, and the second as part of a
-value, as in the Windows path `C:\\repo\\`. Any other option counts as taking no value, and `.git` is a folder, not
-the program. Every repeat is possessive, so each word has one reading and a command is read once, in linear time.
+Any other option counts as taking no value, and `.git` is a folder, not the program. Every repeat is possessive,
+so each word has one reading and a command is read once, in linear time.
 """
+
+_PIP_VALUE_OPTIONS = (
+    r'--(?:python|log|keyring-provider|proxy|retries|timeout|exists-action|trusted-host|cert|client-cert|'
+    r'cache-dir|use-feature|use-deprecated|resume-retries)'
+)
+"""`pip`'s general options before its subcommand whose value is the next word, as in `--python /path/to/python`."""
+_PIP_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bpip3?{_PROGRAM_END})(?:\s++(?:(?:{_PIP_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`pip` (and `pip3`) and one or more options before `install`, each with its value when it takes one."""
+
+_NPM_VALUE_OPTIONS = (
+    r'-C|-L|--(?:prefix|location|cache|registry|userconfig|globalconfig|proxy|https-proxy|noproxy|cafile|cert|'
+    r'key|ca|loglevel|workspace|include|omit|only|tag|before|tmp|save-prefix|fetch-retries|fetch-retry-factor|'
+    r'fetch-retry-mintimeout|fetch-retry-maxtimeout|fetch-timeout|maxsockets|otp|editor|shell|script-shell)'
+)
+"""`npm`'s config options before its subcommand whose value is the next word, as in `--prefix /tmp` or `-C /tmp`."""
+_NPM_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bnpm{_PROGRAM_END})(?:\s++(?:(?:{_NPM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`npm` and one or more options before `install` or `add`, each with its value when it takes one."""
+
+_PNPM_VALUE_OPTIONS = (
+    r'-C|-F|--(?:dir|filter|store-dir|state-dir|npmrc-auth-file|userconfig|workspace-packages|registry|'
+    r'https-proxy|http-proxy|no-proxy|reporter|loglevel|filter-prod|test-pattern|changed-files-ignore-pattern|'
+    r'workspace-concurrency|env-file)'
+)
+"""`pnpm`'s rc-options before its subcommand whose value is the next word, as in `--dir /tmp` or `-F pkg`."""
+_PNPM_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bpnpm{_PROGRAM_END})(?:\s++(?:(?:{_PNPM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`pnpm` and one or more options before `install` or `add`, each with its value when it takes one."""
+
+_YARN_VALUE_OPTIONS = (
+    r'--(?:cache-folder|cwd|global-folder|https-proxy|link-folder|modules-folder|mutex|network-concurrency|'
+    r'network-timeout|otp|preferred-cache-folder|proxy|registry|use-yarnrc)'
+)
+"""`yarn`'s options before its subcommand whose value is the next word, as in `--cwd /tmp`."""
+_YARN_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\byarn{_PROGRAM_END})(?:\s++(?:(?:{_YARN_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`yarn` and one or more options before `install` or `add`, each with its value when it takes one."""
+
+_GEM_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bgem{_PROGRAM_END})(?:\s++(?:(?:--config-file)\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`gem` and one or more options before `install`, each with its value when it takes one.
+
+`--config-file` is `gem`'s only common option taking a separate value; `--install-dir`, `--user-install` and
+`-v VERSION` come after `install`.
+"""
+
+_CARGO_VALUE_OPTIONS = r'-[ZC]|--(?:color|config|explain)'
+"""`cargo`'s options before its subcommand whose value is the next word, as in `--color always` or `-Z flag`."""
+_CARGO_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bcargo{_PROGRAM_END})(?:\s++(?:\+(?:{part})++|(?:{_CARGO_VALUE_OPTIONS})\s++(?:{part})++|'
+        rf'-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`cargo`, its `+toolchain` word and options before `install`, each option with its value when it takes one."""
+
+_BREW_GLOBAL_OPTIONS = tuple(
+    re.compile(rf'((?<!\.)\bbrew{_PROGRAM_END})(?:\s++-(?:{part})++)++\s*+', re.IGNORECASE) for part in _SHELL_WORDS
+)
+"""`brew` and one or more dash options before `install`; `brew` takes no option value before its subcommand.
+
+Its `--prefix`, `--cellar` and `--cache` words are info commands taking no value, and its other options follow
+the subcommand.
+"""
+
+_APT_VALUE_OPTIONS = (
+    r'-[octaPS]|--(?:option|config-file|target-release|default-release|host-architecture|build-profiles|'
+    r'snapshot|comment|cli-version)'
+)
+"""`apt`'s and `apt-get`'s options before their subcommand whose value is the next word, as in `-o k=v`."""
+_APT_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bapt{_PROGRAM_END})(?:\s++(?:(?:{_APT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`apt` and one or more options before `install`, each with its value when it takes one."""
+_APT_GET_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\bapt-get{_PROGRAM_END})(?:\s++(?:(?:{_APT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`apt-get` and one or more options before `install`, each with its value when it takes one."""
+
+_UV_VALUE_OPTIONS = r'--(?:cache-dir|color|allow-insecure-host|directory|project|config-file)'
+"""`uv`'s global options before its subcommand whose value is the next word, as in `--directory pkg`."""
+_UV_GLOBAL_OPTIONS = tuple(
+    re.compile(
+        rf'((?<!\.)\buv{_PROGRAM_END})(?:\s++(?:(?:{_UV_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        re.IGNORECASE,
+    )
+    for part in _SHELL_WORDS
+)
+"""`uv` and one or more options before `add`, `pip install` or `tool install`, each with its value when it takes
+one."""
+
+_GLOBAL_OPTIONS_BY_PROGRAM: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    ('git', _GIT_GLOBAL_OPTIONS),
+    ('pip', _PIP_GLOBAL_OPTIONS),
+    ('npm', _NPM_GLOBAL_OPTIONS),
+    ('pnpm', _PNPM_GLOBAL_OPTIONS),
+    ('yarn', _YARN_GLOBAL_OPTIONS),
+    ('gem', _GEM_GLOBAL_OPTIONS),
+    ('cargo', _CARGO_GLOBAL_OPTIONS),
+    ('brew', _BREW_GLOBAL_OPTIONS),
+    ('apt', _APT_GLOBAL_OPTIONS),
+    ('apt-get', _APT_GET_GLOBAL_OPTIONS),
+    ('uv', _UV_GLOBAL_OPTIONS),
+)
+"""Each program whose options before its subcommand are read out, with the patterns that match them, in both
+readings of a backslash."""
+
+
+def _command_readings(command: str, programs: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...]) -> tuple[str, ...]:
+    """The command as written, and with each named program's pre-subcommand options removed.
+
+    Only a program the command names, ignoring case, is read out. Each match is replaced by the program name and
+    one space, so what follows the options stays a word of its own, as in `git -C repo"push`.
+    """
+    lowered = command.lower()
+    return tuple(
+        dict.fromkeys(
+            (
+                command,
+                *(
+                    options.sub(r'\1 ', command)
+                    for name, patterns in programs
+                    if name in lowered
+                    for options in patterns
+                ),
+            )
+        )
+    )
+
 
 _REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 _TOOL_REVIEW_REASON = 'Auto mode asks about this tool call: no rule allows it, and no review cleared it.'
@@ -388,11 +556,13 @@ class Permissions(AbstractCapability[AgentDepsT]):
     Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
     asks like `git push`.
 
-    Each is also searched for in the command with the options `git` takes before its subcommand removed, so
-    `git -C repo push` asks like `git push`. A command in a form that removal does not follow, such as an unquoted
-    `$(git rev-parse --show-toplevel)` value, can still hide the subcommand. A pattern that exempts a spelling with a
-    negative lookahead, such as `^(?!git -C repo status$).+`, does not exempt the command without the options, so that
-    command asks.
+    Each is also searched for in the command with the options `git` and the install programs (`pip`, `npm`,
+    `pnpm`, `yarn`, `gem`, `cargo`, `brew`, `apt`, `apt-get`, `uv`) take before their subcommands removed, so
+    `git -C repo push` asks like `git push` and `npm --prefix /tmp install left-pad` asks like `npm install`. An
+    option outside the listed value-taking options for its program counts as taking no value. A command in a form
+    that removal does not follow, such as an unquoted `$(git rev-parse --show-toplevel)` value, can still hide the
+    subcommand. A pattern that exempts a spelling with a negative lookahead, such as `^(?!git -C repo status$).+`,
+    does not exempt the command without the options, so that command asks.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
@@ -891,9 +1061,10 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if mode == 'read-only' and not allowed:
             reason = f'{label} asks before every {what}.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
-        # `git -C repo --no-pager push` runs `git push`, so each pattern also sees the command without those options.
-        # The space keeps what follows them a word of its own, as in `git -C repo"push`.
-        readings = dict.fromkeys((command, *(options.sub(r'\1 ', command) for options in _GIT_GLOBAL_OPTIONS)))
+        # `git -C repo --no-pager push` runs `git push` and `npm --prefix /tmp install x` runs `npm install`, so each
+        # pattern also sees the command without those options. The space keeps what follows them a word of its own,
+        # as in `git -C repo"push`.
+        readings = _command_readings(command, _GLOBAL_OPTIONS_BY_PROGRAM)
         if any(pattern.search(reading) for reading, pattern in itertools.product(readings, self._patterns)):
             reason = f'{label} asks before {what}s that delete, push, install, or reach the network.'
             return _Asked(action='command', subject=command, reason=reason, person_only=ceiling)
