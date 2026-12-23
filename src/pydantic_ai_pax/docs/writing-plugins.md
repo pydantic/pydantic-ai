@@ -95,7 +95,7 @@ contributes nothing:
 | `get_logins()` | sign-ins added to `/login` |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `settings_menu()` | the settings menu `/plugins` opens, declared so any surface can show it |
-| `configure()` | opens the declared menu; call it, but overriding it is deprecated and ignored from 1.0 |
+| `configure()` | opens the declared menu; call it, but don't override it: overriding it raises `TypeError` |
 | `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_history_replaced` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` / `on_transcript_selection` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
@@ -516,8 +516,8 @@ prompt the keyboard does:
 - `self.host.plugins` is what `/plugins` manages, or `None` on a host built outside the loader:
   `listing()` returns a `PluginInfo` per plugin (name, description, origin, source, status,
   `included_in` the plugin that includes it, `yielded_to` the one it yields a capability to, error,
-  `notice` about saved settings this build ignored, what it provides, whether it has a settings menu
-  (`has_menu`) and whether it declares one (`settings_menu`), and, while it is on, its settings model
+  `notice` about saved settings this build ignored, what it provides, whether it declares a settings
+  menu (`settings_menu`), and, while it is on, its settings model
   and saved settings); `enable(NAME)`, `disable(NAME)`, and `reload(NAME)` act as the `/plugins`
   subcommands do, saved at once, but `enable` opens no settings menu; and
   `save_settings(NAME, SETTINGS)` saves a loaded plugin's settings, an instance of its own settings
@@ -527,8 +527,7 @@ prompt the keyboard does:
   `await edit_settings(NAME, edit)` runs `edit(menu)` (apply or reset a row through its
   `source`, or run one of its `actions` with your own `Dialogs`), then loads the plugin again if
   its settings changed; it refuses while that plugin's menu is open elsewhere. Adding and removing
-  declarations, and a menu a plugin did not declare, go through the prompt:
-  `send_input('/plugins configure NAME')`.
+  declarations go through the prompt: `send_input('/plugins add ...')`.
 - `self.host.tasks` is what `/tasks` shows: the tasks the agent delegated in the current
   conversation. It is a property, `None` while no task owner runs them: before the prompt opens,
   such as in `on_session_start`, and after it closes, such as in `on_session_end`; in a headless
@@ -955,7 +954,7 @@ than falling back to something else. To let the user choose a key, call
 it saved, or `None` when cancelled. Then call `self.host.save_settings(settings)`
 with the new reference. It saves your plugin's declaration as `plugins add`
 would, and `self.current_settings()` (or `self.host.settings(Model)`) returns the
-new values from then on. `prompt_api_key` is deprecated in its favour.
+new values from then on.
 
 ### Offer a settings menu: `def settings_menu(self)`
 
@@ -1079,11 +1078,10 @@ so a fresh instance is built from them. The built-in `compaction` plugin is a
 complete example. In the terminal the whole menu, its actions' dialogs included,
 keeps the screen to itself until it closes.
 
-Overriding `configure()` for a terminal-only menu is deprecated: it warns when the class
-is defined (Pax hides warnings unless it runs with `-W default` or `PYTHONWARNINGS`; tests
-show them), and an override is ignored from 1.0. Calling `self.configure()` to open the
-declared menu, as a command can, stays supported. Declare every menu with
-`settings_menu()`; an action can open further dialogs through the `Dialogs` it is given.
+Declare every menu with `settings_menu()`; an action can open further dialogs through
+the `Dialogs` it is given. Calling `self.configure()` opens the declared menu, as a
+command can. Before 1.0 a plugin could override `configure()` to show a terminal-only
+menu; from 1.0 defining a plugin class that overrides it raises `TypeError`.
 
 Plugin settings are plaintext SQLite. Never save a token, API key, or client
 secret in them: keep it in `/keys` with `choose_key` or `save_key`, save only
@@ -1316,7 +1314,7 @@ change the process's working directory after startup, and under `pax --web` each
 session has its own directory. Resolve a relative path against `host.directory`,
 and start a subprocess with `cwd=host.directory`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
-`directory=`, a function returning another. `host.workspace` is a deprecated alias of `host.directory`.
+`directory=`, a function returning another.
 
 `host.warn(message)` and `host.info(message)` print a themed warning or
 informational notice to `host.console` with Rich markup disabled, so untrusted

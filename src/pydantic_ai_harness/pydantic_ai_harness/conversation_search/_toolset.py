@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import warnings
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
@@ -20,6 +21,7 @@ import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
+from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -34,11 +36,13 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     error_details_ta,
 )
@@ -55,6 +59,7 @@ from pydantic_ai_harness.conversation_search._source import (
     inherited_count,
     part_hashes,
 )
+from pydantic_ai_harness.step_persistence import RunRecord
 
 _DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
@@ -415,6 +420,87 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
 
 
+class _ConversationStatements:
+    """Each statement of a conversation once, in order, as the `history` `drop_rewritten_state` decides against.
+
+    A run's record repeats the statements it inherited, with their `record_id`: a repeated copy would read as a later
+    statement that replaced the earlier one. Only the statements are kept, so deciding for each run or match doesn't
+    rescan the conversation, and the records they came from needn't be kept.
+    """
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+        self._parts: list[ModelRequestPart] = []
+
+    def add(self, messages: Iterable[ModelMessage]) -> None:
+        """Take the statements of `messages`, the next messages of the conversation, that weren't taken before."""
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id not in self._seen:
+                    self._seen.add(part.record_id)
+                    self._parts.append(part)
+
+    def history(self) -> list[ModelMessage]:
+        """The statements taken so far, as one request."""
+        return [ModelRequest(parts=list(self._parts))]
+
+
+def _drop_rewritten_state_each(
+    groups: Sequence[Sequence[ModelMessage]], history: list[ModelMessage]
+) -> list[list[ModelMessage]]:
+    """Each of `groups` without the statements `history` replaced, deciding which those are once for all."""
+    dropped = drop_rewritten_state([message for group in groups for message in group], history=history)
+    each: list[list[ModelMessage]] = []
+    start = 0
+    for group in groups:
+        each.append(dropped[start : start + len(group)])
+        start += len(group)
+    return each
+
+
+async def _searched_statements(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str | None, _ConversationStatements]:
+    """The statements of each conversation a run in `histories` is in, reading its other runs from `source`."""
+    searched = {run.conversation_id for run in runs if run.run_id in histories}
+    statements: dict[str | None, _ConversationStatements] = {}
+    for run in runs:
+        if run.conversation_id not in searched:
+            continue
+        messages = histories.get(run.run_id)
+        if messages is None:
+            messages = await source.run_history(run_id=run.run_id)
+        statements.setdefault(run.conversation_id, _ConversationStatements()).add(messages)
+    return statements
+
+
+async def without_rewritten_state(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str, list[ModelMessage]]:
+    """`histories` without the statements of `on_change='rewrite'` keys that a later statement replaced.
+
+    The agent's requests leave those values off (`StatePart.on_change`), so a search must not put them back in front of
+    the model. Which ones are replaced is decided against each conversation's whole history, from every run in `runs`
+    that shares it, since the statement that replaces a value is usually in a later run than the one searched. Runs with
+    no conversation id, which only a store written outside `Agent.run` holds, count as one conversation: a run can
+    continue another without saying so, and leaving out a value a run that didn't continue it replaced loses recall,
+    where keeping one a continuing run replaced would leak it. The other runs are only loaded when a searched one may
+    hold a statement, and only their statements are kept. Each statement counts once, where it first appears, so
+    `histories` may hold each run's whole record or only the messages it added.
+    """
+    if not any(may_hold_state(messages) for messages in histories.values()):
+        return histories
+
+    kept: dict[str, list[ModelMessage]] = {}
+    for conversation, taken in (await _searched_statements(source, runs, histories)).items():
+        members = [run.run_id for run in runs if run.conversation_id == conversation and run.run_id in histories]
+        each = _drop_rewritten_state_each([histories[run_id] for run_id in members], taken.history())
+        kept.update(zip(members, each))
+    return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
+
+
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
     """A single `search_conversation_history` tool over a history source."""
 
@@ -652,18 +738,22 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         runs = await source.list_runs()
         if conversation_id is not None:
             runs = [run for run in runs if run.conversation_id == conversation_id]
-        if run_id is not None:
-            runs = [run for run in runs if run.run_id == run_id]
-        loaded: list[tuple[str, list[ModelMessage], int]] = []
+        searched = runs if run_id is None else [run for run in runs if run.run_id == run_id]
+        added: dict[str, list[ModelMessage]] = {}
+        inherited: dict[str, int] = {}
         # Without this, each inherited message would be indexed once per later run, crowding `max_matches` with
         # copies. An inherited request that core gave a new instruction change in this run counts as new, and is
         # indexed whole: its other parts repeat once.
         seen: set[str] = set()
-        for run in runs:
+        for run in searched:
             messages = await source.run_history(run_id=run.run_id)
-            inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
-            messages = messages[inherited:]
-            if not messages:
-                continue
-            loaded.append((_section_label(run.run_id, run.conversation_id), messages, inherited))
+            keys = [[*part_hashes(message), *delta_keys(message)] for message in messages]
+            inherited[run.run_id] = inherited_count(keys, seen)
+            added[run.run_id] = messages[inherited[run.run_id] :]
+        added = await without_rewritten_state(source, runs, added)
+        loaded = [
+            (_section_label(run.run_id, run.conversation_id), added[run.run_id], inherited[run.run_id])
+            for run in searched
+            if added[run.run_id]
+        ]
         return newest_sections(loaded, self._max_scanned_messages)

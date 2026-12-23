@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     RetryFeedbackPart,
     RetryInfo,
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -49,7 +50,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
+    UserSource,
     sanitize_messages,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -2287,6 +2290,86 @@ status FINISHED
 
         for query in ('HERON', 'LOTUS'):
             assert (await _search(source, query, context_lines=0)).count('[score:') == 1
+
+
+def _secret(value: str) -> StatePart:
+    return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+
+class TestRewrittenStateIsNotRecalled:
+    """A value `on_change='rewrite'` replaced is left off the agent's requests, so a search doesn't bring it back."""
+
+    async def test_a_value_a_later_run_replaced_is_not_found(self) -> None:
+        store = InMemoryStepStore()
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
+        await _seed_run(store, 'r1', first, conversation_id='c1')
+        await _seed_run(store, 'r2', later, conversation_id='c1')
+        source = SnapshotHistorySource(store)
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0)).startswith('No matches')
+        # The rest of the request that held it is still found.
+        assert (await _search(source, 'start', context_lines=0, run_id='r1')).startswith('Found 1 match')
+        # Narrowed to the run that holds it, the replacement in the later run still leaves it out.
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+        # A later run that inherits the current value unchanged repeats it, and the copy doesn't replace it.
+        await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
+
+    async def test_runs_without_a_conversation_count_as_one(self) -> None:
+        """A store written outside `Agent.run` can hold runs with no conversation id, and one may continue another."""
+        store = InMemoryStepStore()
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
+        await _seed_run(store, 'r1', first)
+        await _seed_run(store, 'r2', later)
+        other: list[ModelMessage] = [_user('other'), ModelRequest(parts=[_secret('LATEST token')])]
+        await _seed_run(store, 'r3', other, conversation_id='c2')
+        source = SnapshotHistorySource(store)
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0, run_id='r2')
+
+    async def test_another_conversations_statement_does_not_replace_a_value(self) -> None:
+        store = InMemoryStepStore()
+        await _seed_run(
+            store, 'r1', [_user('start'), ModelRequest(parts=[_secret('OLDSECRET token')])], conversation_id='c1'
+        )
+        await _seed_run(
+            store, 'r2', [_user('other'), ModelRequest(parts=[_secret('NEWSECRET token')])], conversation_id='c2'
+        )
+
+        source = SnapshotHistorySource(store)
+
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
+        # Narrowed to one run, the other conversation's runs aren't loaded to decide replacements.
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')
+
+    async def test_a_value_stored_by_a_kind_this_process_has_not_imported_is_replaced(self) -> None:
+        """A statement of a `StatePart` kind this process hasn't imported loads as an unknown part, and still counts."""
+
+        def unloaded(value: str) -> ModelRequest:
+            dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[_secret(value)])], mode='json')
+            dumped[0]['parts'][0]['kind'] = 'elsewhere.secret'
+            with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.secret'"):
+                [message] = ModelMessagesTypeAdapter.validate_python(dumped)
+            assert isinstance(message, ModelRequest) and isinstance(message.parts[0], UnknownCapabilityPart)
+            return message
+
+        store = InMemoryStepStore()
+        first: list[ModelMessage] = [_user('start'), unloaded('OLDSECRET token'), _reply('x')]
+        await _seed_run(store, 'r1', first, conversation_id='c1')
+        source = SnapshotHistorySource(store)
+        assert 'OLDSECRET token' in await _search(source, 'OLDSECRET', context_lines=0)
+
+        later = [*first, unloaded('NEWSECRET token'), _reply('y')]
+        await _seed_run(store, 'r2', later, conversation_id='c1')
+
+        assert (await _search(source, 'OLDSECRET', context_lines=0)).startswith('No matches')
+        assert (await _search(source, 'OLDSECRET', context_lines=0, run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _search(source, 'NEWSECRET', context_lines=0)
 
 
 class TestExcerptRendering:
