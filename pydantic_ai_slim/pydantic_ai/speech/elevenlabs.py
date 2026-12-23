@@ -148,51 +148,13 @@ class ElevenLabsSpeechModel(SpeechModel):
         self, text: str, settings: ElevenLabsSpeechSettings
     ) -> tuple[str, str, str, int | None, dict[str, str], dict[str, object], bool]:
         voice = settings.get('voice')
-        if not voice:
-            raise UserError('ElevenLabs speech synthesis requires `settings={"voice": "<voice_id>"}`.')
+        if not voice or voice in {'.', '..'}:
+            raise UserError('ElevenLabs speech synthesis requires a valid `settings={"voice": "<voice_id>"}`.')
 
         format_spec, output_format, sample_rate = _resolve_output_format(
             self.model_name, settings, supported_formats=self.profile.get('supported_output_formats')
         )
-        body: dict[str, object] = {'text': text, 'model_id': self.model_name}
-        if (language := settings.get('language')) is not None:
-            body['language_code'] = language
-
-        voice_settings: dict[str, object] = {}
-        if (speed := settings.get('speed')) is not None:
-            voice_settings['speed'] = speed
-        for key, wire in (
-            ('elevenlabs_stability', 'stability'),
-            ('elevenlabs_similarity_boost', 'similarity_boost'),
-            ('elevenlabs_style', 'style'),
-            ('elevenlabs_use_speaker_boost', 'use_speaker_boost'),
-        ):
-            if (value := settings.get(key)) is not None:
-                voice_settings[wire] = value
-        if voice_settings:
-            body['voice_settings'] = voice_settings
-
-        for key, wire in (
-            ('elevenlabs_previous_text', 'previous_text'),
-            ('elevenlabs_next_text', 'next_text'),
-            ('elevenlabs_seed', 'seed'),
-            ('elevenlabs_apply_text_normalization', 'apply_text_normalization'),
-        ):
-            if (value := settings.get(key)) is not None:
-                body[wire] = value
-        if (prev_ids := settings.get('elevenlabs_previous_request_ids')) is not None:
-            body['previous_request_ids'] = list(prev_ids)
-        if (next_ids := settings.get('elevenlabs_next_request_ids')) is not None:
-            body['next_request_ids'] = list(next_ids)
-
-        extra_dict = validate_speech_extra_body(
-            settings.get('extra_body'),
-            forbidden={'text', 'model_id'},
-            forbidden_error='Cannot set `text` or `model_id` via `extra_body`; pass them through `generate()` and model construction.',
-        )
-        if extra_dict is not None:
-            body.update(extra_dict)
-
+        body = _build_elevenlabs_body(self.model_name, text, settings)
         headers = merge_headers({'xi-api-key': self._provider.api_key}, settings.get('extra_headers'))
         wants_timestamps = bool(settings.get('timestamps'))
         if wants_timestamps and not self.profile.get('supports_timestamps'):
@@ -284,6 +246,48 @@ class ElevenLabsSpeechModel(SpeechModel):
                 provider_details=provider_details or None,
                 usage=usage,
             )
+
+
+def _build_elevenlabs_body(model_name: str, text: str, settings: ElevenLabsSpeechSettings) -> dict[str, object]:
+    body: dict[str, object] = {'text': text, 'model_id': model_name}
+    if (language := settings.get('language')) is not None:
+        body['language_code'] = language
+
+    voice_settings: dict[str, object] = {}
+    if (speed := settings.get('speed')) is not None:
+        voice_settings['speed'] = speed
+    for key, wire in (
+        ('elevenlabs_stability', 'stability'),
+        ('elevenlabs_similarity_boost', 'similarity_boost'),
+        ('elevenlabs_style', 'style'),
+        ('elevenlabs_use_speaker_boost', 'use_speaker_boost'),
+    ):
+        if (value := settings.get(key)) is not None:
+            voice_settings[wire] = value
+    if voice_settings:
+        body['voice_settings'] = voice_settings
+
+    for key, wire in (
+        ('elevenlabs_previous_text', 'previous_text'),
+        ('elevenlabs_next_text', 'next_text'),
+        ('elevenlabs_seed', 'seed'),
+        ('elevenlabs_apply_text_normalization', 'apply_text_normalization'),
+    ):
+        if (value := settings.get(key)) is not None:
+            body[wire] = value
+    if (prev_ids := settings.get('elevenlabs_previous_request_ids')) is not None:
+        body['previous_request_ids'] = list(prev_ids)
+    if (next_ids := settings.get('elevenlabs_next_request_ids')) is not None:
+        body['next_request_ids'] = list(next_ids)
+
+    extra_dict = validate_speech_extra_body(
+        settings.get('extra_body'),
+        forbidden={'text', 'model_id'},
+        forbidden_error='Cannot set `text` or `model_id` via `extra_body`; pass them through `generate()` and model construction.',
+    )
+    if extra_dict is not None:
+        body.update(extra_dict)
+    return body
 
 
 def _resolve_output_format(

@@ -418,6 +418,10 @@ async def test_elevenlabs_voice_path_encoding_and_profile_overrides():
     )
     with pytest.raises(UserError, match="\\['mp3'\\]"):
         await model.generate('Hi.', settings={'voice': _VOICE_ID, 'output_format': 'wav'})
+    with pytest.raises(UserError, match='voice'):
+        await model.generate('Hi.', settings={'voice': '.'})
+    with pytest.raises(UserError, match='voice'):
+        await model.generate('Hi.', settings={'voice': '..'})
 
     tricky_voice = '../../v1/voices/add?foo=1#bar'
     with pytest.warns(UserWarning, match='timestamps'):
