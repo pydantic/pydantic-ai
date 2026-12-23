@@ -1234,6 +1234,9 @@ jobs:
       # Rebenchmark after https://github.com/cbornet/blockbuster/pull/61 is released in a
       # compatible version; re-enable if a shard then stays comfortably within its timeout.
       BLOCKBUSTER_ENABLED: false
+      # `tests/test_examples.py` type-checks the docs examples with pyright in `test-examples` on 3.14;
+      # keep it off here because `_typecheck_enabled()` defaults to true when the variable is unset.
+      TYPECHECK_EXAMPLES: false
       # Every leg except 3.11 enforces the `FunctionModel` prefix check; skip its per-test
       # overhead on 3.11's legacy coverage tracer.
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}

@@ -620,7 +620,7 @@ xfail_strict = true
 # where it hung. The test keeps running.
 faulthandler_timeout = 120
 # Skip cassette fixture directories (3,000+ YAML files) during test collection alongside pytest's defaults.
-norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "cassettes"]
+norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "node_modules", "cassettes"]
 markers = [
     "eval: `pydantic_evals.pytest` marker, used in the docs examples, which this suite does not load the plugin for",
     "modal_live: runs against a real Modal control plane; needs credentials",
