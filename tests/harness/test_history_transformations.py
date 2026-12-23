@@ -885,6 +885,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _DURABLE_UNIT,
     ),
     'pydantic_ai_harness.compaction._in_context_compaction._with_instruction': _COMPACTION_REQUEST,
+    'pydantic_ai.capabilities._native_compaction._rendered_before': _COMPACTION_REQUEST,
     **dict.fromkeys(
         [
             'pydantic_ai_harness.step_persistence._helpers.continue_run',
