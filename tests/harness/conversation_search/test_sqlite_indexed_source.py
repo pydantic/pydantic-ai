@@ -736,7 +736,8 @@ class TestRewrittenState:
 
         assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
         # The rest of the request that held it is still found.
-        assert 'start' in await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        start = await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        assert any('start' in block for block in _excerpts(start))
         # Narrowed to the run that holds it, the replacement in the later run still leaves it out.
         assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
         assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
@@ -763,7 +764,8 @@ class TestRewrittenState:
 
         assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
         assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
-        assert 'start' in await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        start = await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        assert any('start' in block for block in _excerpts(start))
         # The withdrawal itself isn't shown either.
         assert 'secret' not in await _same_as_the_scan(memory, sqlite, 'go', context_lines=1)
 
@@ -910,7 +912,7 @@ class TestRewrittenState:
             await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
 
         assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
-        assert 'redacted' in await _same_as_the_scan(memory, sqlite, 'redacted')
+        assert any('[redacted]' in block for block in _excerpts(await _same_as_the_scan(memory, sqlite, 'redacted')))
 
     async def test_another_conversations_statement_with_the_same_record_id_does_not_keep_a_value(
         self, tmp_path: Path
