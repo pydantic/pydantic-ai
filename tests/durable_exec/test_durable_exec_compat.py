@@ -139,6 +139,7 @@ from pydantic_ai.messages import (
     SpeechPart,
     SpeechPartDelta,
     SystemPromptPart,
+    TextContent,
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
@@ -1945,6 +1946,32 @@ async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value
     assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == ToolReturn(
         file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file_shaped}
     )
+
+
+async def test_tool_return_private_tools_survive_serialization() -> None:
+    """A `ToolReturn`'s private reveal names survive the durable serialize-and-rebuild, on both record shapes.
+
+    An empty list serializes exactly as before the field existed, so older workers' payloads are unchanged.
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    stamped = ToolReturn(return_value='ok', tools=['secret_tool', 'gadget'], _private_tools=['secret_tool'])
+    payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(stamped)))
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == stamped
+
+    raw = ToolReturn(
+        return_value='ok',
+        tools=['secret_tool'],
+        content=[TextContent(content='hi'), cast(Any, {'raw': 1})],
+        _private_tools=['secret_tool'],
+    )
+    raw_payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(raw)))
+    assert raw_payload['kind'] == 'tool_return_with_raw_content'
+    assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, raw_payload)) == raw
+
+    empty = ToolReturn(return_value='ok', tools=['secret_tool'])
+    empty_payload = JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(empty)))
+    assert '_private_tools' not in empty_payload['result']
 
 
 async def _async_value(value: Any) -> Any:
