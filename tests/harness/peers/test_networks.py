@@ -864,6 +864,17 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='Refusing symlink'):
         await SqlitePeerNetwork(parent_link / 'peers.sqlite').register('alice')
 
+    # A symlink further up than the parent directory is allowed: only the database path and its parent are checked
+    ancestor_target = tmp_path / 'real_ancestor'
+    ancestor_target.mkdir(mode=0o700)
+    ancestor_link = tmp_path / 'ancestor_link'
+    ancestor_link.symlink_to(ancestor_target)
+    ancestor_db = ancestor_link / 'inner' / 'peers.sqlite'
+    ancestor_net = SqlitePeerNetwork(ancestor_db)
+    await ancestor_net.register('alice')
+    assert await ancestor_net.list_pending('alice') == []
+    assert (ancestor_target / 'inner' / 'peers.sqlite').is_file()
+
     # Refuse an existing group/world-writable parent directory, sticky (like `/tmp`) or not
     for mode in (0o777, 0o1777):
         writable_dir = tmp_path / f'shared_dir_{mode:o}'

@@ -117,7 +117,7 @@ def _check_parent_dir(parent: Path) -> None:
 
 
 def _ensure_private_file(path: Path) -> None:
-    """Create parent directory (`0o700`) and file (`0o600`, refusing symlinks and foreign owners)."""
+    """Create parent directory (`0o700`) and file (`0o600`, refusing a symlink path or parent and foreign owners)."""
     if path.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     _check_parent_dir(path.parent)
@@ -141,7 +141,7 @@ def _ensure_private_file(path: Path) -> None:
 
 
 def _verify_private_file(path: Path) -> None:
-    """Re-verify symlink, ownership, and `0o600` permissions before reopening the database."""
+    """Re-verify a symlink path or parent, ownership, and `0o600` permissions before reopening the database."""
     if path.is_symlink() or path.parent.is_symlink():
         raise UserError(f'Refusing symlink path for SqlitePeerNetwork: {path}')
     geteuid = getattr(os, 'geteuid', None)
@@ -226,7 +226,7 @@ class SqlitePeerNetwork:
     """Multi-process local `PeerNetwork` backed by a SQLite WAL database.
 
     Safe for concurrent processes on one machine (such as separate Pax CLI sessions). Creates a
-    `0700` parent directory and `0600` database file (refusing symlinks and writable shared
+    `0700` parent directory and `0600` database file (refusing a symlink path or parent directory and writable shared
     directories), uses atomic `BEGIN IMMEDIATE` transactions, keyed take batches for crash
     recovery, monotonic epoch fencing on `acknowledge` and `release`, automatic `claim_ttl_seconds`
     claim reaping for crashed workers, and scrubs acknowledged message bodies while keeping a
