@@ -295,21 +295,28 @@ nothing to handle it, which an owner reports as the task's failure."""
 
 
 def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
-    """`run`, keeping a `_RUN_STOPPERS` error it raises, which the owner still records as the task's failure."""
+    """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, which the owner still records as the
+    task's failure.
+
+    Not one raised once the task is released to the background: `owner.delegate` returns its receipt then, and may
+    still be cleaning up when the task fails, so the error is the task report's, not the delegating call's.
+    """
     raised: list[Exception] = []
 
     async def watched(record: DelegationTask) -> str:
         try:
             return await run(record)
         except _RUN_STOPPERS as exc:
-            raised.append(exc)
+            # A task released to the background fails as its report; which side of the release it fails on is timing.
+            if not record.background:  # pragma: no branch
+                raised.append(exc)
             raise
 
     return watched, raised
 
 
 def _raise_run_stopper(raised: list[Exception]) -> None:
-    """Raise what a foreground task kept, right as its result comes back, before a later failure could arrive."""
+    """Raise what a foreground task kept, once its result has come back."""
     if raised:
         raise raised[0]
 
