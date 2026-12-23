@@ -393,33 +393,25 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
             navigation_timeout_ms=self.navigation_timeout_ms,
         )
 
-    def _require_run_ctx(self) -> RunContext[AgentDepsT]:
-        if self._run_ctx is None:  # pragma: no cover
-            raise RuntimeError(
-                'PlaywrightBrowser is not running: browser tools need a run with PlaywrightBrowser active, '
-                'or an entered PlaywrightBrowserSession.'
-            )
-        return self._run_ctx
-
     def _call_cdp_url(self) -> str | Awaitable[str]:
         """Call the `cdp_url` function with the context of the run this instance serves."""
-        assert callable(self.cdp_url)
-        return self.cdp_url(self._require_run_ctx())
+        assert callable(self.cdp_url) and self._run_ctx is not None
+        return self.cdp_url(self._run_ctx)
 
     def _call_storage_state(self) -> StorageState | None | Awaitable[StorageState | None]:
         """Call the `storage_state` function with the context of the run this instance serves."""
-        assert callable(self.storage_state)
-        return self.storage_state(self._require_run_ctx())
+        assert callable(self.storage_state) and self._run_ctx is not None
+        return self.storage_state(self._run_ctx)
 
     def _call_policy(self) -> EgressPolicy | Awaitable[EgressPolicy]:
         """Call the `policy` function with the context of the run this instance serves."""
-        assert callable(self.policy) and not isinstance(self.policy, EgressPolicy)
-        return self.policy(self._require_run_ctx())
+        assert callable(self.policy) and not isinstance(self.policy, EgressPolicy) and self._run_ctx is not None
+        return self.policy(self._run_ctx)
 
     async def _call_allowed_domains_policy(self) -> EgressPolicy:
         """Call the `allowed_domains` function with the run context and build the session's `EgressPolicy`."""
-        assert callable(self.allowed_domains)
-        raw = self.allowed_domains(self._require_run_ctx())
+        assert callable(self.allowed_domains) and self._run_ctx is not None
+        raw = self.allowed_domains(self._run_ctx)
         resolved: object = await raw if isinstance(raw, Awaitable) else raw
         return EgressPolicy(
             allowed_domains=_validate_allowed_domains(resolved),

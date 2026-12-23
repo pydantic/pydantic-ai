@@ -1412,8 +1412,6 @@ class PlaywrightBrowserSession:
                 raise BrowserUnavailableError(self.launch_error)
             if self.page is None:
                 raise BrowserUnavailableError('Browser failed to launch.')  # pragma: no cover
-        elif self._policy_needs_resolution:
-            await self._resolve_policy()
         if self._cdp_context == 'default':
             await self._leave_tabs_off_the_web()
             await self._validate_default_context_pages(self.pages)
@@ -1627,6 +1625,11 @@ class PlaywrightBrowserSession:
     def cdp_context(self) -> CdpContextMode:
         """Which browser context the session uses."""
         return self._cdp_context
+
+    @property
+    def launch_timeout_ms(self) -> int:
+        """Deadline in milliseconds for browser launch, CDP attachment, and per-run resolver calls."""
+        return self._launch_timeout_ms
 
     def withholds_subframe(self, url: str) -> bool:
         """Whether the session keeps a subframe showing `url` from the agent.
@@ -2845,8 +2848,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         except PlaywrightTimeoutError as exc:
             # `decide()` bounds the policy resolver with the session's `launch_timeout_ms`,
             # not the per-call `timeout_ms` or toolset `navigation_timeout_ms`.
-            reported = self._session._launch_timeout_ms  # pyright: ignore[reportPrivateUsage]
-            return await self._refuse('navigate', timeout_ms, self._playwright_error('navigate', exc, reported))
+            return await self._refuse(
+                'navigate', timeout_ms, self._playwright_error('navigate', exc, self._session.launch_timeout_ms)
+            )
         except BaseException:
             with self._session.tracer.start_as_current_span(
                 'browser navigate', attributes={'browser.action': 'navigate', 'browser.outcome': 'error'}

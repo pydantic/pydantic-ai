@@ -807,22 +807,6 @@ class TestMultiTenantCallables:
 
         assert 'storage_state' not in repr(PlaywrightBrowser[None](storage_state=state_fn))
 
-    async def test_ensure_page_resolves_callable_policy_for_prepopulated_page(self) -> None:
-        resolved_calls = 0
-
-        def make_policy() -> EgressPolicy:
-            nonlocal resolved_calls
-            resolved_calls += 1
-            return EgressPolicy(allowed_domains=['example.com'])
-
-        session = PlaywrightBrowserSession(policy=make_policy)
-        fake_page = FakePage()
-        session.page = fake_page
-        page = await session.ensure_page()
-        assert page is fake_page
-        assert resolved_calls == 1
-        assert session.policy.allowed_domains == ['example.com']
-
     async def test_session_policy_attribute_remains_assignable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Assigning `session.policy = ...` keeps working and overrides any callable policy across re-entry."""
         install_fake_driver(monkeypatch, FakePage())
