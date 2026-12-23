@@ -2240,6 +2240,32 @@ class TestSubAgentWorker:
             assert deadline is not None
             assert before + timedelta(seconds=599) <= deadline <= after + timedelta(seconds=600)
 
+    async def test_a_worker_that_reaches_the_deadline_fails_the_task(self) -> None:
+        # A worker whose clock runs ahead reaches the deadline first: the delegating model didn't stop the task, so
+        # it's reported as failed, not cancelled.
+        settled: list[SubAgentMessageEvent] = []
+        reported = anyio.Event()
+
+        class Recording(InMemoryTransport):
+            async def send(self, message: SubAgentMessageEvent) -> None:
+                if isinstance(message, (TaskCompletedEvent, TaskFailedEvent, TaskCancelledEvent)):
+                    settled.append(message)
+                    reported.set()
+                await super().send(message)
+
+        transport = Recording()
+        worker = SubAgentWorker(agents={'remote': child()}, transport=transport, deps=None)
+        past = datetime.now(UTC) - timedelta(seconds=1)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with serving(worker):
+                await transport.send(
+                    TaskAssignedEvent(task_id='d' * 32, agent_name='remote', prompt='Work.', deadline=past)
+                )
+                await reported.wait()
+        [report] = settled
+        assert isinstance(report, TaskFailedEvent)
+        assert report.error == "The delegating run's deadline passed before the task finished."
+
     async def test_a_task_left_waiting_on_its_provider_fails_and_cancels_the_request(self) -> None:
         # The delegating run can't check on the request later, so the worker cancels it.
         background, model = pending_agent('remote')

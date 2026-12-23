@@ -15,7 +15,7 @@ from opentelemetry import context as otel_context, propagate
 from pydantic_ai import AgentStreamEvent, CancellationToken, RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import WrapRunHandler
-from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import RunCancelled, RunTimedOut, UsageLimitExceeded, UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage
@@ -321,6 +321,16 @@ class SubAgentWorker(Generic[AgentDepsT]):
                     timeout=_seconds_until(start.deadline),
                     capabilities=[delegated, link, serving_model],
                     cancellation_token=link.token,
+                )
+            except RunTimedOut as exc:
+                # Not stopped by the delegating model, which would otherwise read the task as one it stopped: with
+                # clock skew, this worker can reach the deadline before the delegating run does.
+                self._keep(task_id, exc.all_messages())
+                return TaskFailedEvent(
+                    task_id=task_id,
+                    agent_name=agent_name,
+                    error="The delegating run's deadline passed before the task finished.",
+                    usage=usage,
                 )
             except RunCancelled as exc:
                 self._keep(task_id, exc.all_messages())
