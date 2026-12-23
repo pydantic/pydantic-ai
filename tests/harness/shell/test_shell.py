@@ -807,7 +807,8 @@ class TestDurableCwd:
 class TestCancelledRunCwd:
     async def test_worker_interruption_retains_cwd_for_recovery(self, shell_dir: Path) -> None:
         shell = Shell(persist_cwd=True)
-        ctx = _ctx(shell_dir)
+        # The capability state an agent run supplies, which `wrap_run` marks itself in.
+        ctx = _ctx(shell_dir).with_capability_state()
         ctx.run_id = 'interrupted-run'
         toolset = shell.get_toolset()
         await toolset.run_command(ctx, 'cd subdir')

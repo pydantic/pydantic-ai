@@ -10,13 +10,7 @@ from typing import Any, ClassVar
 import anyio
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CapabilityState,
-    CombinedCapability,
-    DurableTraits,
-    WrapRunHandler,
-)
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability, DurableTraits, WrapRunHandler
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
