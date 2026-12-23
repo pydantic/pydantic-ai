@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
@@ -39,14 +39,18 @@ _DYNAMIC_POLICY_DESCRIPTION = (
 )
 
 
+def _is_object_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return not isinstance(value, (str, bytes, bytearray)) and isinstance(value, Sequence)
+
+
 def _validate_allowed_domains(value: object) -> list[str]:
     """Validate the return value of a dynamic `allowed_domains` callable, failing closed with `UserError`."""
-    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+    if not _is_object_sequence(value):
         raise UserError(
             '`allowed_domains` callable must return a list of domain strings (use `[]` to block all domains).'
         )
     domains: list[str] = []
-    for item in cast(Sequence[object], value):
+    for item in value:
         if not isinstance(item, str):
             raise UserError(
                 '`allowed_domains` callable must return a list of domain strings (use `[]` to block all domains).'
@@ -177,9 +181,10 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     misses.
 
     When a function is supplied, it is resolved lazily on the first browser tool
-    call of a run, bounded by `navigation_timeout_ms`, and frozen for that run.
-    Returning `None` or a non-list/sequence of strings fails closed with
-    `UserError`; return `[]` to block every domain.
+    call of a run and frozen for that run (`navigation_timeout_ms` bounds an
+    async call; make the function async if it performs I/O). Returning `None` or
+    a non-list/sequence of strings fails closed with `UserError`; return `[]` to
+    block every domain.
 
     For anything this does not express -- a denylist, apex-only matching, locking
     down every request type, a rule of your own -- pass an `EgressPolicy` as
@@ -195,9 +200,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     `from_spec`, since a policy can carry arbitrary code.
 
     When a function is supplied, it is resolved lazily on the first browser tool
-    call of a run, bounded by `navigation_timeout_ms`, and frozen for that run.
-    Returning `None` or anything other than an `EgressPolicy` fails closed with
-    `UserError`.
+    call of a run and frozen for that run (`navigation_timeout_ms` bounds an
+    async call; make the function async if it performs I/O). Returning `None` or
+    anything other than an `EgressPolicy` fails closed with `UserError`.
     """
 
     block_private_addresses: bool = True
@@ -263,9 +268,11 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     and out of logs, and discard it when the session expires.
 
     When a sync or async function of the run context is supplied, it is resolved
-    lazily on the first browser tool call of a run, bounded by
-    `navigation_timeout_ms`, and frozen for that run. Returning `None` launches
-    the context with no saved cookies or storage.
+    lazily on the first browser tool call of a run and frozen for that run
+    (`navigation_timeout_ms` bounds an async call; make the function async if it
+    performs I/O). Returning `None` launches the context with no saved cookies or
+    storage; returning anything other than a `StorageState` mapping or `None`
+    fails closed with `UserError`.
 
     An object rather than a path so the capability never assumes a filesystem it
     can read: agents often run where the local disk is neither durable nor
@@ -285,9 +292,11 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     and its endpoint is reused for the rest of that run, including connection
     retries; a run without browser calls never calls it. `navigation_timeout_ms`
     bounds an async call: one that times out is a tool error, and the next
-    browser tool call tries again. An exception the function raises ends the
-    run. At run end the capability only disconnects, so a browser the function
-    created is the app's to delete, for example from a handle it kept on
+    browser tool call tries again. Returning `None`, a blank string, or a
+    non-string fails closed with `UserError` instead of launching a local
+    browser. An exception the function raises ends the run. At run end the
+    capability only disconnects, so a browser the function created is the app's
+    to delete, for example from a handle it kept on
     `ctx.deps`. A function cannot be supplied through a serializable spec.
     """
 

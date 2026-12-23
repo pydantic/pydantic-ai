@@ -7861,3 +7861,43 @@ class TestMultiTenantCallables:
         assert page is fake_page
         assert resolved_calls == 1
         assert session.policy.allowed_domains == ['example.com']
+
+    async def test_session_policy_attribute_remains_assignable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Assigning `session.policy = ...` keeps working and overrides any callable policy across re-entry."""
+        _install_fake_driver(monkeypatch, _FakePage())
+        calls = 0
+
+        def should_not_be_called() -> EgressPolicy:  # pragma: no cover
+            nonlocal calls
+            calls += 1
+            return EgressPolicy(allowed_domains=['dynamic.example'])
+
+        session = PlaywrightBrowserSession(policy=should_not_be_called)
+        replacement = EgressPolicy(allowed_domains=['static.example'])
+        session.policy = replacement
+        assert session.policy is replacement
+        async with session:
+            await session.ensure_page()
+            assert session.policy is replacement
+        assert calls == 0
+
+    async def test_navigate_records_error_span_when_policy_resolver_raises(self) -> None:
+        """A policy resolver failure in `navigate` emits a `browser navigate` error span just like other tools."""
+        tracer, exporter = _recording_tracer()
+
+        def bad_policy() -> EgressPolicy:
+            return None  # type: ignore[return-value]
+
+        session = PlaywrightBrowserSession(policy=bad_policy)
+        session.tracer = tracer
+        toolset = PlaywrightBrowserToolset[None](session=session)
+
+        with pytest.raises(UserError, match='`policy` callable must return an `EgressPolicy`'):
+            await toolset.navigate('https://example.com/')
+
+        (span,) = exporter.get_finished_spans()
+        assert span.name == 'browser navigate'
+        assert span.attributes is not None
+        assert span.attributes['browser.action'] == 'navigate'
+        assert span.attributes['browser.outcome'] == 'error'
+        assert 'url.full' not in span.attributes

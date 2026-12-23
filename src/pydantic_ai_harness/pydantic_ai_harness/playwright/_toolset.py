@@ -1243,12 +1243,20 @@ class PlaywrightBrowserSession:
 
     @property
     def policy(self) -> EgressPolicy:
-        """Egress policy the route guard enforces, and the default for a toolset built on this session."""
+        """Egress policy the route guard enforces, and the default for a toolset built on this session.
+
+        Raises `RuntimeError` if a callable policy has not been resolved yet.
+        """
         if self._policy is None:
             raise RuntimeError(
                 'The egress policy has not been resolved yet; resolve it with `ensure_page()` or `decide()` first.'
             )
         return self._policy
+
+    @policy.setter
+    def policy(self, value: EgressPolicy) -> None:
+        self._policy = value
+        self._policy_function = None
 
     async def _resolve_policy(self) -> EgressPolicy:
         """Return the session's egress policy, resolving a dynamic policy function once under `_launch_lock`."""
@@ -2836,6 +2844,11 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         except PlaywrightTimeoutError as exc:
             reported = self._deadlines(timeout_ms).navigation_ms
             return await self._refuse('navigate', timeout_ms, self._playwright_error('navigate', exc, reported))
+        except BaseException:
+            with self._session.tracer.start_as_current_span(
+                'browser navigate', attributes={'browser.action': 'navigate', 'browser.outcome': 'error'}
+            ):
+                raise
         if reason is not None:
             # Refused before `_in_operation`, so a disallowed URL never launches Chromium.
             # Not redacted, unlike the URLs below: this one is the argument the model
