@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx2
 import pytest
@@ -265,7 +265,7 @@ class _HarnessServer:
 class _Harness:
     """Stands in for `prefect_test_harness`, whose server exits during startup on each of its first `failures` starts."""
 
-    instances: dict[Any, Any]
+    instances: dict[str | None, object]
     failures: int
     exit_code: int | None = 1
     servers: list[_HarnessServer] = field(default_factory=list[_HarnessServer])
@@ -294,7 +294,7 @@ def _harness(
     from prefect.server.api.server import SubprocessASGIServer
 
     # A default server registered before the harness, as a Prefect test that started its own can leave.
-    instances: dict[Any, Any] = {None: object()} if has_default else {}
+    instances: dict[str | None, object] = {None: object()} if has_default else {}
     monkeypatch.setattr(SubprocessASGIServer, '_instances', instances)
     harness = _Harness(instances, failures, exit_code)
     monkeypatch.setattr(prefect.testing.utilities, 'prefect_test_harness', harness)
