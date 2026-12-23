@@ -1483,7 +1483,10 @@ async def test_delegation_of_names_the_child_a_run_is() -> None:
                 resume=None,
                 run=run,
             )
-    (record,) = owner.records.values()
+            # Outside the child, a matching record doesn't make the run that delegation.
+            (record,) = owner.records.values()
+            assert record.run_id == 'child-run'
+            assert owner.delegation_of('child-run') is None
     assert seen == [record, None]
 
 
