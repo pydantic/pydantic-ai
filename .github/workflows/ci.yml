@@ -1375,6 +1375,8 @@ jobs:
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
+      # The background `free`/`df` log below shows how close a shard gets to the runner's limits:
+      # the 3.14 shard 2 runner was lost late in its shard (https://github.com/pydantic/pydantic-ai/issues/19821).
       - name: run tests
         shell: bash
         run: |
@@ -1385,6 +1387,9 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           # `--all-packages` so the extras of every workspace member are installed, not just the
           # root package's: that is where `pydantic-ai-harness`'s optional integrations get tested.
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
