@@ -8,8 +8,9 @@ fail are listed in `KNOWN_NONLINEAR` as strict xfails, tracked in https://github
 
 from __future__ import annotations
 
-from functools import cache
 from pathlib import Path
+
+import pytest
 
 import pydantic_ai_pax
 from pydantic_ai_pax.models.github_copilot import _PREFERRED  # pyright: ignore[reportPrivateUsage]
@@ -59,13 +60,13 @@ KNOWN_NONLINEAR: dict[str, str] = {
 """Pre-existing `pydantic_ai_pax` patterns that still fail `linearity_failure`, tracked in https://github.com/pydantic/pydantic-ai/issues/17179."""
 
 
-@cache
-def _scan() -> PackageScan:
+@pytest.fixture(scope='module')
+def scan() -> PackageScan:
     return PackageScan(Path(pydantic_ai_pax.__file__).parent)
 
 
-def test_scanning_is_linear() -> None:
-    checked = _scan().checked_patterns(PATTERN_TABLES)
+def test_scanning_is_linear(scan: PackageScan) -> None:
+    checked = scan.checked_patterns(PATTERN_TABLES)
     failures = {
         label: failure
         for label, (pattern, flags, method) in checked.items()
@@ -78,13 +79,12 @@ def test_scanning_is_linear() -> None:
     }
 
 
-def test_every_runtime_pattern_says_where_it_comes_from() -> None:
+def test_every_runtime_pattern_says_where_it_comes_from(scan: PackageScan) -> None:
     """Each unresolved call has an entry in `RUNTIME_PATTERNS`, and every `KNOWN_NONLINEAR` key still exists."""
-    scan = _scan()
     assert scan.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
     assert KNOWN_NONLINEAR.keys() <= scan.checked_patterns(PATTERN_TABLES).keys()
 
 
-def test_re_functions_are_only_called_directly() -> None:
+def test_re_functions_are_only_called_directly(scan: PackageScan) -> None:
     """A `from re import compile`, a renamed `re` or `re.compile` passed on would hide calls from the scan above."""
-    assert _scan().hidden_re_uses() == []
+    assert scan.hidden_re_uses() == []

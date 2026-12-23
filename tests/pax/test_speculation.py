@@ -59,9 +59,6 @@ class TestDefaults:
     @pytest.fixture
     def native_tools(self) -> None:
         """The shipped defaults, not the suite's code-mode-off stand-in."""
-        from tests.pax.conftest import set_code_mode_default
-
-        set_code_mode_default(True)
 
     def test_code_mode_on_and_speculation_off(self) -> None:
         assert (Settings().code_mode, Settings().speculative_code_mode) == (True, False)

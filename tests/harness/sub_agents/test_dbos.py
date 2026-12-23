@@ -39,7 +39,6 @@ from pydantic_ai_harness.permissions import PermissionMode, PermissionRule, Perm
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgent, SubAgents, SubAgentToolset, TaskControl
 from tests.conftest import try_import
-from tests.dbos_utils import launch_dbos
 from tests.harness._deferred_tools import QUESTION, call_then_echo
 from tests.harness.sub_agents._background import EventKinds, background_parent
 from tests.harness.sub_agents._delegation import (
@@ -59,6 +58,7 @@ with try_import() as imports_successful:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
 pytestmark = [
     pytest.mark.xdist_group(name='harness-dbos'),

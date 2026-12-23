@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import time
@@ -165,12 +166,17 @@ def test_every_provider_is_built_with_the_base_url() -> None:
             assert httpx.URL(built.base_url).host == 'gateway.example', provider
 
 
-@pytest.mark.xdist_group(name='torch')
-@pytest.mark.usefixtures('environment')
-def test_voyageai_provider_is_built_with_the_base_url() -> None:
-    """`voyageai` pulls in `sentence_transformers` and `torch`, so run it on the shared `torch` xdist worker."""
+@pytest.fixture(scope='module')
+def _voyageai() -> None:
     if find_spec('voyageai') is None:  # pragma: lax no cover
         pytest.skip('voyageai not installed')
+    importlib.import_module('voyageai')
+
+
+@pytest.mark.xdist_group(name='torch')
+@pytest.mark.usefixtures('environment', '_voyageai')
+def test_voyageai_provider_is_built_with_the_base_url() -> None:
+    """`voyageai` pulls in `sentence_transformers` and `torch`, so run it on the shared `torch` xdist worker."""
     for key in (None, 'sk-profile'):
         built = key_profiles.build_provider('voyageai', key=key, base_url=URL)
         assert httpx.URL(built.base_url).host == 'gateway.example'

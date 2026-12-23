@@ -41,7 +41,6 @@ from pydantic_ai_harness.planning import (
 )
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.dbos_utils import launch_dbos
 from tests.harness._recording_durability import RecordingDurability
 
 from ..capability_cases import DURABLE_DBOS, engine_table
@@ -52,6 +51,7 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
@@ -280,7 +280,12 @@ async def test_dbos_recovery_reports_the_same_shell_job(dbos: DBOS) -> None:
     first, recovered = _shell_returns
     assert recovered == first
     status = next(line for line in first.splitlines() if line.startswith('Status: '))
-    assert Path(status.removeprefix('Status: ')).exists()
+    status_path = Path(status.removeprefix('Status: '))
+    assert status_path.exists()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: detached shell job writes side-effects.txt asynchronously
+        while '"exit_code"' not in status_path.read_text(encoding='utf-8'):
+            await anyio.sleep(0.01)  # pragma: lax no cover
     assert (_SHELL_DIRECTORY / 'side-effects.txt').read_text().splitlines() == ['one']
 
 

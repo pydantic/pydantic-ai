@@ -32,6 +32,9 @@ _SUPERVISED_CONFORMANCE_TESTS = frozenset(
         'test_cancellation_stops_foreground_work',
         'test_a_backend_attached_by_ref_reaches_a_detached_process',
         'test_destroying_environment_during_command_raises_unavailable',
+        'test_stdin_is_at_eof',
+        'test_argv_items_are_literal',
+        'test_undecodable_command_bytes_are_replaced',
     }
 )
 

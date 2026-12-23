@@ -1,7 +1,6 @@
 from __future__ import annotations as _annotations
 
 import ast
-import json
 import os
 import re
 import subprocess
@@ -9,10 +8,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from textwrap import indent
-from typing import Any
+from typing import TypedDict
 
 import pytest
 from _pytest.mark import ParameterSet
+from pydantic import TypeAdapter
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
 from ruff.__main__ import find_ruff_bin
@@ -212,6 +212,21 @@ def _skill_examples_config(line_length: int) -> ExamplesConfig:
     )
 
 
+class _RuffLocation(TypedDict):
+    row: int
+    column: int
+
+
+class _RuffDiagnostic(TypedDict):
+    filename: str
+    location: _RuffLocation
+    code: str | None
+    message: str
+
+
+_RUFF_DIAGNOSTICS = TypeAdapter(list[_RuffDiagnostic])
+
+
 def _example_key(example: CodeExample) -> str:
     return f'{example.path}:{example.start_line}'
 
@@ -249,13 +264,12 @@ def skill_lint_errors(tmp_path_factory: pytest.TempPathFactory) -> dict[str, lis
         if completed.returncode not in (0, 1):  # pragma: no cover
             raise RuntimeError(f'Error running ruff: {completed.stderr or completed.stdout}')
         if completed.returncode == 1:  # pragma: no cover
-            diagnostics: list[dict[str, Any]] = json.loads(completed.stdout)
-            for diag in diagnostics:
+            for diag in _RUFF_DIAGNOSTICS.validate_json(completed.stdout):
                 example = by_name[Path(diag['filename']).name]
-                line_no = int(diag['location']['row']) + example.start_line
-                col = int(diag['location']['column'])
+                line_no = diag['location']['row'] + example.start_line
+                col = diag['location']['column']
                 errors.setdefault(_example_key(example), []).append(
-                    f'{example.path}:{line_no}:{col}: {diag.get("code") or ""} {diag["message"]}'
+                    f'{example.path}:{line_no}:{col}: {diag["code"] or ""} {diag["message"]}'
                 )
     return errors
 

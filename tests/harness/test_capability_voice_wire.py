@@ -158,14 +158,17 @@ async def test_capability_parts_reach_each_provider_in_their_voice(
     stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(native.messages))
     for provider in CAPTURED_PROVIDERS:
         known = KNOWN.get((name, provider))
-        for messages in (native.messages, stored):
-            # With the tools the run offered, so a part's text that ends up in a tool description is checked too.
-            captured = await capture(provider, messages, native.params)
-            violations = voice_violations(captured, messages)
-            if known is not None:  # pragma: no cover
-                assert violations, f'{name}-{provider} unexpectedly passed; remove KNOWN entry: {known}'
-            else:
-                assert violations == []
+        try:
+            for messages in (native.messages, stored):
+                # With the tools the run offered, so a part's text that ends up in a tool description is checked too.
+                captured = await capture(provider, messages, native.params)
+                violations = voice_violations(captured, messages)
+                if known is not None:  # pragma: no cover
+                    assert violations, f'{name}-{provider} unexpectedly passed; remove KNOWN entry: {known}'
+                else:
+                    assert violations == []
+        except pytest.skip.Exception:  # pragma: lax no cover
+            continue
 
 
 async def test_the_probes_give_the_check_a_part(tmp_path: Path) -> None:

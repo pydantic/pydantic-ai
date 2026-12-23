@@ -547,7 +547,7 @@ complex_agent = Agent(
     output_type=Response,
     toolsets=[
         FunctionToolset[Deps](tools=[get_country], id='country'),
-        MCPToolset(FastMCPTransport(test_mcp_server), id='mcp', init_timeout=20),
+        MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='mcp', init_timeout=20),
         ExternalToolset(tool_defs=[ToolDefinition(name='external')], id='external'),
     ],
     tools=[get_weather],
@@ -618,6 +618,9 @@ wrapper_rejection_stream_agent = Agent(
 )
 
 
+@pytest.mark.subprocess(
+    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+)
 async def test_complex_agent_run_in_workflow(allow_model_requests: None, dbos: DBOS, capfire: CaptureLogfire) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -2067,6 +2070,9 @@ async def test_dbos_agent_event_stream_handler_property_outside_workflow(dbos: D
     assert dbos_agent.event_stream_handler is runtime_event_stream_handler
 
 
+@pytest.mark.subprocess(
+    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+)
 async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, dbos: DBOS) -> None:
     """Verify that wrapper-level caching is skipped when cache_tools=False.
 
@@ -2104,6 +2110,9 @@ async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, db
 
 
 # Test sequential tool call works
+@pytest.mark.subprocess(
+    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+)
 async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbos: DBOS) -> None:
     # Set a workflow ID for testing list steps
     wfid = str(uuid.uuid4())
@@ -2144,6 +2153,9 @@ async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbo
     )
 
 
+@pytest.mark.subprocess(
+    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+)
 async def test_multiple_agents(allow_model_requests: None, dbos: DBOS):
     """Test that multiple agents can run in a DBOS workflow."""
     # This is just a smoke test to ensure that multiple agents can run in a DBOS workflow.

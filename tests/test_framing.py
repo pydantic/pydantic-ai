@@ -327,10 +327,6 @@ _HAND_BUILT_TAG = re.compile(
     rf'<\s*/?\s*(?:{"|".join(re.escape(tag) for tag in get_args(FramingTag))})(?=[\s/>{_INTERPOLATION}]|$)',
     re.IGNORECASE,
 )
-_HAND_BUILT_TAG_NAME = re.compile(
-    '|'.join(re.escape(tag) for tag in get_args(FramingTag)),
-    re.IGNORECASE,
-)
 _SOURCE_ROOT = Path(__file__).parents[1] / 'pydantic_ai_slim' / 'pydantic_ai'
 
 
@@ -341,8 +337,6 @@ _HAND_BUILT_TAG_ALLOWLIST = {
 
 
 def _hand_built_framing_tags_in(relative: str, source: str) -> list[tuple[str, int, str]]:
-    if '<' not in source or not _HAND_BUILT_TAG_NAME.search(source):
-        return []
     tree = ast.parse(source)
     nodes = list(ast.walk(tree))
     # Docstrings and bare string statements document code; they never reach a model.

@@ -19,7 +19,6 @@ such as `(?<![\\w-])` before the repeat, or bounds what the repeat can cross. `t
 from __future__ import annotations
 
 import re
-from functools import cache
 from pathlib import Path
 
 import pytest
@@ -74,15 +73,15 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
 source order. A built-in table they compile is checked through `PATTERN_TABLES`; a caller's own pattern can't be."""
 
 
-@cache
-def _scan() -> PackageScan:
+@pytest.fixture(scope='module')
+def scan() -> PackageScan:
     return PackageScan(Path(pydantic_ai_harness.__file__).parent)
 
 
-def test_scanning_is_linear():
+def test_scanning_is_linear(scan: PackageScan):
     failures = {
         label: failure
-        for label, (pattern, flags, method) in _scan().checked_patterns(PATTERN_TABLES).items()
+        for label, (pattern, flags, method) in scan.checked_patterns(PATTERN_TABLES).items()
         if (failure := linearity_failure(pattern, flags, method)) is not None
     }
     assert failures == {}
@@ -107,16 +106,16 @@ def test_the_default_formatter_check_is_linear(prefix: str, repeated: str, suffi
     assert steps[2] - steps[1] <= GROWTH_LIMIT * (steps[1] - steps[0])
 
 
-def test_every_runtime_pattern_says_where_it_comes_from():
+def test_every_runtime_pattern_says_where_it_comes_from(scan: PackageScan):
     """Each call whose pattern only exists at runtime has an entry, and each entry still has its call."""
-    assert _scan().unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
+    assert scan.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
 
 
-def test_every_pattern_table_is_checked():
+def test_every_pattern_table_is_checked(scan: PackageScan):
     """A new table reaches `re` through a call `RUNTIME_PATTERNS` already lists, so it has to be listed by name."""
-    assert _scan().default_tables() == sorted(name for name in PATTERN_TABLES if name.endswith('_PATTERNS'))
+    assert scan.default_tables() == sorted(name for name in PATTERN_TABLES if name.endswith('_PATTERNS'))
 
 
-def test_re_functions_are_only_called_directly():
+def test_re_functions_are_only_called_directly(scan: PackageScan):
     """A `from re import compile`, a renamed `re` or `re.compile` passed on would hide calls from the scan above."""
-    assert _scan().hidden_re_uses() == []
+    assert scan.hidden_re_uses() == []

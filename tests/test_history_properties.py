@@ -77,14 +77,27 @@ if TYPE_CHECKING:
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
-_HAS_ANTHROPIC = find_spec('anthropic') is not None
-_HAS_BEDROCK = find_spec('boto3') is not None
-_HAS_COHERE = find_spec('cohere') is not None
-_HAS_GOOGLE = find_spec('google.genai') is not None
-_HAS_GROQ = find_spec('groq') is not None
-_HAS_HUGGINGFACE = find_spec('huggingface_hub') is not None
-_HAS_MISTRAL = find_spec('mistralai') is not None
-_HAS_OPENAI = find_spec('openai') is not None
+
+def _has_module(name: str) -> bool:
+    try:
+        return find_spec(name) is not None
+    except ModuleNotFoundError:  # pragma: lax no cover
+        return False
+
+
+_HAS_ANTHROPIC = _has_module('anthropic')
+_HAS_BEDROCK = _has_module('boto3')
+_HAS_COHERE = _has_module('cohere')
+_HAS_GOOGLE = _has_module('google.genai')
+_HAS_GROQ = _has_module('groq')
+_HAS_HUGGINGFACE = _has_module('huggingface_hub')
+_HAS_MISTRAL = _has_module('mistralai')
+_HAS_OPENAI = _has_module('openai')
+
+
+def google_imports_successful() -> bool:
+    return _HAS_GOOGLE
+
 
 # Hypothesis compares the global `random` state before and after each draw and notes this deprecation when it
 # changed. Its own `control.py` documents the false positive: a different thread touching `random` during a draw
