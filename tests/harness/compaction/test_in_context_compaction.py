@@ -33,6 +33,7 @@ from pydantic_ai.messages import (
     TextContent,
     TextPart,
     ToolCallPart,
+    ToolResultSource,
     ToolReturnPart,
     UserPromptPart,
     UserSource,
@@ -45,7 +46,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness._background_completion import make_background_result
+from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.compaction import InContextCompaction, pin
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from tests._inline_snapshot import snapshot
@@ -378,7 +379,12 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             'n': 1,
             'none': None,
         }
-        background = make_background_result('fetch', 'b1', [quote, TextContent(quote), image])
+        background = BackgroundToolResultPart(
+            content=[quote, TextContent(quote), image],
+            source=ToolResultSource(tool_name='fetch', tool_call_id='b1'),
+            tool_name='fetch',
+            tool_call_id='b1',
+        )
         messages = history()
         messages[2] = ModelRequest(
             parts=[

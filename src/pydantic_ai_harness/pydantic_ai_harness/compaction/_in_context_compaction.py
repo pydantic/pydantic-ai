@@ -8,7 +8,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Any, Literal, TypeGuard, cast
+from typing import Any, Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
@@ -546,89 +546,98 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
     frame `wrap` renders would escape them and every capability part spelling them, such as HTML with a `<summary>`,
     would get a lookalike note, changing the conversation's own requests too.
     """
-    if not any(_holds_record_tags(message) for message in messages):
-        return messages
-    return [
-        replace(message, parts=[_without_part_lookalikes(part) for part in message.parts])
-        if _holds_record_tags(message)
-        else message
-        for message in messages
-    ]
+    escaped = [_without_message_lookalikes(message) for message in messages]
+    return messages if all(new is old for new, old in zip(escaped, messages)) else escaped
 
 
-def _holds_record_tags(message: ModelMessage) -> TypeGuard[ModelRequest]:
-    return isinstance(message, ModelRequest) and any(map(_spells_record_tags, message.parts))
+def _without_message_lookalikes(message: ModelMessage) -> ModelMessage:
+    """*message* with its parts' record tags escaped, or *message* itself when none spells one."""
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = [_without_part_lookalikes(part) for part in message.parts]
+    return message if all(new is old for new, old in zip(parts, message.parts)) else replace(message, parts=parts)
 
 
 def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
-    if not _spells_record_tags(part):
-        return part
-    content: Any = cast('Any', part).content  # every part `_spells_record_tags` accepts has one
-    return replace(part, content=_escaped(content))
-
-
-def _spells_record_tags(part: ModelRequestPart) -> bool:
-    """Whether *part* carries text from outside the conversation that spells a tag the record is written in."""
+    """*part* with its record tags escaped when it carries text from outside the conversation, else *part* itself."""
     if isinstance(part, CapabilityPart):
         content: object = getattr(part, 'content', None)
         # Only where `content` is what the model reads, as it is unless a kind renders something else.
-        return effective_authority(part) == 'none' and part.model_content() is content and _spells(content)
-    return isinstance(part, ToolReturnPart | RetryFeedbackPart) and _spells(part.content)
+        if effective_authority(part) != 'none' or part.model_content() is not content:
+            return part
+    elif not isinstance(part, ToolReturnPart | RetryFeedbackPart):
+        return part
+    content = cast('Any', part).content
+    escaped = _escaped(content)
+    return part if escaped is content else replace(part, content=escaped)
 
 
-def _spells(value: object) -> bool:
-    """Whether *value*, as the model reads it, spells a tag the record is written in."""
+_MAX_DEPTH = 64
+"""How deep `_escaped` walks a value; a deeper one is escaped as its JSON text, so a scan can't recurse without end."""
+
+
+def _escaped(value: Any, depth: int = 0) -> Any:
+    """*value* with the `<` of each tag the record is written in escaped, or *value* itself when it spells none.
+
+    One pass, each node visited once. A value sent as JSON is escaped as its JSON data.
+    """
     match value:
         case str():
-            return _RECORD_TAG_OPENERS.search(value) is not None
+            return _RECORD_TAG_OPENERS.sub('&lt;', value) if _RECORD_TAG_OPENERS.search(value) else value
+        case _ if _is_atom(value) and not isinstance(value, BinaryContent):
+            return value
+        case _ if depth > _MAX_DEPTH:
+            return _escaped_json_text(value)
         case TextContent():
-            return _spells(value.content)
-        case BinaryContent() if (text := _file_text(value)) is not None:
-            return _spells(text)
-        case dict():
-            return any(_spells(key) or _spells(item) for key, item in cast('dict[object, object]', value).items())
-        case list() | tuple():
-            return any(map(_spells, cast('Sequence[object]', value)))
-        case _ if _is_atom(value):
-            return False
-        case _:
-            return _spells(tool_return_ta.dump_python(value, mode='json', by_alias=True))
-
-
-def _escaped(value: Any) -> Any:
-    """*value* with the `<` of each tag the record is written in escaped, a value sent as JSON as its JSON data."""
-    if not _spells(value):
-        return value
-    match value:
-        case str():
-            return _RECORD_TAG_OPENERS.sub('&lt;', value)
-        case TextContent():
-            return replace(value, content=_escaped(value.content))
+            text = _escaped(value.content)
+            return value if text is value.content else replace(value, content=text)
         case BinaryContent():
-            # A text file, since it spells a tag. Rebuilt with its identifier, which is derived from the data otherwise.
-            text = _RECORD_TAG_OPENERS.sub('&lt;', value.data.decode())
-            return BinaryContent(
-                data=text.encode(),
-                media_type=value.media_type,
-                identifier=value.identifier,
-                vendor_metadata=value.vendor_metadata,
-            )
+            return _escaped_file(value)
         case dict():
-            return _escaped_mapping(cast('dict[object, object]', value))
-        case list():
-            return [_escaped(item) for item in cast('list[object]', value)]
-        case tuple():
-            return tuple(_escaped(item) for item in cast('tuple[object, ...]', value))
+            return _escaped_mapping(cast('dict[object, object]', value), depth + 1)
+        case list() | tuple():
+            return _escaped_sequence(cast('list[object] | tuple[object, ...]', value), depth + 1)
         case _:
-            return _escaped(tool_return_ta.dump_python(value, mode='json', by_alias=True))
+            data = tool_return_ta.dump_python(value, mode='json', by_alias=True)
+            escaped = _escaped(data, depth + 1)
+            return value if escaped is data else escaped
 
 
-def _escaped_mapping(value: dict[object, object]) -> object:
+def _escaped_sequence(value: list[object] | tuple[object, ...], depth: int) -> object:
+    items = [_escaped(item, depth) for item in value]
+    if all(new is old for new, old in zip(items, value)):
+        return value
+    return items if isinstance(value, list) else tuple(items)
+
+
+def _escaped_mapping(value: dict[object, object], depth: int) -> object:
     """*value* with its keys and values escaped, or its JSON text escaped when two keys would become one."""
-    escaped = {_escaped(key): _escaped(item) for key, item in value.items()}
+    pairs = [(_escaped(key, depth), _escaped(item, depth)) for key, item in value.items()]
+    if all(key is old_key and item is old_item for (key, item), (old_key, old_item) in zip(pairs, value.items())):
+        return value
+    escaped = dict(pairs)
     if len(escaped) == len(value):
         return escaped
-    return _RECORD_TAG_OPENERS.sub('&lt;', tool_return_ta.dump_json(value, by_alias=True).decode())
+    return _escaped_json_text(value)
+
+
+def _escaped_json_text(value: object) -> object:
+    """*value* as its JSON text with record tags escaped, or *value* itself when it spells none."""
+    text = tool_return_ta.dump_json(value, by_alias=True).decode()
+    return _RECORD_TAG_OPENERS.sub('&lt;', text) if _RECORD_TAG_OPENERS.search(text) else value
+
+
+def _escaped_file(file: BinaryContent) -> BinaryContent:
+    """*file* with its record tags escaped when the model reads it as text, else *file* itself."""
+    if (text := _file_text(file)) is None or not _RECORD_TAG_OPENERS.search(text):
+        return file
+    # Rebuilt with its identifier, which is derived from the data otherwise.
+    return BinaryContent(
+        data=_RECORD_TAG_OPENERS.sub('&lt;', text).encode(),
+        media_type=file.media_type,
+        identifier=file.identifier,
+        vendor_metadata=file.vendor_metadata,
+    )
 
 
 def _file_text(file: BinaryContent) -> str | None:
