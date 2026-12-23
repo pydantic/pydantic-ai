@@ -157,7 +157,7 @@ from pydantic_ai.realtime.elevenlabs_agents import (
 )
 
 settings = ElevenLabsAgentsRealtimeModelSettings(
-    elevenlabs_agents_voice_id='EXAVITQu4vr4xnSDxMaL',
+    elevenlabs_agents_voice_id='OZ0L6eISlOejga3XjDFt',
     elevenlabs_agents_language='de',
     elevenlabs_agents_first_message='Hallo! Wie kann ich helfen?',
     elevenlabs_agents_tts={'stability': 0.4, 'speed': 1.05},
@@ -453,7 +453,7 @@ settings = ElevenLabsRealtimeModelSettings(
 model = ElevenLabsRealtimeModel('{{ elevenlabs:realtime.name }}', settings=settings)
 ```
 
-- `elevenlabs_voice` takes an ElevenLabs voice ID (e.g. `'JBFqnCBsd6RMkjVDRZzb'`) or a default voice's name;
+- `elevenlabs_voice` takes an ElevenLabs voice ID (e.g. `'6WwXjDDEMyNmFG95zycZ'`) or a default voice's name;
   the server's default is `'brian'`.
 - `elevenlabs_language` sets the conversation's language (e.g. `'es'` or `'pt-br'`), which ElevenLabs uses for
   transcription, speech, and the model's replies. It defaults to English.

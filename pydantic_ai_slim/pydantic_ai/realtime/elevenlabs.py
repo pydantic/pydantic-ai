@@ -154,7 +154,7 @@ class ElevenLabsRealtimeModelSettings(OpenAIRealtimeModelSettings, total=False):
     """
 
     elevenlabs_voice: str
-    """Voice used for audio output: an ElevenLabs voice ID (e.g. `'JBFqnCBsd6RMkjVDRZzb'`) or the name of a
+    """Voice used for audio output: an ElevenLabs voice ID (e.g. `'6WwXjDDEMyNmFG95zycZ'`) or the name of a
     default voice. The server's default is `'brian'`."""
 
     elevenlabs_language: str
