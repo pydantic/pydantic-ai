@@ -2296,11 +2296,8 @@ async def test_uploads_outside_does_not_follow_a_windows_link_to_a_network_share
         looked_up.append(path)
         return path
 
-    real_resolve = Path.resolve
-
-    def resolve(self: Path, strict: bool = False) -> Path:
-        looked_up.append(str(self))
-        return real_resolve(self, strict)
+    def resolve(self: Path, strict: bool = False) -> Path:  # pragma: no cover
+        raise AssertionError(f'{self} was resolved past the share check')
 
     fake_os = SimpleNamespace(
         name='nt',
