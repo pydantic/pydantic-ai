@@ -171,8 +171,8 @@ class SubAgentWorker(Generic[AgentDepsT]):
     """The agents this worker serves, by the name delegating agents reach them by.
 
     The delegating run sends its usage limits, what's left of them when its usage is forwarded, and its
-    deadline with each task, and the worker applies them to the task's run. `RemoteSubAgent` has no run
-    controls of its own: other limits, such as a timeout of the task's own, belong to the agent here.
+    deadline with each task, and the worker applies them to the task's run. `RemoteSubAgent` has no
+    per-delegate run controls, so a remote task runs under the delegating run's limits and deadline alone.
     """
 
     transport: SubAgentTransport

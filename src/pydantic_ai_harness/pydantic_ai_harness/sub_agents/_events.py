@@ -239,7 +239,9 @@ class TaskRequestEvent(ParentMessageEvent, abstract=True):
 
     deadline: datetime | None = None
     """When the delegating run must finish by (its `RunContext.deadline`), which a worker in another process applies
-    to the sub-agent's run, or `None` if it has none."""
+    to the sub-agent's run, or `None` if it has none.
+
+    The worker turns it into a timeout with its own clock, so clock skew between the two machines moves it."""
 
     trace_context: dict[str, str] = field(default_factory=dict[str, str])
     """W3C trace context of the delegation, so a worker in another process continues the delegating run's trace."""

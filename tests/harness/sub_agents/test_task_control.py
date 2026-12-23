@@ -3440,6 +3440,7 @@ class TestSubAgentMessages:
                 agent_name='a',
                 prompt='p',
                 usage_limits=UsageLimits(request_limit=3, total_tokens_limit=100),
+                deadline=datetime(2026, 1, 1, tzinfo=UTC),
                 trace_context={'traceparent': 'x'},
             ),
             TaskResumedEvent(task_id='t', agent_name='a', prompt='p'),
