@@ -7456,6 +7456,39 @@ def test_a_wrapper_lowered_with_authority_keeps_a_lower_child_lower() -> None:
     }
 
 
+@dataclass
+class _AddsANudge(AbstractCapability[Any]):
+    """Adds a nudge to the request in `before_model_request`, so it's held when the capability is below `'operator'`."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        last = request_context.messages[-1]
+        assert isinstance(last, ModelRequest)
+        last.parts = [*last.parts, nudge()]
+        return request_context
+
+
+@pytest.mark.parametrize(
+    ('child', 'authority'),
+    [
+        (_AddsANudge(id='child').with_authority('none'), 'none'),
+        (_AddsANudge(id='child'), 'user'),
+    ],
+)
+def test_a_part_a_lowered_child_adds_inside_a_lowered_wrapper_stays_the_childs(
+    child: AbstractCapability[Any], authority: Authority
+) -> None:
+    """A wrapper's container runs the child's hook on its own, so the child's hold attributes the part to the child.
+
+    The wrapper's hold sees the part too, as one added while its hook ran, and holds it again: the part keeps naming
+    the child, at the child's authority, as the child wrote it.
+    """
+    wrapper = WrapperCapability[None](CombinedCapability([child]), id='wrapper').with_authority('user')
+    [held] = [part for part in _first_request_after('user_part', wrapper) if isinstance(part, NudgePart)]
+    assert (held.capability_id, held.source) == ('child', CapabilitySource('child', authority=authority))
+
+
 def test_an_unlowered_wrapper_leaves_a_wrapped_containers_children_at_their_own_authority() -> None:
     children = CombinedCapability(
         [Reporter([nudge()], id='plain'), Reporter([nudge()], id='low').with_authority('none')]
