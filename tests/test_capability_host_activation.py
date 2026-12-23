@@ -18,7 +18,7 @@ from pydantic import JsonValue
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai.agent import AgentRun
 from pydantic_ai.capabilities import AbstractCapability, Capability, SelectModel, ValidatedToolArgs
-from pydantic_ai.exceptions import CallDeferred, ModelRetry, UserError
+from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     ModelMessage,
@@ -373,6 +373,55 @@ async def test_an_unload_queued_while_calls_run_refuses_the_deferred_calls_of_th
         if isinstance(part, ToolReturnPart) and part.tool_call_id == 'c2'
     )
     # Refused as a function tool's call would be, rather than left for the application to resolve.
+    assert _REFUSAL in str(refusal.content)
+    assert refusal.retry is not None and refusal.retry.cause == 'unavailable_tool'
+    assert run.result is not None and run.result.output == 'Done.'
+
+
+@pytest.mark.parametrize('deferral', [ApprovalRequired, CallDeferred])
+async def test_an_unload_queued_while_calls_run_refuses_a_call_its_args_validator_defers(
+    deferral: type[ApprovalRequired | CallDeferred],
+) -> None:
+    """A call whose `args_validator` defers it, to a tool of a capability unloaded while calls run, is refused too."""
+    toolset = FunctionToolset[None]()
+
+    def defer(ctx: RunContext[None]) -> None:
+        raise deferral()
+
+    # Never called: the call is refused. Sequential, so it starts only once `work` has unloaded the capability.
+    @toolset.tool_plain(args_validator=defer, sequential=True)
+    def gated() -> str:  # pragma: no cover
+        return 'Gated done.'
+
+    cap = Capability[None](id='cap', description='Gated tools.', toolsets=[toolset], defer_loading=True)
+    holder: dict[str, AgentRun[None, str | DeferredToolRequests]] = {}
+    model = Model([[_call('work', 'c1'), _call('gated', 'c2')]])
+    agent = Agent[None, str | DeferredToolRequests](
+        FunctionModel(model), deps_type=type(None), output_type=[str, DeferredToolRequests], capabilities=[cap]
+    )
+
+    @agent.tool_plain(sequential=True)
+    def work() -> str:
+        """Do some work."""
+        assert holder['run'].unload_capability('cap', reloadable=False) is True
+        return 'Worked.'
+
+    async with agent.iter('Hello') as run:
+        holder['run'] = run
+        assert run.load_capability('cap') is True
+        async for _ in run:
+            pass
+
+    returns = _returns(run.all_messages())
+    assert returns['c1'] == 'Worked.'
+    refusal = next(
+        part
+        for message in run.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'c2'
+    )
+    # Refused rather than handed to the application in `DeferredToolRequests`.
     assert _REFUSAL in str(refusal.content)
     assert refusal.retry is not None and refusal.retry.cause == 'unavailable_tool'
     assert run.result is not None and run.result.output == 'Done.'
