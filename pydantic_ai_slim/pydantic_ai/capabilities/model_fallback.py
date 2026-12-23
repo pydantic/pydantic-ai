@@ -642,7 +642,9 @@ def _fallen_back_to(messages: Sequence[ModelMessage]) -> str | None:
 
     That's the `model_id` of the latest responses, as long as one of them was reached by falling back, as the
     attempts that failed before it record. Answers from a model chosen for its run, like with `run(model=...)`, with
-    no attempt failing before them, don't make the conversation stick to it.
+    no attempt failing before them, don't make the conversation stick to it. Neither does an answer from a model that
+    failed and then answered on a retry of its own, which `RetryOnModelErrors` records as a `'retry'` attempt: the
+    conversation never moved on to another model, so there is nothing to stick to.
     """
     model_id: str | None = None
     for message in reversed(messages):
@@ -652,7 +654,7 @@ def _fallen_back_to(messages: Sequence[ModelMessage]) -> str | None:
             model_id = message.model_id
         if message.model_id is None or message.model_id != model_id:
             return None
-        if message.failed_attempts:
+        if any(attempt.kind == 'fallback' for attempt in message.failed_attempts or []):
             return model_id
     return None
 
