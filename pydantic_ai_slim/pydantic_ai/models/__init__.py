@@ -7541,8 +7541,7 @@ def _announce_tool_availability_delta_messages(
     tool itself still goes on the wire; it just isn't announced.
     """
     return _project_tool_availability_deltas(
-        messages,
-        lambda part, timestamp: _tool_reveal_announcements(part, timestamp, deferred_tool_names=deferred_tool_names),
+        messages, partial(_tool_reveal_announcements, deferred_tool_names=deferred_tool_names)
     )
 
 
@@ -7601,6 +7600,23 @@ def _projected_request_parts(
     return [
         new_part for part, replacement in projected for new_part in ([part] if replacement is None else replacement)
     ]
+
+
+def _synthesized_reveal_exchange(
+    message: ModelRequest, added: list[str], tool_call_id: str
+) -> tuple[ModelResponse, ToolSearchReturnPart]:
+    """The search exchange revealing `added`, stamped with `message`'s time so it renders the same on every request."""
+    timestamp = message.timestamp or _UNDATED_REQUEST_TIME
+    return (
+        ModelResponse(
+            parts=[ToolSearchCallPart(args={'queries': added}, tool_call_id=tool_call_id)], timestamp=timestamp
+        ),
+        ToolSearchReturnPart(
+            content={'discovered_tools': [{'name': name} for name in added]},
+            tool_call_id=tool_call_id,
+            timestamp=timestamp,
+        ),
+    )
 
 
 def _synthesize_tool_availability_delta_messages(
@@ -7705,15 +7721,9 @@ def _synthesize_tool_availability_delta_messages(
             if request_parts:
                 transformed.append(replace(message, parts=request_parts))
                 request_parts = []
-            transformed.append(
-                ModelResponse(parts=[ToolSearchCallPart(args={'queries': added}, tool_call_id=tool_call_id)])
-            )
-            request_parts.append(
-                ToolSearchReturnPart(
-                    content={'discovered_tools': [{'name': name} for name in added]},
-                    tool_call_id=tool_call_id,
-                )
-            )
+            exchange_call, exchange_return = _synthesized_reveal_exchange(message, added, tool_call_id)
+            transformed.append(exchange_call)
+            request_parts.append(exchange_return)
         if request_parts:
             transformed.append(replace(message, parts=request_parts))
 

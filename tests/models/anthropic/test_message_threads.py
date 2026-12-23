@@ -48,6 +48,7 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import MCPServerTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import Tool
 
 from ...conftest import RequestCapture, retrying_client, try_import
 from ..conftest import AnthropicModelFactory
@@ -201,16 +202,26 @@ async def test_create_then_continue(allow_model_requests: None, stream: bool):
     [
         pytest.param(ToolAvailabilityDeltaPart(tools_removed=['lookup']), id='tool-withdrawal'),
         pytest.param(CapabilityLoadDeltaPart(unloaded=['my-cap'], reloadable=True), id='capability-unload'),
+        pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
     ],
 )
-async def test_thread_continues_after_a_tool_withdrawal_or_capability_unload(
+async def test_thread_continues_after_a_generated_notice(
     allow_model_requests: None, delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart
 ):
-    """A tool withdrawal or a capability unload renders the same on every request, so both follow-ups continue
-    the thread with only their new message instead of recreating it with the whole history."""
+    """A tool withdrawal, a capability unload, or a tool reveal renders the same on every request, so both
+    follow-ups continue the thread with only their new message instead of recreating it with the whole history."""
     api = _Api()
     async with _model(api) as model:
-        agent = Agent(model, instructions='Support policies.', model_settings=_SETTINGS)
+
+        def lookup(q: str) -> str:
+            return q
+
+        tools = (
+            [Tool(lookup, name='lookup', defer_loading=True)]
+            if isinstance(delta, ToolAvailabilityDeltaPart) and delta.tools_added
+            else []
+        )
+        agent = Agent(model, instructions='Support policies.', tools=tools, model_settings=_SETTINGS)
         history: list[ModelMessage] = [
             ModelRequest(
                 timestamp=datetime(2026, 1, 1, tzinfo=UTC),

@@ -52,7 +52,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RunUsage
 
 from .._inline_snapshot import snapshot
@@ -2223,11 +2223,12 @@ async def test_openai_responses_auto_chain_continues_after_a_local_summary(
 
 
 @pytest.mark.parametrize(
-    'delta, notice',
+    'delta, notice, azure',
     [
         pytest.param(
             ToolAvailabilityDeltaPart(tools_removed=['lookup']),
             {'role': 'system', 'content': 'The following tool(s) are no longer available: `lookup`'},
+            False,
             id='tool-withdrawal',
         ),
         pytest.param(
@@ -2236,28 +2237,53 @@ async def test_openai_responses_auto_chain_continues_after_a_local_summary(
                 'role': 'system',
                 'content': "Capability 'my-cap' was unloaded; it's available again via `load_capability`.",
             },
+            False,
             id='capability-unload',
+        ),
+        pytest.param(
+            ToolAvailabilityDeltaPart(tools_added=['lookup']),
+            {'role': 'system', 'content': 'The following tool(s) are now available: `lookup`'},
+            True,
+            id='tool-reveal',
         ),
     ],
 )
 @pytest.mark.parametrize(
     'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
 )
-async def test_openai_responses_auto_chain_continues_after_a_tool_withdrawal_or_capability_unload(
+async def test_openai_responses_auto_chain_continues_after_a_generated_notice(
     allow_model_requests: None,
     timestamp: datetime | None,
     delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart,
     notice: dict[str, str],
+    azure: bool,
 ):
-    """A tool withdrawal or a capability unload renders the same on every request, so both follow-ups continue the
-    `'auto'` chain with one new input item instead of resending the history; the first request still carries the notice."""
+    """A tool withdrawal, a capability unload, or a tool reveal renders the same on every request, so both
+    follow-ups continue the `'auto'` chain with one new input item instead of resending the history; the first
+    request still carries the notice. The reveal case runs on Azure, whose profile sets no tool addition mode,
+    so the reveal is announced rather than expressed natively."""
     mock_client = MockOpenAIResponses.create_mock(
         [responses_completion('first'), responses_completion('second'), responses_completion('third')]
     )
-    model = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=mock_client))
+    provider = (
+        AzureProvider(openai_client=cast(AsyncAzureOpenAI, mock_client))
+        if azure
+        else OpenAIProvider(openai_client=mock_client)
+    )
+    model = OpenAIResponsesModel('gpt-6.2-sol', provider=provider)
+
+    def lookup(q: str) -> str:
+        return q
+
+    tools = (
+        [Tool(lookup, name='lookup', defer_loading=True)]
+        if isinstance(delta, ToolAvailabilityDeltaPart) and delta.tools_added
+        else []
+    )
     agent = Agent(
         model,
         instructions='Support policies.',
+        tools=tools,
         model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
     )
     history: list[ModelMessage] = [
