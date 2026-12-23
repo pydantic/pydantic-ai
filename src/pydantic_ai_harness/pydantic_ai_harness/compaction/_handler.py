@@ -281,7 +281,8 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
     Every model is sent the history from the latest request-side `CompactionPart` on, so the note can't go after
     one, or what it marks would be left out: it takes the latest one's place, carrying its text, such as an earlier
     summary, ahead of the note and adding up the counts of earlier notes. Without one, it goes right after the
-    standing system prompt.
+    standing system prompt. With *cleared* at `0`, as when only call arguments were blanked, the latest one is
+    copied as it is; there has to be one.
     """
     latest = latest_compaction(messages)
     if latest is None:
@@ -291,15 +292,18 @@ def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[
         standing, rest = split_standing_prompt(messages)
         return [with_part(standing, part), *rest], part
     index, previous = latest
-    metadata = dict(previous.metadata or {})
-    earlier = metadata.get(CLEARED_NOTE_METADATA)
-    text = previous.content or ''
-    if isinstance(earlier, int):
-        text = text.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
-        cleared += earlier
-    metadata[CLEARED_NOTE_METADATA] = cleared
-    note = cleared_note(cleared)
-    part = CompactionPart(content=f'{text}\n\n{note}' if text else note, kind=previous.kind, metadata=metadata)
+    if cleared:
+        metadata = dict(previous.metadata or {})
+        earlier = metadata.get(CLEARED_NOTE_METADATA)
+        text = previous.content or ''
+        if isinstance(earlier, int):
+            text = text.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
+            cleared += earlier
+        metadata[CLEARED_NOTE_METADATA] = cleared
+        note = cleared_note(cleared)
+        part = CompactionPart(content=f'{text}\n\n{note}' if text else note, kind=previous.kind, metadata=metadata)
+    else:
+        part = replace(previous)
     holder = messages[index]
     assert isinstance(holder, ModelRequest), 'the caller declines after a provider compaction'
     rebuilt = replace(holder, parts=[part if p is previous else p for p in holder.parts])

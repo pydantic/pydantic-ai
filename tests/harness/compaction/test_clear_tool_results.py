@@ -574,6 +574,22 @@ async def test_clear_tool_inputs_blanks_the_call_of_a_result_deduplicate_file_re
     assert note == '1 earlier tool result was cleared to save context. Call the tool again if you need its result.'
 
 
+async def test_clear_tool_inputs_alone_adds_no_note():
+    """A pass that would only blank call arguments, with no note to keep, declines rather than note zero results."""
+    marked = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    messages: list[ModelMessage] = [
+        _user('go'),
+        _call('read_file', 'r1', '{"path": "a.py"}'),
+        _return('read_file', 'r1', SUPERSEDED, metadata=marked),
+        *_read('r2', 'a.py'),
+    ]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1, clear_tool_inputs=True), messages)
+
+    assert cleared is messages
+    assert not any(isinstance(part, CompactionPart) for message in cleared for part in message.parts)
+
+
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
 async def test_clearing_again_clears_nested_returns_an_older_clear_left(
     placeholder: str | Callable[[ToolReturnPart], str],
