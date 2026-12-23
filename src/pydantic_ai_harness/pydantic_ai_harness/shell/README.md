@@ -448,7 +448,8 @@ the directory may already have moved, like any file the command wrote. If the re
 to stdout) so command output can't change the tracked directory, and the paths it writes can't be reassigned. A command
 can still write the record itself, which only changes its own run's directory, as `cd` would.
 The record is removed when the run completes and kept when it ends with an error, for a worker that takes the run
-over. A `Shell` loaded mid-run with `defer_loading=True` also removes it when it's unloaded.
+over. This holds for a `Shell` loaded mid-run with `defer_loading=True` too. Unloading it keeps the record, so a
+`Shell` loaded again in the same run carries on in the directory it was in; one that isn't loaded again leaves it behind.
 
 The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which states it once however
 many capabilities bring it, and starts a sandbox that isn't running to ask for it. With `defer_loading=True`, the

@@ -899,8 +899,11 @@ class TestCompletedRunCwd:
             await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
         assert len(list((shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state').iterdir())) == 1
 
-    async def test_unloading_a_copy_loaded_mid_run_removes_its_saved_directory(self, shell_dir: Path) -> None:
-        """Unloaded mid-run, it's deactivated before the run ends. Not a VCR test: scripted model."""
+    async def test_a_copy_unloaded_and_loaded_again_carries_on_in_its_saved_directory(self, shell_dir: Path) -> None:
+        """Unloading isn't the run ending, so the directory stays for a later load, which removes it at the run's end.
+
+        Not a VCR test: scripted model.
+        """
         state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
         saved: list[int] = []
         agent = Agent(
@@ -908,9 +911,10 @@ class TestCompletedRunCwd:
                 [
                     ('load_capability', {'id': 'shell'}),
                     ('run_command', {'command': 'cd subdir'}),
-                    ('count_saved', {}),
                     ('stop_using_the_shell', {}),
                     ('count_saved', {}),
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'pwd'}),
                 ]
             ),
             deps_type=type(None),
@@ -927,8 +931,11 @@ class TestCompletedRunCwd:
             saved.append(len(list(state_dir.iterdir())))
             return 'counted'
 
-        await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
-        assert saved == [1, 0]
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert f'[stdout]\n{(shell_dir / "subdir").resolve()}\n' in result.output
+        assert 'saved working directory was lost' not in result.output
+        assert list(state_dir.iterdir()) == []
 
 
 class TestSameRunConcurrentCwd:
