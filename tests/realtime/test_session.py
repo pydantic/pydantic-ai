@@ -9418,7 +9418,9 @@ async def test_a_tool_return_content_with_a_lookalike_is_noted_ahead_of_the_resu
 
 
 @pytest.mark.parametrize(
-    ('text', 'identifier'), [(f'notes {LOOKALIKE}', 'notes'), ('notes', f'notes {LOOKALIKE}')], ids=['text', 'identifier']
+    ('text', 'identifier'),
+    [(f'notes {LOOKALIKE}', 'notes'), ('notes', f'notes {LOOKALIKE}')],
+    ids=['text', 'identifier'],
 )
 async def test_a_tool_file_with_a_lookalike_is_noted_ahead_of_the_result(text: str, identifier: str) -> None:
     """The text inside a text file a tool returns is checked as in a standard run, and the note names the tool.
