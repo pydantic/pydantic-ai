@@ -202,9 +202,8 @@ class Shell(AbstractCapability[AgentDepsT]):
         """Remove the saved directory of a copy loaded mid-run, which gets no `wrap_run`, once the run completes.
 
         Like `wrap_run`, it keeps the directory when the run is ending with an error, which a replacement worker may
-        still need. It also removes it when the copy is unloaded mid-run, so loading it again starts in the working
-        directory. A run a durable engine recorded before this removes nothing here (see
-        `_CLEAR_CWD_ON_DEACTIVATE_PATCH`), as it didn't then.
+        still need. It also removes it when the copy is unloaded mid-run. A run a durable engine recorded before this
+        removes nothing here (see `_CLEAR_CWD_ON_DEACTIVATE_PATCH`), as it didn't then.
         """
         if not self.persist_cwd or self._wrapped or ctx.run_id is None or ctx.run_error is not None:
             return

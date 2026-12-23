@@ -870,6 +870,54 @@ class TestCompletedRunCwd:
         assert saved == [1]
         assert len(list(state_dir.iterdir())) == left
 
+    async def test_a_failed_run_keeps_the_saved_directory_of_a_copy_loaded_mid_run(self, shell_dir: Path) -> None:
+        """As for an always-on copy, a worker taking over the run may still need it. Not a VCR test: scripted model."""
+        agent = Agent(
+            scripted_model(
+                [('load_capability', {'id': 'shell'}), ('run_command', {'command': 'cd subdir'}), ('fail', {})]
+            ),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=True)],
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('the run fails')
+
+        with pytest.raises(RuntimeError, match='the run fails'):
+            await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert len(list((shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state').iterdir())) == 1
+
+    async def test_unloading_a_copy_loaded_mid_run_removes_its_saved_directory(self, shell_dir: Path) -> None:
+        """Unloaded mid-run, it's deactivated before the run ends. Not a VCR test: scripted model."""
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        agent = Agent(
+            scripted_model(
+                [
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'cd subdir'}),
+                    ('stop_using_the_shell', {}),
+                    ('count_saved', {}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=True)],
+        )
+
+        @agent.tool
+        def stop_using_the_shell(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('shell')
+            return 'unloaded'
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [0]
+
 
 class TestSameRunConcurrentCwd:
     async def test_last_completed_command_wins(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
