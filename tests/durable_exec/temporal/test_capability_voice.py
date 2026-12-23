@@ -210,6 +210,40 @@ class LookupWorkflow:
         return (await _lookup_agent.run(prompt)).output
 
 
+_voice_resets: list[str] = []
+
+
+@pytest.fixture
+def _record_voice_resets(monkeypatch: pytest.MonkeyPatch) -> None:  # pragma: no cover
+    import traceback
+
+    from pydantic_ai import _capability_code, _run_context
+    from pydantic_ai.toolsets import _capability_owned
+
+    _voice_resets.clear()
+    original = _capability_code.capability_code
+    original_carried = _capability_code.carried_capability_voice
+
+    def recording(running: Any) -> Any:
+        if running is None and _capability_code.running_capability() is not None:
+            _voice_resets.append('reset at:\n' + ''.join(traceback.format_stack(limit=12)[:-1]))
+        return original(running)
+
+    def recording_carried(voice: Any) -> Any:
+        _voice_resets.append(f'carried: {voice!r}')
+        return original_carried(voice)
+
+    for module in (_capability_code, _run_context, _capability_owned):
+        if hasattr(module, 'capability_code'):
+            monkeypatch.setattr(module, 'capability_code', recording)
+    from pydantic_ai.durable_exec import _base
+    from pydantic_ai.durable_exec.temporal import _run_context as temporal_run_context
+
+    for module in (_base, temporal_run_context):
+        monkeypatch.setattr(module, 'carried_capability_voice', recording_carried)
+
+
+@pytest.mark.usefixtures('_record_voice_resets')
 async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(client: Client):
     """A tool the capability contributes runs as the capability's code, in its activity as in-process.
 
@@ -246,9 +280,9 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
         if event.HasField('activity_task_scheduled_event_attributes')
     }
     assert [name for name, data in inputs.items() if b'_capability_voice' in data] == [
-        name for name in inputs if 'lookup' in name
+        name for name in inputs if name.endswith('__call_tool')
     ], list(inputs)
-    assert _tool_voice == in_process
+    assert _tool_voice == in_process, _voice_resets
 
     replay = await Replayer(
         workflows=[LookupWorkflow],
