@@ -30,6 +30,7 @@ from ..messages import (
     ModelResponse,
     ModelResponseStreamEvent,
     ModelSettingsDeltaPart,
+    PartStartEvent,
     ThinkingPart,
     UserContent,
     VideoUrl,
@@ -1756,22 +1757,30 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
         assert isinstance(choice, _OpenRouterChunkChoice)
 
         if reasoning_details := choice.delta.reasoning_details:
+            yield from self._release_held_text()
             for i, detail in enumerate(reasoning_details):
                 thinking_part = from_reasoning_detail(detail, self._provider_name)
                 # OpenRouter's index is stable across chunks, unlike the position in the current
                 # chunk. It distinguishes separate details while merging deltas for one detail.
                 # The type remains part of the identifier because Gemini 3 Pro can emit text and
                 # encrypted details with the same index; those must remain separate ThinkingParts
-                # for thought-signature handling.
-                vendor_id = f'reasoning_detail_{detail.type}_{detail.index if detail.index is not None else i}'
-                yield from self._parts_manager.handle_thinking_delta(
+                # for thought-signature handling. The reasoning generation scopes the id to this
+                # reasoning segment, so reasoning resuming after text starts a new part (#19869).
+                vendor_id = (
+                    f'reasoning_detail_{detail.type}_{detail.index if detail.index is not None else i}'
+                    f'_{self._reasoning_generation}'
+                )
+                for event in self._parts_manager.handle_thinking_delta(
                     vendor_part_id=vendor_id,
                     id=thinking_part.id,
                     content=thinking_part.content,
                     signature=thinking_part.signature,
                     provider_name=self._provider_name,
                     provider_details=thinking_part.provider_details,
-                )
+                ):
+                    if isinstance(event, PartStartEvent):
+                        self._advance_part_boundary('reasoning')
+                    yield event
         else:
             yield from super()._map_thinking_delta(choice)
 

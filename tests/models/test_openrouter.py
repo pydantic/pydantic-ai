@@ -32,6 +32,7 @@ from pydantic_ai import (
     ModelSettingsDeltaPart,
     ModelTimeoutError,
     NativeOutput,
+    PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
     RunContext,
@@ -953,6 +954,76 @@ async def test_openrouter_streamed_reasoning_details_are_preserved(
         ),
         TextPart(content='first answer'),
     ]
+
+
+def _thinking_part(content: str) -> ThinkingPart:
+    return ThinkingPart(
+        content=content,
+        provider_name='openrouter',
+        provider_details={'format': 'unknown', 'index': 0, 'type': 'reasoning.text'},
+    )
+
+
+@pytest.mark.parametrize(
+    'segments, expected_parts',
+    [
+        pytest.param(
+            [('text', 'One '), ('reasoning', 'Hmm.'), ('text', 'two.')],
+            [TextPart('One '), _thinking_part('Hmm.'), TextPart('two.')],
+            id='text-reasoning-text',
+        ),
+        pytest.param(
+            [('reasoning', 'Hmm.'), ('text', 'One.'), ('reasoning', 'Oh.')],
+            [_thinking_part('Hmm.'), TextPart('One.'), _thinking_part('Oh.')],
+            id='reasoning-text-reasoning',
+        ),
+        pytest.param(
+            [('reasoning', 'Hmm'), ('reasoning', ' more'), ('text', 'Answer.')],
+            [_thinking_part('Hmm more'), TextPart('Answer.')],
+            id='consecutive-reasoning-merges',
+        ),
+    ],
+)
+async def test_openrouter_reasoning_details_interleaved_with_text(
+    allow_model_requests: None, segments: list[tuple[str, str]], expected_parts: list[TextPart | ThinkingPart]
+) -> None:
+    """Resumed text or reasoning after the other kind starts a new part, never a delta on an ended part (#19869).
+
+    Mock-based rather than VCR — no recorded OpenRouter stream interleaves `reasoning_details` with text, so
+    the chunks are hand-built as in `test_openrouter_streamed_reasoning_details_are_preserved`.
+    """
+
+    def chunk(kind: str, content: str, *, finish_reason: str | None = None) -> ChatCompletionChunk:
+        delta: dict[str, Any] = {'role': 'assistant', 'content': '' if kind == 'reasoning' else content}
+        if kind == 'reasoning':
+            delta['reasoning_details'] = [{'type': 'reasoning.text', 'text': content, 'format': 'unknown', 'index': 0}]
+        return _OpenRouterChatCompletionChunk.model_validate(
+            {
+                'id': 'gen-123',
+                'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish_reason}],
+                'created': 1704067200,
+                'model': 'deepseek/deepseek-r1',
+                'object': 'chat.completion.chunk',
+                'provider': 'DeepSeek',
+            }
+        )
+
+    chunks = [
+        chunk(kind, content, finish_reason='stop' if i == len(segments) - 1 else None)
+        for i, (kind, content) in enumerate(segments)
+    ]
+    mock_client = MockOpenAI.create_mock_stream(chunks)
+    model = OpenRouterModel('deepseek/deepseek-r1', provider=OpenRouterProvider(openai_client=mock_client))
+
+    async with model_request_stream(model, [ModelRequest.user_text_prompt('Hi')]) as stream:
+        ended: set[int] = set()
+        async for event in stream:
+            if isinstance(event, PartDeltaEvent):
+                assert event.index not in ended, f'PartDeltaEvent for already-ended part index {event.index}'
+            elif isinstance(event, PartEndEvent):
+                ended.add(event.index)
+
+    assert stream.get().parts == snapshot(expected_parts)
 
 
 async def test_openrouter_stream_raw_file_annotation_is_serialized(allow_model_requests: None) -> None:
