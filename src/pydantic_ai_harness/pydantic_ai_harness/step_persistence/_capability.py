@@ -72,6 +72,9 @@ def _event_key(event_index: int, step_index: int, kind: EventKind, tool_call_id:
     such as a retried Prefect flow taking cached results, could number them differently and append them a second time.
     Any other event keeps the run's event sequence, which tells repeated events of one kind in a step apart and comes
     out the same on replay, as those hooks run one at a time.
+
+    A call that runs its tool again within one step, such as a capability whose `wrap_tool_execute` calls its handler a
+    second time, records each kind of event once: the repeat has the same key.
     """
     if tool_call_id is not None:
         return f'{step_index}:{kind}:{tool_call_id}'
