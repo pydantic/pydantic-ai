@@ -15,6 +15,9 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     ValidatedToolArgs,
 )
+from pydantic_ai.capabilities.abstract import (
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -76,7 +79,8 @@ class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
     """
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
-        scoped = request.capabilities is not None and any(self is capability for capability in request.capabilities)
+        # Core's own rule: a request for this capability, a wrapper around it, or the `Coder` that bundles it.
+        scoped = request.capabilities is not None and _serves_compaction_for(self, request.capabilities)
         if not scoped and request.reason != 'context_overflow':
             return None
         return await super().compact_history(ctx, request)

@@ -1606,6 +1606,28 @@ async def test_coder_clears_only_for_its_own_threshold_and_a_context_overflow(tm
     assert [record.handler for record in overflow.compactions] == ['clear_tool_results']
 
 
+@_COMPACTS
+async def test_coder_clears_for_a_threshold_scoped_to_coder(tmp_path: Path) -> None:
+    """A threshold scoped to the `Coder` instance is for the capabilities it bundles, its `ClearToolResults` among them.
+
+    Not a VCR test: which capability compacts is decided before each model request, which a `FunctionModel` stands in
+    for.
+    """
+    coder = Coder[object](working_dir=tmp_path, skills=False, sub_agents=False, repo_context=False)
+    agent = Agent[object](_big_tool_loop(), capabilities=[coder, CompactionThreshold(tokens=3_000, capability=coder)])
+
+    @agent.tool_plain
+    def big(i: int) -> str:
+        return f'result {i} ' + 'x ' * 800
+
+    result = await agent.run('go')
+
+    assert result.output == 'done'
+    handlers = [record.handler for record in result.compactions]
+    assert handlers
+    assert set(handlers) == {'clear_tool_results'}
+
+
 async def test_coder_doesnt_clear_on_the_fallback_of_a_threshold_scoped_to_another_strategy(tmp_path: Path) -> None:
     """A threshold scoped to another strategy, with `fallback=True`, doesn't reach Coder's `ClearToolResults`.
 
