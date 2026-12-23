@@ -1342,6 +1342,89 @@ async def test_task_files_and_their_directory_are_created_owner_only(tmp_path: P
     assert S_IMODE((directory / f'{record.id}.json').stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
+async def test_an_existing_task_directory_and_its_files_are_made_owner_only(tmp_path: Path) -> None:
+    """A directory and files an earlier version saved readable by others are made owner-only when an owner opens them.
+
+    A settled task is seldom saved again, so its file would otherwise keep the child's whole history readable. Not a
+    VCR test: this is file modes on disk, which no provider exchange involves.
+    """
+    directory = tmp_path / 'tasks'
+    directory.mkdir(mode=0o755)
+    path = write_task(directory, settled_task('a' * 32))
+    async with DelegationTasks(directory=directory).opened():
+        pass
+    directory.chmod(0o755)
+    path.chmod(0o644)
+    (directory / '.index').chmod(0o644)
+    async with DelegationTasks(directory=directory).opened() as owner:
+        assert list(owner.records) == ['a' * 32]
+    assert S_IMODE(directory.stat().st_mode) == 0o700
+    assert S_IMODE(path.stat().st_mode) == 0o600
+    assert S_IMODE((directory / '.index').stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
+async def test_a_task_directory_whose_modes_cannot_be_changed_still_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not a VCR test: a mode that can't be read or changed is logged, and the directory loads as before."""
+    path = write_task(tmp_path, settled_task('a' * 32))
+    path.chmod(0o644)
+    index = tmp_path / '.index'
+    index.write_bytes(b'')
+    lstat = Path.lstat
+
+    def refuse_index(self: Path) -> os.stat_result:
+        if self == index:
+            raise PermissionError('denied')
+        return lstat(self)
+
+    def refuse(self: Path, mode: int) -> None:
+        raise PermissionError('read-only')
+
+    monkeypatch.setattr(Path, 'lstat', refuse_index)
+    monkeypatch.setattr(Path, 'chmod', refuse)
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        assert list(owner.records) == ['a' * 32]
+    assert f'Could not make {str(path)!r} readable by its owner only' in caplog.text
+    assert f'Could not check the permissions of {str(index)!r}' in caplog.text
+
+
+def age(path: Path, seconds: float) -> None:
+    then = time.time() - seconds
+    os.utime(path, (then, then))
+
+
+async def test_temporary_files_a_killed_save_left_are_removed_once_stale(tmp_path: Path) -> None:
+    """A save killed mid-write leaves its temporary file; one old enough to belong to no live save is removed.
+
+    Not a VCR test: this is files on disk, which no provider exchange involves.
+    """
+    record = settled_task('a' * 32)
+    stale = [tmp_path / f'{record.id}.x1.tmp', tmp_path / '.index.ff.tmp']
+    fresh = tmp_path / f'{record.id}.x2.tmp'
+    directory_named_tmp = tmp_path / 'old.tmp'
+    for path in [*stale, fresh]:
+        path.write_bytes(b'{')
+    directory_named_tmp.mkdir()
+    for path in [*stale, directory_named_tmp]:
+        age(path, 2 * 60 * 60)
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        assert await owner.restore(record)
+    assert sorted(path.name for path in tmp_path.iterdir() if path.suffix == '.tmp') == sorted(
+        [fresh.name, directory_named_tmp.name]
+    )
+
+    age(fresh, 2 * 60 * 60)
+    other = tmp_path / f'{"b" * 32}.x3.tmp'
+    other.write_bytes(b'{')
+    age(other, 2 * 60 * 60)
+    assert await DelegationTasks(directory=tmp_path).delete('root') == [record.id]
+    assert not fresh.exists()
+    assert other.exists()
+
+
 async def test_a_task_saves_through_a_temporary_file_of_its_own(tmp_path: Path) -> None:
     """Another writer's temporary file, here one left at the old fixed name, doesn't block or collide with a save."""
     record = settled_task('a' * 32)
