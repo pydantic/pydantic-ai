@@ -899,8 +899,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             buffer = self.ctx.state.event_stream_buffer
             selected: list[_messages.AgentStreamEvent] | None = None
             if only is not None:
-                selected = [event for event in buffer if only(event)]
-                buffer[:] = [event for event in buffer if not only(event)]
+                selected = []
+                kept: list[_messages.AgentStreamEvent] = []
+                for event in buffer:
+                    (selected if only(event) else kept).append(event)
+                buffer[:] = kept
             stream = _agent_graph.leftover_event_stream(self.ctx, selected)
             try:
                 events = [event async for event in stream]
