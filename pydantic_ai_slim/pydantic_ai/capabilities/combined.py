@@ -786,7 +786,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> list[ToolDefinition]:
         for capability in self._dispatch:
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                tool_defs = await capability.prepare_output_tools(cap_ctx, tool_defs)
+                tool_defs = await _prepare_output_tools_held(capability, cap_ctx, tool_defs)
         return tool_defs
 
     def get_default_run_id(self) -> str | None:
@@ -2463,6 +2463,39 @@ async def _prepare_tools_held(
         else _rewritten(held, tool_def)
         for tool_def in prepared
     ]
+
+
+async def _prepare_output_tools_held(
+    capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+) -> list[ToolDefinition]:
+    """`capability`'s `prepare_output_tools`, held to its authority below `'operator'`.
+
+    An output tool is always offered natively, in the operator's voice, since output validation needs it native, so a
+    definition such a capability rewrites has no lower-authority form to offer it in, as `prepare_tools` has: adding a
+    definition or changing one's text is refused. Removing a definition, its description or its return schema adds
+    nothing. It's handed copies, so a change it makes in place doesn't reach the definitions the next step builds.
+    """
+    held = _held_to_ceiling(cap_ctx, 'prepare_output_tools')
+    if held is None or type(capability).prepare_output_tools is AbstractCapability.prepare_output_tools:
+        return await capability.prepare_output_tools(cap_ctx, tool_defs)
+    texts = {tool_def.name: _tool_text(tool_def) for tool_def in tool_defs}
+    handed = [
+        replace(
+            tool_def,
+            parameters_json_schema=deepcopy(tool_def.parameters_json_schema),
+            return_schema=deepcopy(tool_def.return_schema),
+        )
+        for tool_def in tool_defs
+    ]
+    prepared = await capability.prepare_output_tools(cap_ctx, handed)
+    if any(not _keeps_text(tool_def, texts.get(tool_def.name)) for tool_def in prepared):
+        capability_id, ceiling = held
+        raise UserError(
+            f"Capability {capability_id!r} has {ceiling!r} authority, so it cannot add to or change the run's output "
+            "tool definitions in `prepare_output_tools`, which the model reads as the operator's. Only a capability "
+            'with operator authority can write them.'
+        )
+    return prepared
 
 
 def _kept(tool_def: ToolDefinition, handed: Authority) -> ToolDefinition:

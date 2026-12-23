@@ -359,8 +359,9 @@ _ModelRequestHook: TypeAlias = Literal[
     'on_model_request_error',
     # Runs for each attempt at a request, and replaces the history it's sent with.
     'compact_history',
-    # Not a model request hook, but it shapes the request's tool definitions.
+    # Not model request hooks, but they shape the request's tool definitions.
     'prepare_tools',
+    'prepare_output_tools',
 ]
 _RunHook: TypeAlias = Literal[
     'before_run',
