@@ -12,7 +12,7 @@ from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
 from ._definition_authority import DefinitionAuthorityToolset
 from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
-from ._instruction_collection import InstructionContribution, flatten_instruction_contributions
+from ._instruction_collection import RELAYS, InstructionContribution, flatten_instruction_contributions
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import CombinedToolset
 from .external import TOOL_SCHEMA_VALIDATOR
@@ -336,8 +336,9 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT]
     ) -> list[InstructionContribution[AgentDepsT]]:
         # Both the normal collection walk and a wrapper calling get_instructions directly delegate here.
-        if self.capability is None and _COLLECTING_WRAPPER.get() is self.key:
-            # The toolset the wrapper wraps says nothing in the capability's block: it isn't the capability's.
+        if self.capability is None and _COLLECTING_WRAPPER.get() is self.key and not _relayed_to_an_author(self):
+            # What the toolset the wrapper wraps says isn't the capability's, and no wrapper above it is writing
+            # instructions of its own from it, so it isn't asked again for the capability's block.
             return []
         contributions = await super()._collect_child_instruction_contributions(self._context(ctx))
         if self.capability is None or self.capability._effective_authority == 'operator':  # pyright: ignore[reportPrivateUsage]
@@ -350,15 +351,20 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
     async def capability_instructions(self, ctx: RunContext[AgentDepsT]) -> list[InstructionPart]:
         """What the capability's wrapper says itself, leaving out what the toolset it wraps says.
 
-        The wrapper is asked with that toolset saying nothing, so its `get_instructions` isn't run again for the block,
-        which on a durable engine would record its durable units twice.
+        A part the wrapper passes along from that toolset unchanged stays that toolset's, in the prefix; one it wrote,
+        or rewrote from that toolset's, is the wrapper's. That toolset is only asked again when a wrapper above it
+        writes its own `get_instructions`, which can rewrite what it says: a wrapper that only passes its children
+        along can't, so it's asked with that toolset saying nothing.
         """
         token = _COLLECTING_WRAPPER.set(self.key)
         try:
             contributions = await super()._collect_child_instruction_contributions(self._context(ctx))
         finally:
             _COLLECTING_WRAPPER.reset(token)
-        return flatten_instruction_contributions(contributions)
+        wrapped = self._wrapped_tree()
+        return flatten_instruction_contributions(
+            [contribution for contribution in contributions if id(contribution.source) not in wrapped]
+        )
 
     def _wrapped_tree(self) -> set[int]:
         """The ids of the toolset the capability's wrapper wraps and those beneath it, through `_instruction_children`.
@@ -375,6 +381,12 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
                 tree.add(id(node))
             pending.extend((child, beneath) for child in node._instruction_children())
         return tree
+
+
+def _relayed_to_an_author(toolset: AbstractToolset[Any]) -> bool:
+    """Whether `toolset` is being collected for a toolset above it whose own `get_instructions` is running."""
+    relays = RELAYS.get()
+    return relays is not None and relays.covers(toolset)
 
 
 def capability_wrappers(

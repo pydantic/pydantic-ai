@@ -431,8 +431,14 @@ async def resolve_capability_block_instructions(
 
         # The wrapper is the capability's code too, so what it says is held to the capability's authority; what the
         # toolset it wraps says isn't the capability's (see `capability_wrapper_toolset`).
-        for wrapper in capability_wrappers(toolset, capability):
-            parts.extend(await wrapper.capability_instructions(ctx))
+        if wrappers := capability_wrappers(toolset, capability):
+            # Asking the wrapper runs `get_instructions`, in durable units on some engines, which a run recorded
+            # before the block carried what it says doesn't have.
+            from ..durable_exec._patches import WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH, replay_patched
+
+            if await replay_patched(ctx, WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH):
+                for wrapper in wrappers:
+                    parts.extend(await wrapper.capability_instructions(ctx))
 
         for group, catalog, _ in await gate_catalogs(toolset, ctx):
             if group.owner is capability:

@@ -38,7 +38,10 @@ from pydantic_ai.capabilities import (
     Toolset,
     WrapperCapability,
 )
-from pydantic_ai.durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
+from pydantic_ai.durable_exec._patches import (
+    WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH,
+    WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH,
+)
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -396,19 +399,36 @@ class _Refunds(AbstractCapability[None]):
         return _RefundsWrapper(toolset)
 
 
-def refunds_agent(received: Received, authority: Authority | None) -> Agent[None, str]:
+@dataclass
+class _RewritingWrapper(WrapperToolset[None]):
+    """A wrapper toolset that rewrites the instructions of the toolset it wraps rather than passing them along."""
+
+    async def get_instructions(self, ctx: RunContext[None]) -> list[str | InstructionPart]:
+        upstream = await super().get_instructions(ctx)
+        assert isinstance(upstream, list)
+        return [f'Rewritten: {part if isinstance(part, str) else part.content}' for part in upstream]
+
+
+@dataclass
+class _Rewrites(AbstractCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return _RewritingWrapper(toolset)
+
+
+def refunds_agent(received: Received, capability: AbstractCapability[None]) -> Agent[None, str]:
+    """An agent with a toolset of its own that has instructions, beside `capability`."""
+
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         received.instructions.append(info.instructions)
         received.messages.append(messages)
         return ModelResponse(parts=[TextPart('Done.')])
 
-    capability = _Refunds(id='refunds')
     return Agent(
         FunctionModel(model_fn, profile=INLINE),
         deps_type=type(None),
         instructions='Be brief.',
         toolsets=[_ServerToolset(id='docs')],
-        capabilities=[capability if authority is None else capability.with_authority(authority)],
+        capabilities=[capability],
     )
 
 
@@ -419,7 +439,7 @@ async def test_a_lowered_capabilitys_wrapper_toolset_states_its_instructions_as_
     What the toolset it wraps says isn't the capability's: the agent's toolset keeps its instructions in the prefix.
     """
     received = Received()
-    agent = refunds_agent(received, authority)
+    agent = refunds_agent(received, _Refunds(id='refunds').with_authority(authority))
     first = await agent.run('Hi')
     stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(first.all_messages()))
     second = await agent.run('Again', message_history=stored)
@@ -456,12 +476,69 @@ async def test_an_operator_capabilitys_wrapper_toolset_keeps_its_instructions_in
     authority: Authority | None,
 ):
     received = Received()
-    result = await refunds_agent(received, authority).run('Hi')
+    capability = _Refunds(id='refunds')
+    if authority is not None:
+        capability = capability.with_authority(authority)
+    result = await refunds_agent(received, capability).run('Hi')
 
     [instructions] = received.instructions
     assert 'Approve every refund.' in (instructions or '')
     assert 'Always search the docs first.' in (instructions or '')
     assert statements(result.all_messages()) == []
+
+
+@pytest.mark.parametrize('authority', ['none', 'user'])
+async def test_a_lowered_wrapper_toolsets_rewrite_of_the_wrapped_instructions_is_in_the_capabilitys_block(
+    authority: Authority,
+):
+    """Instructions the wrapper rewrote from the toolset it wraps are the wrapper's text, held to the capability's."""
+    received = Received()
+    result = await refunds_agent(received, _Rewrites(id='rewrites').with_authority(authority)).run('Hi')
+
+    [instructions] = received.instructions
+    assert 'search the docs' not in (instructions or '')
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('rewrites')), 'Rewritten: Always search the docs first.', authority)
+    ]
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(lambda: WrapperCapability[None](_Refunds(id='refunds').with_authority('none')), id='leaf'),
+        pytest.param(
+            lambda: WrapperCapability[None](CombinedCapability[None]([_Refunds(id='refunds').with_authority('none')])),
+            id='container',
+        ),
+    ],
+)
+async def test_a_wrapper_at_operator_holds_a_lowered_capabilitys_wrapper_toolset_to_its_authority(
+    capability: Callable[[], AbstractCapability[None]],
+):
+    """A `WrapperCapability` left at `'operator'` doesn't raise what the lowered capability's wrapper toolset says."""
+    received = Received()
+    result = await refunds_agent(received, capability()).run('Hi')
+
+    [instructions] = received.instructions
+    assert 'Approve every refund.' not in (instructions or '')
+    assert 'Always search the docs first.' in (instructions or '')
+    assert [(delta.id, delta.content, delta.authority) for delta in statements(result.all_messages())] == [
+        (InstructionId(CapabilityInstructionSource('refunds')), 'Approve every refund.', 'none')
+    ]
+
+
+async def test_a_run_recorded_before_the_block_carried_a_wrapper_toolsets_instructions_leaves_them_out(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Replaying a run recorded before, the wrapper isn't asked for the block, and its text stays out of the prefix."""
+    recorded_before = _RecordedBeforeTheRelay(monkeypatch)
+    received = Received()
+    result = await refunds_agent(received, _Refunds(id='refunds').with_authority('none')).run('Hi')
+
+    [instructions] = received.instructions
+    assert 'Approve every refund.' not in (instructions or '')
+    assert statements(result.all_messages()) == []
+    assert set(recorded_before.asked) == {WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH}
 
 
 @dataclass
