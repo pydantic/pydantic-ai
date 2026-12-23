@@ -374,7 +374,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         conversation once per run in which memory changed, before the user's prompt, and states it again after a
         compaction. A run that continues earlier work without a prompt of its own (resuming after a deferred tool
         approval), or a `Memory` loaded mid-run after the model responded, loads nothing: its first request carries
-        tool results, where memory would follow them, so changed memory waits for the next run with a prompt. When
+        tool results, where memory would come after them, so changed memory waits for the next run with a prompt. When
         it loads nothing, the load fails or the snapshot doesn't fit `max_tokens`, the snapshot the history states
         stays current.
         """

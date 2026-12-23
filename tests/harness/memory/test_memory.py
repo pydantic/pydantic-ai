@@ -2067,9 +2067,7 @@ class TestInjection:
         result = await _rerun_unreadable_after_compaction(history, workspace, monkeypatch)
 
         [put_back] = _snapshot_parts(post_compaction_window(result.all_messages()))
-        assert put_back.content == older.content
-        assert put_back.change is None
-        assert isinstance(put_back.source, WorkspaceSource)
+        assert (put_back.content, put_back.change, put_back.source) == (older.content, None, older.source)
 
     async def test_snapshot_from_a_store_of_its_own_stays_the_agents(self, tmp_path: Path) -> None:
         # The run's workspace is untrusted, but the store keeps its files in an operator workspace of its own.
