@@ -4851,6 +4851,28 @@ class CompactionPart:
     Pydantic AI Harness's `SummarizingCompaction` marks the summaries it writes here.
     """
 
+    replaced_authority: Annotated[Authority | None, pydantic.Field(exclude_if=lambda authority: authority is None)] = (
+        field(default=None, compare=False)
+    )
+    """The lowest [authority][pydantic_ai.messages.Authority] of the history this part replaced, or `None` when that isn't known.
+
+    So a reader of the history can tell whether the run had read content with less authority, such as a tool's
+    output, before the compaction, without seeing the parts the summary stands in for. Read `None` as `'none'`, the
+    lowest: it's what a part has that was stored before this field existed, came from a provider's own compaction
+    in a model response, or was written by code that didn't record it.
+
+    Recorded by the agent run when a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]
+    hook compacts, for any capability: the lowest of the authority each request part it replaced reached the model
+    with, `'none'` for each provider-native tool result in the responses it replaced, and this field of each earlier
+    compaction part it replaced. The model's own output, such as its text
+    and tool calls, adds nothing: it was written from parts that are counted, in the replaced history or before it.
+    A value the hook set itself is only ever lowered.
+
+    Never sent to the model, and left out of the serialized part when `None`. Equality leaves it out too: it says
+    where the replaced history came from rather than what the part is, so a compacted history compares as it did
+    before the field existed.
+    """
+
     part_kind: Literal['compaction'] = 'compaction'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -4873,8 +4895,9 @@ class CompactionPart:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
-        # `encrypted_content` and `kind` were fields.
-        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        # `encrypted_content` and `kind` were fields, and skips the defaults of fields added since, like
+        # `replaced_authority`.
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', 'replaced_authority': None, **state})
         self.__post_init__()
 
     @property
@@ -8580,6 +8603,9 @@ def sanitize_messages(
       carry the leading [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s: they are
       re-sent to the model even where the provider's own compaction state would normally let them
       be skipped.
+    - [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority], resetting it
+      to `None`, which reads as the lowest authority. Only the server records what a compaction replaced, so a
+      client can't pass off a summary of untrusted content as one of the user's turns.
     - [`CompactionPart`][pydantic_ai.messages.CompactionPart]s, when `strip_compaction_parts=True`
       (off by default). Everything before a compaction part is hidden from the model, so pass
       `True` whenever you combine the sanitized history with trusted server-side
@@ -9266,6 +9292,8 @@ def _sanitize_request_parts(
                 dropped_provider_file_urls,
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
+        elif isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolReturnPart):
             new_parts.append(
                 _sanitize_tool_return_part(
@@ -9310,6 +9338,23 @@ def _bounded_system_voice(
     if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
         return _client_safe_retry_feedback(part), False
     return part, False
+
+
+def _client_compaction_part(part: CompactionPart) -> CompactionPart:
+    """`part` without what only the server records on it, which a client could otherwise forge.
+
+    The provenance stamp in `provider_details`, which a client could use to keep the standing system prompt from
+    being sent again, and `replaced_authority`, which a client could raise to pass off a summary of untrusted content
+    as one of the user's turns. Unrecorded, it reads as the lowest.
+    """
+    if part.provider_details is not None and STANDING_PROMPT_PLANTED_KEY in part.provider_details:
+        provider_details = {
+            key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
+        }
+        part = replace(part, provider_details=provider_details)
+    if part.replaced_authority is not None:
+        part = replace(part, replaced_authority=None)
+    return part
 
 
 def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
@@ -9597,9 +9642,10 @@ def _sanitize_response_parts(
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
-    Strips compaction provenance stamps from `CompactionPart.provider_details`, and resets `ui_visibility`
-    on tool call and return parts. With `strip_provider_part_state`, drops native tool parts and the other
-    parts' provider state, as `sanitize_messages` describes. Drops
+    Strips compaction provenance stamps from `CompactionPart.provider_details`, resets
+    `CompactionPart.replaced_authority`, and resets `ui_visibility` on tool call and return parts. With
+    `strip_provider_part_state`, drops native tool parts and the other parts' provider state, as
+    `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
@@ -9616,15 +9662,8 @@ def _sanitize_response_parts(
         parts = _without_provider_part_state(parts)
     new_parts: list[ModelResponsePart] = []
     for part in parts:
-        if (
-            isinstance(part, CompactionPart)
-            and part.provider_details is not None
-            and STANDING_PROMPT_PLANTED_KEY in part.provider_details
-        ):
-            provider_details = {
-                key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
-            }
-            new_parts.append(replace(part, provider_details=provider_details))
+        if isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolCallPart | NativeToolCallPart) and part.ui_visibility is not None:
             new_parts.append(replace(part, ui_visibility=None))
         elif isinstance(part, NativeToolReturnPart):

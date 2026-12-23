@@ -1896,6 +1896,24 @@ POLICY: dict[type, Fields | Dropped] = {
                 "Data for the application, not sent to the model. Harness's `SummarizingCompaction` marks its "
                 'summaries here; the summary itself is client content, kept as `content` says.'
             ),
+            'replaced_authority': Rewrite(
+                'reset',
+                'Only the server records what a compaction replaced: a client could raise it to pass off a summary of '
+                "untrusted content as one of the user's turns. Unrecorded, it reads as the lowest.",
+                (
+                    Sentinel(
+                        before=[_request(CompactionPart('Summary.', replaced_authority='operator')), _LAST],
+                        after=[_request(CompactionPart('Summary.')), _LAST],
+                    ),
+                    Sentinel(
+                        before=[
+                            _response(CompactionPart(encrypted_content='opaque', replaced_authority='user')),
+                            _LAST,
+                        ],
+                        after=[_response(CompactionPart(encrypted_content='opaque')), _LAST],
+                    ),
+                ),
+            ),
             'part_kind': _KIND,
         }
     ),
@@ -2325,9 +2343,12 @@ def test_every_rewrite_and_drop_has_a_sentinel():
     ],
 )
 def test_rewrites_and_drops_apply(sentinel: Sentinel):
-    assert sentinel.before != sentinel.after, 'a sentinel must show the rewrite, so its two sides differ'
-    # Compared serialized: copying would rebuild the deprecated `RetryPromptPart`, which warns.
+    # Compared serialized: copying would rebuild the deprecated `RetryPromptPart`, which warns, and equality leaves
+    # some fields out, like `CompactionPart.replaced_authority`.
     sent = ModelMessagesTypeAdapter.dump_json(sentinel.before)
+    expected = ModelMessagesTypeAdapter.dump_json(sentinel.after)
+    assert sent != expected, 'a sentinel must show the rewrite, so its two sides differ'
+
     if sentinel.warns is None:
         with warnings.catch_warnings():
             warnings.simplefilter('error')
@@ -2336,6 +2357,7 @@ def test_rewrites_and_drops_apply(sentinel: Sentinel):
         with pytest.warns(UserWarning, match=sentinel.warns):
             sanitized = sanitize_messages(sentinel.before, **sentinel.options)
     assert sanitized == sentinel.after
+    assert ModelMessagesTypeAdapter.dump_json(sanitized) == expected
     assert ModelMessagesTypeAdapter.dump_json(sentinel.before) == sent, 'sanitizing must not change its input'
     if sentinel.kept_with is not None:
         assert _without_client_tools_mark(sanitize_messages(sentinel.before, **sentinel.kept_with)) == sentinel.before

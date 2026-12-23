@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import reduce
 from typing import Final, Literal, assert_never
 
 from typing_extensions import TypedDict
@@ -49,7 +50,9 @@ from .messages import (
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
+    ModelResponsePart,
     ModelSource,
+    NativeToolReturnPart,
     OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
@@ -107,6 +110,39 @@ def effective_authority(part: ModelRequestPart) -> Authority:
         return _lower_authority(asked, part.source.authority)
     # Every other kind states where its content came from, which is what gives it its authority.
     return part.source.authority
+
+
+def replaced_authority(messages: Sequence[ModelMessage]) -> Authority:
+    """The lowest authority of the history `messages`, for the [`CompactionPart`][pydantic_ai.messages.CompactionPart] that replaces it.
+
+    See [`CompactionPart.replaced_authority`][pydantic_ai.messages.CompactionPart.replaced_authority]. `'operator'`
+    when nothing in `messages` has less.
+    """
+    lowest: Authority = 'operator'
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            authorities = map(_request_part_authority, message.parts)
+        else:
+            authorities = map(_response_part_authority, message.parts)
+        lowest = reduce(_lower_authority, authorities, lowest)
+    return lowest
+
+
+def _request_part_authority(part: ModelRequestPart) -> Authority:
+    return _summarized_authority(part) if isinstance(part, CompactionPart) else effective_authority(part)
+
+
+def _response_part_authority(part: ModelResponsePart) -> Authority:
+    """What a response part adds: nothing for the model's own output, which was written from parts counted in the
+    history, but `'none'` for a provider-native tool's result, such as a web search's, which is data."""
+    if isinstance(part, CompactionPart):
+        return _summarized_authority(part)
+    return 'none' if isinstance(part, NativeToolReturnPart) else 'operator'
+
+
+def _summarized_authority(part: CompactionPart) -> Authority:
+    """The authority an earlier summary stands for: the history it replaced, the lowest when it didn't record it."""
+    return part.replaced_authority or 'none'
 
 
 def is_downgraded_request_scoped(part: ModelRequestPart) -> bool:

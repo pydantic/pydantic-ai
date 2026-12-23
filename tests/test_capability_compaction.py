@@ -2251,6 +2251,7 @@ async def test_compactions_serialize_without_what_they_replaced():
                     'provider_name': None,
                     'provider_details': None,
                     'metadata': None,
+                    'replaced_authority': 'operator',
                     'part_kind': 'compaction',
                 },
                 'handler': 'summarize',
