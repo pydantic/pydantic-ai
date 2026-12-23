@@ -1929,6 +1929,13 @@ class TestBrowserUse:
         """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it."""
         assert browser.get_toolset().id == toolset_id
 
+    def test_two_that_agree_combine_to_one_and_two_that_differ_raise(self) -> None:
+        """Two under the default `id` are one browser stated twice; a different egress allowlist isn't merged."""
+        first = BrowserUse[None]()
+        assert BrowserUse[None].combine([first, BrowserUse[None]()]) is first
+        with pytest.raises(UserError, match=r"'browser_use' is used by multiple BrowserUse capabilities that disagree"):
+            BrowserUse[None].combine([first, BrowserUse[None](allowed_domains=['example.com'])])
+
     @pytest.mark.parametrize(
         ('lifecycle', 'llm', 'refused'),
         [

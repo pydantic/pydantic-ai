@@ -39,6 +39,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'repo-context-global-files',
         'terminal-status-osc',
         'ask-user-unattended',
+        'freehand-purist',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""

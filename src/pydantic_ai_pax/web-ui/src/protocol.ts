@@ -470,12 +470,8 @@ export interface PluginRow {
   error: string | null
   notice: string | null
   provides: string
-  /** It has a settings menu. */
-  has_menu: boolean
-  /** That menu is declared, so this page shows it; otherwise it opens in the terminal. */
+  /** It declares a settings menu, which this page shows. */
   settings_menu: boolean
-  /** Whether this Pax has a terminal for an undeclared menu to open in; `pax --web` has none. */
-  terminal: boolean
   form: PluginForm | null
   /** The plugin serving this page, which the page must not turn off, reload, or reconfigure. */
   serving: boolean

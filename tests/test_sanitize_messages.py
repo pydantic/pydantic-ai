@@ -389,7 +389,7 @@ def test_sanitize_messages_warns_only_about_system_prompts_when_also_stripping_i
         sanitized = sanitize_messages(messages)
     assert [str(w.message) for w in caught] == snapshot(
         [
-            "System prompts in the client-submitted messages were lowered to 'user' authority: they reach the model as framed data, not in the application's voice, because a client can write a system prompt as easily as a user message. A copy of the agent's own system prompt that the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass `max_authority='operator'` only when the history comes from storage the application trusts."
+            "System prompts in the client-submitted messages were lowered to 'user' authority: they reach the model as framed data, not in the application's voice, because a client can write a system prompt as easily as a user message. A copy of the agent's own system prompt that the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass `max_authority='operator'` for history you trust to speak in the application's voice; pass history your own agent runs produced as `message_history` without sanitizing it."
         ]
     )
     assert sanitized == snapshot(

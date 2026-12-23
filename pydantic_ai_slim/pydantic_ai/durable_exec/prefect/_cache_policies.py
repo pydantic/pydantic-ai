@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilitySource,
+    CompactionSurvival,
     FileUrl,
     InstructionDeltaPart,
     ModelRequestAttempt,
@@ -256,7 +257,7 @@ def _sorted_sets(value: Any) -> Any:
 _CACHE_EXCLUDED_FIELDS = frozenset({'timestamp', 'run_id', 'conversation_id'})
 """Message dataclass fields excluded from cache key computation as they vary per-run."""
 
-_CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id'})
+_CAPABILITY_PART_EXCLUDED_FIELDS = frozenset({'timestamp', 'record_id', 'origin_run_id'})
 """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s per-record fields, which never reach the model.
 
 Excluded on every kind, which is usually defined outside `pydantic_ai`; the kind's own fields stay in the key.
@@ -400,19 +401,31 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
 
 
 def _unset_newer_request_part_fields(obj: object) -> set[str]:
-    """The fields of `_unset_newer_fields` that only a request part has."""
+    """The fields of `_unset_newer_fields` that only a request part, or a capability part's compaction policy, has."""
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
         return {'answered_by'}
     if isinstance(obj, SystemPromptPart) and isinstance(obj.source, OperatorSource):
         # A lowered system prompt's stays in the key: it's sent as framed data rather than as a system message.
         return {'source'}
+    if isinstance(obj, CompactionSurvival):
+        return _unset_compaction_survival_fields(obj)
     if not isinstance(obj, CapabilityPart):
         return set()
-    # A set policy stays in the key: it decides which parts later requests carry after a compaction.
-    unset: set[str] = {'compaction_survival'} if obj.compaction_survival is None else set()
+    unset = _unset_compaction_survival_fields(obj)
     if isinstance(obj, _CapabilityInstructionPart):
         unset |= _unset_lowered_system_prompt_fields(obj)
     return unset
+
+
+def _unset_compaction_survival_fields(obj: CapabilityPart | CompactionSurvival) -> set[str]:
+    """The fields of `_unset_newer_fields` that compaction survival added, to a capability part and to its policy."""
+    if isinstance(obj, CapabilityPart):
+        # A set policy stays in the key: it decides which parts later requests carry after a compaction.
+        return {'compaction_survival'} if obj.compaction_survival is None else set()
+    if obj.lifetime == 'conversation':
+        # A part kept only for its run stays in the key: a later run's requests leave it out.
+        return {'lifetime'}
+    return set()
 
 
 def _unset_lowered_system_prompt_fields(part: _CapabilityInstructionPart) -> set[str]:

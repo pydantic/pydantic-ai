@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Harness 1.0 removes `BoxdSandbox(auto_suspend_timeout=)`, deprecated in harness 0.81.0 (#12997); pass `idle_timeout`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19653"
+}
