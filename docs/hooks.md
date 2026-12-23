@@ -537,6 +537,49 @@ Within a single [`Hooks`][pydantic_ai.capabilities.Hooks] instance, `before_*`, 
 
 Across multiple capabilities, the [composition rules](capabilities/custom.md#composition-and-middleware-semantics) apply: `before_*` fires in capability order, `after_*` and `on_*_error` fire in reverse capability order, and `wrap_*` nests with the first capability outermost. These families do not interleave capability by capability: all wrappers are entered before any `before_*` hook, so even the innermost capability's wrapper runs before the outermost capability's `before_*` hook.
 
+So `after_*` hooks keep registration order inside each `Hooks` instance, while the instances themselves run innermost first:
+
+```python {title="hooks_ordering.py"}
+from pydantic_ai import Agent, ModelRequestContext, RunContext
+from pydantic_ai.capabilities import Hooks
+from pydantic_ai.messages import ModelResponse
+
+order: list[str] = []
+
+
+def ordered_hooks(name: str) -> Hooks:
+    hooks = Hooks()
+
+    @hooks.on.before_model_request
+    async def before(ctx: RunContext, request_context: ModelRequestContext) -> ModelRequestContext:
+        order.append(f'{name}.before')
+        return request_context
+
+    @hooks.on.after_model_request
+    async def after_first(
+        ctx: RunContext, *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        order.append(f'{name}.after1')
+        return response
+
+    @hooks.on.after_model_request
+    async def after_second(
+        ctx: RunContext, *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        order.append(f'{name}.after2')
+        return response
+
+    return hooks
+
+
+agent = Agent('test', capabilities=[ordered_hooks('outer'), ordered_hooks('inner')])
+agent.run_sync('Hello!')
+print(order[:2])
+#> ['outer.before', 'inner.before']
+print(order[2:])
+#> ['inner.after1', 'inner.after2', 'outer.after1', 'outer.after2']
+```
+
 Hook timing also affects what is populated on [`RunContext`][pydantic_ai.tools.RunContext]. Early run and node hooks can fire before the current step's tool manager and model request parameters have been assembled. At that point `ctx.available_tool_names` can still include tool-search discoveries reconstructed from history, but `ctx.tools` and current request parameters may be empty or reflect the previous step. `before_model_request` and later model-request hooks see the request about to be sent, including the current function tools, native tools, and model settings. Tool and output hooks see the state for the call or output currently being processed.
 
 For on-demand capabilities, `ctx.loaded_capability_ids` is derived from message history before each model request, so a capability loaded during a step appears from the *next* step onwards — the same step that first carries its instructions to the model, and therefore the first on which its tools can be called. Function tools, native tools, and model settings from the loaded capability appear on that request too, and hooks owned by the capability run for hook points reached from then on. A hook that looks for a capability in the very turn it was loaded will not find it.

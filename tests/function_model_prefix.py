@@ -53,6 +53,10 @@ COMPACTION_REWRITES_HISTORY = 'compaction or tool-result clearing rewrites earli
 REQUEST_SCOPED_PROMPT_DROPPED = (
     'a request-scoped prompt is sent with its own request only, so the next request drops it by design'
 )
+AUTHORITY_LOWERED = (
+    "a capability's authority is lowered, so the request opens a new instruction window without the text it had in "
+    "the operator's voice, by design"
+)
 HOOK_REWRITES_REQUEST = (
     'a hook or history processor removes or rewrites parts of an earlier request, which the test exercises'
 )

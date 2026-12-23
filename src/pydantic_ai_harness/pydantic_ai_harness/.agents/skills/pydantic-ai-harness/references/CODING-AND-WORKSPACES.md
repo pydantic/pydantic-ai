@@ -46,7 +46,7 @@ except UserError as e:
   `pydantic_ai.capabilities`; `- LocalWorkspace: .` in an agent spec) or a sandbox capability, or pass
   `workspace=` to `run()`. `working_dir=` with any other workspace fails the run at its start, whatever the order.
 - Set the directory with `working_dir=` or **on the workspace**: `LocalWorkspace('./repo')`. `Coder('dir')`, `Shell(cwd=)`,
-  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` warn and are **ignored**.
+  `FileSystem(cwd=)`, `Macroscope(cwd=)`, `RepoContext(workspace_dir=)` are removed.
 - `LocalWorkspace` needs a POSIX host and is not a sandbox.
   Commands inherit only `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`; pass the rest with
   `LocalWorkspace('.', env={'GH_TOKEN': ...})`. Never pass `os.environ` (leaks LLM API keys to the
@@ -820,7 +820,7 @@ Below `'operator'` workspace authority, each walk-up or extra-source file is rea
 ancestor or out-of-workspace extra source: its `authority` mapping entry's level, else the workspace's), and only
 `'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
 file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
-(again when it changes).
+(again when it changes; a compaction during the run keeps it, with `CompactionSurvival(lifetime='run')`).
 Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
 (from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
 `position='before'`, framed so repository files below override them when trusted) or sub-repository directories after
@@ -854,6 +854,8 @@ To pin files a user accepted (instruction files, `SKILL.md`, sub-agent definitio
 `await pin_accepted_files(workspace, accepted, changed='none')` (both from `pydantic_ai_harness.repo_context`)
 before each run: a changed file is capped at `changed` in `authority_of` until its new digest is recorded.
 
+Two on one agent, such as one of your own beside `Coder`'s, share the default `id` `'repo_context'` and combine into one: list options are unioned and any other option both set takes the later value; one passed to a run replaces the agent's.
+
 ## ReportStaleFiles
 
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
@@ -873,6 +875,8 @@ capabilities = [FileSystem(), ReportStaleFiles(max_tracked_files=100, max_report
 Before every request, each recorded file costs a sequential `realpath`, `stat` and read, most recent first, up to
 `max_checked_bytes`; lower `max_tracked_files` on a slow remote workspace. A file whose real path changed since it
 was read is skipped. Not supported under durable execution: the run fails at its start.
+
+Two on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is sent once; one passed to a run replaces the agent's.
 
 ## Macroscope
 

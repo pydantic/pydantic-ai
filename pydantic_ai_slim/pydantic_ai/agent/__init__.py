@@ -6110,6 +6110,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
     ) -> None:
         """Stop the run's in-flight work and deactivate its capabilities, before `after_run` and the toolset's exit."""
         graph_deps = self.graph_deps
+        ending_error: BaseException | None = None
         try:
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
@@ -6118,12 +6119,22 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
+        except BaseException as error:
+            # Raised while ending a run that hadn't failed, it's what the run fails with.
+            ending_error = error
+            raise
         finally:
             # Whether the run ended, failed or was cancelled. Not when a durable engine suspends it: the run isn't
             # over, and resumes in a later invocation, which deactivates its capabilities at its end.
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
+                if run_error is not None:
+                    # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
+                    node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
+                    teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
+                else:
+                    teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
                 await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
 
 
@@ -6182,7 +6193,7 @@ async def _activated(
         raise
     finally:
         with run_step_scope(run_context, context_values):
-            await _deactivate_recording_failure(run_context, session_error, [])
+            await _deactivate_recording_failure(replace(run_context, _run_error=session_error), session_error, [])
 
 
 @contextmanager
@@ -6559,12 +6570,18 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
 
 
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
-    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run."""
+    """Ask each capability's replay patches one at a time, before the `for_run` gather, at the same point every run.
+
+    A capability's `deferred_replay_patches` are asked too when it's deferred: with its own `defer_loading`, through
+    a wrapper's, or as a member of a deferred group, whose own `defer_loading` is `False`.
+    """
     leaves = [leaf for layer in layers for leaf in leaf_capabilities(layer)]
+    # Everything under a deferred capability is: a group's members, also under a wrapper standing in for the group.
+    deferred = {id(cap) for leaf in leaves if leaf.defer_loading is True for cap in leaf_capabilities(leaf)}
     patch_ids = [
         patch_id
         for leaf in leaves
-        for patch_id in leaf.durable_traits().replay_patches
+        for patch_id in _declared_replay_patches(leaf, deferred=id(leaf) in deferred)
         if leaf._needs_replay_patch(ctx, patch_id)  # pyright: ignore[reportPrivateUsage]
     ]
     if not patch_ids:
@@ -6574,6 +6591,12 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
 
     for patch_id in dict.fromkeys(patch_ids):
         await replay_patched(ctx, patch_id)
+
+
+def _declared_replay_patches(capability: AbstractCapability[Any], *, deferred: bool) -> tuple[str, ...]:
+    """The replay patches `capability` declares for the run's start, with its `deferred_replay_patches` if deferred."""
+    traits = capability.durable_traits()
+    return (*traits.replay_patches, *traits.deferred_replay_patches) if deferred else traits.replay_patches
 
 
 def _without_bundled_defaults(
@@ -7057,9 +7080,11 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """A key for a capability the user never named, shaped so nobody mistakes it for a name.
 
     Every capability in a run needs a key, including the ones with no `id`, or `ctx.capabilities`
-    could not list them. Nothing carries such a key out of the run: the paths that persist one --
+    could not list them. Nothing relies on such a key outside the run: the paths that persist one --
     the load records progressive disclosure reads back out of message history -- all require
-    `defer_loading=True`, which in turn requires an explicit `id`. So this is a run-local handle,
+    `defer_loading=True`, which in turn requires an explicit `id`. A capability part it enqueues does
+    carry the key in history, and the drain that recognizes such a part from an earlier run compares
+    it without the suffix (`_utils.stable_capability_id`). So this is a run-local handle,
     and the only thing wrong with the `thinking` / `thinking_2` it used to be was that it looked
     exactly like an `id` somebody chose.
 
@@ -7075,7 +7100,7 @@ def _synthetic_capability_id(cls: type[AbstractCapability[Any]], *, taken: Colle
     """
     base_id = to_snake(cls.__name__)
     while True:
-        candidate = f'<{base_id}:{uuid4().hex[:6]}>'
+        candidate = _utils.synthetic_capability_id(base_id, uuid4().hex)
         if candidate not in taken:
             return candidate
 

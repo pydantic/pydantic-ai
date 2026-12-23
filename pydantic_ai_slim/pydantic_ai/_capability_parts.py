@@ -71,6 +71,7 @@ from .messages import (
     _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
     _is_lowered_system_prompt,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
+    _lowered_capability_id,  # pyright: ignore[reportPrivateUsage]
     _RenderedStatePart,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     _withdrawal_text,  # pyright: ignore[reportPrivateUsage]
@@ -143,10 +144,21 @@ def demote_operator_lookalike_state(part: StatePart, capability_id: str) -> Stat
     A value a capability reads at run time, such as a file's contents, can hold such text. It's stated as framed data
     with a note saying so, as text a user or a tool wrote that looks like a frame is, rather than raising mid-run. Both
     ways a capability states a value, `get_state()` and `ctx.enqueue`, go through this, so they can't drift apart.
+
+    A file's [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] is kept with no authority, so the note still
+    names the file, whose author wrote the text, rather than the capability that read it.
     """
     if not operator_voice_lookalike(part):
         return part
-    return replace(part, source=CapabilitySource(capability_id, authority='none'))
+    return replace(part, source=_demoted_source(part.source, capability_id))
+
+
+def _demoted_source(source: CapabilityPartSource, capability_id: str) -> CapabilityPartSource:
+    match source:
+        case WorkspaceSource():
+            return source.lowered('none')
+        case _:
+            return CapabilitySource(capability_id, authority='none')
 
 
 class LookalikeNaming(TypedDict, total=False):
@@ -413,7 +425,7 @@ def _capability_attribute(part: CapabilityPart) -> str | None:
 
 
 def lowered_instruction_statement(
-    change: InstructionDeltaPart, *, restated: bool, timestamp: datetime
+    change: InstructionDeltaPart, *, restated: bool, timestamp: datetime, supersedes_operator: bool = False
 ) -> list[SystemPromptPart | CapabilityPart]:
     """What a statement of a capability's instructions below `'operator'` reaches the model as.
 
@@ -423,6 +435,10 @@ def lowered_instruction_statement(
     channel, never in the application's voice. When it replaces or withdraws an earlier statement, a note in the
     application's voice comes first: it says the new block's frame replaces what the capability said earlier, or, when
     there's no new block, that what it said earlier no longer applies. The authority comes from the stored part alone.
+
+    `supersedes_operator` says it replaces text the capability had in the application's voice before its authority was
+    lowered, its instructions or its catalog entry: the note comes first then too, naming the capability its block's id
+    names, which for a catalog entry is the capability the entry is for.
     """
     assert change.authority != 'operator'
     source = CapabilitySource(_statement_capability_id(change), authority=change.authority)
@@ -433,8 +449,13 @@ def lowered_instruction_statement(
         content = OperatorText(change.content)
         instructions = _CapabilityInstructionsPart(content=content, source=source, timestamp=timestamp)
     parts: list[SystemPromptPart | CapabilityPart] = []
-    if restated:
-        author = _author_phrase(source)
+    if restated or supersedes_operator:
+        named = (
+            CapabilitySource(_lowered_capability_id(change.id), authority=change.authority)
+            if supersedes_operator
+            else source
+        )
+        author = _author_phrase(named)
         assert author is not None
         if instructions is None:
             note = f'What {author} said earlier no longer applies.'

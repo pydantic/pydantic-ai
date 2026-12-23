@@ -84,7 +84,10 @@ declared patch once, in `apply` order, before the `for_run` gather, so the first
 every execution and never races another durable unit. Declare only patches first asked at the start of a run, or
 new ones: moving an already-released patch that is asked later in a run there changes where recorded runs asked
 it, so it needs its own change, tested against a run recorded before it. Leaves a capability function or a
-`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. Where each
+`DynamicCapability` returns aren't known before `for_run`, so their patches aren't asked up front. A patch a capability first asks only when it's loaded mid-run goes in `DurableTraits.deferred_replay_patches`
+instead: the run asks it up front only when the leaf is deferred, by its own `defer_loading`, a wrapper's, or a
+deferred group it's a member of. An engine that answers a patch first asked in a later attempt with the old path,
+as pgtask does, would otherwise send a load after a suspension down the old path. Where each
 engine stands:
 
 - Temporal answers with `workflow.patched`, and DBOS with `DBOS.patch_async` (`dbos/_function_toolset.py`'s
