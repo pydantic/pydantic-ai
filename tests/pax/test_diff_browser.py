@@ -21,6 +21,7 @@ from termflow.ansi.utils import visible_length
 from termflow.diff import DiffLine
 from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.keys import Key
+from termflow.tui.layout import truncate
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, WorkspaceRef
@@ -705,6 +706,27 @@ def test_navigation_views_and_review_checkpoint_hotkey(tmp_path: Path) -> None:
     assert browser.notice == 'Refreshed.'
 
 
+def test_note_input_edits_like_the_prompt_without_its_history(tmp_path: Path) -> None:
+    """The note input takes the prompt's editing keys, while Up, Down and Ctrl+R never recall or search history."""
+    browser, _ = make_browser(tmp_path)
+    browser.handle_key('/')
+    for ch in 'old query':
+        browser.handle_key(ch)
+    browser.handle_key(Key.ESCAPE)
+    browser.handle_key('ctrl-n')
+    for ch in 'split helper':
+        browser.handle_key(ch)
+    browser.handle_key('alt-b')
+    for key in (Key.UP, Key.DOWN, 'ctrl-r'):
+        browser.handle_key(key)
+    assert (browser.input.text, browser.input.cursor, browser.input.search) == ('split helper', 6, None)
+    browser.handle_key('ctrl-k')
+    assert browser.input.text == 'split '
+    for _ in range(4):
+        browser.handle_key('ctrl-z')
+    assert browser.input.text == '', 'undo stops at the empty note, never reaching the search query'
+
+
 def test_line_anchored_and_file_notes_crud_and_close_output(tmp_path: Path) -> None:
     browser, _ = make_browser(tmp_path)
     # Row 0 is file header for forecast.py -> Ctrl+N opens a file-level note.
@@ -745,7 +767,7 @@ def test_line_anchored_and_file_notes_crud_and_close_output(tmp_path: Path) -> N
     # Move onto the inline note row, press Enter to edit it, then Escape to cancel unchanged.
     browser.handle_key(Key.DOWN)
     browser.handle_key(Key.ENTER)
-    assert browser.mode == 'note' and browser.input_buffer == 'Raise KeyError with city'
+    assert browser.mode == 'note' and browser.input.text == 'Raise KeyError with city'
     browser.handle_key('ctrl-u')
     browser.handle_key(Key.ESCAPE)
     assert browser.mode == 'browse'
@@ -1054,7 +1076,7 @@ def test_empty_views_meta_lines_search_keys_file_scrolling_and_loop_resilience(
     notes = dict(browser.notes)
     browser.notes.clear()
     browser.handle_key('ctrl-n')
-    assert (browser.mode, browser.editing_context, browser.editing_line, browser.input_buffer) == ('note', (), '', '')
+    assert (browser.mode, browser.editing_context, browser.editing_line, browser.input.text) == ('note', (), '', '')
     browser.handle_key(Key.ESCAPE)
     browser.notes.update(notes)
 
@@ -1488,7 +1510,7 @@ def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -
     assert browser.mode == 'note'
     assert browser.handle_key(Paste(text='line one\nline two\nq')) is None
     assert browser.mode == 'note'
-    assert browser.input_buffer == 'line one line two q'
+    assert browser.input.text == 'line one line two q'
     browser.handle_key(Key.ENTER)
     assert browser.mode == 'browse'
     assert browser.ordered_notes()[0].text == 'line one line two q'
@@ -1498,10 +1520,10 @@ def test_bracketed_paste_inserts_in_inputs_and_drops_in_browse(tmp_path: Path) -
     assert browser.mode == 'search'
     assert browser.handle_key(Paste(text='SAMPLE\nq')) is None
     assert browser.mode == 'search'
-    assert browser.input_buffer == 'SAMPLE q'
+    assert browser.input.text == 'SAMPLE q'
     # Empty/control-only paste is a no-op; TranscriptKey unwraps pageup/pagedown and drops mouse reports.
     assert browser.handle_key(Paste(text='\x00')) is None
-    assert browser.input_buffer == 'SAMPLE q'
+    assert browser.input.text == 'SAMPLE q'
     browser.handle_key(Key.ESCAPE)
     assert browser.handle_key(TranscriptKey(key='mouse', data='')) is None
     assert browser.handle_key(TranscriptKey(key='pagedown')) is None
@@ -1685,6 +1707,16 @@ async def test_open_diff_browser_decodes_bracketed_paste_end_to_end(
     assert '\x1b[?2004h' in painted and '\x1b[?2004l' in painted
 
 
+def test_an_editor_closed_by_stopping_skips_the_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.diff_browser.worker_stopping', lambda: True)
+    (tmp_path / 'notes.py').write_text('x = 1\n')
+    ran: list[list[str]] = []
+    browser, events = make_browser(tmp_path, editor_cmd=['nvim'], ran_editors=ran)
+    browser.launch_editor(OpenInEditor(command=('nvim',), path=tmp_path / 'notes.py', line=1))
+    assert ran == [['nvim', '+1', str(tmp_path / 'notes.py')]]
+    assert events == []
+
+
 def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -> None:
     (tmp_path / 'src').mkdir()
     (tmp_path / 'src' / 'a:1.py').write_text('')
@@ -1703,3 +1735,27 @@ def test_an_editor_that_would_misread_the_file_name_is_not_run(tmp_path: Path) -
     browser.launch_editor(action)
     assert ran == []
     assert "hx would read the ':' in a:1.py as a line number." == browser.notice
+
+
+def test_note_input_windows_wide_characters_by_cells(tmp_path: Path) -> None:
+    browser, _ = make_browser(tmp_path)
+    browser.handle_key('ctrl-n')
+    for ch in '\u754c' * 30:
+        browser.handle_key(ch)
+    frame = browser.frame(width=40, height=14)
+    status = next(line for line in frame if '\u258c' in line)
+    assert visible_length(status) <= 40
+    assert Text.from_ansi(status).plain.rstrip().endswith('\u754c\u258c')
+
+
+def test_a_four_row_frame_keeps_the_footer(tmp_path: Path) -> None:
+    """Not a VCR test: frame layout is local rendering with no model request."""
+    browser, _ = make_browser(tmp_path)
+    assert browser.frame(width=80, height=4)[-1] == truncate(browser.footer(width=79), 79)
+
+
+def test_the_footer_fits_its_width_in_cells(tmp_path: Path) -> None:
+    """Not a VCR test: footer hint layout is local rendering with no model request."""
+    browser, _ = make_browser(tmp_path)
+    assert 'Esc close' in browser.footer(width=20)
+    assert all(visible_length(browser.footer(width=width)) <= width for width in range(1, 120))

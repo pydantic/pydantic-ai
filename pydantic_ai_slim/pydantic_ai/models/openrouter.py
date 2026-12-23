@@ -1579,10 +1579,8 @@ class OpenRouterModel(OpenAIChatModel):
         return _map_openrouter_usage(response, self._provider.name, self._provider.base_url, self.model_name)
 
     @override
-    def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
-        return not self.accepts_stateless_artifacts(message, part) and super()._carries_thinking_in_user_turn(
-            message, part
-        )
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
+        return not self.accepts_stateless_artifacts(message, part) and super()._renders_thinking_as_text(message, part)
 
     @dataclass
     class _MapModelResponseContext(OpenAIChatModel._MapModelResponseContext):  # type: ignore[reportPrivateUsage]
@@ -1827,12 +1825,12 @@ def _system_prefix_count(messages: Sequence[chat.ChatCompletionMessageParam]) ->
 def _place_system_messages_before_generation(messages: list[chat.ChatCompletionMessageParam]) -> None:
     """Move each mid-conversation `system` message past the user and tool messages that follow it.
 
-    On a route with `openrouter_system_messages_precede_generation`, OpenRouter keeps a `system` message only right
-    before an assistant turn or at the end of the request, and turns one anywhere else into user text. An instruction
-    governs the generation that follows it, which is the same one either way, so moving it costs nothing and keeps its
-    authority. Only user and tool messages are hopped over, so a later instruction never overtakes an earlier one. The
-    content-less `configuration_update` message is hopped over too, since it doesn't have to follow these rules. The
-    leading system messages are the system prompt and stay where they are. See
+    On a route with `openrouter_system_messages_precede_generation`, the message goes right before an assistant turn
+    or at the end of the request, the placement Anthropic's own API accepts. An instruction governs the generation
+    that follows it, which is the same one either way, so moving it costs nothing and keeps its authority. Only user
+    and tool messages are hopped over, so a later instruction never overtakes an earlier one. The content-less
+    `configuration_update` message is hopped over too, since it doesn't have to follow these rules. The leading
+    system messages are the system prompt and stay where they are. See
     `place_system_messages_before_generation` for `AnthropicModel`'s counterpart.
     """
     for index in range(len(messages) - 1, _system_prefix_count(messages) - 1, -1):

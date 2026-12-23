@@ -34,7 +34,6 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.youdotcom import (
     ExtractionModeName,
     FinanceEffortName,
@@ -45,6 +44,7 @@ from pydantic_ai_harness.youdotcom import (
     YouSearchToolset,
 )
 from pydantic_ai_harness.youdotcom._toolset import default_client
+from tests.harness._web_fetch_fallback import fetch_through_core_web_fetch
 
 
 def _text(output: ToolReturn[str]) -> str:
@@ -659,28 +659,6 @@ class TestYouSearchCapability:
         with pytest.raises(ValueError, match='max_results must be between 1 and 20'):
             YouSearch[None](max_results=max_results)
 
-    def test_num_results_is_a_deprecated_alias(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r'`YouSearch\(num_results=\.\.\.\)` has been renamed'):
-            capability = YouSearch[None](num_results=3)
-        assert (capability.max_results, capability.num_results) == (3, None)
-        with pytest.warns(HarnessDeprecationWarning, match=r'`YouSearch\(num_results=\.\.\.\)` has been renamed'):
-            assert YouSearch[None].from_spec(num_results=3).max_results == 3
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            YouSearch[None](max_results=4, num_results=3)
-
-    async def test_toolset_num_results_is_a_deprecated_alias(self) -> None:
-        client = _FakeYouClient(search_response=_search())
-        with pytest.warns(HarnessDeprecationWarning, match=r'`YouSearchToolset\(num_results=\.\.\.\)`'):
-            toolset = YouSearchToolset[None](
-                client=client, num_results=2, extraction_mode='highlights', max_text_chars=10_000
-            )
-        await toolset.web_search('q')
-        assert client.search_calls[0]['count'] == 2
-        with pytest.raises(TypeError, match='`num_results` is its deprecated name'):
-            YouSearchToolset[None](
-                client=client, max_results=4, num_results=2, extraction_mode='highlights', max_text_chars=10_000
-            )
-
     def test_max_text_chars_floor(self) -> None:
         with pytest.raises(ValueError, match='max_text_chars must be at least 1'):
             YouSearch[None](max_text_chars=0)
@@ -851,6 +829,16 @@ class TestAgentSpec:
         tools, natives = await _tools_sent(YouSearch(client=_FakeYouClient()), native_web_search=True)
         assert tools == ['web_search', 'get_page']
         assert natives == []
+
+    async def test_web_fetch_tool_is_a_core_web_fetch_fallback(self) -> None:
+        """`WebFetch(local=...)` sends `web_fetch` only without native fetch, and runs You.com's `get_page` for it."""
+        client = _FakeYouClient(contents_response=_contents(markdown='hello page'))
+        native, local, returned = await fetch_through_core_web_fetch(
+            YouSearch[object](client=client).web_fetch_tool(), 'https://a.dev'
+        )
+        assert (native, local) == ([], ['web_fetch'])
+        assert [call['urls'] for call in client.contents_calls] == [['https://a.dev']]
+        assert returned.metadata == {'sources': [{'url': 'https://a.dev', 'title': 'A'}]}
 
     async def test_web_search_tool_is_a_core_web_search_fallback(self) -> None:
         client = _FakeYouClient(search_response=_search(_web('https://a.dev', title='A', highlights=['alpha'])))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import subprocess
 import sys
@@ -12,7 +13,12 @@ from cassetter import Body, Cassette, RecordMode, WsFrame
 from coverage.python import get_python_source
 
 from . import conftest
-from .conftest import BLOCKBUSTER_EXEMPTIONS, RequestCapture, check_vcr_cassette_usage
+from .conftest import (
+    BLOCKBUSTER_EXEMPTIONS,
+    RequestCapture,
+    check_vcr_cassette_usage,
+    drop_root_log_handlers_on_closed_streams,
+)
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster, BlockingError
@@ -214,3 +220,20 @@ def test_blockbuster_deactivates_when_activation_fails(
         pass
 
     assert os.stat is stat
+
+
+def test_drop_root_log_handlers_on_closed_streams() -> None:
+    closed = io.StringIO()
+    closed.close()
+    on_closed, on_open, streamless = logging.StreamHandler(closed), logging.StreamHandler(), logging.NullHandler()
+    for handler in (on_closed, on_open, streamless):
+        logging.root.addHandler(handler)
+    try:
+        drop_root_log_handlers_on_closed_streams()
+
+        assert on_closed not in logging.root.handlers
+        assert on_open in logging.root.handlers
+        assert streamless in logging.root.handlers
+    finally:
+        for handler in (on_closed, on_open, streamless):
+            logging.root.removeHandler(handler)

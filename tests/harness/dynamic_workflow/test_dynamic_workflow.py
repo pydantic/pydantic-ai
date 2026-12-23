@@ -6,8 +6,10 @@ import asyncio
 import functools
 import importlib.util
 import re
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from importlib.machinery import ModuleSpec
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 from inline_snapshot import snapshot
@@ -23,7 +25,14 @@ from pydantic_ai import (
     RunContext,
     capture_run_messages,
 )
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, PrefixTools
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    HandleDeferredToolCalls,
+    PrefixTools,
+)
+from pydantic_ai.durable_exec import UnitRunner
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -41,7 +50,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ObjectJsonSchema
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness import HarnessDeprecationWarning
+from pydantic_ai_harness._dynamic_workflow_markers import RUN_WORKFLOW_METADATA_KEY
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.deny_unanswered import DEFAULT_QUESTION_MESSAGE, DenyUnanswered
@@ -53,9 +62,11 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowCall,
     WorkflowResourceLimits,
 )
+from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._recording_durability import RecordingDurability
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
-from ._concurrent_sub_agents import DeferredStarts
+from ._concurrent_sub_agents import EXPECTED, DeferredStarts, build_orchestrator, summarize_model
 
 requires_jsonschema = pytest.mark.skipif(
     importlib.util.find_spec('jsonschema') is None, reason='jsonschema not installed'
@@ -493,7 +504,11 @@ async def test_tool_def_is_sequential_with_code_metadata() -> None:
     ts = DynamicWorkflowToolset[object](agents=[_wf_agent()], max_retries=5)
     tool = (await ts.get_tools(_ctx()))['run_workflow']
     assert tool.tool_def.sequential is True
-    assert tool.tool_def.metadata == {'code_arg_name': 'code', 'code_arg_language': 'python'}
+    assert tool.tool_def.metadata == {
+        'code_arg_name': 'code',
+        'code_arg_language': 'python',
+        RUN_WORKFLOW_METADATA_KEY: True,
+    }
     # The configured retry budget must reach the served tool, not just sit on the toolset.
     assert tool.max_retries == 5
 
@@ -1492,6 +1507,90 @@ async def test_sub_agents_hit_parent_usage_limits() -> None:
         await _run_script(ts, "await researcher(task='x')", ctx)
 
 
+_T = TypeVar('_T')
+
+
+async def _run_body(body: Callable[[], Awaitable[_T]]) -> _T:
+    return await body()
+
+
+class _UnitDurability(RecordingDurability):
+    """Runs concurrent work as units of its own, as an engine that identifies units by start order does."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        return _run_body
+
+
+@pytest.mark.parametrize('durability', [RecordingDurability, _UnitDurability])
+async def test_durable_sub_agents_charge_usage_against_parent_limits(durability: type[RecordingDurability]) -> None:
+    # In a unit of its own or not, a sub-agent shares the parent's usage live, so limits bound the whole tree.
+    failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[durability()])
+    usages: list[RunUsage] = []
+
+    @failing.tool
+    def step(ctx: RunContext[object]) -> str:
+        usages.append(ctx.usage)
+        return 'next'
+
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=failing)])
+    ctx = replace(_ctx(), root_capability=durability())
+    ctx.usage_limits = UsageLimits(request_limit=2)
+    ctx.usage.requests = 1
+    with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
+        await _run_script(ts, "await failing(task='x')", ctx)
+    assert ctx.usage.requests == 2
+    assert usages[0] is ctx.usage
+
+
+class _FailingUnitDurability(RecordingDurability):
+    """Runs concurrent work as units whose engine fails with an error naming its internals."""
+
+    async def dispatch_concurrent_unit(self, ctx: RunContext[object], key: str) -> UnitRunner | None:
+        async def run(body: Callable[[], Awaitable[_T]]) -> _T:
+            raise RuntimeError(f'checkpoint mismatch at internal step {key}')
+
+        return run
+
+
+async def test_a_unit_engine_error_stays_on_the_host() -> None:
+    sub: Agent[object, str] = Agent(TestModel(), name='sub', capabilities=[_FailingUnitDurability()])
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=sub)])
+    ctx = replace(_ctx(), root_capability=RecordingDurability())
+    with pytest.raises(ModelRetry) as exc_info:
+        await _run_script(ts, "await sub(task='x')", ctx)
+    assert "sub-agent 'sub' raised RuntimeError" in str(exc_info.value)
+    assert 'internal step' not in str(exc_info.value)
+
+
+async def test_sub_agents_on_an_engine_without_start_order_run_concurrently_under_a_plain_orchestrator() -> None:
+    """Only a delegate on an engine that identifies units by start order needs a durable orchestrator to overlap."""
+    calls: list[str] = []
+    orchestrator = build_orchestrator(RecordingDurability, summarize_model(calls), durable_orchestrator=False)
+    # Alpha's model waits for beta's sub-agent to finish, so the calls must overlap.
+    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
+    assert calls[-1] == 'alpha 3'
+
+
+class _StartOrderDurability(RecordingDurability):
+    """An engine that identifies units by start order and can scope them."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, steps_identified_by_start_order=True)
+
+    async def can_scope_concurrent_units(self, ctx: RunContext[object]) -> bool:  # pragma: no cover
+        # Never asked under a plain orchestrator, which rules out overlap first; if it were, it would allow it.
+        return True
+
+
+async def test_sub_agents_on_a_start_order_engine_run_one_at_a_time_under_a_plain_orchestrator() -> None:
+    """Without a durable orchestrator to name their units, a start-order engine's delegates don't overlap."""
+    calls: list[str] = []
+    orchestrator = build_orchestrator(
+        _StartOrderDurability, summarize_model(calls, alpha_waits_for_beta=False), durable_orchestrator=False
+    )
+    assert (await orchestrator.run('Summarize alpha and beta')).output == EXPECTED
+    assert calls == ['alpha 1', 'alpha 3', 'beta 1', 'beta 3']
+
+
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:
     # An explicit `sub_agent_usage_limits` replaces the parent's limits rather than intersecting them:
     # a shared counter that already spent the parent's limit doesn't trip a sub-agent under its own cap.
@@ -1911,27 +2010,6 @@ async def test_unlimited_runs_without_a_backstop() -> None:
     assert out == 2
 
 
-def test_max_duration_secs_is_a_deprecated_alias() -> None:
-    renamed = r"resource_limits=\{'max_duration_secs': \.\.\.\}\)` has been renamed"
-    with pytest.warns(HarnessDeprecationWarning, match=rf'`DynamicWorkflow\({renamed}'):
-        capability = DynamicWorkflow[object](agents=[_sub_agent()], resource_limits={'max_duration_secs': 5})
-    assert capability.resource_limits == {'max_duration_seconds': 5}
-    with pytest.warns(HarnessDeprecationWarning, match=rf'`DynamicWorkflowToolset\({renamed}'):
-        toolset = DynamicWorkflowToolset[object](agents=[_wf_agent()], resource_limits={'max_duration_secs': 5})
-    assert toolset.resource_limits == {'max_duration_seconds': 5}
-    with pytest.raises(TypeError, match='`max_duration_secs` is its deprecated name'):
-        DynamicWorkflowToolset[object](
-            agents=[_wf_agent()], resource_limits={'max_duration_seconds': 5, 'max_duration_secs': 5}
-        )
-
-
-async def test_stale_max_duration_secs_key_is_rejected_at_run_time() -> None:
-    toolset = DynamicWorkflowToolset[object](agents=[_wf_agent()])
-    toolset.resource_limits = {'max_duration_secs': 5}
-    with pytest.raises(UserError, match=r"key\(s\): \['max_duration_secs'\]"):
-        await _run_script(toolset, '1 + 1')
-
-
 @pytest.mark.parametrize(
     ('resource_limits', 'error'),
     [
@@ -1983,7 +2061,7 @@ async def test_for_run_clones_share_reveals_and_isolate_budget() -> None:
     clone_a = await ts.for_run(_ctx())
     clone_b = await ts.for_run(_ctx())
 
-    workflow.reveal(_sub_agent('extra-out', 'extra'))
+    workflow.reveal_permanently(_sub_agent('extra-out', 'extra'))
     ctx_a = _ctx_with_queue()
     ctx_b = _ctx_with_queue()
 
@@ -2109,7 +2187,7 @@ async def test_runtime_reveal_announces_and_makes_callable() -> None:
     assert set(ts._by_name) == {'base'}  # pyright: ignore[reportPrivateUsage]
     assert _enqueued_text(ctx) == ''  # nothing revealed yet
 
-    workflow.reveal(_review_agent({'score': 4, 'note': 'extra-out'}, name='extra'))
+    workflow.reveal_permanently(_review_agent({'score': 4, 'note': 'extra-out'}, name='extra'))
     await ts.get_tools(ctx)
     assert set(ts._by_name) == {'base', 'extra'}  # pyright: ignore[reportPrivateUsage]
     announced = _enqueued_text(ctx)
@@ -2131,7 +2209,7 @@ async def test_reveal_of_an_agent_allowing_output_schema(baseline_allows: bool) 
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
     await ts.get_tools(ctx)
-    workflow.reveal(WorkflowAgent(_review_agent({'claim': 'c'}, name='extra'), allow_output_schema=True))
+    workflow.reveal_permanently(WorkflowAgent(_review_agent({'claim': 'c'}, name='extra'), allow_output_schema=True))
     await ts.get_tools(ctx)
     announced = _enqueued_text(ctx)
     assert 'async def extra(*, task: str, output_schema: dict[str, Any]) -> dict[str, Any]:' in announced
@@ -2140,7 +2218,7 @@ async def test_reveal_of_an_agent_allowing_output_schema(baseline_allows: bool) 
     explained = 'A sub-agent with an `output_schema` overload can return a result in a shape you choose'
     assert (explained in announced) is not baseline_allows
     ctx_second = _ctx_with_queue()
-    workflow.reveal(WorkflowAgent(_review_agent({'claim': 'd'}, name='second'), allow_output_schema=True))
+    workflow.reveal_permanently(WorkflowAgent(_review_agent({'claim': 'd'}, name='second'), allow_output_schema=True))
     await ts.get_tools(ctx_second)
     second_announced = _enqueued_text(ctx_second)
     assert 'async def second(*, task: str, output_schema: dict[str, Any]) -> dict[str, Any]:' in second_announced
@@ -2169,7 +2247,7 @@ async def test_runtime_reveal_disambiguates_type_name_conflicts_against_catalog(
     assert 'class Score(TypedDict):' in baseline_description
     assert 'value: int' in baseline_description
 
-    workflow.reveal(revealed)
+    workflow.reveal_permanently(revealed)
     after_reveal_description = (await ts.get_tools(ctx))['run_workflow'].tool_def.description
     announced = _enqueued_text(ctx)
 
@@ -2195,7 +2273,7 @@ async def test_type_check_accepts_type_names_as_the_model_was_shown_them() -> No
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
     await ts.get_tools(ctx)
-    workflow.reveal(revealed)
+    workflow.reveal_permanently(revealed)
     code = "r: Score = await baseline(task='x')\ns: extra_Score = await extra(task='y')\n[r['value'], s['label']]"
     assert await _run_script(ts, code, ctx) == [1, 'different']
 
@@ -2205,7 +2283,7 @@ async def test_type_check_accepts_a_type_shared_with_a_revealed_agent() -> None:
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
     await ts.get_tools(ctx)
-    workflow.reveal(_review_agent(name='second'))
+    workflow.reveal_permanently(_review_agent(name='second'))
     code = "a: Review = await reviewer(task='x')\nb: Review = await second(task='y')\n[a['score'], b['score']]"
     assert await _run_script(ts, code, ctx) == [9, 9]
 
@@ -2214,7 +2292,7 @@ async def test_reveal_announcement_is_recognized_by_its_metadata() -> None:
     workflow = DynamicWorkflow[object](agents=[_sub_agent('b', 'base')])
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(ctx)
     assert ctx.pending_messages is not None
     [announcement] = ctx.pending_messages[0].messages
@@ -2245,7 +2323,7 @@ async def test_a_reveal_announcement_an_earlier_version_enqueued_is_still_recogn
     workflow = DynamicWorkflow[object](agents=[_sub_agent('b', 'base')])
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     legacy = SystemPromptPart(
         'A new sub-agent is now available to call from inside the `run_workflow` script.',
         metadata={'dynamic_workflow_tool': 'run_workflow', 'dynamic_workflow_revealed_agent': 'extra'},
@@ -2266,7 +2344,7 @@ async def test_runtime_reveal_without_pending_queue_warns_and_remains_callable()
     ctx = _ctx()
 
     await ts.get_tools(ctx)
-    workflow.reveal(_sub_agent('extra-out', 'extra'))
+    workflow.reveal_permanently(_sub_agent('extra-out', 'extra'))
     with pytest.warns(UserWarning, match='could not enqueue its announcement'):
         await ts.get_tools(ctx)
 
@@ -2280,7 +2358,7 @@ async def test_reveal_is_idempotent_across_steps() -> None:
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
 
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(ctx)
     await ts.get_tools(ctx)
     assert _enqueued_text(ctx).count('async def extra') == 1
@@ -2301,7 +2379,7 @@ async def test_compaction_allows_reveal_announcement_again() -> None:
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
 
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(ctx)
     assert ctx.pending_messages is not None
     [announcement] = ctx.pending_messages[0].messages
@@ -2324,7 +2402,7 @@ async def test_dropped_reveal_announcement_is_enqueued_again() -> None:
     ts = workflow.get_toolset()
     ctx = _ctx_with_queue()
 
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(ctx)
     assert ctx.pending_messages is not None
     ctx.pending_messages.clear()
@@ -2342,7 +2420,7 @@ async def test_reveal_keeps_tool_description_frozen() -> None:
     ctx = _ctx_with_queue()
 
     before = (await ts.get_tools(ctx))['run_workflow'].tool_def.description
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     after = (await ts.get_tools(ctx))['run_workflow'].tool_def.description
     assert before == after
     assert after is not None and 'extra' not in after  # the reveal never enters the description
@@ -2351,25 +2429,25 @@ async def test_reveal_keeps_tool_description_frozen() -> None:
 def test_reveal_duplicate_name_raises_immediately() -> None:
     workflow = DynamicWorkflow[object](agents=[_sub_agent('b', 'base')])
     with pytest.raises(UserError, match='must be unique'):
-        workflow.reveal(_sub_agent('shadow', 'base'))
+        workflow.reveal_permanently(_sub_agent('shadow', 'base'))
 
 
 def test_reveal_invalid_identifier_raises_immediately() -> None:
     workflow = DynamicWorkflow[object](agents=[_sub_agent('b', 'base')])
     with pytest.raises(UserError, match='cannot be exposed as a sandbox function'):
-        workflow.reveal(_sub_agent(name='bad-name'))
+        workflow.reveal_permanently(_sub_agent(name='bad-name'))
 
 
 def test_reveal_keyword_name_raises_immediately() -> None:
     workflow = DynamicWorkflow[object](agents=[_sub_agent('b', 'base')])
     with pytest.raises(UserError, match='cannot be exposed as a sandbox function'):
-        workflow.reveal(_sub_agent(name='class'))
+        workflow.reveal_permanently(_sub_agent(name='class'))
 
 
 def test_reveal_missing_name_raises_immediately() -> None:
     workflow = DynamicWorkflow[object](agents=[_sub_agent('b', 'base')])
     with pytest.raises(UserError, match='has no `name`'):
-        workflow.reveal(_sub_agent(name=None))
+        workflow.reveal_permanently(_sub_agent(name=None))
 
 
 async def test_direct_toolset_mutation_invalid_entry_raises_on_get_tools() -> None:
@@ -2412,7 +2490,7 @@ async def test_reveal_on_unloaded_deferred_capability_is_held_back() -> None:
 
     unloaded = _deferred_ctx(workflow, loaded=False)
     await ts.get_tools(unloaded)
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(unloaded)
     assert set(ts._by_name) == {'base'}  # pyright: ignore[reportPrivateUsage]
     assert _enqueued_text(unloaded) == ''
@@ -2431,7 +2509,7 @@ async def test_reveal_announces_when_capability_in_registry_is_not_deferred() ->
     ctx = _deferred_ctx(workflow, loaded=False)
 
     await ts.get_tools(ctx)
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(ctx)
     assert set(ts._by_name) == {'base', 'extra'}  # pyright: ignore[reportPrivateUsage]
     assert 'async def extra(*, task: str) -> str:' in _enqueued_text(ctx)
@@ -2447,7 +2525,7 @@ async def test_reveal_ignores_unrelated_deferred_capability_with_colliding_id() 
     ctx = _registry_ctx({'run_workflow': unrelated, 'dynamic_workflow': workflow}, loaded=set())
 
     await ts.get_tools(ctx)
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(ctx)
     assert set(ts._by_name) == {'base', 'extra'}  # pyright: ignore[reportPrivateUsage]
     assert 'async def extra(*, task: str) -> str:' in _enqueued_text(ctx)
@@ -2465,7 +2543,7 @@ async def test_reveal_held_back_while_deferred_wrapper_capability_is_unloaded() 
 
     unloaded = _deferred_ctx(wrapper, loaded=False)
     await ts.get_tools(unloaded)
-    workflow.reveal(_sub_agent('e', 'extra'))
+    workflow.reveal_permanently(_sub_agent('e', 'extra'))
     await ts.get_tools(unloaded)
     assert _enqueued_text(unloaded) == ''
 
@@ -2475,15 +2553,18 @@ async def test_reveal_held_back_while_deferred_wrapper_capability_is_unloaded() 
 
 
 async def test_reveal_on_deferred_capability_end_to_end_via_agent_run() -> None:
-    # Regression: a `reveal()` made while the deferred capability is still unloaded must not
-    # leak its announcement into the prompt; it arrives only after `load_capability`.
+    # Regression: a `reveal_permanently()` made while the deferred capability is still unloaded must not
+    # leak into the prompt. The capability's toolset is entered at the load, so the sub-agent is
+    # in the catalog of the `run_workflow` description that first appears then: no announcement.
     base = _sub_agent('base-done', 'base')
     extra = _sub_agent('extra-done', 'extra')
     workflow = DynamicWorkflow[object](agents=[base], id='wf', defer_loading=True)
     announcement_seen: list[bool] = []
+    described: list[bool] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         step = sum(1 for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart))
+        described.extend('extra' in (t.description or '') for t in info.function_tools if t.name == 'run_workflow')
         if step == 0:
             return ModelResponse(parts=[ToolCallPart(tool_name='reveal_extra', args={})])
         announcement_seen.append('async def extra' in _user_prompt_text(messages))
@@ -2495,14 +2576,15 @@ async def test_reveal_on_deferred_capability_end_to_end_via_agent_run() -> None:
 
     @agent.tool_plain
     def reveal_extra() -> str:
-        workflow.reveal(extra)
+        workflow.reveal_permanently(extra)
         return 'revealed'
 
     result = await agent.run('start')
     assert result.output == 'done'
-    # Step after the reveal (capability still unloaded): no announcement leaked.
-    # Step after load_capability: the announcement arrived.
-    assert announcement_seen == [False, True]
+    # Neither step shows an announcement: the unloaded capability's tool is hidden, and once loaded it
+    # describes `extra` in its catalog, which makes a separate announcement unnecessary.
+    assert announcement_seen == [False, False]
+    assert described == [True]
 
 
 async def test_reveal_on_deferred_wrapper_capability_end_to_end_via_agent_run() -> None:
@@ -2513,9 +2595,11 @@ async def test_reveal_on_deferred_wrapper_capability_end_to_end_via_agent_run() 
     extra = _sub_agent('extra-done', 'extra')
     wrapper = PrefixTools[object](wrapped=workflow, prefix='team', id='wf', defer_loading=True)
     announcement_seen: list[bool] = []
+    described: list[bool] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         step = sum(isinstance(m, ModelResponse) for m in messages)
+        described.extend('extra' in (t.description or '') for t in info.function_tools if t.name == 'team_run_workflow')
         if step == 0:
             return ModelResponse(parts=[ToolCallPart(tool_name='reveal_extra', args={})])
         announcement_seen.append('async def extra' in _user_prompt_text(messages))
@@ -2530,13 +2614,15 @@ async def test_reveal_on_deferred_wrapper_capability_end_to_end_via_agent_run() 
 
     @agent.tool_plain
     def reveal_extra() -> str:
-        workflow.reveal(extra)
+        workflow.reveal_permanently(extra)
         return 'revealed'
 
     result = await agent.run('start')
     assert result.output == 'done'
-    # Held back while the wrapper was unloaded; announced once it loaded.
-    assert announcement_seen == [False, True, True]
+    # Held back while the wrapper was unloaded. Once it loads, its toolset is entered and describes `extra`
+    # in its catalog from the start, so there is no announcement to make.
+    assert announcement_seen == [False, False, False]
+    assert described == [True, True]
     # And the revealed sub-agent ran through the prefixed tool.
     workflow_returns = [
         part.content
@@ -2559,7 +2645,7 @@ async def test_reveal_end_to_end_via_agent_run() -> None:
         returns = _workflow_returns(messages)
         if len(returns) == 0:
             # First step: reveal `extra`, and run `base` now to force a second step.
-            workflow.reveal(extra)
+            workflow.reveal_permanently(extra)
             return ModelResponse(parts=[ToolCallPart(tool_name='run_workflow', args={'code': "await base(task='go')"})])
         if len(returns) == 1:
             # Second step: the announcement for `extra` has arrived and it is now callable.
@@ -2641,3 +2727,69 @@ async def test_parent_deny_unanswered_answers_a_workflow_childs_question() -> No
     result = await parent.run('run it')
     assert result.output == 'workflow done'
     assert observed == [DEFAULT_QUESTION_MESSAGE]
+
+
+class _KeepLastExchange(AbstractCapability[object]):
+    """Summarizes everything but the latest exchange, as a summarizing compaction would."""
+
+    async def compact_history(self, ctx: RunContext[object], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summary')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='keep'
+        )
+
+
+def _after_the_compaction(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """The messages from the latest one holding a `CompactionPart` on."""
+    [*_, index] = (i for i, m in enumerate(messages) if any(isinstance(p, CompactionPart) for p in m.parts))
+    return messages[index:]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_compaction_in_the_revealing_run_restores_the_announcement_once() -> None:
+    """Core adds the announcement again right after the summary, carrying its run; a later run's compaction drops it."""
+    workflow = DynamicWorkflow[object](agents=[_sub_agent('base-done', 'base')])
+    calls = iter(['reveal_extra', 'noop', 'compact_now'])
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if (name := next(calls, None)) is not None:
+            return ModelResponse(parts=[ToolCallPart(tool_name=name, args={})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent: Agent[object, str] = Agent(FunctionModel(model_fn), capabilities=[workflow, _KeepLastExchange()])
+
+    @agent.tool_plain
+    def reveal_extra() -> str:
+        workflow.reveal_permanently(_sub_agent('extra-done', 'extra'))
+        return 'revealed'
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    @agent.tool
+    def compact_now(ctx: RunContext[object]) -> str:
+        ctx.request_compaction()
+        return 'compacting'
+
+    result = await agent.run('start', run_id='first')
+
+    restored = [
+        part
+        for message in _after_the_compaction(result.all_messages())
+        for part in message.parts
+        if isinstance(part, AgentRevealPart)
+    ]
+    assert [(part.agent_name, part.origin_run_id) for part in restored] == [('extra', 'first')]
+
+    later: Agent[object, str] = Agent(
+        FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('later')])), capabilities=[_KeepLastExchange()]
+    )
+    second = await later.run('again', message_history=result.all_messages(), run_id='second', compact=True)
+
+    assert not [
+        part
+        for message in _after_the_compaction(second.all_messages())
+        for part in message.parts
+        if isinstance(part, AgentRevealPart)
+    ]

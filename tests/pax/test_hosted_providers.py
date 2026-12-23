@@ -14,8 +14,8 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
-from pydantic_ai_pax.config.api_keys import KeyReference, save_key
-from pydantic_ai_pax.config.credential_store import save_codex_credentials
+from pydantic_ai_pax.config.api_keys import load_keys, save_key
+from pydantic_ai_pax.config.credential_store import save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import key_profiles
 from pydantic_ai_pax.models.accounts import accounts, login_choices, sign_out
@@ -24,6 +24,7 @@ from pydantic_ai_pax.models.model_options import model_options
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import PluginLogin
 from pydantic_ai_pax.runtime.git_command import git_environment
+from tests.pax.dialog_script import Pick, script_command_dialogs
 
 
 @pytest.mark.vcr
@@ -102,11 +103,8 @@ async def test_missing_key_never_falls_back_to_openai(provider: str, monkeypatch
 async def test_login_saves_and_resolves_the_selected_account(
     provider: str, endpoint: str, profile: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def prompt_api_key(*, prompt: object, label: str) -> KeyReference:
-        return KeyReference(name='SERVICE_KEY')
-
     save_key(name='SERVICE_KEY', value='saved-key')
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    script_command_dialogs(monkeypatch, [Pick(value='SERVICE_KEY')])
     monkeypatch.setenv(f'{provider.upper()}_API_KEY', 'environment-key')
     console = Console(file=io.StringIO())
     message = await login_command([f'{provider}{profile}'], codex=CodexAuth(console))
@@ -121,11 +119,8 @@ async def test_login_saves_and_resolves_the_selected_account(
 async def test_default_login_is_listed_and_can_sign_out(
     provider: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def prompt_api_key(*, prompt: object, label: str) -> KeyReference:
-        return KeyReference(name='SERVICE_KEY')
-
     save_key(name='SERVICE_KEY', value='saved-key')
-    monkeypatch.setattr(key_profiles, 'prompt_api_key', prompt_api_key)
+    script_command_dialogs(monkeypatch, [Pick(value='SERVICE_KEY')])
     monkeypatch.delenv(f'{provider.upper()}_API_KEY', raising=False)
     await login_command([provider], codex=CodexAuth(Console(file=io.StringIO())))
     store = SettingsStore(tmp_path / 'settings.db')
@@ -134,7 +129,10 @@ async def test_default_login_is_listed_and_can_sign_out(
     # In a thread, as the menu does: it imports every provider's SDK.
     choices = await to_thread.run_sync(login_choices, dict[str, PluginLogin]())
     assert next(choice for choice in choices if choice.provider == provider).has_default
-    assert sign_out(store, item) == f'Signed out of {provider}.'
+    assert sign_out(store, item) == (
+        f'Signed out of {provider}. Its key SERVICE_KEY stays in /keys; delete it there if nothing else needs it.'
+    )
+    assert load_keys()['SERVICE_KEY'].get_secret_value() == 'saved-key'
     assert not [item for item in accounts(store) if item.provider == provider]
 
 
@@ -163,6 +161,6 @@ async def test_explicit_profile_does_not_fall_back_to_environment(
     resolver = ModelResolver(console=Console(file=io.StringIO()))
     with pytest.raises(UserError, match='is not connected'):
         await resolver.resolve(f'{provider}@missing:model')
-    save_codex_credentials(value=json.dumps({'token': ''}), account=provider)
+    save_credentials(value=json.dumps({'token': ''}), account=provider)
     with pytest.raises(UserError, match='credentials are invalid'):
         await resolver.resolve(f'{provider}:model')

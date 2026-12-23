@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { PluginAction, PluginRow } from '../protocol'
+import { ToggleSwitch } from './FormControls'
 import { MenuForm } from './MenuForm'
 import { SettingsForm } from './SettingsForm'
-import { SearchIcon, TerminalIcon } from './icons'
+import { SearchIcon } from './icons'
+import { errorMessage } from '../format'
 
 const STATUS: Record<PluginRow['status'], string> = {
   on: 'On',
@@ -11,10 +13,6 @@ const STATUS: Record<PluginRow['status'], string> = {
   idle: 'Not loaded',
   failed: 'Failed',
   included: 'Included',
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 /** Whether the plugin's declaration is on, whatever happened when it loaded. */
@@ -48,7 +46,7 @@ export function PluginsPanel({
       const found = await api.plugins()
       if (id === request.current) setRows(found)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     }
   }, [onError])
 
@@ -62,18 +60,10 @@ export function PluginsPanel({
     try {
       await api.plugin(row.name, action)
     } catch (error) {
-      onError(message(error))
+      onError(errorMessage(error))
     } finally {
       setPending(null)
       void load()
-    }
-  }
-
-  const openMenu = async (row: PluginRow) => {
-    try {
-      await api.pluginMenu(row.name)
-    } catch (error) {
-      onError(message(error))
     }
   }
 
@@ -109,10 +99,9 @@ export function PluginsPanel({
                     <span className="plugin-name">{row.name}</span>
                     <span className="plugin-origin">{row.origin}</span>
                   </button>
-                  <button
-                    className={`toggle small ${on ? 'on' : ''} ${pending === row.name ? 'busy' : ''}`}
-                    role="switch"
-                    aria-checked={on}
+                  <ToggleSwitch
+                    on={on}
+                    className={`small ${pending === row.name ? 'busy' : ''}`}
                     aria-label={`${on ? 'Turn off' : 'Turn on'} ${row.name}`}
                     disabled={locked}
                     title={
@@ -125,9 +114,7 @@ export function PluginsPanel({
                             : 'Turn on'
                     }
                     onClick={() => void act(row, on ? 'disable' : 'enable')}
-                  >
-                    <span />
-                  </button>
+                  />
                 </div>
               )
             })}
@@ -141,7 +128,6 @@ export function PluginsPanel({
               pending={pending === current.name}
               version={version}
               onReload={() => void act(current, 'reload')}
-              onMenu={() => void openMenu(current)}
               onError={onError}
               onNotice={onNotice}
             />
@@ -164,7 +150,6 @@ function Detail({
   pending,
   version,
   onReload,
-  onMenu,
   onError,
   onNotice,
 }: {
@@ -172,7 +157,6 @@ function Detail({
   pending: boolean
   version: number
   onReload: () => void
-  onMenu: () => void
   onError: (message: string) => void
   onNotice: (message: string) => void
 }) {
@@ -187,15 +171,6 @@ function Detail({
           {on && !row.serving && (
             <button className="ghost small" onClick={onReload} disabled={pending} title="Import it again and load it">
               Reload
-            </button>
-          )}
-          {on && row.has_menu && !row.settings_menu && row.terminal && (
-            <button
-              className="ghost small"
-              onClick={onMenu}
-              title={`Opens /plugins configure ${row.name} in the terminal, where the keyboard drives it`}
-            >
-              <TerminalIcon size={13} /> Open its menu
             </button>
           )}
         </div>
@@ -233,36 +208,11 @@ function Detail({
               This page runs on {row.name}, so change these from the terminal: any change restarts the web UI.
             </p>
           )}
-          {row.has_menu && !row.serving && <MenuNote row={row} />}
           <SettingsForm plugin={row.name} form={row.form} readOnly={row.serving} onError={onError} />
         </>
       ) : (
-        <>
-          {on && row.has_menu ? (
-            <MenuNote row={row} />
-          ) : (
-            <p className="plugin-empty">{on ? 'It has no settings form.' : 'Turn it on to see its settings.'}</p>
-          )}
-        </>
+        <p className="plugin-empty">{on ? 'It has no settings form.' : 'Turn it on to see its settings.'}</p>
       )}
     </>
-  )
-}
-
-/** Where the plugin's own menu, for sign-ins, keys, and the like, opens: the terminal, which `pax --web` lacks. */
-function MenuNote({ row }: { row: PluginRow }) {
-  return (
-    <p className="plugin-note">
-      {row.terminal ? (
-        <>
-          Sign-ins, keys, and other steps live in its own menu: <em>Open its menu</em> shows it in the terminal.
-        </>
-      ) : (
-        <>
-          Sign-ins, keys, and other steps live in its own menu, which needs Pax running in a terminal: start Pax
-          there and run <code>/plugins configure {row.name}</code>, or open this page with <code>/web</code>.
-        </>
-      )}
-    </p>
   )
 }

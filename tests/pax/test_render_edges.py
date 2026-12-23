@@ -28,6 +28,8 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEdited
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.compact_renderer import CompactStreamRenderer
+from pydantic_ai_pax.ui.rendering.rendering import render_markdown
 from tests.conftest import no_leaked_tasks
 
 
@@ -134,6 +136,22 @@ async def test_a_part_follows_its_console_to_another_file() -> None:
     await renderer.finish()
     assert 'shown before' in before.getvalue() and 'half a' not in before.getvalue()
     assert 'half a line' in after.getvalue() and 'shown before' not in after.getvalue()
+
+
+@pytest.mark.parametrize('renderer_cls', [StreamRenderer, CompactStreamRenderer])
+async def test_a_partial_line_moves_to_the_new_surface_once(renderer_cls: type[StreamRenderer]) -> None:
+    """The line still arriving leaves the old surface's source, and the new surface starts without a blank row."""
+    before, after = (PromptSurface(output=io.StringIO(), size=lambda: (100, 30)) for _ in range(2))
+    console = Console(file=before, force_terminal=True, color_system='truecolor', width=100)
+    renderer = renderer_cls(console, stop_loading=lambda: None, smooth=False)
+    await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart('shown before\nhalf a ')))
+    console.file = after
+    await renderer.on_stream_event(PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='line')))
+    await renderer.finish()
+    old = '\n'.join(Text.from_ansi(row).plain for row in before.transcript.frame(width=60, height=30).rows)
+    new = [Text.from_ansi(row).plain for row in after.transcript.frame(width=100, height=30).rows]
+    assert 'shown before' in old and 'half a' not in old
+    assert new[0] == 'half a line'
 
 
 @pytest.mark.parametrize('terminal', [False, True])
@@ -341,3 +359,71 @@ async def test_echo_prompt_preserves_list_numbering(surface_output: bool, thinki
         assert rendered.count('3. third') == 1
         assert rendered.index('1. first') < rendered.index('> before second') < rendered.index('2. second')
         assert rendered.index('2. second') < rendered.index('> before third') < rendered.index('3. third')
+
+
+# Joined emoji, Persian with a non-joiner, and Hebrew and Arabic with direction marks show as written. The bidi
+# override and isolate that could reorder a span, and a real control, stay escaped.
+_JOINED = '👨\u200d👩\u200d👧 می\u200cخواهم \u200eשלום\u200f! \u061cمرحبا'
+_HOSTILE = '\u202eevil\u202c \u2066x\u2069 \x07'
+_HOSTILE_ESCAPED = '\\x202eevil\\x202c \\x2066x\\x2069 \\x07'
+
+
+@pytest.mark.parametrize('path', ['streamed answer', 'replayed answer'])
+async def test_code_in_an_answer_still_escapes_joiners_and_direction_marks(path: str) -> None:
+    """A mark hidden in a command or link the user may copy stays visible in code and links; prose around it keeps it.
+
+    Not a VCR test: rendering text is local and sends no model request.
+    """
+    text = (
+        'Run `rm\u200f -r` or:\n\n```bash\nrm -rf ./build\u200f/cache\n```\n\n'
+        'See https://example.com/a\u200f/b and [👨\u200d👩\u200d👧 docs](https://example.com/c\u200c/d), then say \u200eשלום\n'
+    )
+    if path == 'streamed answer':
+        output = io.StringIO()
+        renderer = StreamRenderer(Console(file=output, width=200), stop_loading=lambda: None)
+        await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart(text)))
+        await renderer.finish()
+        raw = output.getvalue()
+    else:
+        raw = render_markdown(source=text, width=200, thinking=False, colors=None)
+    shown = Text.from_ansi(raw).plain
+    assert 'rm\\x200f -r' in shown
+    assert './build\\x200f/cache' in shown
+    assert 'https://example.com/a\\x200f/b' in shown
+    assert '\u200eשלום' in shown
+    assert '👨\u200d👩\u200d👧 docs' in shown, 'a link label is prose'
+    assert '\u200f' not in raw, 'no mark reaches the screen or a link target'
+    assert '\u200c' not in raw
+
+
+@pytest.mark.parametrize('path', ['streamed answer', 'replayed answer', 'echoed prompt'])
+async def test_prose_keeps_joiners_and_direction_marks_but_escapes_overrides(path: str) -> None:
+    """Not a VCR test: rendering text is local and sends no model request."""
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=200), stop_loading=lambda: None)
+    text = f'{_JOINED} {_HOSTILE}'
+    if path == 'streamed answer':
+        await renderer.on_stream_event(PartStartEvent(index=0, part=TextPart(text)))
+        await renderer.finish()
+        shown = output.getvalue()
+    elif path == 'replayed answer':
+        shown = render_markdown(source=text, width=200, thinking=False, colors=None)
+    else:
+        await renderer.echo_prompt(text)
+        await renderer.finish()
+        shown = output.getvalue()
+    assert f'{_JOINED} {_HOSTILE_ESCAPED}' in shown
+
+
+async def test_tool_arguments_still_escape_joiners_and_direction_marks() -> None:
+    """Outside prose, a joiner or mark hidden in a tool call's command stays visible as an escape.
+
+    Not a VCR test: rendering a tool call is local and sends no model request.
+    """
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=200), stop_loading=lambda: None)
+    await renderer.on_stream_event(FunctionToolCallEvent(part=ToolCallPart('shell', {'command': 'a\u200cb\u200fc'})))
+    await renderer.finish()
+    shown = output.getvalue()
+    assert 'a\\x200cb\\x200fc' in shown
+    assert '\u200c' not in shown and '\u200f' not in shown

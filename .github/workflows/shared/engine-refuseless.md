@@ -159,12 +159,32 @@ safe-outputs:
             .github/actions/setup-douwebot-tools
             .github/scripts
           persist-credentials: false
+      - name: Select tool cache key
+        id: tools-key
+        if: always() && steps.detector_checkout.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+          echo "python=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')" >> "$GITHUB_OUTPUT"
+      # A pull request run searches its own `refs/pull/<number>/merge` cache scope first, and the PR's
+      # own `CI` run can write there. These tools run beside provider keys, so restore only on `main`,
+      # whose scope only `main` runs write.
+      - name: Restore fallback tools
+        id: tools-restore
+        if: always() && steps.detector_checkout.outcome == 'success' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/douwebot-tools
+          key: douwebot-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools-key.outputs.image }}-${{ steps.tools-key.outputs.python }}-${{ hashFiles('.gh-aw-detector/.github/actions/setup-douwebot-tools/action.yml', '.gh-aw-detector/.github/actions/setup-douwebot-tools/package-lock.json', '.gh-aw-detector/.github/scripts/requirements.txt') }}
       - name: Set up OpenCode
         id: detector_tools
         if: always() && steps.detector_checkout.outcome == 'success'
         continue-on-error: true
         uses: ./.gh-aw-detector/.github/actions/setup-douwebot-tools
         with:
+          cache-hit: ${{ steps.tools-restore.outputs.cache-hit }}
           # A chain that names a Mistral link runs it on Mistral's Vibe CLI.
           vibe: ${{ contains(vars.PR_REVIEW_MODEL_CHAIN, '"mistral/') }}
       # A missing verdict concludes as a warning. Stop before the 20-minute job limit so it can.

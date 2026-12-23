@@ -424,8 +424,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         """
         _profile = super().profile
         if (provider := self.provider) is not None and is_azure(provider.client, provider.name):
-            user = self._profile
-            if user is None or (not callable(user) and 'openai_chat_supports_document_input' not in user):
+            if not self._user_profile_sets('openai_chat_supports_document_input'):
                 _profile = merge_profile(_profile, OpenAIModelProfile(openai_chat_supports_document_input=False))
         if not _profile.get('openai_chat_supports_document_input', True):
             # Without a `file` content part, a text document is still inlined into the prompt as text,
@@ -435,6 +434,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 _profile,
                 ModelProfile(supported_document_media_types=document_media_types & TEXT_DOCUMENT_MEDIA_TYPES),
             )
+        if not _profile.get('openai_chat_supports_multiple_system_messages', True) and not self._user_profile_sets(
+            'supports_inline_system_prompts'
+        ):
+            # Chat templates like Qwen's accept a `system` message only at index 0, so a mid-conversation one is
+            # rejected too: https://github.com/pydantic/pydantic-ai/issues/9246
+            _profile = merge_profile(_profile, ModelProfile(supports_inline_system_prompts=False))
         if not self._supports_web_search(_profile):
             new_tools = _profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {WebSearchTool}
             _profile = merge_profile(_profile, ModelProfile(supported_native_tools=new_tools))
@@ -445,6 +450,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             # generation tool, which OpenAI's Chat Completions doesn't offer.
             _profile = merge_profile(_profile, ModelProfile(supports_image_output=False))
         return cast(OpenAIModelProfile, _profile)
+
+    def _user_profile_sets(self, key: str) -> bool:
+        """Whether the `profile=` passed in sets `key`; a callable one counts as setting everything."""
+        user = self._profile
+        return user is not None and (callable(user) or key in user)
 
     def _supports_web_search(self, profile: ModelProfile) -> bool:
         """Whether the model sends `WebSearchTool`, given its resolved profile.
@@ -621,7 +631,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
         drop_unsupported_params(profile, model_settings)
 
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        forced_tool_choice = _forces_a_tool_call(tool_choice)
+        with (
+            map_api_errors(self.model_name, self._provider.model_id_namespace, forced_tool_choice=forced_tool_choice),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 extra_headers = _with_default_user_agent(model_settings.get('extra_headers', {}))
 
@@ -1079,6 +1093,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
         return bool(self._settings_overriding_thinking(model_settings))
 
+    def _classifies_rejected_tool_choice(self) -> bool:
+        return True
+
     def _supports_tool_forcing(
         self, model_settings: OpenAIChatModelSettings, model_request_parameters: ModelRequestParameters
     ) -> bool:
@@ -1138,8 +1155,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             return part.id
         return None
 
-    def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
-        if not part.content or not self.profile.get('mimics_assistant_message_formatting', False):
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
+        if not part.content:
             return False
         send_back = self.profile.get('openai_chat_send_back_thinking_parts', 'auto')
         return send_back == 'tags' or (send_back == 'auto' and self._auto_thinking_field(part) is None)
@@ -1342,7 +1359,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         model_settings: ModelSettings | None = None,
     ) -> list[chat.ChatCompletionMessageParam]:
         """Just maps a `pydantic_ai.Message` to a `openai.types.ChatCompletionMessageParam`."""
-        messages = self._restore_response_scoped_tool_call_ids(messages)
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(self._restore_response_scoped_tool_call_ids(messages))
         profile = self.profile
         # DeepSeek-style APIs 400 on a tool-calling assistant turn that omits their thinking field while
         # the run is reasoning. A turn another model or provider produced, or one served with thinking off,
@@ -1763,3 +1781,17 @@ def _chat_extra_body(
     if _is_str_dict(extra_body):
         return {**defaults, **extra_body}
     return extra_body
+
+
+def _forces_a_tool_call(tool_choice: ChatCompletionToolChoiceOptionParam | None) -> bool:
+    """Whether the `tool_choice` sent requires a tool call: `'required'`, a named tool, or `allowed_tools` in `required` mode.
+
+    An `allowed_tools` choice in `auto` mode only restricts which tools may be called, so it doesn't force one.
+    """
+    if tool_choice == 'required':
+        return True
+    if not isinstance(tool_choice, dict):
+        return False
+    if tool_choice['type'] == 'allowed_tools':
+        return tool_choice['allowed_tools']['mode'] == 'required'
+    return True

@@ -174,7 +174,7 @@ def receipt_capability_id(ctx: RunContext[AgentDepsT], capability: AbstractCapab
     own = next((run_id for run_id, registered in ctx.capabilities.items() if registered is capability), None)
     if own is not None:
         return own
-    calling = ctx._calling_capability_id()  # pyright: ignore[reportPrivateUsage]
+    calling = ctx.attributed_capability_id
     return calling if calling in ctx.capabilities else None
 
 
@@ -235,7 +235,8 @@ def reset_receipt_scope(token: Token[list[ReceiptInfo] | None]) -> None:
 
 
 def record_receipt(info: ReceiptInfo) -> None:
-    """Record a receipt in the current scope; a no-op when called outside a scope."""
+    """Record a receipt in the current scope, ignored outside one."""
     pending = _pending_receipts.get()
-    if pending is not None:
+    # Strategies record them only inside `traced_compaction`.
+    if pending is not None:  # pragma: no branch
         pending.append(info)

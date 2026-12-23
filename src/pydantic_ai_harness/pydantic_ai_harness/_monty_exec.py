@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
-from collections.abc import Awaitable, Callable, Container, Coroutine, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Container, Coroutine, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -68,6 +68,7 @@ try:
         TurnCall,
         TurnRequest,
         TurnResume,
+        bound_tool_value,
         from_wire,
         oversized,
         settled_data,
@@ -332,6 +333,8 @@ class MontyRunState:
     has_executed_feed: bool = False
     async_sequential: bool | None = None
     """Whether `sequential` tools are `async def` for this run, decided at its first step (see `CodeModeToolset`)."""
+    binds_tool_values: bool | None = None
+    """Whether a tool name used as a value binds for this run, decided at its first `get_tools` (see `CodeModeToolset`)."""
     stored_state: str | None = None
     """The server's record of the session when each turn runs as a durable operation (see `TurnFeed`)."""
     stores_sessions: bool = True
@@ -537,6 +540,9 @@ class TurnFeed:
     read_only_mounts: bool = False
     escaped: bool = False
     """Size turns with non-ASCII text escaped, as the engine sends them; see `wire_bytes`."""
+    value_names: Collection[str] = field(default_factory=frozenset[str])
+    """Bound session tools (not output functions), empty when the run predates the gate; carried on each
+    request so a turn binds one used as a value."""
 
     async def start(self, code: str, type_check_stubs: str | None) -> TurnSnapshot:
         state = self.run_state.stored_state
@@ -549,6 +555,8 @@ class TurnFeed:
             type_check_stubs=type_check_stubs,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
+            # Sorted: a set's order varies per process, and a replay rebuilds this request.
+            value_names=tuple(sorted(self.value_names)),
         )
         return await self._turn(request)
 
@@ -568,6 +576,7 @@ class TurnFeed:
             resume=resume,
             read_only_mounts=self.read_only_mounts,
             escaped=self.escaped,
+            value_names=tuple(sorted(self.value_names)),
         )
         return await self._turn(request)
 
@@ -687,6 +696,9 @@ class MontyExecutor:
 
     dispatch: DispatchFn
     valid_names: Container[str]
+    # Names a lookup may bind as callable values, a subset of `valid_names`; empty keeps every name undefined.
+    # CodeMode passes its replay-gated session tools; every other caller binds nothing.
+    value_names: Container[str] = field(default_factory=frozenset[str])
     sequential_names: set[str] = field(default_factory=set[str])
     global_sequential: bool = False
     # Functions resolved inline like sync module functions: a call returns at once instead of a future.
@@ -721,6 +733,21 @@ class MontyExecutor:
     _pre_resolved: dict[int, ExternalSettledResult] = field(
         default_factory=dict[int, ExternalSettledResult], init=False
     )
+    # The coroutine each dispatched call started from, by Monty call id, until the sandbox receives its outcome.
+    _undelivered: dict[int, Coroutine[Any, Any, object]] = field(
+        default_factory=dict[int, Coroutine[Any, Any, object]], init=False
+    )
+
+    @property
+    def undelivered(self) -> list[Coroutine[Any, Any, object]]:
+        """The dispatched calls whose outcome the sandbox never received, in dispatch order.
+
+        Each is the coroutine `dispatch` or a module function call returned. After a clean `run`, these are calls
+        the code never awaited: `run` stopped each one still running, and the others had finished. A call left
+        unawaited before an `await` of another call is not among them: Monty asks for every pending future at
+        each `await`, so the sandbox received its outcome, whether or not the code used it.
+        """
+        return list(self._undelivered.values())
 
     async def run(self, feed_start: Callable[[], Awaitable[Snapshot]]) -> MontyComplete | TurnComplete:
         """Drive the REPL from `feed_start` (a bound `AsyncMontySession.feed_start` or `TurnFeed.start`) until it completes."""
@@ -729,8 +756,12 @@ class MontyExecutor:
             state = await call_monty(self.portal, feed_start)
             while not isinstance(state, MontyComplete | TurnComplete):
                 if isinstance(state, AsyncNameLookupSnapshot):
-                    # Leave the name undefined so the sandbox raises `NameError`.
-                    state = await call_monty(self.portal, state.resume)
+                    if (value := bound_tool_value(state.variable_name, state.object_id, self.value_names)) is not None:
+                        # Bind a tool name used as a value, so a call through it suspends as a direct call.
+                        state = await call_monty(self.portal, partial(state.resume, value=value))
+                    else:
+                        # Leave the name undefined so the sandbox raises `NameError`.
+                        state = await call_monty(self.portal, state.resume)
                 elif isinstance(state, AsyncFunctionSnapshot | TurnFunctionSnapshot):
                     state = await self._handle_function(state)
                 else:
@@ -846,6 +877,7 @@ class MontyExecutor:
         # exactly the payload `resume` expects.
         outcome = await _await_external(call, self.reraise)
         if inline:
+            del self._undelivered[snapshot.call_id]
             return await call_monty(self.portal, snapshot.resume, outcome)
         self._pre_resolved[snapshot.call_id] = outcome
         return await call_monty(self.portal, snapshot.resume, ExternalFuture(future=...))
@@ -921,6 +953,7 @@ class MontyExecutor:
         token = otel_context.attach(context)
         try:
             call = start()
+            self._undelivered[snapshot.call_id] = call
             # Tasks inherit the active context; bare coroutines need it restored when awaited.
             return PendingCall(asyncio.ensure_future(call) if parallel else call, context)
         finally:
@@ -951,6 +984,14 @@ class MontyExecutor:
                 del self._pending[cid]
                 results[cid] = _wrap_gathered(outcome, self.reraise)
 
+        return await self._deliver(snapshot, results)
+
+    async def _deliver(
+        self, snapshot: AsyncFutureSnapshot | TurnFutureSnapshot, results: dict[int, ExternalSettledResult]
+    ) -> Snapshot:
+        """Resume the sandbox with the outcomes of the deferred calls in `results`."""
+        for cid in results:
+            self._undelivered.pop(cid, None)
         return await call_monty(self.portal, snapshot.resume, results)
 
 

@@ -56,6 +56,8 @@ class Client:
     queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue[str])
     watching: set[str] | None = None
     """Conversation IDs; `None` until it sends `watch`, meaning the default session."""
+    shown: str | None = None
+    """The conversation it shows, the first it watches, which archiving and deleting refuse."""
     unwatch: dict[str, Callable[[], None]] = field(default_factory=dict[str, Callable[[], None]])
     """What stops counting it as a watcher of each live session it watches, by `LiveSession.id`."""
 
@@ -102,6 +104,8 @@ class Hub:
             if client.watching is not None and old in client.watching:
                 client.watching.discard(old)
                 client.watching.add(new)
+            if client.shown == old:
+                client.shown = new
 
     def send(self, clients: Iterable[Client], text: str) -> None:
         """Queue `text` for `clients`; one too far behind is dropped and told to reconnect."""
@@ -178,13 +182,28 @@ class BrowserAnswerer:
             raise LookupError('That question is no longer open.')
         entry.answered.set_result(response)
 
-    def reply(self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, session: str | None = None) -> None:
+    def reply(
+        self,
+        request_id: str,
+        answers: Sequence[AskUserAnswer] | None,
+        *,
+        session: str | None = None,
+        answering_agent: str | None = None,
+    ) -> None:
         """Answer an open question, or decline it with `None`; `ValueError` when the answers do not fit it.
 
         With `session`, only a question of that session's: another is `LookupError`, as if it were closed.
+        With `answering_agent`, the asking model reads the answer as that agent's, not the user's, and an
+        approval, which only the user can give, is refused with `ValueError`.
         """
         request = self.request(request_id, session=session)
-        response = AskUserResponse(cancelled=True) if answers is None else AskUserResponse(answers=tuple(answers))
+        if answering_agent is not None and self._open[request_id].questions.needs_user_approval:
+            raise ValueError('Only the user can answer an approval.')
+        response = (
+            AskUserResponse(cancelled=True, answering_agent=answering_agent)
+            if answers is None
+            else AskUserResponse(answers=tuple(answers), answering_agent=answering_agent)
+        )
         check_response(request, response)
         self.answer(request_id, response)
 

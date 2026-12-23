@@ -96,8 +96,10 @@ from pydantic_ai.messages import (
     FileUrl,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
+    ModelSource,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
+    UserSource,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
@@ -3879,6 +3881,17 @@ def test_speech_part_content():
     assert SpeechPart(speaker='user').content == ''
 
 
+def test_speech_part_source_follows_its_speaker():
+    """What the user said carries the user's authority; what the assistant said is the model's own words.
+
+    Not a VCR test: a part's `source` is read locally, and no request records it.
+    """
+    user, assistant = SpeechPart(speaker='user', transcript='Hi'), SpeechPart(speaker='assistant', transcript='Hello')
+
+    assert user.source == UserSource()
+    assert assistant.source == ModelSource('model')
+
+
 def test_model_response_text_includes_speech_transcript() -> None:
     response = ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='Hello'), TextPart(content=' world')])
     assert response.text == 'Hello world'
@@ -4353,10 +4366,84 @@ def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
     assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
     assert ModelMessagesTypeAdapter.dump_python(messages, mode='json')[0]['parts'] == snapshot(
         [
-            {'loaded': ['refunds'], 'unloaded': [], 'tool_call_id': 'open', 'part_kind': 'capability-load-delta'},
+            {
+                'loaded': ['refunds'],
+                'unloaded': [],
+                'tool_call_id': 'open',
+                'part_kind': 'capability-load-delta',
+            },
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
             {'loaded': [], 'unloaded': ['policy'], 'tool_call_id': None, 'part_kind': 'capability-load-delta'},
         ]
+    )
+
+
+def test_a_reveal_pickled_before_removals_existed_loads_with_no_removals():
+    """A durable engine's codec pickles parts, so a reveal a workflow stored before the upgrade has no `tools_removed`.
+
+    Not a VCR test: unpickling a stored part makes no model request.
+    """
+    old = object.__new__(ToolAvailabilityDeltaPart)
+    old.__dict__.update({'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'})
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded == ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open')
+    assert loaded.tools_removed == []
+    assert repr(loaded) == repr(ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open'))
+    request = ModelRequest(parts=[loaded])
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([request])) == [request]
+    # A part pickled after the upgrade round-trips as it is.
+    removal = ToolAvailabilityDeltaPart(tools_removed=['look'])
+    assert pickle.loads(pickle.dumps(removal)) == removal
+
+
+def test_tool_removal_is_left_out_of_a_serialized_delta_while_empty():
+    """A delta recorded before removals existed serializes byte for byte as it did, and a removal round trips.
+
+    Not a VCR test: serializing a stored part makes no model request.
+    """
+    old = [
+        {
+            'parts': [{'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'}],
+            'kind': 'request',
+        }
+    ]
+    loaded = ModelMessagesTypeAdapter.validate_python(old)
+    request = loaded[0]
+    assert isinstance(request, ModelRequest)
+    assert request.parts == [ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open')]
+    dumped = ModelMessagesTypeAdapter.dump_python(loaded, mode='json')
+    assert dumped[0]['parts'] == old[0]['parts']
+
+    removal: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CapabilityLoadDeltaPart(unloaded=['refunds'], reloadable=False),
+                ToolAvailabilityDeltaPart(tools_removed=['look']),
+            ]
+        )
+    ]
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(removal)) == removal
+    assert ModelMessagesTypeAdapter.dump_python(removal, mode='json')[0]['parts'] == snapshot(
+        [
+            {
+                'loaded': [],
+                'unloaded': ['refunds'],
+                'reloadable': False,
+                'tool_call_id': None,
+                'part_kind': 'capability-load-delta',
+            },
+            {
+                'tools_added': [],
+                'tools_removed': ['look'],
+                'tool_call_id': None,
+                'part_kind': 'tool-availability-delta',
+            },
+        ]
+    )
+    assert ToolAvailabilityDeltaPart(tools_removed=['look']).otel_message_parts(InstrumentationSettings()) == snapshot(
+        [{'type': 'text', 'content': 'Tool availability changed: -look', 'kind': 'tool-availability-delta'}]
     )
 
 

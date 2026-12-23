@@ -192,9 +192,9 @@ class OpenAIChatModelSettings(ModelSettings, total=False):
     On the Responses API the top-level `instructions` field cannot carry a breakpoint, so the
     instructions are sent as leading input messages instead. That only happens on requests that
     don't use server-side state: when `openai_previous_response_id` (as `openai_transport='websocket'`
-    does by default) or `openai_conversation_id` is set, or the history has been compacted, this
-    setting leaves the instructions where they would otherwise go (normally the top-level field) and
-    adds no breakpoint. That includes
+    does by default) or `openai_conversation_id` is set, or the input includes a provider's compaction
+    item, this setting leaves the instructions where they would otherwise go (normally the top-level
+    field) and adds no breakpoint. That includes
     `openai_previous_response_id='auto'` on the first request of a chain: a stored response keeps
     its input, so relocated instructions would be replayed alongside every later request's own.
     On `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`, which put the top-level field after the input, the dynamic
@@ -253,6 +253,13 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
 
     For the computer tool, use Pydantic AI Harness's `ComputerUse`, which sends it for you. Don't also pass a
     `ComputerToolParam` here, or the request declares the tool twice.
+    """
+
+    openai_reasoning_deadline: Literal['24h'] | None
+    """The deadline of a [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) turn on GPT-6.3 Astra.
+
+    Experimental on OpenAI's side. Adds the hosted clock tool and replaces the reasoning effort, overriding unified
+    `thinking`; combining it with `openai_reasoning_effort` raises a `UserError`. Set `None` to disable.
     """
 
     openai_reasoning_mode: Literal['standard', 'pro']
@@ -462,6 +469,11 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     When enabled, this setting passes `background=True` to the Responses API and opts into
     automatic polling for completion. If the response is still pending (`'queued'` or
     `'in_progress'`), the agent automatically polls for completion using `retrieve()`.
+
+    A polled background response carries no encrypted reasoning. If its reasoning also has
+    no summary, it goes back by ID for 5 minutes after the response completed, then without
+    item IDs and without that reasoning; see the
+    [Background mode section](../../models/openai.md#background-mode).
     """
 
     openai_transport: Literal['http', 'websocket']

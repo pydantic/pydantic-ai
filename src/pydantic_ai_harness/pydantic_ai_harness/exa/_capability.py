@@ -13,7 +13,6 @@ from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import AgentDepsT, Tool
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest, retry_as_result
-from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_renamed
 from pydantic_ai_harness._web_search import native_web_search
 from pydantic_ai_harness.exa._toolset import (
     EXA_DEFAULT_MAX_RESULTS,
@@ -43,17 +42,6 @@ _DEEP_INSTRUCTIONS_SUFFIX = (
 )
 
 
-@positional_args_deprecated(
-    'max_results',
-    'max_text_chars',
-    'text_summary',
-    'include_deep_search',
-    'include_domains',
-    'exclude_domains',
-    'guidance',
-    'client',
-    'native',
-)
 @dataclass
 class ExaSearch(AbstractCapability[AgentDepsT]):
     """Web research for agents, backed by the [Exa](https://exa.ai) search API.
@@ -162,16 +150,8 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     id: str | None = 'exa_search'
     """Stable identity for durable execution, which records each Exa request under it."""
 
-    num_results: int | None = None
-    """Deprecated: renamed to `max_results`."""
-
     def __post_init__(self) -> None:
         """Validate configuration against the Exa API's documented bounds."""
-        if self.num_results is not None:
-            if self.max_results != EXA_DEFAULT_MAX_RESULTS:
-                raise TypeError('Pass `max_results` only: `num_results` is its deprecated name.')
-            warn_argument_renamed('ExaSearch', 'num_results', 'max_results', stacklevel=4)
-            self.max_results, self.num_results = self.num_results, None
         self.tools = exa_tools('ExaSearch', self.include_deep_search, self.tools, stacklevel=4)
         self.include_deep_search = None
         if not 1 <= self.max_results <= EXA_MAX_NUM_RESULTS:
@@ -256,6 +236,10 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         """Exa's `web_search` on its own, configured from this capability, to pass as `WebSearch(local=...)`."""
         return Tool[AgentDepsT](self.get_toolset().web_search, name='web_search')
 
+    def web_fetch_tool(self) -> Tool[AgentDepsT]:
+        """Exa's `get_page` as a `web_fetch` tool, configured from this capability, to pass as `WebFetch(local=...)`."""
+        return Tool[AgentDepsT](self.get_toolset().get_page, name='web_fetch')
+
     @classmethod
     def from_spec(
         cls,
@@ -271,7 +255,6 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
         id: str | None = 'exa_search',
         description: str | None = None,
         defer_loading: bool = False,
-        num_results: int | None = None,
         include_deep_search: bool | None = None,
     ) -> ExaSearch[AgentDepsT]:
         """Construct the capability from serializable spec options.
@@ -291,6 +274,5 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
             id=id,
             description=description,
             defer_loading=defer_loading,
-            num_results=num_results,
             include_deep_search=include_deep_search,
         )

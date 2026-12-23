@@ -494,23 +494,6 @@ def _unchanged_files(
     return unchanged, unchecked
 
 
-def _stat_times(path: Path) -> tuple[int, int]:
-    st = path.stat()
-    return st.st_atime_ns, st.st_mtime_ns
-
-
-def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
-    """Return paths in `paths` that currently exist on disk (without following symlinks)."""
-    present: list[bytes] = []
-    for rel in paths:
-        try:
-            (root / os.fsdecode(rel)).lstat()
-        except FileNotFoundError:
-            continue
-        present.append(rel)
-    return present
-
-
 def _blob_oid(data: bytes, *, sha256: bool) -> str:
     digest = hashlib.sha256() if sha256 else hashlib.sha1()
     digest.update(f'blob {len(data)}\0'.encode())
@@ -555,83 +538,11 @@ async def _configured_filters(root: Path) -> tuple[tuple[str, ...], frozenset[st
     return tuple(args), frozenset(clean_drivers)
 
 
-def _nul_split(raw: bytes) -> list[bytes]:
-    return raw.rstrip(b'\0').split(b'\0') if raw else []
-
-
-async def _inspect_index(
-    root: Path, index: Path, *, modes: dict[bytes, bytes] | None = None
-) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
-    """Read stage-0 blob OIDs plus `assume-unchanged`, `skip-worktree`, and dual-flagged paths from `index`."""
-    entries = _nul_split(await git_diff.run_git(root, 'ls-files', '-v', '--stage', '-z', index=index, isolated=True))
-    blob_oids: dict[bytes, str] = {}
-    assume_only: list[bytes] = []
-    skip_only: list[bytes] = []
-    both_flagged: list[bytes] = []
-    for entry in entries:
-        meta, _, path = entry.partition(b'\t')
-        parts = meta.split(b' ')
-        tag = parts[0]
-        if len(parts) >= 4 and parts[3] == b'0':
-            blob_oids[path] = parts[2].decode()
-            if modes is not None:
-                modes[path] = parts[1]
-        if tag == b'S':
-            skip_only.append(path)
-        elif tag == b's':
-            both_flagged.append(path)
-        elif len(tag) == 1 and b'a' <= tag <= b'z':
-            assume_only.append(path)
-    return blob_oids, assume_only, skip_only, both_flagged
-
-
-async def _clear_index_flags(
-    root: Path,
-    index: Path,
-    *,
-    assume_only: Sequence[bytes],
-    skip_only: Sequence[bytes],
-    both_flagged: Sequence[bytes],
-) -> None:
-    """Clear `assume-unchanged` and present `skip-worktree` bits on `index`, keeping absent sparse paths intact."""
-    if not (assume_only or skip_only or both_flagged):
-        return
-    times = await to_thread.run_sync(_stat_times, index)
-    present_skip = await to_thread.run_sync(_existing_paths, root, skip_only) if skip_only else []
-    present_both = await to_thread.run_sync(_existing_paths, root, both_flagged) if both_flagged else []
-    clear_assume = [*assume_only, *present_both]
-    clear_skip = [*present_skip, *present_both]
-    if clear_assume:
-        await git_diff.run_git(
-            root,
-            'update-index',
-            '--no-assume-unchanged',
-            '-z',
-            '--stdin',
-            input=b''.join(p + b'\0' for p in clear_assume),
-            index=index,
-            isolated=True,
-        )
-    if clear_skip:
-        await git_diff.run_git(
-            root,
-            'update-index',
-            '--no-skip-worktree',
-            '-z',
-            '--stdin',
-            input=b''.join(p + b'\0' for p in clear_skip),
-            index=index,
-            isolated=True,
-        )
-    if clear_assume or clear_skip:
-        await to_thread.run_sync(partial(os.utime, index, ns=times))
-
-
 async def _dirty_tracked_statuses(
     root: Path, filter_args: Sequence[str], *, index: Path | None = None
 ) -> dict[bytes, FileStatus]:
     """Return tracked paths whose working-tree state differs from `index`, without running filters."""
-    parts = _nul_split(
+    parts = git_diff.nul_split(
         await git_diff.run_git(
             root,
             *filter_args,
@@ -687,7 +598,7 @@ async def _filtered_paths(
             if source:
                 return frozenset(candidates)
             raise
-        parts = _nul_split(raw)
+        parts = git_diff.nul_split(raw)
         for idx in range(0, len(parts) - 2, 3):
             if parts[idx + 2] in drivers:
                 matched.add(parts[idx])
@@ -705,7 +616,7 @@ async def _converted_placeholders(
     """Detect paths whose disk bytes differ from built-in checkout output while the staged blob stayed unchanged."""
     if not staged:
         return {}
-    staged_oids, *_ = await _inspect_index(root, index)
+    staged_oids, *_ = await git_diff.inspect_index(root, index, isolated=True)
     unchanged = [rel for rel in staged if rel in staged_oids and prev_oids.get(rel) == staged_oids[rel]]
     if not unchanged:
         return {}
@@ -827,7 +738,7 @@ async def _snapshot_working_tree(
     root: Path, *, has_head: bool
 ) -> tuple[str, tuple[ReviewedFile, ...], frozenset[bytes]]:
     """Write the working tree as a tree object, staging only byte-exact paths within filter, conversion, and size guards."""
-    raw_untracked = _nul_split(
+    raw_untracked = git_diff.nul_split(
         await git_diff.run_git(root, 'ls-files', '-z', '--others', '--exclude-standard', isolated=True)
     )
     nested = frozenset(p.rstrip(b'/') for p in raw_untracked if p.endswith(b'/'))
@@ -835,8 +746,12 @@ async def _snapshot_working_tree(
     filter_args, clean_drivers = await _configured_filters(root)
     async with git_diff.temp_index(root, intent_to_add=False, isolated=True) as index:
         modes: dict[bytes, bytes] = {}
-        prev_oids, assume_only, skip_only, both_flagged = await _inspect_index(root, index, modes=modes)
-        await _clear_index_flags(root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged)
+        prev_oids, assume_only, skip_only, both_flagged = await git_diff.inspect_index(
+            root, index, modes=modes, isolated=True
+        )
+        await git_diff.clear_index_flags(
+            root, index, assume_only=assume_only, skip_only=skip_only, both_flagged=both_flagged, isolated=True
+        )
         # Refreshing first can mark same-size edits clean after built-in Git conversions.
         candidates: dict[bytes, FileStatus] = {
             **(await _dirty_tracked_statuses(root, filter_args, index=index)),
@@ -934,31 +849,36 @@ async def write_checkpoint_ref(workspace: Path, *, conversation_id: str, tree_oi
     await git_diff.try_git(root, 'update-ref', '--no-deref', checkpoint_ref(conversation_id), tree_oid, isolated=True)
 
 
-async def delete_checkpoint(workspace: Path, conversation_id: str) -> None:
-    """Delete `conversation_id`'s saved review checkpoint ref, skipping Git when no ref exists."""
+async def delete_checkpoint(folder: Path, conversation_id: str) -> None:
+    """Delete `conversation_id`'s review checkpoint ref from `folder`'s repository, skipping Git when no ref exists.
+
+    `folder` is a checkout or its repository's `.git` directory.
+    """
     ref_name = checkpoint_ref(conversation_id)
-    if not await to_thread.run_sync(_may_have_checkpoint_ref, workspace, ref_name):
-        return
-    root = await _try_repo_root(workspace)
-    if root is None:
-        return
-    await git_diff.try_git(root, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
+    if await to_thread.run_sync(_may_have_checkpoint_ref, folder, ref_name):
+        await git_diff.try_git(folder, 'update-ref', '--no-deref', '-d', ref_name, isolated=True)
 
 
 def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
     """Fast filesystem pre-check so deleting conversations without `/diffs` checkpoints spawns no Git process."""
     if not workspace.is_dir():
         return False
+    if (workspace / 'HEAD').is_file() and (workspace / 'refs').is_dir():
+        return _has_ref(workspace, ref_name)
     for folder in (workspace, *workspace.parents):
         dot_git = folder / '.git'
         if dot_git.is_dir():
-            if (dot_git / ref_name).exists() or (dot_git / 'reftable').is_dir():
-                return True
-            packed = dot_git / 'packed-refs'
-            return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
+            return _has_ref(dot_git, ref_name)
         if dot_git.is_file():
             return True
     return False
+
+
+def _has_ref(git_dir: Path, ref_name: str) -> bool:
+    if (git_dir / ref_name).exists() or (git_dir / 'reftable').is_dir():
+        return True
+    packed = git_dir / 'packed-refs'
+    return packed.is_file() and ref_name.encode('utf-8') in packed.read_bytes()
 
 
 async def _try_repo_root(workspace: Path) -> Path | None:
@@ -980,7 +900,7 @@ _STAGED_DIVERGENT_NOTE = 'Staged changes differ from the working tree.'
 
 async def _diff_index_statuses(root: Path, tree: str) -> dict[bytes, FileStatus]:
     """Paths where the real index differs from `tree`, excluding unmerged conflict entries."""
-    parts = _nul_split(
+    parts = git_diff.nul_split(
         await git_diff.run_git(
             root, 'diff-index', '--cached', '--name-status', '--no-renames', '-z', tree, isolated=True
         )

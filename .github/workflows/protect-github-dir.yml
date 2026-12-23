@@ -123,8 +123,7 @@ jobs:
           fi
 
           # The author's resolved permission on THIS repository is the only trust signal, and
-          # deliberately the only one — the two shortcuts it replaces are both unsound here,
-          # for the same reasons `bots.yml`'s agent-config guard spells out:
+          # deliberately the only one — the two shortcuts it replaces are both unsound here:
           #   - a base-repo head branch does NOT imply push access. GitHub Apps push branches
           #     straight into this repo, so `pydanty[bot]` — which builds those branches from
           #     externally-authored issue text — would clear a same-repo check and walk the

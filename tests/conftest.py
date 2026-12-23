@@ -5,14 +5,15 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
 import sys
 import warnings
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -45,6 +46,7 @@ from pydantic_ai import (
     DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
+    Transcriber,
 )
 from pydantic_ai._cache_health import ConversationCacheMarkStore
 from pydantic_ai.capabilities import Instrumentation, instrumentation as instrumentation_capability
@@ -58,6 +60,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
     SystemPromptPart,
@@ -66,17 +69,22 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    UserSource,
     VideoUrl,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES, AbstractNativeTool
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, collection_guard, cost_guards, gc_isolation, span_schema
+from . import cassette_hooks, cost_guards, gc_isolation, import_writer_probe, io_reinit_probe, span_schema
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -138,6 +146,7 @@ __all__ = (
     'remove_schema_descriptions',
     'message',
     'message_part',
+    'lowered_system_prompt',
 )
 
 pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
@@ -160,10 +169,11 @@ os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.pluginmanager.register(collection_guard, collection_guard.PLUGIN_NAME)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
+    config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
+    config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -191,6 +201,33 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     """
     if hasattr(session.config, 'workerinput') and (coverage := Coverage.current()) is not None:
         coverage.save()
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """On Windows, report the dynamic TCP port range and how much of it is spent, for #19426.
+
+    A Windows job ran out of ephemeral ports (`WinError 10055`) creating an event loop. Each test's loop takes
+    loopback ports for its self-pipe, which wait in `TIME_WAIT` after it closes. This shows whether that, or a
+    small dynamic range left by excluded port ranges, is what ran out.
+    """
+    if sys.platform != 'win32':
+        return
+    import subprocess
+
+    terminalreporter.section('Windows dynamic TCP ports (#19426)')
+    for command in (
+        ['netsh', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'],
+        ['netsh', 'int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+    ):
+        shown = subprocess.run(command, capture_output=True, encoding='oem', errors='replace', check=False)
+        terminalreporter.write_line(f'$ {" ".join(command)}\n{shown.stdout.strip()}')
+    connections = subprocess.run(
+        ['netstat', '-ano', '-p', 'tcp'], capture_output=True, encoding='oem', errors='replace', check=False
+    )
+    terminalreporter.write_line(f'TCP connections in TIME_WAIT: {connections.stdout.count("TIME_WAIT")}')
+    # Sockets this process still holds open, which a leak would grow; the last column is the owner's process ID.
+    held = sum(line.split()[-1:] == [str(os.getpid())] for line in connections.stdout.splitlines())
+    terminalreporter.write_line(f'TCP connections held by this process: {held}')
 
 
 if TYPE_CHECKING:
@@ -613,7 +650,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # process for each, on the first `config_dir()` or `state_dir()` call, which may be in async code.
     ('os.stat', 'pydantic_ai_pax/paths.py', 'pax_dir'),
     # Spawning a Monty worker pool locates the worker binary, once per pool.
-    ('os.stat', 'pydantic_monty/_binary.py', 'find_monty_binary'),
+    *((func, 'pydantic_monty/_binary.py', 'find_monty_binary') for func in ('os.stat', 'os.access')),
     # Inside a Temporal workflow, Code Mode reaches Monty through a blocking portal, the only way to reach it
     # there, so starting and stopping the portal and each call through it wait on the portal thread.
     (
@@ -744,7 +781,7 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     ('threading.Lock.acquire', 'coverage/collector.py', 'lock_data'),
     # A session, and a plugin host built outside the shell, work in the current directory unless given one.
     ('os.getcwd', 'pydantic_ai_pax/runtime/session.py', '__init__'),
-    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'workspace'),
+    ('os.getcwd', 'pydantic_ai_pax/plugins/__init__.py', 'directory'),
     # The test's model holds another writer's lock on the session database open on purpose, on its own connection.
     ('sqlite3.Connection.execute', 'tests/pax/test_sessions.py', 'model'),
 ]
@@ -777,7 +814,7 @@ BLOCKBUSTER_LOCAL_FILES: list[tuple[str, str | tuple[str, ...]]] = [
     # A session's trust in its folder is looked up as the shell is built: where the folder's repository is, and
     # the decision saved for it.
     ('pydantic_ai_pax/runtime/workspace_trust.py', ('saved', 'from_scope', 'trust_scope')),
-    # The paths of Pax's own settings, which `/permissions` protects, are resolved once as the shell is built.
+    # The paths of Pax's own settings or the web orchestrator's state, which `/permissions` protects, are resolved once as the shell is built.
     ('pydantic_ai_pax/runtime/permissions.py', '_spellings'),
     ('pydantic_ai_pax/ui/menus/key_menu.py', 'storage'),
     ('pydantic_ai_pax/builtin_plugins/coder_folders.py', ('_directory_problem', '_same_directory', 'path')),
@@ -1155,6 +1192,7 @@ def no_instrumentation_by_default():
     Agent.instrument_all(False)
     Embedder.instrument_all(False)
     ImageGenerator.instrument_all(False)
+    Transcriber.instrument_all(False)
 
 
 @pytest.fixture(autouse=True)
@@ -1251,6 +1289,25 @@ def ignore_deprecated_models_in_recordings(record_mode: str | None) -> None:
 @pytest.fixture(autouse=True)
 def replay_deprecated_models(request: pytest.FixtureRequest) -> None:
     ignore_deprecated_models_in_recordings(request.config.getoption('record_mode'))
+
+
+def drop_root_log_handlers_on_closed_streams() -> None:
+    """Remove the root logger's handlers whose stream is closed, which can never write a record again.
+
+    Importing `prefect.main` adds a console handler to the root logger that writes to whatever `sys.stderr` is
+    then. When a test that uses `capsys`, or runs an in-process pytest session, is the first to import Prefect,
+    that is a capture stream closed when the test ends, and every later warning that reaches the root logger
+    prints a `--- Logging error ---` traceback into the `sys.stderr` of whichever test is running.
+    """
+    for handler in logging.root.handlers[:]:
+        if getattr(getattr(handler, 'stream', None), 'closed', False):
+            logging.root.removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
+    yield
+    drop_root_log_handlers_on_closed_streams()
 
 
 @pytest.fixture
@@ -1916,6 +1973,16 @@ def elevenlabs_api_key() -> str:
 
 
 @pytest.fixture(scope='session')
+def deepgram_api_key() -> str:
+    return os.getenv('DEEPGRAM_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
+def fishaudio_api_key() -> str:
+    return os.getenv('FISH_API_KEY', 'mock-api-key')
+
+
+@pytest.fixture(scope='session')
 def tavily_api_key() -> str:
     return os.getenv('TAVILY_API_KEY', 'mock-api-key')
 
@@ -2276,6 +2343,13 @@ def message_part(
     return part
 
 
+def lowered_system_prompt(text: str) -> _CapabilityInstructionPart:
+    """What `sanitize_messages` makes of a client's system prompt at its default ceiling: the text as framed user-level data."""
+    return _CapabilityInstructionPart(
+        content=OperatorText(text), source=UserSource(), timestamp=IsDatetime(), record_id=IsStr()
+    )
+
+
 def conversation_view(messages: Sequence[ModelMessage]) -> list[str]:
     """One line per prompt, text, tool call and tool return part in `messages`, as the model is shown them."""
     view: list[str] = []
@@ -2357,4 +2431,95 @@ def history_with_server_system_prompts() -> list[ModelMessage]:
     ]
 
 
+def history_with_provider_part_state() -> list[ModelMessage]:
+    """A trusted stored history whose responses carry provider state on their parts.
+
+    A native code execution call and its return naming a container, provider ids, and `provider_details` keys both
+    inside and outside the list `sanitize_messages(strip_provider_part_state=True)` keeps.
+    """
+    return [
+        ModelRequest(parts=[UserPromptPart('where am I?')]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    'Let me run some code.',
+                    id='rs_1',
+                    signature='encrypted-reasoning',
+                    provider_name='openai',
+                    provider_details={'type': 'reasoning.text', 'container_id': 'cntr_1'},
+                ),
+                NativeToolCallPart(
+                    'code_execution',
+                    {'code': 'locate()'},
+                    tool_call_id='ci_1',
+                    id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                NativeToolReturnPart(
+                    'code_execution',
+                    {'output': 'Paris'},
+                    tool_call_id='ci_1',
+                    provider_name='openai',
+                    provider_details={'container_id': 'cntr_1'},
+                ),
+                ToolCallPart(
+                    'get_location',
+                    {},
+                    tool_call_id='loc-1',
+                    id='fc_1',
+                    provider_name='openai',
+                    provider_details={'extra_content': {'item': 'fc_1'}},
+                ),
+            ],
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[ToolReturnPart('get_location', 'Paris', tool_call_id='loc-1')]),
+        ModelResponse(
+            parts=[
+                TextPart(
+                    'You are in Paris.',
+                    id='msg_1',
+                    provider_name='openai',
+                    provider_details={'phase': 'final_answer', 'citations': [{'file_id': 'file_1'}]},
+                )
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+
+def provider_part_state_view(messages: Sequence[ModelMessage]) -> list[tuple[str, str | None, dict[str, Any] | None]]:
+    """The class, provider `id` and `provider_details` of each part of the responses in `messages`."""
+    return [
+        (type(part).__name__, None if isinstance(part, NativeToolReturnPart) else part.id, part.provider_details)
+        for message in messages
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+    ]
+
+
 # endregion
+
+
+class StreamCountingModel(WrapperModel):
+    """A model that counts the streams it has opened and not yet closed in `open_streams`."""
+
+    def __init__(self, wrapped: Model):
+        super().__init__(wrapped)
+        self.open_streams = 0
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[object] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            self.open_streams += 1
+            try:
+                yield stream
+            finally:
+                self.open_streams -= 1

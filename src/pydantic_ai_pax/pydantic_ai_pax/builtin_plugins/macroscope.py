@@ -15,7 +15,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness.macroscope import Macroscope
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin
-from pydantic_ai_pax.runtime.permissions import ToolHoldGuard, host_permission_mode
+from pydantic_ai_pax.runtime.permissions import ToolHoldGuard
 
 DESCRIPTION = (
     'Run a local Macroscope code review (`run_macroscope_review`) on the current branch; '
@@ -37,15 +37,12 @@ REVIEW_PROMPT = (
 class MacroscopePlugin(Plugin[NoSettings, DepsT]):
     """Harness `Macroscope`, deferred until loaded, with a `/review` command."""
 
-    def _permission_mode(self) -> str:
-        return host_permission_mode(self.host.setting)
-
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         return (
             Macroscope[DepsT](id=CAPABILITY_ID, defer_loading=True, description=DESCRIPTION),
-            ToolHoldGuard[DepsT](
+            ToolHoldGuard[DepsT].for_host(
+                self.host,
                 capability_id=CAPABILITY_ID,
-                permission_mode=self._permission_mode,
                 reason='Uploads the current branch diff to Macroscope for review.',
             ),
         )
