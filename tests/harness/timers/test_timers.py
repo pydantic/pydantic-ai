@@ -25,17 +25,24 @@ from pydantic_ai import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    capture_run_messages,
 )
 from pydantic_ai.capabilities import AgentNode, Hooks, NodeResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import AgentStreamEvent, ModelMessagesTypeAdapter, ModelSource
-from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import (
+    CompletedStreamedResponse,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 
@@ -492,6 +499,45 @@ async def test_unacknowledged_wakeup_preserved_when_run_fails() -> None:
         assert not registry.waiting(conversation_id='c1')
 
 
+async def test_wakeup_a_failed_run_saved_in_its_request_is_not_queued_again() -> None:
+    """A run that fails before acknowledging its wake-up keeps it in its request; retries don't add copies (#18843).
+
+    The run takes the queued wake-up into its first request, then a `before_model_request` hook fails, so the wake-up
+    goes back to the queue unacknowledged. A host that retries with the failed run's messages, as Pax does with what
+    it saved, would otherwise append the same wake-up to that request again on every retry, and wake again each time.
+    """
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+
+    async def fail(ctx: RunContext[object], request_context: ModelRequestContext) -> ModelRequestContext:
+        raise RuntimeError('request preparation failed')
+
+    async def never_called(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('the hook fails first')  # pragma: no cover
+
+    async with registry.opened():
+        registry.schedule(prompt='Morning check', delay_seconds=10, conversation_id='c1')
+        await clock.advance(10)
+        assert woken == ['c1']
+
+        agent = Agent(
+            _streaming_model(never_called),
+            capabilities=[Timers(registry=registry, conversation_id='c1'), Hooks(before_model_request=fail)],
+        )
+        history: list[ModelMessage] | None = None
+        for _ in range(3):
+            with capture_run_messages() as messages:
+                with pytest.raises(RuntimeError, match='request preparation failed'):
+                    await agent.run('hi' if history is None else None, message_history=history)
+            history = list(messages)
+            assert [part.content for part in _timer_wakeups(history)] == ['Morning check']
+
+        assert not registry.waiting(conversation_id='c1')
+        # Woken when it fired and when the first run handed it back, not on every retry.
+        assert woken == ['c1', 'c1']
+
+
 async def test_cancel_drops_in_flight_wakeup_before_failed_run_requeues() -> None:
     clock = FakeClock()
     woken: list[str | None] = []
@@ -581,24 +627,22 @@ async def test_requeued_stale_wakeup_does_not_overwrite_newer_fire() -> None:
         t1 = registry.schedule(prompt='Poll', delay_seconds=10, interval_seconds=10, max_fires=2, conversation_id='c1')
 
         # Fire 1 lands in-flight while the run pauses on PendingModelResponse (closing the queue without
-        # acknowledging fire 1). Fire 2 fires in after_run while the queue is closed and lands in pending;
-        # when wrap_run exits, requeueing unacknowledged fire 1 must not overwrite fire 2.
+        # acknowledging fire 1). Fire 2 fires while the queue is closed, from a capability deactivated before
+        # `Timers`, and lands in pending; when `Timers` deactivates, requeueing unacknowledged fire 1 must not
+        # overwrite fire 2.
         async def pause_after_first_fire(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             await clock.advance(10)
             return ModelResponse(parts=[TextPart('working')], state='suspended', provider_response_id='job-1')
 
-        async def fire_second_after_close(
-            ctx: RunContext[None], *, result: AgentRunResult[str | PendingModelResponse]
-        ) -> AgentRunResult[str | PendingModelResponse]:
+        async def fire_second_after_close(ctx: RunContext[None]) -> None:
             await clock.advance(10)
-            return result
 
         agent1 = Agent(
             _SuspendingFunctionModel(pause_after_first_fire),
             output_type=[str, PendingModelResponse],
             capabilities=[
                 Timers(registry=registry, conversation_id='c1'),
-                Hooks(after_run=fire_second_after_close),
+                Hooks(deactivate=fire_second_after_close),
             ],
         )
         paused = await agent1.run('Start')
@@ -830,7 +874,7 @@ def test_constructor_validation_and_durability() -> None:
         Agent('test', capabilities=[Timers(), RecordingDurability()])
 
 
-async def test_timer_toolset_outside_wrap_run_raises_user_error() -> None:
+async def test_timer_toolset_without_timers_active_raises_user_error() -> None:
     toolset = Timers[None]().get_toolset()
     assert toolset is not None
 
@@ -840,6 +884,102 @@ async def test_timer_toolset_outside_wrap_run_raises_user_error() -> None:
     agent = Agent(_streaming_model(respond), deps_type=None, toolsets=[toolset])
     with pytest.raises(UserError, match='active run'):
         await agent.run('list')
+
+
+async def test_a_copy_loaded_mid_run_binds_the_run_and_wakes_it() -> None:
+    """`Timers` binds the run in `on_activate`, so a deferred copy binds it when it's loaded and can be woken."""
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests = [message for message in messages if isinstance(message, ModelRequest)]
+        if len(requests) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'timers'}, tool_call_id='load')])
+        if len(requests) == 2:
+            args = {'prompt': 'check', 'delay_seconds': 0}
+            return ModelResponse(parts=[ToolCallPart('schedule_timer', args, tool_call_id='schedule')])
+        return ModelResponse(parts=[TextPart(f'request {len(requests)}')])
+
+    timers = Timers(min_delay_seconds=0, defer_loading=True, description='Wake-up timers.')
+    result = await Agent(_streaming_model(respond), capabilities=[timers]).run('go')
+
+    fired = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, TimerFiredPart)
+    ]
+    assert [part.content for part in fired] == ['check']
+    assert result.output == 'request 4'
+
+
+@pytest.mark.parametrize('external', [False, True], ids=['run-local', 'external'])
+async def test_unloading_a_copy_loaded_mid_run_stops_waiting_for_its_timers(external: bool) -> None:
+    """Unloaded mid-run, `Timers` stops keeping the run alive: its pending timer would otherwise never settle."""
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        requests = [message for message in messages if isinstance(message, ModelRequest)]
+        calls = [
+            ToolCallPart('load_capability', {'id': 'timers'}, tool_call_id='load'),
+            ToolCallPart('schedule_timer', {'prompt': 'check', 'delay_seconds': 60}, tool_call_id='schedule'),
+            ToolCallPart('stop_timers', {}, tool_call_id='stop'),
+        ]
+        if len(requests) <= len(calls):
+            return ModelResponse(parts=[calls[len(requests) - 1]])
+        return ModelResponse(parts=[TextPart('done')])
+
+    timers = Timers(
+        registry=registry if external else None,
+        keep_run_alive=True,
+        clock=clock,
+        sleep=clock.sleep,
+        defer_loading=True,
+        description='Wake-up timers.',
+    )
+    agent = Agent(_streaming_model(respond), capabilities=[timers])
+
+    @agent.tool
+    def stop_timers(ctx: RunContext[object]) -> str:
+        ctx.unload_capability('timers')
+        return 'unloaded'
+
+    async with registry.opened():
+        # The run ends at all: it no longer waits for the timer, which never fires on this clock.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            result = await agent.run('go')
+        if external:
+            # The host's timer stays in its registry; only the run stopped waiting for it.
+            assert [record.prompt for record in registry.list_timers()] == ['check']
+
+    assert result.output == 'done'
+
+
+async def test_a_wakeup_a_bound_run_no_longer_takes_waits_for_the_next_run() -> None:
+    """A timer that fires once the run stops taking messages, before `Timers` unbinds, waits for the next run."""
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+
+    async def fire(ctx: RunContext[None]) -> None:
+        # Deactivated before `Timers`, which was activated first, so the run is still bound.
+        await clock.advance(10)
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    async with registry.opened():
+        registry.schedule(prompt='check', delay_seconds=10, conversation_id='c1')
+        agent = Agent(
+            _streaming_model(respond),
+            capabilities=[Timers(registry=registry, conversation_id='c1'), Hooks(deactivate=fire)],
+        )
+        await agent.run('go')
+        assert woken == ['c1']
+
+        result = await agent.run(None)
+
+    assert [part.content for part in _timer_wakeups(result.all_messages())] == ['check']
 
 
 async def test_zero_delay_timer_delivers_during_active_run() -> None:

@@ -17,9 +17,18 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StatePart,
+    TextPart,
+    UserPromptPart,
+    UserSource,
+)
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.conversation_search import SnapshotHistorySource
-from pydantic_ai_harness.step_persistence import InMemoryStepStore
+from pydantic_ai_harness.conversation_search import HistoryMatches, SnapshotHistorySource
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
@@ -254,8 +263,8 @@ async def test_coder_builds_the_index_while_the_session_runs(tmp_path: Path) -> 
     await off_plugin.on_session_end(SessionEnd(reason='exit'))
 
 
-async def test_compaction_search_history_builds_the_index_while_the_session_runs(tmp_path: Path) -> None:
-    """`search_history` starts the build itself, as it binds only while `coder`'s `conversation_search` is off."""
+async def test_compaction_search_history_leaves_the_full_build_to_coder(tmp_path: Path) -> None:
+    """`search_history` asks the index for its conversation alone, so it starts no build of every conversation."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     index = search_index(steps)
@@ -271,9 +280,10 @@ async def test_compaction_search_history_builds_the_index_while_the_session_runs
         )
         plugin = CompactionPlugin.from_host(host)
         await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+        # Nothing to wait for: a started build would finish here on the empty database and mark the index ready.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await index.wait()
-        assert index.ready is search_history
+        assert not index.ready
         await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
@@ -388,7 +398,8 @@ async def test_recall_scans_when_sqlite_lacks_fts5(tmp_path: Path, monkeypatch: 
     await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
-async def test_conversation_scope_uses_the_index_once_built(tmp_path: Path) -> None:
+async def test_conversation_scope_finds_the_same_matches_before_and_after_the_build(tmp_path: Path) -> None:
+    """A conversation-scoped search answers from the index, so the build finishing changes nothing it finds."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     await _save(store, steps, 'here', tmp_path)
@@ -437,3 +448,144 @@ async def test_each_process_holds_the_index_its_sessions_share(tmp_path: Path) -
         assert search_index(shell.session.step_store) is first.search_index
         fork = await shell.fork_session(None, [])
         assert search_index(fork.step_store) is first.search_index
+
+
+async def test_a_conversation_scoped_search_asks_the_index_before_it_is_built(tmp_path: Path) -> None:
+    """Searching one conversation indexes just its runs, so it never scans, even while the full build is pending."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    await _save(store, steps, 'here', tmp_path)
+    await _save(store, steps, 'there', tmp_path)
+    index = search_index(steps)
+    assert index is not None and not index.ready
+
+    class NeverScanned:
+        async def list_runs(self) -> list[RunRecord]:
+            raise AssertionError('a conversation-scoped search does not scan')
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            raise AssertionError('a conversation-scoped search does not scan')  # pragma: no cover
+
+    source = IndexedHistorySource(index, NeverScanned())
+    matches = await source.search('garnet', conversation_id='here', run_id=None, limit=10, context_lines=0)
+    assert [match.conversation_id for match in matches] == ['here']
+    assert not index.ready
+    with pytest.raises(AssertionError, match='does not scan'):
+        await source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0)
+
+
+async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until the index is built, a scan stops loading runs at its deadline, newest first, and says it was cut (#18335).
+
+    The deadline is already past, so the scan is cut at the first run that waits, without the test waiting for it.
+    """
+    monkeypatch.setattr(coder_recall, '_SCAN_SECONDS', 0)
+    started = datetime.now(UTC)
+
+    class SlowOldRuns:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id='old', conversation_id='chat', started_at=started),
+                RunRecord(run_id='new', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            if run_id == 'old':
+                await anyio.sleep_forever()
+            return _exchange('the heron', 'ok')
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    matches = await IndexedHistorySource(index, SlowOldRuns()).search(
+        'heron', conversation_id=None, run_id=None, limit=10, context_lines=0
+    )
+    assert [match.run_id for match in matches] == ['new']
+    assert isinstance(matches, HistoryMatches)
+    assert (matches.searched_messages, matches.total_messages) == (2, None)
+
+
+async def test_a_scan_past_its_deadline_still_reads_the_run_that_replaced_a_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline bounds what the scan ranks, not the runs that tell which values were replaced (#19490).
+
+    The search is narrowed to the older run, so the run whose statement replaced its value is read only to decide
+    replacements, after the deadline has passed.
+    """
+    monkeypatch.setattr(coder_recall, '_SCAN_SECONDS', 0)
+    started = datetime.now(UTC)
+
+    def secret(value: str) -> StatePart:
+        return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+    older: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+    ]
+    newer: list[ModelMessage] = [*older, ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')])]
+
+    class SlowNewRun:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id='old', conversation_id='chat', started_at=started),
+                RunRecord(run_id='new', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            if run_id == 'new':
+                # Waits, so a read bounded by the deadline, which has passed, would be cut here.
+                await anyio.sleep(0)
+                return newer
+            return older
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    source = IndexedHistorySource(index, SlowNewRun())
+    [match] = await source.search('start', conversation_id=None, run_id='old', limit=10, context_lines=0)
+
+    assert match.run_id == 'old'
+    assert 'OLDSECRET' not in repr(match.messages)
+
+
+async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) -> None:
+    """Until the index is built, a scan doesn't recall a `rewrite` statement a later run replaced (#19490).
+
+    The agent's requests leave that value off, so it holds even for a search narrowed to the run that stated it. A
+    later run that inherits the current value unchanged repeats it, and that copy doesn't replace it.
+    """
+
+    def secret(value: str) -> StatePart:
+        return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+    first: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+    ]
+    later: list[ModelMessage] = [
+        *first,
+        ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('y')]),
+    ]
+    histories = {'r1': first, 'r2': later, 'r3': [*later, ModelResponse(parts=[TextPart('z')])]}
+    started = datetime.now(UTC)
+
+    class ThreeRuns:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id=run_id, conversation_id='chat', started_at=started + timedelta(minutes=minute))
+                for minute, run_id in enumerate(histories)
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            return histories[run_id]
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    source = IndexedHistorySource(index, ThreeRuns())
+    for run_id in (None, 'r1'):
+        assert not await source.search('OLDSECRET', conversation_id=None, run_id=run_id, limit=10, context_lines=0)
+    [found] = await source.search('NEWSECRET', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert found.run_id == 'r2'
+    assert await source.search('NEWSECRET', conversation_id=None, run_id='r2', limit=10, context_lines=0)

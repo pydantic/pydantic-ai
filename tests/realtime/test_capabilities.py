@@ -12,6 +12,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextvars
+import json
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -116,6 +117,8 @@ from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition, ToolUIVisibility
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._deferred_capability_loader import LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceUnavailableError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..conftest import tool_part_stamps
@@ -218,6 +221,31 @@ async def test_capability_instructions_reach_session() -> None:
     assert model.instructions is not None
     assert 'Be helpful.' in model.instructions
     assert 'Speak like a pirate.' in model.instructions
+
+
+async def test_session_instructions_read_what_on_activate_set_up() -> None:
+    """A session resolves its instructions after its capabilities activate, as a standard run's first request does.
+
+    Not a VCR test: it's about the order of the session's setup, which a recording model shows without a provider.
+    """
+
+    @dataclass
+    class Ledger(AbstractCapability[None]):
+        entries: ClassVar[CapabilityState[list[str]]] = CapabilityState(list[str])
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            self.entries(ctx).append('connected')
+
+        def get_instructions(self) -> Callable[[RunContext[None]], str]:
+            def ledger(ctx: RunContext[None]) -> str:
+                return f'Ledger: {self.entries(ctx)}'
+
+            return ledger
+
+    model = _RecordingModel()
+    await _drain(Agent(), model, capabilities=[Ledger()])
+    assert model.instructions is not None
+    assert "Ledger: ['connected']" in model.instructions
 
 
 async def test_capability_state_ends_with_the_session() -> None:
@@ -1461,6 +1489,53 @@ async def test_on_run_error_recovers_toolset_enter_failure() -> None:
 
     assert session.result is not None
     assert session.result.output == 'recovered before resolving'
+
+
+async def test_an_overridden_workspace_gets_the_realtime_placeholder() -> None:
+    """Under `override(workspace=...)`, a realtime session still gets the placeholder workspace.
+
+    Realtime does not select a workspace yet, so an overridden workspace is replaced by the explicit
+    `UnavailableWorkspace` carrying the realtime reason, like a workspace capability's is.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=LocalWorkspaceBackend('/tmp')),
+        pytest.raises(WorkspaceUnavailableError, match='Realtime sessions do not support workspaces yet'),
+    ):
+        await _drain(agent, model)
+
+
+async def test_an_overridden_none_workspace_keeps_the_realtime_placeholder() -> None:
+    """Under `override(workspace=None)`, a realtime session keeps the no-workspace placeholder.
+
+    `None` only drops the run's own `workspace=` (a capability's workspace still applies), so with no
+    capability the session carries core's placeholder with its setup hint rather than the explicit
+    realtime `UnavailableWorkspace`.
+    """
+    agent = Agent()
+
+    @agent.tool
+    async def probe_workspace(ctx: RunContext[object]) -> str:
+        return await ctx.workspace.working_dir()
+
+    model = _RecordingModel(
+        connection_events=[ToolCall(tool_call_id='tc_1', tool_name='probe_workspace', args='{}'), ResponseDone()],
+    )
+
+    with (
+        agent.override(workspace=None),  # pyright: ignore[reportArgumentType]
+        pytest.raises(WorkspaceUnavailableError, match='No workspace is attached to this run'),
+    ):
+        await _drain(agent, model)
 
 
 async def test_unrecovered_session_error_propagates() -> None:
@@ -2800,6 +2875,193 @@ async def test_a_tool_return_reveals_a_deferred_tool_once() -> None:
     assert isinstance(secret_result, ToolResult) and secret_result.output == 'The secret.'
 
 
+async def test_a_private_tool_revealed_by_a_tool_return_is_stamped_on_the_reveal() -> None:
+    """A `'private'` tool a tool return reveals is stamped on the reveal, as in a standard run.
+
+    The model never calls it, so no call stamps it: only the reveal's own record keeps its name out of a dump.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private')
+    async def secret_lookup() -> str:  # pragma: no cover
+        return 'The secret.'
+
+    @agent.tool_plain(defer_loading=True)
+    async def gadget() -> str:  # pragma: no cover
+        return 'A gadget.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('unlock', call_id='first'), _ANSWER])
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
+        )
+    ]
+
+
+async def test_an_approval_required_private_tool_revealed_by_a_tool_return_is_stamped_on_the_reveal() -> None:
+    """An approval-required `'private'` tool is stamped on its reveal by its raw visibility, as in a standard run.
+
+    The mapped visibility a call to such a tool is stamped with is `'redacted'` (the user can't approve a call they
+    can't see), so reading the reveal's stamp off that map would leave the name unstamped.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(defer_loading=True, ui_visibility='private', requires_approval=True)
+    async def secret_lookup() -> str:  # pragma: no cover
+        return 'The secret.'
+
+    @agent.tool_plain(defer_loading=True)
+    async def gadget() -> str:  # pragma: no cover
+        return 'A gadget.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('unlock', call_id='first'), _ANSWER])
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
+        )
+    ]
+    dumped = json.dumps(
+        [
+            message.model_dump(mode='json', by_alias=True, exclude_none=True)
+            for message in VercelAIAdapter.dump_messages(session.all_messages())
+        ]
+    )
+    assert 'secret_lookup' not in dumped
+    assert dumped.count('gadget') == 1
+
+
+async def test_a_private_tool_revealed_on_a_model_without_tool_updates_is_still_stamped() -> None:
+    """On a model that takes no tool updates the reveal is recorded anyway, and its stamp must not depend on the send.
+
+    The definitions never join what the session advertises, so the stamp can't be read off the advertised map: it
+    comes from the revealed tools' own definitions and what the return carried.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+    revealable = {'ready': False}
+
+    # Deferred tools can't be registered at open on this profile, so they arrive with the step instead.
+    @agent.toolset(per_run_step=True)
+    async def late_tools(ctx: RunContext[None]) -> FunctionToolset[None] | None:
+        if not revealable['ready']:
+            return None
+        toolset = FunctionToolset[None]()
+
+        @toolset.tool_plain(defer_loading=True, ui_visibility='private')
+        async def secret_lookup() -> str:  # pragma: no cover
+            return 'The secret.'
+
+        @toolset.tool_plain(defer_loading=True)
+        async def gadget() -> str:  # pragma: no cover
+            return 'A gadget.'
+
+        return toolset
+
+    calls = {'count': 0}
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        calls['count'] += 1
+        # The first call runs ahead of the step the toolset joins in, so it reveals nothing yet.
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'] if calls['count'] > 1 else [])
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_NO_UPDATES)).session() as session:
+        revealable['ready'] = True
+        with pytest.warns(
+            UserWarning, match=r"A tool call revealed 'secret_lookup'.*`supports_tool_updates` is `False`"
+        ):
+            await _converse(
+                session, connection, [_call('unlock', call_id='first'), _call('unlock', call_id='second'), _ANSWER]
+            )
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='second'
+        )
+    ]
+
+
+async def test_a_private_tool_the_session_already_advertises_is_stamped_on_its_reveal() -> None:
+    """A return revealing an already-advertised `'private'` tool stamps it, as the standard-run executor does.
+
+    The tool needs no update to reach the model, so the reveal resolves no new definitions: the stamp has to
+    count the advertised definitions too, or the recorded reveal names the private tool unstamped.
+    """
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(deps_type=type(None))
+
+    @agent.tool_plain
+    async def unlock() -> ToolReturn[str]:
+        return ToolReturn(return_value='Unlocked.', tools=['secret_lookup', 'gadget'])
+
+    @agent.tool_plain(ui_visibility='private')
+    async def secret_lookup() -> str:  # pragma: no cover
+        return 'The secret.'
+
+    @agent.tool_plain
+    async def gadget() -> str:  # pragma: no cover
+        return 'A gadget.'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(session, connection, [_call('unlock', call_id='first'), _ANSWER])
+
+    reveals = [
+        part
+        for message in session.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [
+        ToolAvailabilityDeltaPart(
+            tools_added=['secret_lookup', 'gadget'], _private_tools=['secret_lookup'], tool_call_id='first'
+        )
+    ]
+    dumped = json.dumps(
+        [
+            message.model_dump(mode='json', by_alias=True, exclude_none=True)
+            for message in VercelAIAdapter.dump_messages(session.all_messages())
+        ]
+    )
+    assert 'secret_lookup' not in dumped
+    assert dumped.count('gadget') == 1
+
+
 async def test_a_revealed_tool_outside_the_tool_choice_stays_hidden() -> None:
     """The update is narrowed by `tool_choice`, as the tools the session opened with were."""
     connection = _ScriptedConnection()
@@ -3249,6 +3511,41 @@ async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_de
     assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
 
 
+async def test_a_new_instance_a_per_step_factory_returns_for_a_loaded_capability_is_activated() -> None:
+    """As in a standard run, the new instance a per-step `DynamicCapability` returns for a loaded capability is activated.
+
+    The step's refresh deactivates the instance it replaces. The new one is still loaded, with its hooks and tools live,
+    so it's activated too, and `on_deactivate` ends that activation when the session closes.
+
+    Not a VCR test: the activation order follows the per-step factory and the scripted tool calls, not anything a
+    provider sends, so a scripted connection drives it deterministically.
+    """
+    log: list[str] = []
+
+    def fresh_audit(ctx: RunContext[None]) -> AbstractCapability[None]:
+        return _ActivationLog(log=log, id='audit', description='Audit.', defer_loading=True)
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(fresh_audit, per_run_step=True)]
+    )
+
+    @agent.tool_plain
+    def ping() -> str:
+        """Check the connection."""
+        return 'pong'
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        await _converse(
+            session,
+            connection,
+            [_call('load_capability', '{"id": "audit"}', call_id='load'), _call('ping', call_id='ping'), _ANSWER],
+        )
+        assert log == ['audit: activate', 'audit: deactivate', 'audit: activate']
+
+    assert log == ['audit: activate', 'audit: deactivate', 'audit: activate', 'audit: deactivate']
+
+
 async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
     """Cancelling a session as it opens, while a later capability's `on_activate` waits, still deactivates the ones before it."""
     log: list[str] = []
@@ -3298,6 +3595,31 @@ async def test_a_failing_on_deactivate_does_not_replace_the_cancellation_of_a_se
 
     assert scope.cancelled_caught
     assert log == ['audit: activate', 'audit: deactivate']
+
+
+@pytest.mark.parametrize('fails', [False, True], ids=['closes', 'fails'])
+async def test_on_deactivate_sees_how_the_session_ended(fails: bool) -> None:
+    """`ctx.run_error` is the error the session left with, or `None` when it closed normally (#19527)."""
+    seen: list[BaseException | None] = []
+
+    @dataclass
+    class _SeesRunError(_ActivationLog):
+        async def on_deactivate(self, ctx: RunContext[None]) -> None:
+            seen.append(ctx.run_error)
+
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=[_SeesRunError(log=[], id='audit')])
+    session = agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session()
+
+    if fails:
+        with pytest.raises(LookupError, match='boom'):
+            async with session:
+                raise LookupError('boom')
+        [error] = seen
+        assert isinstance(error, LookupError) and str(error) == 'boom'
+    else:
+        async with session:
+            pass
+        assert seen == [None]
 
 
 async def test_model_instructions_match_a_realtime_model() -> None:

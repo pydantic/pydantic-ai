@@ -11,7 +11,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
-from pydantic_ai_harness._warn import warn_argument_renamed
 from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_env_types,
@@ -107,15 +106,7 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
     """Give the sandbox a screen for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]: `True` for 1280x800,
     or a `(width, height)`. Without a `template`, a new sandbox uses E2B's `desktop` template."""
 
-    network: SandboxNetworkOpts | None = field(default=None, repr=False)
-    """Deprecated: renamed to `network_options`."""
-
     def __post_init__(self) -> None:
-        if self.network is not None:
-            if self.network_options is not None:
-                raise TypeError('Pass `network_options` only: `network` is its deprecated name.')
-            warn_argument_renamed('E2BSandbox', 'network', 'network_options', stacklevel=4)
-            self.network_options, self.network = self.network, None
         reject_defer_loading('E2BSandbox', self.defer_loading)
         check_integer('sandbox_timeout', self.sandbox_timeout)
         check_integer('idle_timeout', self.idle_timeout, optional=True)

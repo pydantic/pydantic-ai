@@ -3537,6 +3537,24 @@ async def test_native_voice_configuration(
     assert config['speech_config'] == [{'voice': 'Kore', 'language': 'en-US'}]
 
 
+async def test_sampling_params_omitted_live(
+    interactions_model: GoogleInteractionsModel, request_capture: RequestCapture, allow_model_requests: None
+):
+    """The recorded request for a documented model carries none of the ignored sampling parameters."""
+    await model_request(
+        interactions_model,
+        [ModelRequest.user_text_prompt('Say hello.')],
+        model_settings={'temperature': 0.5, 'top_p': 0.9},
+    )
+
+    generation_config = request_capture.body().get('generation_config')
+    assert generation_config is None or (
+        isinstance(generation_config, dict)
+        and 'temperature' not in generation_config
+        and 'top_p' not in generation_config
+    )
+
+
 @pytest.mark.parametrize(
     'model_name,kind,native_result',
     [pytest.param('gemini-3.8-flash', kind, True, id=kind) for kind in ('image', 'document', 'audio', 'video')]

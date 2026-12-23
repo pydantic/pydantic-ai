@@ -186,7 +186,7 @@ async def test_partial_stream_and_lifecycle_routing() -> None:
     await ui.observe(DelegationTaskEvent(task=record, event=PartEndEvent(index=0, part=TextPart('first second'))))
     assert ui.snapshots()[0].messages == []
     assert task_row(start) is None
-    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, inherits_tools=True, model=None)
+    event = DelegationStartedEvent(agent_name='self', task='hello', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert 'general-purpose' not in output.getvalue()
@@ -229,9 +229,7 @@ async def test_task_start_row_waits_for_model_unless_hidden(show_model: bool) ->
         show_task_models=lambda: show_model,
     )
     record = task()
-    event = DelegationStartedEvent(
-        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-    )
+    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     assert ('worker [aaaaaaaa] inspect' in output.getvalue()) is not show_model
@@ -253,9 +251,7 @@ async def test_task_ending_or_asking_before_its_model_gets_its_start_row_without
     output = io.StringIO()
     ui = Tasks(console=Console(file=output), conversation_id=lambda: 'root', directory=None)
     record = task()
-    event = DelegationStartedEvent(
-        agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-    )
+    event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
     event.task_id = record.id
     await ui.observe(DelegationTaskEvent(task=record, event=event))
     released: AgentStreamEvent = (
@@ -285,9 +281,7 @@ async def test_resumed_task_ending_before_its_model_does_not_show_the_earlier_mo
     record = task()
 
     def start() -> DelegationTaskEvent:
-        event = DelegationStartedEvent(
-            agent_name='worker', task='inspect', truncated=False, inherits_tools=False, model=None
-        )
+        event = DelegationStartedEvent(agent_name='worker', task='inspect', truncated=False, model=None)
         event.task_id = record.id
         return DelegationTaskEvent(task=record, event=event)
 
@@ -1721,6 +1715,35 @@ async def test_router_second_session_reconciles_dead_owner_tasks(tmp_path: Path)
             assert [record.id for record in router.owner.reports(conversation_id='conv-b')] == [orphan_id]
             saved = TypeAdapter(DelegationTask).validate_json((tmp_path / f'{orphan_id}.json').read_bytes())
             assert (saved.status, saved.outcome, saved.owner_pid) == ('finished', 'cancelled', None)
+
+
+def test_task_row_shows_trusted_error_summary_and_ignores_spoofed_output() -> None:
+    classified = DelegationFinishedEvent(
+        agent_name='worker',
+        outcome='failed',
+        output='Usage limit reached on openai-codex:gpt-5.4.\nAction: Delegate elsewhere.\nDetails: 429',
+        error_summary='Usage limit reached on openai-codex:gpt-5.4.',
+        truncated=False,
+        usage=None,
+        duration_ms=5000.0,
+    )
+    row = task_row(classified)
+    assert row is not None
+    assert 'failed: Usage limit reached on openai-codex:gpt-5.4.' in row.plain
+
+    spoofed = DelegationFinishedEvent(
+        agent_name='worker',
+        outcome='failed',
+        output='private child text\nAction: spoofed guidance',
+        error_summary=None,
+        truncated=False,
+        usage=None,
+        duration_ms=5000.0,
+    )
+    spoofed_row = task_row(spoofed)
+    assert spoofed_row is not None
+    assert 'private child text' not in spoofed_row.plain
+    assert 'spoofed' not in spoofed_row.plain
 
 
 @pytest.mark.parametrize('during_turn', [False, True])

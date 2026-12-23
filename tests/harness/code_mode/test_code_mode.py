@@ -13,7 +13,7 @@ import re
 import sys
 import threading
 import warnings as _warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace as dc_replace
 from datetime import datetime
@@ -112,7 +112,7 @@ from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import WorkspaceUnavailableError
-from pydantic_ai_harness import CodeMode, HarnessDeprecationWarning, ToolBridge, ToolOutputLimits
+from pydantic_ai_harness import CodeMode, ToolBridge, ToolOutputLimits
 from pydantic_ai_harness._code_tools import sanitize_tool_name
 from pydantic_ai_harness._monty_exec import MontyExecutor
 from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
@@ -1179,7 +1179,7 @@ class TestCodeMode:
             'max_suspensions': ({'max_suspensions': 2}, 'await add(a=3, b=4)'),
             'max_recursion_depth': ({'max_recursion_depth': 10}, 'def f(n):\n    return f(n + 1)\nf(0)'),
         }
-        assert set(exhaust_by_limit) == set(CodeModeResourceLimits.__annotations__) - {'max_duration_secs'}, (
+        assert set(exhaust_by_limit) == set(CodeModeResourceLimits.__annotations__), (
             'a new resource limit needs a case here, so that exhausting it is shown to still '
             'report the nested calls that already ran'
         )
@@ -1941,19 +1941,6 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         await wrapper.call_tool('run_code', {'code': 'await save(items=[[[[1]]]])'}, ctx, tools['run_code'])
         assert received == [[[['<deeply nested>']]]]
 
-    def test_max_duration_secs_is_a_deprecated_alias(self) -> None:
-        renamed = r"resource_limits=\{'max_duration_secs': \.\.\.\}\)` has been renamed"
-        with pytest.warns(HarnessDeprecationWarning, match=rf'`CodeMode\({renamed}'):
-            capability = CodeMode[object](resource_limits={'max_duration_secs': 5, 'max_memory': 1024})
-        assert capability.resource_limits == {'max_duration_seconds': 5, 'max_memory': 1024}
-        with pytest.warns(HarnessDeprecationWarning, match=rf'`CodeModeToolset\({renamed}'):
-            toolset = CodeModeToolset[object](
-                wrapped=_build_function_toolset(add), resource_limits={'max_duration_secs': 5}
-            )
-        assert toolset.resource_limits == {'max_duration_seconds': 5}
-        with pytest.raises(TypeError, match='`max_duration_secs` is its deprecated name'):
-            CodeMode[object](resource_limits={'max_duration_seconds': 5, 'max_duration_secs': 5})
-
     async def test_resource_limit_configuration_is_validated_on_enter(self) -> None:
         invalid = CodeModeToolset[object](
             wrapped=_build_function_toolset(add),
@@ -1961,14 +1948,6 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
         with pytest.raises(UserError, match='Unknown `resource_limits` key'):
             await invalid.__aenter__()
-
-        stale = CodeModeToolset[object](wrapped=_build_function_toolset(add))
-        stale.resource_limits = {'max_duration_secs': 5}
-        with pytest.raises(
-            UserError,
-            match=r"key\(s\): \['max_duration_secs'\]\. Valid keys are \['max_duration_seconds', 'max_memory', 'max_recursion_depth', 'max_suspensions'\]",
-        ):
-            await stale.__aenter__()
 
         zero_calls = CodeModeToolset[object](wrapped=_build_function_toolset(add), max_tool_calls=0)
         with pytest.raises(UserError, match='`max_tool_calls` must be at least 1'):
@@ -4888,6 +4867,72 @@ Calling one again repeats whatever it already did. Use `await` to get a result.\
         )
         assert result.return_value == 'recovered'
 
+    async def test_tool_passed_as_value_to_a_helper(self) -> None:
+        """A tool bound as a callable value runs through the helper as a direct call does (#19083)."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            if cursor is None:
+                return {'items': [1, 2], 'next_cursor': 'p2'}
+            return {'items': [3], 'next_cursor': None}
+
+        returns, _ = await _run_snippets(
+            "r = await list_items(cursor=None)\nr['items']",
+            'async def all_pages(fn):\n'
+            '    out = []; cursor = None\n'
+            '    while True:\n'
+            '        r = await fn(cursor=cursor)\n'
+            "        out.extend(r['items'])\n"
+            "        if r['next_cursor'] is None:\n"
+            '            return out\n'
+            "        cursor = r['next_cursor']\n"
+            'await all_pages(list_items)',
+            tools=[Tool(list_items)],
+        )
+        assert returns == [[1, 2], [1, 2, 3]]
+
+    async def test_tool_alias_bound_in_one_snippet_calls_in_a_later_one(self) -> None:
+        """An alias bound to a tool in one feed still calls the tool in a later feed (#19083)."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [7], 'next_cursor': None}
+
+        returns, _ = await _run_snippets('f = list_items', 'await f(cursor=None)', tools=[Tool(list_items)])
+        assert returns[-1] == {'items': [7], 'next_cursor': None}
+
+    async def test_sequential_tool_passed_as_value_to_a_helper(self) -> None:
+        """A `sequential=True` tool passed as a value is settled per call, as a direct call is."""
+
+        def list_items(cursor: str | None = None) -> dict[str, object]:
+            return {'items': [1, 2], 'next_cursor': None}
+
+        returns, _ = await _run_snippets(
+            'async def call_it(fn):\n    return await fn(cursor=None)\nawait call_it(list_items)',
+            tools=[Tool(list_items, sequential=True)],
+        )
+        assert returns == [{'items': [1, 2], 'next_cursor': None}]
+
+    async def test_tool_passed_as_value_still_rejects_positional_args(self) -> None:
+        """Calling a tool through a value with positional args raises the direct call's `TypeError`."""
+        returns, _ = await _run_snippets(
+            'async def call_it(fn):\n'
+            '    try:\n'
+            '        await fn(1)\n'
+            '    except TypeError as e:\n'
+            '        return str(e)\n'
+            'await call_it(add)',
+            tools=[Tool(add)],
+        )
+        assert returns == ['add() does not accept positional arguments; use keyword arguments']
+
+    async def test_bound_tool_as_result_and_argument_renders_as_its_name(self) -> None:
+        """Returning a bound tool, or passing one to another tool, gives the model its name (#19083)."""
+
+        def describe(what: object) -> str:
+            return f'described {type(what).__name__}: {what!r}'
+
+        returns, _ = await _run_snippets('record', 'await describe(what=record)', tools=[Tool(describe)])
+        assert returns == ['record', "described str: 'record'"]
+
     async def test_print_output_preserved_in_runtime_error(self) -> None:
         """When sandbox code prints before crashing, the print output is included
         in the ModelRetry error message so the model can use it for debugging."""
@@ -5661,6 +5706,54 @@ class TestDynamicCatalog:
         """The toolset takes the id `code_mode` only to key its catalog block, so without one it has none."""
         assert CodeModeToolset(wrapped=_build_function_toolset(add)).id is None
         assert CodeModeToolset(wrapped=_build_function_toolset(add), dynamic_catalog=True).id == 'code_mode'
+
+    def test_toolset_id_follows_a_code_mode_given_another_id(self) -> None:
+        """A `CodeMode` given its own `id` keys its catalog by it; the default and an unset `id` keep `code_mode`.
+
+        Not a VCR test: the toolset id is configuration, read without a run or a model request. The run below
+        covers how the id keys the catalog instruction.
+        """
+        base = _build_function_toolset(add)
+
+        def toolset_id(cap: CodeMode[object]) -> str | None:
+            toolset = cap.get_wrapper_toolset(base)
+            assert toolset is not None
+            return toolset.id
+
+        assert toolset_id(CodeMode[object]()) == 'code_mode'
+        assert toolset_id(CodeMode[object](id=None)) == 'code_mode'
+        assert toolset_id(CodeMode[object](id='code_mode')) == 'code_mode'
+        assert toolset_id(CodeMode[object](id='sandbox')) == 'sandbox'
+        assert toolset_id(CodeMode[object](id='sandbox', eager=True)) == 'sandbox'
+        assert toolset_id(CodeMode[object](id='sandbox', dynamic_catalog=False)) is None
+
+    async def test_two_code_modes_with_their_own_ids_keep_separate_catalogs(self) -> None:
+        """Each `CodeMode`'s catalog is keyed by its own `id`, so a second one doesn't collide with the first.
+
+        A second `CodeMode` capability can't be added yet, as its `run_code` isn't prefixed (#14537), so the
+        second one here is a hand-built, prefixed toolset owned by a `CodeMode` with another `id`. Both
+        catalogs used to be keyed `toolset:code_mode:catalog`, and the run raised the duplicate-id error.
+        """
+        seen_instructions: list[str | None] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_instructions.append(info.instructions)
+            return ModelResponse(parts=[TextPart('done')])
+
+        inner = CodeModeToolset[object](
+            wrapped=_build_function_toolset(add), dynamic_catalog=True, capability=CodeMode[object](id='inner')
+        ).prefixed('inner')
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn), tools=[add], toolsets=[inner], capabilities=[CodeMode[object](tools=['add'])]
+        )
+
+        result = await agent.run('Hi')
+
+        assert result.output == 'done'
+        [instructions] = seen_instructions
+        assert instructions is not None
+        assert '<pyai:context id="toolset:inner:catalog">' in instructions
+        assert '<pyai:context id="toolset:code_mode:catalog">' in instructions
 
     async def test_catalog_key_collides_with_a_users_code_mode_toolset(self) -> None:
         """A toolset the user named `code_mode` that contributes instructions can't share the catalog's key.
@@ -6962,32 +7055,8 @@ class TestCodeModeOSAccess:
         result = await wrapper.call_tool('run_code', {'code': "import os\nos.getenv('A')"}, ctx, tools['run_code'])
         assert result.return_value == "os.getenv('A', None)"
 
-    async def test_positional_os_callback_is_deprecated_but_still_works(self) -> None:
-        def os_cb(fn: OsFunction, args: tuple[object, ...], kwargs: dict[str, object]) -> str:
-            return f'positional {fn}'
-
-        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            returns = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
-            if returns:
-                return ModelResponse(parts=[TextPart(str(returns[-1].content))])
-            return ModelResponse(parts=[ToolCallPart('run_code', {'code': "import os\nos.getenv('A')"})])
-
-        with pytest.warns(HarnessDeprecationWarning, match='positional `os_access') as caught:
-            agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode(os_access=os_cb, dynamic_catalog=True)])
-            # Two runs: the per-run copies must not warn again.
-            first = await agent.run('go')
-            await agent.run('go')
-        deprecations = [w for w in caught if issubclass(w.category, HarnessDeprecationWarning)]
-        assert len(deprecations) == 1
-        assert deprecations[0].filename == __file__
-        assert 'positional os.getenv' in first.output
-
-        with pytest.warns(HarnessDeprecationWarning, match='positional `os_access'):
-            CodeModeToolset[object](wrapped=_build_function_toolset(add), os_access=os_cb)
-
-    async def test_keyword_os_callback_missing_is_async_is_not_taken_as_positional(self) -> None:
-        """A keyword-only handler that forgot `is_async` is a broken handler, not the deprecated positional
-        form: it gets Monty's error about the missing argument, without a deprecation warning."""
+    async def test_keyword_os_callback_missing_is_async_gets_montys_error(self) -> None:
+        """A keyword-only handler that forgot `is_async` gets Monty's error about the missing argument."""
 
         def os_cb(*, name: OsFunction, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
             return 'unreachable'  # pragma: no cover
@@ -7358,7 +7427,9 @@ def _dumped(item: object) -> dict[str, object]:
     return TypeAdapter(ToolReturnContent).dump_python(item)
 
 
-async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object], list[ModelMessage]]:
+async def _run_snippets(
+    *codes: str, data: object = None, tools: Sequence[Tool[None]] = ()
+) -> tuple[list[object], list[ModelMessage]]:
     """Run each snippet in its own `run_code` call; return what each call returned and what the model saw last."""
     seen: list[ModelMessage] = []
 
@@ -7369,7 +7440,9 @@ async def _run_snippets(*codes: str, data: object = None) -> tuple[list[object],
         seen.extend(messages)
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(model_fn), capabilities=[CodeMode()])
+    agent: Agent[None, str] = Agent(
+        FunctionModel(model_fn), deps_type=type(None), tools=list(tools), capabilities=[CodeMode()]
+    )
 
     @agent.tool_plain
     def record() -> object:

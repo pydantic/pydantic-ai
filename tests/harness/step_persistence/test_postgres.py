@@ -626,6 +626,28 @@ class TestPostgresStepStoreStoresEachMessageOnce:
         assert snap is not None
         assert snap.messages == history
 
+    async def test_a_later_snapshot_sends_only_the_messages_not_stored_yet(self, pool: SqlitePool) -> None:
+        """A run's next snapshot repeats its history: only its new messages are sent, not the whole history again.
+
+        Not a VCR test: this is the store's SQL, which no provider exchange involves.
+        """
+        store = PostgresStepStore(pool, table='steps', media_store=None)
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content=f'm{i}')]) for i in range(1001)]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
+        pool.statements.clear()
+
+        longer = [*history, ModelResponse(parts=[TextPart(content='done')])]
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=1, messages=longer))
+        assert [s for s in pool.statements if s.startswith('INSERT INTO steps_messages')] == [
+            'INSERT INTO steps_messages (sha256, message) VALUES ($1, $2) ON CONFLICT DO NOTHING'
+        ]
+        pool.statements.clear()
+
+        await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=2, messages=longer))
+        assert not [s for s in pool.statements if s.startswith('INSERT INTO steps_messages')]
+        assert await pool.count_rows('steps_messages') == 1002
+        assert [s.messages for s in await store.list_snapshots(run_id='r1')] == [history, longer, longer]
+
     async def test_repeated_instructions_are_stored_once_outside_media_and_verified(
         self, pool: SqlitePool, caplog: pytest.LogCaptureFixture
     ) -> None:

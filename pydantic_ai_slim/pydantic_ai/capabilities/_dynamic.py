@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from pydantic_ai._capability_state import outside_for_run
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai.durable_exec._capability_operation import collect_capability_operations
 from pydantic_ai.exceptions import UserError
@@ -153,9 +154,11 @@ class DynamicCapability(AbstractCapability[AgentDepsT]):
         # the wrapper's, as in the rest of this capability's code.
         if ctx._own_capability() is None:  # pyright: ignore[reportPrivateUsage]
             ctx = ctx._attributed_to(self)  # pyright: ignore[reportPrivateUsage]
-        capability = self.capability_func(ctx)
-        if inspect.isawaitable(capability):
-            capability = await capability
+        # The factory isn't this capability's `for_run`, so it may use state on every step, the first one included.
+        with outside_for_run():
+            capability = self.capability_func(ctx)
+            if inspect.isawaitable(capability):
+                capability = await capability
         return capability
 
     async def _call(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
@@ -219,6 +222,8 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
     _returned: AbstractCapability[AgentDepsT] | None = field(default=None, init=False, repr=False)
     _toolset_of: AbstractCapability[AgentDepsT] | None = field(default=None, init=False, repr=False)
     _step_toolset: AbstractToolset[AgentDepsT] | None = field(default=None, init=False, repr=False)
+    _owner: AbstractCapability[AgentDepsT] | None = field(default=None, init=False, repr=False)
+    """The capability the first step's factory call was attributed to, which the later steps' calls are attributed to."""
 
     async def for_run_step(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Call the factory for the step `ctx` is on, once per step, and return whether what it returned changed.
@@ -230,6 +235,13 @@ class PerStepDynamicCapability(ResolvedDynamicCapability[AgentDepsT]):
         if step == self._step:
             return False
         first_step = self._step is None
+        if first_step:
+            # The first call runs as whatever the run knows the source by: an id'd `WrapperCapability` around it, say.
+            self._owner = ctx._own_capability()  # pyright: ignore[reportPrivateUsage]
+        else:
+            # The refresh's context isn't attributed to anyone, so each later step keeps the first step's identity and
+            # authority ceiling rather than switching to the source's own.
+            ctx = ctx._attributed_to(self._owner)  # pyright: ignore[reportPrivateUsage]
         # Marked only once the factory has answered, so one that raises is called again by the next call on the step,
         # rather than leaving it to run on the previous step's capabilities.
         returned = await self.source._call_factory(ctx)  # pyright: ignore[reportPrivateUsage]

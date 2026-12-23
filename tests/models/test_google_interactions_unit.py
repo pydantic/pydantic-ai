@@ -390,6 +390,86 @@ def test_interactions_thinking_levels_match_google_model(
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'ignores_sampling_params'),
+    [
+        ('gemini-3.5-flash', True, False),
+        ('gemini-3.5-flash-lite', True, False),
+        ('gemini-3.5-flash', False, True),
+        ('gemini-3.6-flash', True, True),
+    ],
+)
+def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_sampling_params: bool):
+    """Google Cloud documents the sampling parameters ignored only from Gemini 3.6 Flash on.
+
+    Unit test: pins profile resolution by model name and route; no request is sent, so there is
+    nothing a cassette could record.
+    """
+    provider = GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='test-key')
+    model = GoogleInteractionsModel(model_name, provider=provider)
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'sent'),
+    [
+        ('gemini-3.5-flash', True),
+        ('gemini-3.5-flash-lite', True),
+        ('gemini-3.6-flash', False),
+    ],
+)
+async def test_sampling_params_cloud_generation_config(
+    model_name: str, sent: bool, mock_google: MockGoogle, allow_model_requests: None
+):
+    """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
+
+    Driven through `model_request` with the mock transport, so the cells pin the request that
+    leaves the model rather than the builder alone. No recording was made for this test, so a
+    mock transport answers instead of a cassette.
+    """
+    model = GoogleInteractionsModel(
+        model_name,
+        provider=GoogleCloudProvider(
+            api_key='test-key',
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=30),
+        ),
+    )
+    await model_request(
+        model,
+        [ModelRequest.user_text_prompt('Hello')],
+        model_settings={'temperature': 0.5, 'top_p': 0.9},
+    )
+
+    raw_generation_config = mock_google.requests[-1].get('generation_config')
+    generation_config = raw_generation_config if isinstance(raw_generation_config, dict) else {}
+    if sent:
+        assert generation_config.get('temperature') == 0.5
+        assert generation_config.get('top_p') == 0.9
+    else:
+        assert 'temperature' not in generation_config
+        assert 'top_p' not in generation_config
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'google_cloud', 'override', 'ignores_sampling_params'),
+    [
+        ('gemini-3.8-flash', False, False, False),
+        ('gemini-2.5-flash', False, True, True),
+        ('gemini-3.5-flash', True, True, True),
+    ],
+)
+def test_sampling_params_profile_override(
+    model_name: str, google_cloud: bool, override: bool, ignores_sampling_params: bool
+):
+    """A user `profile=` wins over both the model-name declaration and the Google Cloud default."""
+    provider = GoogleCloudProvider(api_key='test-key') if google_cloud else GoogleProvider(api_key='test-key')
+    model = GoogleInteractionsModel(
+        model_name, provider=provider, profile=GoogleModelProfile(google_ignores_sampling_params=override)
+    )
+    assert model.profile.get('google_ignores_sampling_params', False) is ignores_sampling_params
+    assert ('temperature' in model._unsupported_settings()) is ignores_sampling_params  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
     ('model_name', 'profile', 'supports_native'),
     [
         ('gemini-3.8-flash', None, False),
@@ -478,8 +558,6 @@ async def test_settings_and_usage(
     body = mock_google.requests[-1]
     assert body['generation_config'] == snapshot(
         {
-            'temperature': 0.1,
-            'top_p': 0.8,
             'seed': 7,
             'max_output_tokens': 32,
             'stop_sequences': ['DONE'],

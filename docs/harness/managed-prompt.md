@@ -18,8 +18,6 @@ Install the `logfire` extra:
 pip/uv-add "pydantic-ai-harness[logfire]"
 ```
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Managed Prompt: instructions you change in Logfire, not in code
@@ -232,7 +230,9 @@ two of one name, so an agent built that way now needs a distinct `id` on each.
 ## How it composes
 
 - **Resolves once per run.** A label flip or rollout change that lands in Logfire mid-run is picked up when the
-  next run starts.
+  next run starts. Under [durable execution](../durable_execution/overview.md), the resolution is a durable operation,
+  so a replay or a resume on another worker reuses the recorded prompt version rather than resolving again. The
+  `resolved` it then exposes has no `exception` or `composed_from`.
 - **Runs outermost.** The capability wraps
   [`Instrumentation`][pydantic_ai.capabilities.Instrumentation]
   so the resolved variable's baggage covers the agent run span as well as its children. The label is set as the

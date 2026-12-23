@@ -400,6 +400,28 @@ async def test_a_task_budgets_remaining_warns():
     assert fake.sessions[0].options.task_budget == {'total': 50_000}
 
 
+async def test_temperature_does_not_warn_about_the_api_version(monkeypatch: pytest.MonkeyPatch):
+    """`temperature` doesn't warn about the `anthropic-version` header here, as it does on `anthropic>=2`.
+
+    `anthropic>=2` defaults to an API version that rejects sampling settings, which `AnthropicModel` warns about
+    on real API calls. This provider's client only reaches Claude Code, so that warning must not fire here. The
+    model named takes sampling settings on the older API version, unlike the newer models this file otherwise
+    runs, which reject them themselves and still warn.
+    """
+    monkeypatch.setattr('anthropic._client.ANTHROPIC_API_VERSION', '2026-10-21')
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel('claude-sonnet-4-6', provider=provider, settings={'max_retries': 0})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await Agent(model).run('Hi', model_settings={'temperature': 0.5})
+
+    assert result.output == 'Ok.'
+    assert fake.sessions
+
+
 class Place(BaseModel):
     name: str
     country: str

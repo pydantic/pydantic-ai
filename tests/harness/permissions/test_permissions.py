@@ -682,6 +682,94 @@ class TestPermissions:
         """The defaults match a program named with a Windows suffix such as `.exe`, as rules do."""
         assert await _verdict(command, [], 'auto') == verdict
 
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('git -C sub clean -fd', 'ask'),
+            ('git -C sub reset --hard', 'ask'),
+            ('git -C sub push origin main', 'ask'),
+            ('git --no-pager push', 'ask'),
+            ('git -P clean -fd', 'ask'),
+            ('git -c core.pager=cat clean -fd', 'ask'),
+            ('git --work-tree=tree reset --hard', 'ask'),
+            ('git --work-tree tree clean -fd', 'ask'),
+            ('git --namespace ns push', 'ask'),
+            ('git --git-dir x push', 'ask'),
+            ('git --config-env x push', 'ask'),
+            ('git --attr-source x push', 'ask'),
+            ('git --shallow-file x push', 'ask'),
+            ('git --super-prefix x push', 'ask'),
+            ('git --bare push', 'ask'),
+            ('git --exec-path push', 'ask'),
+            ('git --help push', 'ask'),
+            ('git -C a -C b push', 'ask'),
+            ('git --no-pager -c core.pager=cat -C sub clean -fd', 'ask'),
+            ('git -C "sub dir" clean -fd', 'ask'),
+            ("git -C 'sub dir' push", 'ask'),
+            ('git -C sub\\ dir clean -fd', 'ask'),
+            ('git -C "a \\" b" push', 'ask'),
+            ('git -C C:\\repo\\ push', 'ask'),
+            ('git -C "C:\\my repo\\" clean', 'ask'),
+            ('GIT.EXE -C sub PUSH', 'ask'),
+            ('& "C:\\Program Files\\Git\\bin\\git.exe" -C sub push', 'ask'),
+            ('cd sub && git -C .. push', 'ask'),
+            ('git -C sub status', 'allow'),
+            ('git --no-pager log --oneline', 'allow'),
+            ('git --no-pager log push', 'allow'),
+            ('git -p stash push', 'allow'),
+            ('git -C push status', 'allow'),
+            ('git -C sub log --grep=push', 'allow'),
+            ('git -C sub commit -m push', 'allow'),
+            ('git --unknown value push', 'allow'),
+            ('ls .git -la push', 'allow'),
+            ('git -C sub; echo push', 'allow'),
+            ('git -C x; -c y push', 'allow'),
+            ('git -C x& -c y push', 'allow'),
+            ('git -C x| -c y push', 'allow'),
+            ('git -C x< -c y push', 'allow'),
+            ('git -C x> -c y push', 'allow'),
+            ('git -C sub"push', 'allow'),
+            ('git -C' + ' a\\ -c\\' * 20 + ' status', 'allow'),
+            ('git' + ' -c "a"' * 20 + ' status', 'allow'),
+            ('git' + ' -c git' * 20 + ' status', 'allow'),
+        ],
+    )
+    async def test_ask_commands_skip_git_global_options(self, command: str, verdict: str) -> None:
+        """`git -C sub push` runs `git push`, so the options before git's subcommand are skipped, with their values.
+
+        An option outside git's value-taking options takes no value, so `git --no-pager log push` is still a `git log`, and
+        `git --unknown value push` is not a push. The last three rows repeat an option whose value could be read more than
+        one way, or holds another `git`.
+        """
+        assert await _verdict(command, [], 'auto') == verdict
+
+    @pytest.mark.parametrize(
+        ('ask_commands', 'command', 'verdict'),
+        [
+            (['git commit'], 'git -C sub commit -m note', 'ask'),
+            (['\\bgit\\s+commit\\b'], 'git -C sub commit -m note', 'ask'),
+            (['\\bgit\\s+commit\\b'], 'git -C sub status', 'allow'),
+            (['\\bgit\\s+-C\\b'], 'git -C sub status', 'ask'),
+            (['\\brm\\b'], 'git -C sub push', 'allow'),
+            ([], 'git -C sub push', 'allow'),
+        ],
+    )
+    async def test_own_ask_commands_skip_git_global_options(
+        self, ask_commands: list[str], command: str, verdict: str
+    ) -> None:
+        """A caller's own patterns are searched for the same way, and a list without the git patterns asks about none."""
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': command})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_SHELL_TOOL],
+            capabilities=[Permissions('auto', ask_commands=ask_commands)],
+        )
+
+        result = await agent.run('go')
+
+        assert ('ask' if isinstance(result.output, DeferredToolRequests) else 'allow') == verdict
+
 
 def _run_command(command: str) -> str:
     return 'ran'
@@ -908,6 +996,24 @@ class _WindowsBackend:
         timeout: float | None = None,
     ) -> CommandResult:
         raise NotImplementedError
+
+
+class _WindowsRealpathBackend(_WindowsBackend):
+    """A `'windows'` workspace that records each path it follows symlinks in, and follows only `links`."""
+
+    def __init__(self, root: str | None, links: Mapping[str, str] | None = None) -> None:
+        self.root = root
+        self.links = links or {}
+        self.looked_up: list[str] = []
+
+    async def working_dir(self) -> str:
+        if self.root is None:
+            raise WorkspaceError('no working directory')
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        self.looked_up.append(path)
+        return self.links.get(path, path)
 
 
 class TestPermissionRules:
@@ -1934,6 +2040,82 @@ class TestProtectedPaths:
     ) -> None:
         person = await _protected_run(tmp_path, ('write_file', {'path': path, 'content': 'x'}), protected_paths=globs)
         assert bool(person.asked) is held
+
+    @pytest.mark.parametrize(
+        ('root', 'path', 'looked_up'),
+        [
+            ('C:\\project', '\\\\attacker.example\\share\\x', False),
+            ('C:\\project', '//attacker.example/share/x', False),
+            ('C:\\project', '\\\\?\\UNC\\attacker.example\\share\\x', False),
+            ('C:\\project', 'C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\?\\C:\\project\\notes.md', True),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\project\\x', False),
+            ('C:\\project', '\\\\?\\GLOBALROOT\\Device\\Mup\\attacker.example\\share\\x', False),
+            ('\\\\fileserver\\share\\project', '\\\\attacker.example\\share\\x', False),
+            ('\\\\fileserver\\share\\project', '\\\\FileServer\\Share\\project\\alias\\x', True),
+            ('\\\\fileserver\\share\\project', '\\\\?\\UNC\\fileserver\\share\\project\\alias\\x', True),
+            ('\\\\.\\UNC\\fileserver\\share\\project', '\\\\.\\UNC\\attacker.example\\share\\x', False),
+            (
+                '\\\\?\\GLOBALROOT\\Device\\Mup\\fs\\share',
+                '\\\\?\\GLOBALROOT\\Device\\Mup\\attacker.example\\s\\x',
+                False,
+            ),
+            (None, '\\\\fileserver\\share\\project\\x', False),
+        ],
+    )
+    async def test_a_write_to_another_windows_network_share_is_not_looked_up(
+        self, root: str | None, path: str, looked_up: bool
+    ) -> None:
+        """Looking up a share connects to it, which can send the user's credentials to its host.
+
+        Only a local drive or the drive the working directory is on, already in use, is looked up: a path anywhere
+        else, a device path that may reach a share included, isn't, and the write is held for a person instead, as
+        one that may change a protected path. A link into a protected path on the working directory's share is
+        still held.
+        """
+
+        def save(path: str, content: str) -> str:
+            return 'saved'
+
+        backend = _WindowsRealpathBackend(root)
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('save', {'path': path, 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
+            capabilities=[Permissions('auto', protected_paths=PROTECTED)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        assert bool(backend.looked_up) is looked_up
+        if looked_up:
+            assert result.output == 'saved'
+        else:
+            assert isinstance(result.output, DeferredToolRequests)
+            assert [request.person_only for request in permission_requests(result.output)] == [True]
+
+    @pytest.mark.parametrize('share', ['\\\\fileserver\\share', '\\\\?\\UNC\\fileserver\\share'])
+    async def test_a_link_into_a_protected_path_on_the_working_directorys_share_is_held(self, share: str) -> None:
+        root = '\\\\fileserver\\share\\project'
+        written = f'{share}\\project\\alias\\settings.json'
+        backend = _WindowsRealpathBackend(root, links={written: f'{root}\\.pax\\settings.json'})
+
+        def save(path: str, content: str) -> str:
+            raise NotImplementedError
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('save', {'path': written, 'content': 'x'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(save, tool_kind=WRITE_FILE_KIND)],
+            capabilities=[Permissions('auto', protected_paths=PROTECTED)],
+        )
+
+        result = await agent.run('go', workspace=Workspace(backend))
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [request.person_only for request in permission_requests(result.output)] == [True]
 
     @pytest.mark.parametrize(('path', 'held'), [('notes\x00.md', False), ('.pax/settings\x00.json', True)])
     async def test_a_write_path_holding_a_nul_is_checked_as_written(
@@ -4456,7 +4638,6 @@ class TestInheritedInDurableUnits:
         return SubAgentToolset[object](
             agents={'worker': SubAgent(worker)},
             forward_usage=False,
-            inherit_tools=False,
             shared_capabilities=[],
             event_stream_handler=None,
             tool_name='delegate_task',

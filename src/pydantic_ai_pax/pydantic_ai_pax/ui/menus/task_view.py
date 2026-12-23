@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness.sub_agents import DelegationTask, ParentMessagePart
+from pydantic_ai_harness.sub_agents._errors import error_summary_line
 from pydantic_ai_pax.config.input_bindings import key_label
 from pydantic_ai_pax.plugins import TaskInfo
 from pydantic_ai_pax.runtime.tasks import BackgroundToolRecord, Tasks, is_undelivered_report, task_tree
@@ -397,6 +398,12 @@ class TaskView:
             return
         info = row.info
         state = info.activity if info.status == 'running' else info.outcome
+        if (
+            info.status != 'running'
+            and info.outcome != 'ok'
+            and (summary := error_summary_line(terminal_text(row.task.error_summary or '')))
+        ):
+            state = f'{state}: {summary}'
         title = ' · '.join(filter(None, [info.agent, info.id[:8], info.model, state]))
         self.transcript.title = terminal_text(title, keep='')
         self._tail.show(
@@ -550,6 +557,12 @@ def _row_lines(row: InspectorRow, *, selected: bool, frame: str, width: int) -> 
         f'{theme.sgr(theme.MUTED)}{gap}{age}{_RESET}'
     )
     state = info.activity if running else info.outcome or info.status
+    if (
+        not running
+        and info.outcome != 'ok'
+        and (summary := error_summary_line(terminal_text(row.task.error_summary or ''), max_len=60))
+    ):
+        state = f'{state}: {summary}'
     mode = ' · bg' if running and info.background else ' · undelivered' if row.undelivered else ''
     tone = theme.sgr(theme.MUTED if running else theme.WARNING if row.undelivered else role)
     return head, f'{indent}    {tone}{terminal_text(state, keep="")}{mode}{_RESET}'

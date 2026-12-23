@@ -1166,8 +1166,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             return part.id
         return None
 
-    def _carries_thinking_in_user_turn(self, message: ModelResponse, part: ThinkingPart) -> bool:
-        if not part.content or not self.profile.get('mimics_assistant_message_formatting', False):
+    def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
+        if not part.content:
             return False
         send_back = self.profile.get('openai_chat_send_back_thinking_parts', 'auto')
         return send_back == 'tags' or (send_back == 'auto' and self._auto_thinking_field(part) is None)
@@ -1370,7 +1370,8 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         model_settings: ModelSettings | None = None,
     ) -> list[chat.ChatCompletionMessageParam]:
         """Just maps a `pydantic_ai.Message` to a `openai.types.ChatCompletionMessageParam`."""
-        messages = self._restore_response_scoped_tool_call_ids(messages)
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(self._restore_response_scoped_tool_call_ids(messages))
         profile = self.profile
         # DeepSeek-style APIs 400 on a tool-calling assistant turn that omits their thinking field while
         # the run is reasoning. A turn another model or provider produced, or one served with thinking off,

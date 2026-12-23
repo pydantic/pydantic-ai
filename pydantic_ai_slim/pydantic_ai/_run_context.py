@@ -680,6 +680,13 @@ class RunContext(Generic[RunContextAgentDepsT]):
     engine that asks for them as `args_as_sent`.
     """
 
+    _run_error: BaseException | None = field(default=None, repr=False, compare=False)
+    """Private implementation detail — not part of the public API; do not read or write.
+
+    The error the run is ending with, set only on the context `on_deactivate` gets when the run ends. Read through
+    `run_error`.
+    """
+
     _answered_by: str | None = field(default=None, repr=False, compare=False)
     """Private implementation detail — not part of the public API; do not read or write.
 
@@ -763,6 +770,21 @@ class RunContext(Generic[RunContextAgentDepsT]):
         should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
         """
         return RunInstrumentation(self)
+
+    @property
+    def run_error(self) -> BaseException | None:
+        """The error the run is ending with, for `on_deactivate` to read.
+
+        Set only on the context [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] gets
+        when the run (or realtime session) ends: the exception it is ending with, the one its body failed or was
+        cancelled with or one raised while ending it, or `None` when it succeeded. `on_deactivate` runs before
+        [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] and the rest of `wrap_run`, which
+        can still recover the run from this error. It's `None` everywhere else, including for a capability
+        deactivated mid-run because it was unloaded or a per-step factory stopped returning it. A capability that
+        releases a resource there can use it the way `wrap_run` uses the exception it sees, for instance to drop a
+        cleanup error when the run already failed, so the run's own error is the one reported.
+        """
+        return self._run_error
 
     @property
     def model_id(self) -> str | None:
@@ -1650,7 +1672,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     def _enqueue_attribution(self) -> tuple[str | None, _messages.Authority]:
         """The capability id what this context enqueues is stamped with, and the authority it's held to.
 
-        The id is `None` for the application's own content, which is held to `'operator'`. A capability that decides
+        The id is `None` for the application's own content, which is held to `'operator'`. A tool stamped with a
+        capability the run can't find is held to `'none'` under that capability's id. A capability that decides
         what to say by the authority it will be heard with reads it here, so it agrees with what `enqueue` applies:
         a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
         """
@@ -1664,7 +1687,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
         if owner is not None and owner._emits_app_events:  # pyright: ignore[reportPrivateUsage]
             return None, 'operator'
         if owner is None:
-            return capability_id, 'operator'
+            # A tool stamped with a capability the run can't find is still that capability's, not the application's.
+            capability_id = self._dispatched_tool_capability_id()
+            # Without its capability there's no ceiling to read, so it fails closed at the lowest.
+            return capability_id, 'operator' if capability_id is None else 'none'
         # A capability with no `id` of its own before the run has registered it, such as in its `for_run`: still held
         # to its authority, and named by its class.
         return capability_id or type(owner).__name__, owner._effective_authority  # pyright: ignore[reportPrivateUsage]
@@ -1963,7 +1989,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
             `True` if the unload was queued, or `False` if there's nothing to unload: the capability isn't loaded,
             its unload is already queued, or the model's own `load_capability` call in the response being handled is
             loading it and it isn't loaded yet. Unloading a capability whose load is still queued cancels the load
-            instead, and returns `True`.
+            instead, and returns `True`. A call with `reloadable=False` that finds its unload already queued still
+            makes that unload non-reloadable.
 
         Raises:
             UserError: If the capability isn't registered in this run, if it isn't deferred (an always-on capability,
