@@ -87,7 +87,7 @@ For receive-only agents that accept messages delivered by the host (for example 
 
 ## Multi-process and custom networks
 
-`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks and writable shared directories), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
+`SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks, group- or world-writable directories even with the sticky bit, such as `/tmp`, and files another user owns), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
 
 ```python
 from pydantic_ai import Agent
@@ -113,10 +113,6 @@ For multi-worker servers across machines (such as a Postgres-backed service) or 
 - `release(run_id, *, claim_token=None)` releases the claim and returns any unacknowledged messages to pending when `run_id` and `claim_token` still own the mailbox.
 
 Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimited) to bound how many peer messages enter a single model request.
-
-### Deprecations
-
-The older split types `PeerConnection`, `PeerInbox`, and `LocalPeerInbox`, along with `InMemoryPeerNetwork.join()`, `Peers(handle=...)`, and `Peers(network, inbox=...)`, are deprecated and emit `HarnessDeprecationWarning`. They will be removed in a future major release. Use `PeerNetwork`, `PeerEndpoint`, `Peers(network, address=...)`, and `SqlitePeerNetwork` instead.
 
 ### Wire format
 

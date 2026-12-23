@@ -10,14 +10,14 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import TypeVar
 
 import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai.agent import AgentRun
-from pydantic_ai.capabilities import AbstractCapability, Capability, SelectModel
+from pydantic_ai.capabilities import AbstractCapability, Capability, SelectModel, ValidatedToolArgs
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
@@ -62,8 +62,8 @@ class Guard(AbstractCapability[None]):
         return tool_defs
 
     async def before_tool_execute(
-        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
         self.seen.append(call.tool_call_id)
         return args
 
@@ -288,6 +288,7 @@ async def test_a_nested_call_dispatched_raw_after_a_load_is_refused_with_the_raw
     async def dispatch(ctx: RunContext[None]) -> str:
         """Dispatch a nested call, as code mode does."""
         assert holder['run'].load_capability('guard') is True
+        assert ctx.tool_manager is not None
         with pytest.raises(ModelRetry) as exc_info:
             await ctx.tool_manager.handle_call(_call('work', 'inner'), wrap_validation_errors=False)
         return str(exc_info.value)

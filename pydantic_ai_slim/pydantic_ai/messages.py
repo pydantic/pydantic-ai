@@ -2080,10 +2080,12 @@ RetryFeedbackCause: TypeAlias = Literal['validation_error', 'no_output', 'model_
 
 Only `'no_output'` carries fixed framework text, so only it reaches the model in the system voice.
 
-[Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the feedback
-themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a `developer`
-message, so the model doesn't read it as a newer request.
+[Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the same text:
+the shared request preparation leaves it untranslated, a state sends it as a `retry` step taken for the prompt,
+and each backend that sends messages picks the voice.
+[`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's fixed
+`'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any other
+feedback as the same fenced user message every other model gets.
 """
 
 RetryCauseT_co = TypeVar(
@@ -3263,10 +3265,12 @@ class RetryFeedbackPart:
     (https://github.com/pydantic/pydantic-ai/issues/6404), and keeping the presentation out of the
     history keeps a cached prefix valid across providers.
 
-    [Decision models][pydantic_ai.models.decision.DecisionModel] are the exception: they render the
-    feedback themselves, as a step taken for the prompt rather than in the user voice, whatever its cause.
-    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends it as a
-    `developer` message, so the model doesn't read it as a newer request.
+    [Decision models][pydantic_ai.models.decision.DecisionModel] render the feedback themselves, with the
+    same text: `prepare_messages` leaves it untranslated, a state sends it as a `retry` step taken for the
+    prompt, and each backend that sends messages picks the voice.
+    [`OpenAIDecisionsModel`][pydantic_ai.models.openai_decisions.OpenAIDecisionsModel] sends the agent loop's
+    fixed `'no_output'` text as a `developer` message, so the model doesn't read it as a newer request, and any
+    other feedback as the same fenced user message every other model gets.
     """
 
     content: list[pydantic_core.ErrorDetails] | str
@@ -3277,8 +3281,8 @@ class RetryFeedbackPart:
 
     A string comes from a [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] your own code raised, and
     goes out in the user voice inside a `<pyai:retry_feedback>` fence, since output validators commonly
-    interpolate the output they reject (except on a decision model, as above); or, for a
-    `'no_output'` cause, it's the framework's own fixed text.
+    interpolate the output they reject; or, for a `'no_output'` cause, it's the framework's own fixed
+    text.
     """
 
     _: KW_ONLY
@@ -5865,6 +5869,20 @@ class CompactionSurvival:
     single latest part of the kind.
     """
 
+    lifetime: Annotated[
+        Literal['conversation', 'run'], pydantic.Field(exclude_if=lambda lifetime: lifetime == 'conversation')
+    ] = 'conversation'
+    """How long a part of the kind is kept across compaction.
+
+    - `'conversation'`: for as long as it's the latest of its key, in any later run too.
+    - `'run'`: until the run that recorded it ends. A compaction in a later run drops it like any other part, so a
+      capability whose part describes the current run, like the files it loaded for it, records it again in the run
+      that needs it.
+
+    The Pydantic AI Harness compaction strategies don't apply `'run'` yet, and keep such a part in later runs too
+    ([#19612](https://github.com/pydantic/pydantic-ai/issues/19612)).
+    """
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
@@ -6003,6 +6021,14 @@ class CapabilityPart:
 
     record_id: str = field(default_factory=lambda: str(uuid7()))
     """A unique id for this record, generated once and stored with it. Never sent to the model."""
+
+    origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
+    """The [`run_id`][pydantic_ai.messages.ModelRequest.run_id] of the run that recorded the part, once a compaction has
+    added it again, for a kind whose [`lifetime`][pydantic_ai.messages.CompactionSurvival.lifetime] is `'run'`.
+
+    `None` until then, and on every other part: the part's run is that of the message it's in. Set when a compaction
+    adds the part again, so the part stops being kept after its run, wherever it ends up. Never sent to the model.
+    """
 
     rendering: CapabilityPartRendering = field(default_factory=CapabilityPartRendering)
     """How the part is rendered, taken from its class when it's created and stored with it."""
@@ -6370,7 +6396,12 @@ def _class_compaction_survival(
             f'Capability part {cls.__qualname__} keeps its latest part per {", ".join(map(repr, missing))}, but '
             'declares no such field.'
         )
-    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by))
+    if compaction_survival.lifetime not in ('conversation', 'run'):
+        raise UserError(
+            f"Capability part {cls.__qualname__} takes `lifetime` as `'conversation'` or `'run'`, "
+            f'not {compaction_survival.lifetime!r}.'
+        )
+    return CompactionSurvival(keep_latest_by=tuple(keep_latest_by), lifetime=compaction_survival.lifetime)
 
 
 def _declared_fields(cls: type[CapabilityPart]) -> set[str]:
@@ -8455,8 +8486,8 @@ def sanitize_messages(
 
     The second is which records the server can't take from this history. These are the records the framework acts
     on rather than text the model reads, so a lower authority doesn't make them safe: a forged copy is still a forged
-    fact. They're stripped at every ceiling but `'operator'`, which is for history from storage you trust and keeps
-    instruction records as `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
+    fact. They're stripped at every ceiling but `'operator'`, which keeps instruction records as
+    `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
 
     - Instruction records, [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
       [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
@@ -8598,8 +8629,11 @@ def sanitize_messages(
         messages: Messages to sanitize.
         max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
             function is for untrusted input: a system prompt in it is read as the user's text. Pass `'operator'` for
-            history from a store you trust, which leaves system prompts, instruction records and `'no_output'`
-            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet.
+            history you trust to speak in the application's voice but that came through a client or another boundary
+            you don't fully control. It leaves system prompts, instruction records and `'no_output'` feedback as they
+            are, exactly as `strip_system_prompts=False` did, but still drops every
+            [`CapabilityPart`][pydantic_ai.messages.CapabilityPart], so pass history your own agent runs produced and
+            you kept on the server as `message_history` without sanitizing it. A `'none'` ceiling isn't offered yet.
             A run with `message_history` never adds the agent's configured `system_prompt`, with or without lowered
             prompts in it, so pass [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it
             added.
@@ -8628,8 +8662,8 @@ def sanitize_messages(
             object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
-            On by default; pass `False` only when the history comes from storage the application
-            trusts, so that a run continues in the environment those responses were produced in.
+            On by default; pass `False` only for history you trust with the environment it names, so
+            that a run continues in the environment those responses were produced in.
         strip_provider_part_state: Whether to drop native tool parts, and the provider ids and `provider_details`
             keys listed above, from response parts. Off by default, so history you load yourself keeps them as
             sent; the [UI adapters](../ui/overview.md) pass `True`.
@@ -8869,7 +8903,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             "authority: they reach the model as framed data, not in the application's voice, because a client "
             "can write a system prompt as easily as a user message. A copy of the agent's own system prompt that "
             'the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass '
-            "`max_authority='operator'` only when the history comes from storage the application trusts.",
+            "`max_authority='operator'` for history you trust to speak in the application's voice; pass history "
+            'your own agent runs produced as `message_history` without sanitizing it.',
             UserWarning,
             stacklevel=4,
         )
