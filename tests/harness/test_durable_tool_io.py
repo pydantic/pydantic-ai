@@ -284,7 +284,7 @@ async def test_dbos_recovery_reports_the_same_shell_job(dbos: DBOS) -> None:
     assert status_path.exists()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         # real-wait: detached shell job writes side-effects.txt asynchronously
-        while '"exit_code"' not in status_path.read_text(encoding='utf-8'):
+        while json.loads(status_path.read_text(encoding='utf-8')).get('exit_code') is None:
             await anyio.sleep(0.01)  # pragma: lax no cover
     assert (_SHELL_DIRECTORY / 'side-effects.txt').read_text().splitlines() == ['one']
 

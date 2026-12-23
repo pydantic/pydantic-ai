@@ -2071,7 +2071,8 @@ async def test_dbos_agent_event_stream_handler_property_outside_workflow(dbos: D
 
 
 @pytest.mark.subprocess(
-    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
 )
 async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, dbos: DBOS) -> None:
     """Verify that wrapper-level caching is skipped when cache_tools=False.
@@ -2111,7 +2112,8 @@ async def test_mcp_tools_not_cached_when_disabled(allow_model_requests: None, db
 
 # Test sequential tool call works
 @pytest.mark.subprocess(
-    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
 )
 async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbos: DBOS) -> None:
     # Set a workflow ID for testing list steps
@@ -2154,7 +2156,8 @@ async def test_complex_agent_run_sequential_tool(allow_model_requests: None, dbo
 
 
 @pytest.mark.subprocess(
-    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+    reason="starts `tests.mcp_server` over stdio unless an earlier test left `complex_agent`'s server running",
+    conditional=True,
 )
 async def test_multiple_agents(allow_model_requests: None, dbos: DBOS):
     """Test that multiple agents can run in a DBOS workflow."""

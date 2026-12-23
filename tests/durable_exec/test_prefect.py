@@ -1614,7 +1614,8 @@ async def test_complex_agent_run_in_flow(allow_model_requests: None, capfire: Ca
 
 
 @pytest.mark.subprocess(
-    reason='runs MCP server over stdio to keep FastMCP 3 in-process OTel spans out of the Logfire snapshot'
+    reason="runs `complex_agent`'s stdio `tests.mcp_server` transport",
+    conditional=True,
 )
 async def test_multiple_agents(allow_model_requests: None) -> None:
     """Test that multiple agents can run in a Prefect flow."""
