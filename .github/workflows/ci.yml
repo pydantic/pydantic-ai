@@ -1132,7 +1132,8 @@ jobs:
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=6
             # 3.11 runs 12 shards and 3.14 runs 8; the other versions run 6. `fetch` skips a run that has
-            # not uploaded all of them (falling back to the largest completed contiguous run during transitions).
+            # not uploaded all of them (falling back to the newest completed successful contiguous run
+            # covering the most test modules during transitions).
             if [[ "$python" == 3.11 ]]; then all_extras_shards=12; fi
             if [[ "$python" == 3.14 ]]; then all_extras_shards=8; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
