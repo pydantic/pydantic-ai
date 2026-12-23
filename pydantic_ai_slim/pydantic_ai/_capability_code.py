@@ -15,7 +15,7 @@ A conversation a capability holds with a model of its own, through an agent run 
 makes, belongs to that capability (`conversation_owner`): there, a system prompt its own code built is the
 conversation's system prompt, and goes out as one. The part keeps its source, so the same part spliced into a
 conversation the capability doesn't own is framed data there. The user content the capability passes into its
-conversation, such as a task, goes out as given: holding it to the capability's authority is a follow-up.
+conversation, such as a task, goes out as given: holding it to the capability's authority is a follow-up (#19945).
 
 A capability with no `id` owns no conversation: the key a run gives it differs every run, so a conversation resumed in
 a later run couldn't be recognized as the same capability's, and would be sent differently. Where the run's key for it
