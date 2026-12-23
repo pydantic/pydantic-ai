@@ -383,8 +383,9 @@ def test_other_login_blanks_what_core_blanks() -> None:
         from pydantic_ai.providers._claude_agent_sessions import _ENV  # pyright: ignore[reportPrivateUsage]
     if not sdk_available():
         pytest.skip('Claude Agent SDK not installed')  # pragma: lax no cover
-    core = {name for name, value in _ENV.items() if value == ''}
-    assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]
+    # Only a job with the Claude Agent SDK installed gets here, and a pull request's CI can skip that job.
+    core = {name for name, value in _ENV.items() if value == ''}  # pragma: lax no cover
+    assert set(claude_code._OTHER_LOGIN) == core  # pyright: ignore[reportPrivateUsage]  # pragma: lax no cover
 
 
 def test_add_sdk_path_puts_sdk_dir_last_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

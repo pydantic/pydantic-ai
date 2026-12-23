@@ -8413,7 +8413,11 @@ def _tool_change_of_load(
         return None
     if record.unloaded:
         return _messages.ToolAvailabilityDeltaPart(tools_removed=names)
-    return _messages.ToolAvailabilityDeltaPart(tools_added=names, tool_call_id=record.tool_call_id)
+    return _messages.ToolAvailabilityDeltaPart(
+        tools_added=names,
+        _private_tools=[name for name in names if tool_defs[name].ui_visibility == 'private'],
+        tool_call_id=record.tool_call_id,
+    )
 
 
 _PartT = TypeVar('_PartT', bound=_messages.ModelRequestPart)
