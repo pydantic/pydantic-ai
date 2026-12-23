@@ -1383,6 +1383,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 )
                 yielded = True
 
+            streamed_result: StreamedRunResult[AgentDepsT, OutputDataT] | None = None
             first_node = agent_run.next_node  # start with the first node
             assert isinstance(first_node, _agent_graph.UserPromptNode)  # the first node should be a user prompt node
             node: _agent_graph.AgentNode[Any, Any] = first_node
@@ -1401,52 +1402,57 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     node = await cap.before_node_run(run_ctx, node=node)
 
                 if self.is_model_request_node(node):
-                    async with node.stream(graph_ctx) as stream:
-                        # The result is handed out at the first attempt's final result, so no other attempt's stream
-                        # can follow a rejected response, until the result can restart on it.
-                        stream._reattempts = False  # pyright: ignore[reportPrivateUsage]
-                        # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
-                        # final result without hiding later events from capabilities: the rest of the stream still
-                        # flows through them as it's consumed.
-                        cut = _FinalResultCut(cap, run_ctx)
-                        truncated = cut.events(stream)
-                        # Drains after the handler (same as the `run()` path) so the response is fully built.
-                        await self._hand_events_to(
-                            event_stream_handler, run_ctx, truncated, graph_ctx.deps.step_context_values
-                        )
-
-                        if cut.final_result_event is not None:
-                            final_result = FinalResult(
-                                None, cut.final_result_event.tool_name, cut.final_result_event.tool_call_id
+                    try:
+                        async with node.stream(graph_ctx) as stream:
+                            # The result is handed out at the first attempt's final result, so no other attempt's stream
+                            # can follow a rejected response, until the result can restart on it.
+                            stream._reattempts = False  # pyright: ignore[reportPrivateUsage]
+                            # `node.stream()` applies the capability chain, so `cut` truncates the handler's view at the
+                            # final result without hiding later events from capabilities: the rest of the stream still
+                            # flows through them as it's consumed.
+                            cut = _FinalResultCut(cap, run_ctx)
+                            truncated = cut.events(stream)
+                            # Drains after the handler (same as the `run()` path) so the response is fully built.
+                            await self._hand_events_to(
+                                event_stream_handler, run_ctx, truncated, graph_ctx.deps.step_context_values
                             )
-                            yielded = True
 
-                            messages = graph_ctx.state.message_history.copy()
-                            streamed_result = StreamedRunResult(
-                                messages,
-                                graph_ctx.deps.new_message_index,
-                                stream,
-                                functools.partial(
-                                    self._complete_streamed_run,
-                                    agent_run,
-                                    graph_ctx,
-                                    stream,
+                            if cut.final_result_event is not None:
+                                final_result = FinalResult(
+                                    None, cut.final_result_event.tool_name, cut.final_result_event.tool_call_id
+                                )
+                                yielded = True
+
+                                messages = graph_ctx.state.message_history.copy()
+                                streamed_result = StreamedRunResult(
                                     messages,
-                                    final_result,
-                                    event_stream_handler,
-                                ),
-                                compactions=graph_ctx.state.compactions,
-                            )
-                            streamed_result._settled_from = (  # pyright: ignore[reportPrivateUsage]
-                                graph_ctx.state,
-                                len(messages),
-                            )
-                            yield streamed_result
-                            # Note: wrap_node_run/after_node_run are intentionally skipped here.
-                            # before_node_run fired above; on_complete() later runs
-                            # SetFinalResult(...) through the full node lifecycle, which fires it
-                            # for SetFinalResult, but not for this ModelRequestNode.
-                            break
+                                    graph_ctx.deps.new_message_index,
+                                    stream,
+                                    functools.partial(
+                                        self._complete_streamed_run,
+                                        agent_run,
+                                        graph_ctx,
+                                        stream,
+                                        messages,
+                                        final_result,
+                                        event_stream_handler,
+                                    ),
+                                    compactions=graph_ctx.state.compactions,
+                                )
+                                streamed_result._settled_from = (  # pyright: ignore[reportPrivateUsage]
+                                    graph_ctx.state,
+                                    len(messages),
+                                )
+                                yield streamed_result
+                                # Note: wrap_node_run/after_node_run are intentionally skipped here.
+                                # before_node_run fired above; on_complete() later runs
+                                # SetFinalResult(...) through the full node lifecycle, which fires it
+                                # for SetFinalResult, but not for this ModelRequestNode.
+                                break
+                    finally:
+                        # The model-request stream has exited by now, so the graph has committed the streamed
+                        # response to the run's history; a settled result first read from now on keeps it.
+                        self._mark_stream_exited(streamed_result)
                 elif self.is_call_tools_node(node):
                     async with node.stream(agent_run.ctx) as stream:
                         # Drains after the handler, same as the `ModelRequestNode` branch above, so the
@@ -2455,6 +2461,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # after the stream snapshotted it. The final response itself is only recorded once
         # this node finishes, so the stream still adds it on top of the refreshed snapshot.
         stream._refresh_initial_run_ctx_usage()  # pyright: ignore[reportPrivateUsage]
+
+    @staticmethod
+    def _mark_stream_exited(streamed_result: StreamedRunResult[Any, Any] | None) -> None:
+        """Mark a streamed result's model-request stream as exited, which commits its response to the run's history."""
+        if streamed_result is not None:
+            streamed_result._stream_exited = True  # pyright: ignore[reportPrivateUsage]
 
     def _retried_after_streaming(self, node: _agent_graph.AgentNode[Any, Any]) -> bool:
         """Whether a model request hook rejected the response `run_stream()` streamed with `ModelRetry`."""

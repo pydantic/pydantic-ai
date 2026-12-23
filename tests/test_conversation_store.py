@@ -641,19 +641,41 @@ def _trimming_agent(model: _LookUp) -> Agent[None, str]:
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 @pytest.mark.parametrize('output_type', [str, int])
+@pytest.mark.parametrize('read_inside', [True, False])
 async def test_a_streamed_run_ending_on_its_streamed_response_keeps_what_a_capability_trims(
-    output_type: type[Any],
+    output_type: type[Any], read_inside: bool
 ) -> None:
-    """`run_stream()` builds the settled result from its own copy of the history, which still gets the full history."""
+    """`run_stream()` builds the settled result from its own copy of the history, which still gets the full history.
+
+    Reading `stream.result` for the first time inside the `run_stream()` block keeps the final response too,
+    not only reading it after the block exits.
+    """
     agent = Agent(TestModel(), output_type=output_type, capabilities=[ProcessHistory(lambda messages: messages[-1:])])
     conversation = (await agent.run('one')).conversation
-    expected = (await agent.run('two', conversation=conversation)).conversation.messages
+    expected_run = await agent.run('two', conversation=conversation)
+    expected = expected_run.conversation.messages
 
-    async with agent.run_stream('two', conversation=conversation) as stream:
-        await stream.get_output()
+    if read_inside:
+        async with agent.run_stream('two', conversation=conversation) as stream:
+            await stream.get_output()
+            expected_parts = [part for message in copy.deepcopy(stream.new_messages()) for part in message.parts]
+            settled = stream.result
+    else:
+        async with agent.run_stream('two', conversation=conversation) as stream:
+            await stream.get_output()
+        expected_parts = [part for message in copy.deepcopy(stream.new_messages()) for part in message.parts]
+        settled = stream.result
 
     assert len(stream.all_messages()) < len(expected)
-    assert conversation_view(stream.result.conversation.messages) == conversation_view(expected)
+    assert settled.output == expected_run.output
+    assert conversation_view(settled.conversation.messages) == conversation_view(expected)
+
+    store = InMemoryConversationStore()
+    await store.save(settled)
+    loaded = await store.load(settled.conversation_id)
+    assert loaded is not None
+    actual_parts = [part for message in loaded.messages for part in message.parts]
+    assert actual_parts[-len(expected_parts) :] == expected_parts
 
 
 @pytest.mark.parametrize('output_type', [str, int])
