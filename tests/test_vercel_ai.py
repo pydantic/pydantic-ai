@@ -18619,6 +18619,8 @@ async def test_rejected_response_answers_its_tool_calls(sdk_version: Literal[5, 
     On SDK v6 each gets a `tool-input-error`. SDK v5 has no `tool-input-error`, and announcing the call to answer it
     would have the client run it through `onToolCall`, so on v5 it stays unannounced.
     https://github.com/pydantic/pydantic-ai/issues/13260
+
+    Not a VCR test: the rejection is raised by the test capability, which no provider recording produces.
     """
     agent = Agent(
         FunctionModel(stream_function=_call_tool_then_answer), deps_type=type(None), capabilities=[_RejectToolCalls()]

@@ -1217,6 +1217,8 @@ async def test_event_stream_response_boundary_hooks():
     """`ModelResponseStartEvent` and `ModelResponseEndEvent` dispatch to no-op hooks that subclasses can override.
 
     The end comes after the stream closed what the response left open, here its interrupted text part.
+
+    Not a VCR test: the events are built by hand, as no provider emits an interrupted response on demand.
     """
     origin = ModelResponseOrigin(run_id='run', run_step=1)
 
@@ -1329,7 +1331,10 @@ async def test_event_stream_ignores_a_stale_end_of_a_superseded_execution():
 
 
 async def test_event_stream_response_start_closes_the_open_part_and_response_of_the_previous_one():
-    """A response that starts before the previous one ended closes its open part, then its response turn."""
+    """A response that starts before the previous one ended closes its open part, then its response turn.
+
+    Not a VCR test: the events are built by hand, as no provider starts a response before the last one ends.
+    """
     origin = ModelResponseOrigin(run_id='run', run_step=1)
 
     async def event_generator():
@@ -1359,7 +1364,10 @@ async def test_event_stream_response_start_closes_the_open_part_and_response_of_
 
 
 async def test_event_stream_rejected_response_ends_the_part_it_left_open():
-    """A rejection that arrives mid-part ends the part before its turn does."""
+    """A rejection that arrives mid-part ends the part before its turn does.
+
+    Not a VCR test: the events are built by hand, as no provider emits a rejection mid-part on demand.
+    """
     rejected_text = TextPart(content='Hel')
 
     async def event_generator():
@@ -1388,7 +1396,10 @@ async def test_event_stream_rejected_response_ends_the_part_it_left_open():
 
 
 async def test_event_stream_error_leaves_a_private_output_call_unanswered():
-    """A stream that errors after its final result named a `'private'` output call has nothing to close for it."""
+    """A stream that errors after its final result named a `'private'` output call has nothing to close for it.
+
+    Not a VCR test: the events are built by hand, as no provider emits a mid-stream error after an output call on demand.
+    """
 
     async def event_generator() -> AsyncIterator[NativeEvent]:
         yield FinalResultEvent(tool_name='final_result', tool_call_id='private_call')
@@ -1413,6 +1424,8 @@ async def test_event_stream_response_end_hides_private_tool_calls_from_the_respo
 
     A `'private'` call is left out of it, as it is left out of the part events, so an adapter serializing the
     response can't send the client what the part hooks hid.
+
+    Not a VCR test: the events are built by hand, as no provider emits a `'private'` tool call on demand.
     """
     origin = ModelResponseOrigin(run_id='run', run_step=1)
     private_call = ToolCallPart('secret', {'key': 'k'}, tool_call_id='call_1', ui_visibility='private')

@@ -1586,6 +1586,11 @@ def _get_usage_checking_stream_response(
         async def _usage_checking_iterator():
             try:
                 async for item in events:
+                    if isinstance(item, _messages.ModelResponseStartEvent | _messages.ModelResponseEndEvent):
+                        # A response's boundaries aren't model output: a limit its last usage report exceeds is
+                        # enforced once the response completes, as before they were streamed.
+                        yield item
+                        continue
                     # Omitted usage is warned about once the response completes, not on every event.
                     limits._check_token_limits(get_usage())  # pyright: ignore[reportPrivateUsage]
                     # A resumed response's input tokens take a merge to read, so only pay for it when the limit is set.

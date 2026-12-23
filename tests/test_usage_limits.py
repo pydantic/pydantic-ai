@@ -2257,8 +2257,7 @@ async def test_per_request_input_tokens_limit_stops_a_wrap_model_request_retry_u
             self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
             await handler(request_context)
-            # The handler raises the usage limit, so the retry it would ask for is never reached.
-            raise ModelRetry('try again')  # pragma: no cover
+            raise ModelRetry('try again')
 
     model = _UsageAfterLastEventModel()
     agent = Agent(model, output_type=BinaryImage, capabilities=[RetryEveryResponse()])
