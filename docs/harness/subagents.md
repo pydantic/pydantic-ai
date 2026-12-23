@@ -142,7 +142,7 @@ orchestrator = Agent(
 | `on_model_error` | What the parent gets when the child fails with a soft model error: `'retry'` raises a parent `ModelRetry`, `'return'` returns the error and the steering message as a normal tool result. Unset means `'return'`, with the `on_failure` message alone, when `on_failure` is set, and `'retry'` otherwise. |
 | `contain_errors` | Whether an unexpected crash in this delegate returns to the parent as a bounded `ModelRetry` instead of aborting the parent run. Unset inherits `SubAgents(contain_errors=...)` (off). |
 | `keep_partial_output` | Whether a child stopped by `timeout` or its own `usage_limits` passes its last text response to the parent. Off by default. |
-| `read_only` | Wrap the child's workspace in `ReadOnlyWorkspace`, which refuses commands and file changes through the workspace API: the parent's workspace, or, when the parent has none, the one the delegate's own capability supplies. Off by default. |
+| `read_only` | Wrap the child's workspace in `ReadOnlyWorkspace`, which refuses commands and file changes through the workspace API: the parent's workspace, or, when the parent has none, the one the delegate's own capability supplies. Under durable execution that capability must be read-only itself, such as `LocalWorkspace(..., read_only=True)`, since a durable unit rebuilds the workspace from it; otherwise the run is refused. Off by default. |
 
 ### `max_calls` and other capabilities' hooks
 

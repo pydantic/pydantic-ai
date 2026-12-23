@@ -26,7 +26,13 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DurableTraits, HookTimeoutError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    HookTimeoutError,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -290,9 +296,17 @@ class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
 
     Added when the parent has no workspace to hand the delegate: an unattached workspace passed to a run leaves it to
     the agent's own workspace capability, which this wraps once it's selected.
+
+    Under durable execution, a durable unit rebuilds the workspace from the capabilities the agent is built with,
+    which don't include this one, so the wrapper wouldn't reach a tool running in one. Ordered inside the durability
+    capability, it wraps the workspace before the durability checks it against those capabilities, which refuses the
+    run unless the delegate's own workspace capability is read-only already.
     """
 
     _telemetry_internal = True
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost', wrapped_by=(BaseDurabilityCapability,))
 
     def _prepare_workspace(self, ctx: RunContext[Any], workspace: Workspace, *, explicit: bool) -> Workspace:
         return ReadOnlyWorkspace(workspace) if workspace.attached and not workspace.read_only else workspace
