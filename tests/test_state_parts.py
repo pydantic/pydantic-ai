@@ -4862,7 +4862,7 @@ async def test_the_applications_own_statement_replaces_one_it_made_with_more_aut
         agent: Agent[None, str] = Agent(FunctionModel(respond))
 
         @agent.tool
-        def state_ui(ctx: RunContext[None]) -> str:
+        def state_ui(ctx: RunContext[Any]) -> str:
             for part in parts:
                 ctx.enqueue(part)
             return 'stated'
