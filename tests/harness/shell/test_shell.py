@@ -870,6 +870,13 @@ class TestCompletedRunCwd:
         assert saved == [1]
         assert len(list(state_dir.iterdir())) == left
 
+    def test_persisting_the_directory_declares_its_replay_patch_for_the_run_to_ask_as_it_starts(self) -> None:
+        """A durable engine asks a patch first at the same point of every run, so the declaration is pinned here."""
+        assert Shell[None](persist_cwd=True).durable_traits().deferred_replay_patches == (
+            'pydantic_ai_harness:shell_clear_cwd_on_deactivate',
+        )
+        assert Shell[None]().durable_traits().deferred_replay_patches == ()
+
     async def test_a_failed_run_keeps_the_saved_directory_of_a_copy_loaded_mid_run(self, shell_dir: Path) -> None:
         """As for an always-on copy, a worker taking over the run may still need it. Not a VCR test: scripted model."""
         agent = Agent(
