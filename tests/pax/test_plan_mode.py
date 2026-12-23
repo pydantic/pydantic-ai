@@ -17,6 +17,7 @@ from rich.console import Console
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, PrefixTools
 from pydantic_ai.messages import (
+    InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
@@ -156,12 +157,22 @@ async def test_plan_mode_off_by_default_and_command_toggles(tmp_path: Path) -> N
     assert 'write_plan' not in seen_tools[0]
     requests = [msg for msg in result.all_messages() if isinstance(msg, ModelRequest)]
     assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (req.instructions or '') for req in requests)
+    # Plan mode's instruction block, under its id now and the one earlier versions used.
+    plan_baselines = [
+        ip
+        for req in requests
+        for part in req.parts
+        if isinstance(part, InstructionBaselinePart)
+        for ip in part.instructions
+        if str(ip.id) in ('capability:plan_mode', 'capability:plan_mode:mode')
+    ]
     plan_deltas = [
         part
         for req in requests
         for part in req.parts
         if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode'
     ]
+    assert plan_baselines == []
     assert plan_deltas == []
 
     # `/plan` subcommands, toggling, completions, and invalid args.

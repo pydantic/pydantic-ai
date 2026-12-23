@@ -468,6 +468,41 @@ async def test_write_plan_runs_before_exit_plan_mode_in_same_response(tmp_path: 
     assert items_at_approval == [1]
 
 
+async def test_bundled_planning_stays_on_after_the_plan_is_approved(tmp_path: Path) -> None:
+    """Approving unloads only the guard: the `Planning` a default `PlanMode` bundles keeps its tools."""
+
+    async def approver(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    seen_tools: list[set[str]] = []
+    queue = [
+        (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'Step 1'}),
+        ('write_plan', {'items': [{'id': '1', 'content': 'Step 1', 'status': 'in_progress'}]}),
+    ]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_tools.append({tool.name for tool in info.function_tools})
+        if queue:
+            name, args = queue.pop(0)
+            return ModelResponse(parts=[ToolCallPart(name, args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), PlanMode(), HandleDeferredToolCalls(plan_approval_ask(approver))],
+    )
+    result = await agent.run('plan')
+    assert [part.outcome for part in _returns(result.all_messages())] == ['success', 'success']
+    assert _plan_mode_records(result.all_messages()) == [_LOADED, _UNLOADED]
+    assert {'read_plan', 'write_plan'} <= seen_tools[0]
+    # The request after the approval still offers the planning tools, and the model's `write_plan` call runs.
+    assert {'read_plan', 'write_plan'} <= seen_tools[1]
+    assert 'write_plan' in seen_tools[2]
+
+
 async def test_planning_merges_with_existing_planning_store(tmp_path: Path) -> None:
     store = InMemoryPlanStore()
     agent = Agent(
