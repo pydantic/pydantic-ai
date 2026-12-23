@@ -7,7 +7,7 @@ import inspect
 import json
 import re
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
@@ -434,7 +434,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         if record.results_pending:
             _record_results(record.steps[-1], request_context.messages)
             record.results_pending = False
-        loop = self._detect(record.steps[record.counted_steps :])
+        loop = self._detect(record.steps[record.counted_steps :], record.offered_tool_names)
         if loop is not None:
             record.counted_steps = len(record.steps)
             await self._act(ctx, loop)
@@ -621,6 +621,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
         count = check.calls[fingerprint]
         if count >= threshold:
             check.calls[fingerprint] = 0
+            tool = _tool_reference(part.tool_name, self._record(ctx).offered_tool_names)
             loops.append(
                 DetectedLoop(
                     pattern='repeated_parallel_call',
@@ -629,7 +630,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     window=check.call_count,
                     fingerprints=(fingerprint,),
                     message=(
-                        f'You called {self._tool_reference(part.tool_name)} with the same arguments {count} times '
+                        f'You called {tool} with the same arguments {count} times '
                         f'in one response, which is not making progress. {_CHANGE_APPROACH}'
                     ),
                 )
@@ -652,19 +653,21 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             return None
         # The passages that formed the loop are not counted again.
         part.text = ''
-        tool = None if part.tool_name is None else self._tool_reference(part.tool_name)
+        offered = self._record(ctx).offered_tool_names
+        tool = None if part.tool_name is None else _tool_reference(part.tool_name, offered)
         return _in_part_loop(part, repetition, tool=tool, window=len(sample.text))
 
-    def _detect(self, steps: Sequence[_Step]) -> DetectedLoop | None:
+    def _detect(self, steps: Sequence[_Step], offered: Collection[str]) -> DetectedLoop | None:
+        """The first loop across `steps`, naming only the tools in `offered`, the ones the run offered."""
         recent = [call for step in steps for call in step.calls][-self.window :]
         return (
-            self._repeated_result(recent)
-            or self._alternating_calls(recent)
-            or self._repeated_call(recent)
+            self._repeated_result(recent, offered)
+            or self._alternating_calls(recent, offered)
+            or self._repeated_call(recent, offered)
             or self._repeated_text(steps)
         )
 
-    def _repeated_result(self, recent: Sequence[_Call]) -> DetectedLoop | None:
+    def _repeated_result(self, recent: Sequence[_Call], offered: Collection[str]) -> DetectedLoop | None:
         threshold = self.repeated_result_threshold
         if threshold is None:
             return None
@@ -683,14 +686,14 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
                     window=len(recent),
                     fingerprints=(call.fingerprint,),
                     message=(
-                        f'Your last {streak} calls to {self._tool_reference(call.tool_name)} used the same arguments '
-                        f'and returned the same result, so calling it again will not change the outcome. '
+                        f'Your last {streak} calls to {_tool_reference(call.tool_name, offered)} used the same '
+                        f'arguments and returned the same result, so calling it again will not change the outcome. '
                         f'{_CHANGE_APPROACH}'
                     ),
                 )
         return None
 
-    def _alternating_calls(self, recent: Sequence[_Call]) -> DetectedLoop | None:
+    def _alternating_calls(self, recent: Sequence[_Call], offered: Collection[str]) -> DetectedLoop | None:
         cycles = self.alternating_calls_threshold
         if cycles is None or len(recent) < cycles * 2:
             return None
@@ -701,7 +704,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             call.fingerprint != expected[index % 2] for index, call in enumerate(tail)
         ):
             return None
-        first_name, second_name = self._tool_reference(first.tool_name), self._tool_reference(second.tool_name)
+        first_name, second_name = _tool_reference(first.tool_name, offered), _tool_reference(second.tool_name, offered)
         if first_name == second_name == _UNOFFERED_TOOL and first.tool_name != second.tool_name:
             calls = "alternated between the same calls to two tools this run doesn't offer"
         elif first_name == second_name:
@@ -717,7 +720,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             message=f'You have {calls} {cycles} times without making progress. {_CHANGE_APPROACH}',
         )
 
-    def _repeated_call(self, recent: Sequence[_Call]) -> DetectedLoop | None:
+    def _repeated_call(self, recent: Sequence[_Call], offered: Collection[str]) -> DetectedLoop | None:
         threshold = self.repeated_call_threshold
         if threshold is None or not recent:
             return None
@@ -732,7 +735,7 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             window=len(recent),
             fingerprints=(fingerprint,),
             message=(
-                f'You have called {self._tool_reference(tool_name)} with the same arguments {count} times in your '
+                f'You have called {_tool_reference(tool_name, offered)} with the same arguments {count} times in your '
                 f'last {len(recent)} tool calls, which is not making progress. {_CHANGE_APPROACH}'
             ),
         )
@@ -787,12 +790,6 @@ class DetectLoops(AbstractCapability[AgentDepsT]):
             # Rejecting the response makes the request again, and the nudge joins that request only: the response
             # that looped is gone, so the loop doesn't build up in history the way a loop across responses does.
             raise ModelRetry(_REJECTED)
-
-    def _tool_reference(self, tool_name: str) -> str:
-        """How a nudge refers to a tool: by name if the run offered it, otherwise generically, as it's model output."""
-        if tool_name in self._offered_tool_names:
-            return f'`{_model_facing(tool_name)}`'
-        return _UNOFFERED_TOOL
 
     def _trace(self, ctx: RunContext[AgentDepsT], loop: DetectedLoop) -> None:
         action = self.action
@@ -862,6 +859,13 @@ def _call_keys(response: ModelResponse) -> list[tuple[str, str, str]]:
 def _call_fingerprint(part: ToolCallPart) -> str:
     """A hash of a tool call's name and canonical arguments."""
     return _digest(_canonical([part.tool_name, part.args_as_dict()]))
+
+
+def _tool_reference(tool_name: str, offered: Collection[str]) -> str:
+    """How a nudge refers to a tool: by name if the run `offered` it, otherwise generically, as it's model output."""
+    if tool_name in offered:
+        return f'`{_model_facing(tool_name)}`'
+    return _UNOFFERED_TOOL
 
 
 def _record_results(step: _Step, messages: Sequence[ModelMessage]) -> None:
