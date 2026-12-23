@@ -1,5 +1,0 @@
-{
-  "against": "v2.83.0",
-  "reason": "Pax 0.x: carries forward the `DEFAULT_PLUGINS` waiver from #18887 (removing the built-in Playwright `browser` plugin, renaming `cdp_browser` to `browser`, and adding opt-in `freehand`) and adds the opt-in `peers` built-in plugin (`enabled=False`) to `DEFAULT_PLUGINS`. Existing users' default enabled plugins are unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19565"
-}
