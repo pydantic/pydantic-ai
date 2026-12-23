@@ -12,7 +12,7 @@ _BIDI_CONTROLS = frozenset('\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u20
 
 
 def clipboard_text(text: str) -> str:
-    """`text` with control characters other than newline and tab, and bidi controls, shown as `\\xNN` escapes.
+    r"""`text` with control characters other than newline and tab, and bidi controls, shown as `\xNN` escapes.
 
     These could end a bracketed paste or hide what a paste runs. Every other character, separators like a no-break
     space included, is copied as it is.
