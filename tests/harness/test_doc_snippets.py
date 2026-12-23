@@ -38,11 +38,11 @@ import os
 import re
 import subprocess
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from functools import cache
 from pathlib import Path
 
 import pytest
-from _pytest.mark import ParameterSet
 from pytest_examples import CodeExample, find_examples
 from ruff.__main__ import find_ruff_bin
 
@@ -159,32 +159,43 @@ def _snippet_problem(source: str) -> str | None:
     return None
 
 
-def _doc_snippets() -> Iterable[ParameterSet]:
+@cache
+def _doc_snippets() -> tuple[CodeExample, ...]:
     # `find_examples` yields only Python fenced blocks and wants paths relative to
     # the cwd, so pin it to the repo root (matches `test_skill_examples.py`).
     os.chdir(_ROOT)
     readmes = sorted(str(p.relative_to(_ROOT)) for p in _ROOT.glob(f'src/{_HARNESS}/{_HARNESS}/**/README.md'))
-    for ex in find_examples(*readmes, 'docs/harness'):
-        yield pytest.param(ex, id=f'{ex.path}:{ex.start_line}')
+    return tuple(find_examples(*readmes, 'docs/harness'))
 
 
-@pytest.mark.parametrize('example', list(_doc_snippets()))
-def test_doc_snippet_valid(example: CodeExample) -> None:
-    if example.prefix_settings().get('test', '').startswith('skip'):
-        pytest.skip('illustrative signature block; not runnable Python')
-    problem = _snippet_problem(example.source)
-    assert problem is None, (
-        f'{example.path}:{example.start_line} {problem}. '
-        'Fix the snippet, or mark the fence `{test="skip"}` if it is illustrative signature pseudo-code.'
-    )
+def _doc_snippets_by_path() -> list[tuple[Path, tuple[CodeExample, ...]]]:
+    by_path: dict[Path, list[CodeExample]] = {}
+    for example in _doc_snippets():
+        by_path.setdefault(example.path, []).append(example)
+    return [(path, tuple(examples)) for path, examples in by_path.items()]
+
+
+@pytest.mark.parametrize('path,examples', _doc_snippets_by_path(), ids=lambda v: str(v) if isinstance(v, Path) else '')
+def test_doc_snippets_valid(path: Path, examples: tuple[CodeExample, ...]) -> None:
+    failures: list[str] = []
+    for example in examples:
+        if example.prefix_settings().get('test', '').startswith('skip'):
+            continue
+        if problem := _snippet_problem(example.source):  # pragma: no cover
+            failures.append(
+                f'{path}:{example.start_line} {problem}. '
+                'Fix the snippet, or mark the fence `{test="skip"}` if it is illustrative signature pseudo-code.'
+            )
+    assert not failures, '\n'.join(failures)
 
 
 def test_doc_snippets_discovered() -> None:
     # Guard against a discovery break silently making the check vacuous.
-    assert sum(1 for _ in _doc_snippets()) >= 100
+    assert len(_doc_snippets()) >= 100
 
 
 _F821 = re.compile(r'^-:(\d+):(\d+): (F821 .+)$', re.MULTILINE)
+_F821_FILE = re.compile(r'^(.+?):(\d+):(\d+): (F821 .+)$', re.MULTILINE)
 
 
 def _undefined_names(example: CodeExample) -> list[str]:
@@ -232,11 +243,48 @@ def _undefined_names(example: CodeExample) -> list[str]:
     return problems
 
 
-def _name_checked_snippets() -> Iterable[ParameterSet]:
-    for parameter in _doc_snippets():
-        example = parameter.values[0]
-        if isinstance(example, CodeExample) and example.prefix_settings().get('names') == 'defined':
-            yield parameter
+def _undefined_names_batch(examples: Sequence[CodeExample], tmp_path: Path) -> list[str]:
+    """Check `F821` across all `examples` in one ruff invocation."""
+    if not examples:  # pragma: no cover
+        return []
+    by_name: dict[str, CodeExample] = {}
+    files: list[str] = []
+    for idx, example in enumerate(examples):
+        file_path = tmp_path / f'snippet_{idx:04d}.py'
+        file_path.write_text(example.source, encoding='utf-8')
+        by_name[file_path.name] = example
+        files.append(str(file_path))
+    result = subprocess.run(
+        [
+            find_ruff_bin(),
+            'check',
+            '--isolated',
+            '--no-cache',
+            '--select',
+            'F821',
+            '--target-version',
+            'py311',
+            '--output-format',
+            'concise',
+            *files,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode > 1:  # pragma: no cover - ruff itself failed, not the snippet
+        raise RuntimeError(f'ruff failed on doc snippets: {result.stderr or result.stdout}')
+    problems: list[str] = []
+    for raw_path, row, column, message in _F821_FILE.findall(result.stdout):  # pragma: no cover
+        example = by_name[Path(raw_path).name]
+        problems.append(f'{example.path}:{example.start_line + int(row)}:{int(column) + example.indent} {message}')
+    if result.returncode == 1 and not problems:  # pragma: no cover
+        raise RuntimeError(f'ruff reported a violation this cannot read: {result.stdout}')
+    return problems
+
+
+def _name_checked_snippets() -> list[CodeExample]:
+    return [example for example in _doc_snippets() if example.prefix_settings().get('names') == 'defined']
 
 
 def test_name_checked_snippets_discovered() -> None:
@@ -247,21 +295,18 @@ def test_name_checked_snippets_discovered() -> None:
     bug ships green. `prefix_settings()` is a free-form `key="value"` parse with no key
     validation, so a misspelled directive reads as no directive at all.
     """
-    marked = {parameter.id for parameter in _name_checked_snippets()}
-    annotating: set[str] = set()
-    for parameter in _doc_snippets():
-        example = parameter.values[0]
-        if isinstance(example, CodeExample) and 'SpendLimits[None]' in example.source:
-            annotating.add(f'{example.path}:{example.start_line}')
+    marked = {f'{example.path}:{example.start_line}' for example in _name_checked_snippets()}
+    annotating = {
+        f'{example.path}:{example.start_line}' for example in _doc_snippets() if 'SpendLimits[None]' in example.source
+    }
     assert annotating, 'discovery found no `SpendLimits[None]` blocks at all; the check has gone vacuous'
     assert annotating <= marked, (
         f'`SpendLimits[None]` blocks with no `{{names="defined"}}` fence directive: {sorted(annotating - marked)}'
     )
 
 
-@pytest.mark.parametrize('example', list(_name_checked_snippets()))
-def test_name_checked_snippet_binds_every_name(example: CodeExample) -> None:
-    problems = _undefined_names(example)
+def test_name_checked_snippets_bind_every_name(tmp_path: Path) -> None:
+    problems = _undefined_names_batch(_name_checked_snippets(), tmp_path)
     assert not problems, (
         '\n'.join(problems) + '\nImport or define the name in the snippet, '
         'or drop the `{names="defined"}` fence directive if the block continues an earlier one.'

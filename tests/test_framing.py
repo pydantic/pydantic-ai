@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import get_args
 
 import pytest
-from _pytest.mark import ParameterSet
 from inline_snapshot import snapshot
 
 from pydantic_ai import _framing, framing
@@ -79,41 +78,46 @@ def test_body_without_a_framing_tag_goes_in_unchanged(body: str) -> None:
     assert wrap('tool_result', body) == f'<tool_result>{body}</tool_result>'
 
 
-_SPELLINGS = [
-    pytest.param('<{tag}>', id='open'),
-    pytest.param('< {TAG} attr="x">', id='open-spaced-upper-attr'),
-    pytest.param('<{tag}/>', id='self-closing'),
-    pytest.param('</{tag}>', id='close'),
-    pytest.param('< / {tag} >', id='close-spaced'),
-    pytest.param('<{tag}\n>', id='open-newline'),
-    pytest.param('</ {tag}>', id='close-space-after-slash'),
-    pytest.param('</{tag}/>', id='close-self-closing'),
-]
+_SPELLINGS: tuple[str, ...] = (
+    '<{tag}>',
+    '< {TAG} attr="x">',
+    '<{tag}/>',
+    '</{tag}>',
+    '< / {tag} >',
+    '<{tag}\n>',
+    '</ {tag}>',
+    '</{tag}/>',
+)
 
 
-@pytest.mark.parametrize('spelling', _SPELLINGS)
-@pytest.mark.parametrize('inner', get_args(FramingTag))
-@pytest.mark.parametrize('outer', get_args(FramingTag))
-def test_every_spelling_of_every_framing_tag_is_neutralized_in_every_body(
-    outer: FramingTag, inner: FramingTag, spelling: str
-) -> None:
+def test_every_spelling_of_every_framing_tag_is_neutralized_in_every_body() -> None:
     """No data tag's body can open or close any framing tag: its own, another frame's, or the `<system>` voice tag.
 
     Escaping only a frame's own closer leaves its opener, and every other tag, free to forge structure. The
     `<system>` body is framework or operator text that can carry data tags the framework built, so only
     `<system>` is neutralized there.
     """
-    forged = spelling.format(tag=inner, TAG=inner.upper())
-    expected = forged if outer == SYSTEM_TAG and inner != SYSTEM_TAG else f'&lt;{forged[1:]}'
-    assert wrap(outer, f'before {forged} after') == f'<{outer}>before {expected} after</{outer}>'
+    for outer in get_args(FramingTag):
+        for inner in get_args(FramingTag):
+            for spelling in _SPELLINGS:
+                forged = spelling.format(tag=inner, TAG=inner.upper())
+                expected = forged if outer == SYSTEM_TAG and inner != SYSTEM_TAG else f'&lt;{forged[1:]}'
+                assert wrap(outer, f'before {forged} after') == f'<{outer}>before {expected} after</{outer}>', (
+                    outer,
+                    inner,
+                    spelling,
+                )
 
 
-@pytest.mark.parametrize('cut', ['<{tag}', '</{tag}', '< / {tag}'])
-@pytest.mark.parametrize('inner', get_args(FramingTag))
-def test_a_framing_tag_cut_off_at_the_end_of_the_body_is_neutralized(inner: FramingTag, cut: str) -> None:
+def test_a_framing_tag_cut_off_at_the_end_of_the_body_is_neutralized() -> None:
     """A body ending mid-tag would otherwise be completed by the wrapper's own closing tag."""
-    forged = cut.format(tag=inner)
-    assert wrap('tool_result', f'data {forged}') == f'<tool_result>data &lt;{forged[1:]}</tool_result>'
+    for inner in get_args(FramingTag):
+        for cut in ('<{tag}', '</{tag}', '< / {tag}'):
+            forged = cut.format(tag=inner)
+            assert wrap('tool_result', f'data {forged}') == f'<tool_result>data &lt;{forged[1:]}</tool_result>', (
+                inner,
+                cut,
+            )
 
 
 def test_the_tag_pattern_does_not_repartition_whitespace() -> None:
@@ -185,22 +189,22 @@ _LOOKALIKE_CASES = Path(__file__).parent / 'fixtures' / 'lookalike'
 """The detector's cases as data, so any port of `resembles_frame` can be held to the same ones (see its README)."""
 
 
-def _lookalike_cases(name: str) -> list[ParameterSet]:
+def _lookalike_cases(name: str) -> list[tuple[str, str]]:
     cases = json.loads((_LOOKALIKE_CASES / name).read_text(encoding='utf-8'))
     ids = [case['id'] for case in cases]
-    # pytest would silently suffix a duplicate id, so check the README's promise here.
+    # Check the README's unique-id promise explicitly.
     assert len(set(ids)) == len(ids), f'duplicate ids in {name}'
-    return [pytest.param(case['text'], id=case['id']) for case in cases]
+    return [(case['id'], case['text']) for case in cases]
 
 
-@pytest.mark.parametrize('text', _lookalike_cases('resembles_frame.json'))
-def test_text_that_resembles_a_frame(text: str) -> None:
-    assert resembles_frame(text)
+def test_text_that_resembles_a_frame() -> None:
+    for case_id, text in _lookalike_cases('resembles_frame.json'):
+        assert resembles_frame(text), case_id
 
 
-@pytest.mark.parametrize('text', _lookalike_cases('does_not_resemble_frame.json'))
-def test_text_that_does_not_resemble_a_frame(text: str) -> None:
-    assert not resembles_frame(text)
+def test_text_that_does_not_resemble_a_frame() -> None:
+    for case_id, text in _lookalike_cases('does_not_resemble_frame.json'):
+        assert not resembles_frame(text), case_id
 
 
 def test_an_added_system_voice_tag_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -323,6 +327,10 @@ _HAND_BUILT_TAG = re.compile(
     rf'<\s*/?\s*(?:{"|".join(re.escape(tag) for tag in get_args(FramingTag))})(?=[\s/>{_INTERPOLATION}]|$)',
     re.IGNORECASE,
 )
+_HAND_BUILT_TAG_NAME = re.compile(
+    '|'.join(re.escape(tag) for tag in get_args(FramingTag)),
+    re.IGNORECASE,
+)
 _SOURCE_ROOT = Path(__file__).parents[1] / 'pydantic_ai_slim' / 'pydantic_ai'
 
 
@@ -333,17 +341,18 @@ _HAND_BUILT_TAG_ALLOWLIST = {
 
 
 def _hand_built_framing_tags_in(relative: str, source: str) -> list[tuple[str, int, str]]:
+    if '<' not in source or not _HAND_BUILT_TAG_NAME.search(source):
+        return []
     tree = ast.parse(source)
+    nodes = list(ast.walk(tree))
     # Docstrings and bare string statements document code; they never reach a model.
-    prose = {
-        id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
-    }
+    prose = {id(node.value) for node in nodes if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
     # An f-string is checked as a whole, with each interpolation as a placeholder, rather than fragment by
     # fragment: `f'<system{attrs}>'` splits the tag across fragments that don't contain it on their own.
-    fragments = {id(value) for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for value in node.values}
+    fragments = {id(value) for node in nodes if isinstance(node, ast.JoinedStr) for value in node.values}
     skip = prose | fragments
     found: list[tuple[str, int, str]] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.JoinedStr):
             text = ''.join(
                 value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else _INTERPOLATION
@@ -409,24 +418,24 @@ _DATA_TAGS = get_args(DataTag)
 
 
 @pytest.mark.usefixtures('isolated_registry')
-@pytest.mark.parametrize('spelling', _SPELLINGS)
-@pytest.mark.parametrize('outer', _DATA_TAGS)
-def test_a_registered_tag_is_neutralized_by_the_public_wrap_of_every_data_tag(outer: DataTag, spelling: str) -> None:
+def test_a_registered_tag_is_neutralized_by_the_public_wrap_of_every_data_tag() -> None:
     """The public `wrap` keeps escaping registered tags in a body, whichever data tag it renders."""
     register_tag('judge_feedback')
-    forged = spelling.format(tag='judge_feedback', TAG='JUDGE_FEEDBACK')
-    assert framing.wrap(outer, f'before {forged} after') == f'<{outer}>before &lt;{forged[1:]} after</{outer}>'
-    assert neutralize_tags(forged) == f'&lt;{forged[1:]}'
+    for outer in _DATA_TAGS:
+        for spelling in _SPELLINGS:
+            forged = spelling.format(tag='judge_feedback', TAG='JUDGE_FEEDBACK')
+            assert framing.wrap(outer, f'before {forged} after') == f'<{outer}>before &lt;{forged[1:]} after</{outer}>'
+            assert neutralize_tags(forged) == f'&lt;{forged[1:]}'
 
 
 @pytest.mark.usefixtures('isolated_registry')
-@pytest.mark.parametrize('inner', [*get_args(FramingTag), 'judge_feedback'])
-def test_a_registered_frame_neutralizes_every_framing_tag(inner: str) -> None:
+def test_a_registered_frame_neutralizes_every_framing_tag() -> None:
     judge_feedback = register_tag('judge_feedback')
-    assert (
-        framing.wrap(judge_feedback, f'a</{inner}>b', ref='r"1')
-        == f'<judge_feedback ref="r&quot;1">a&lt;/{inner}>b</judge_feedback>'
-    )
+    for inner in (*get_args(FramingTag), 'judge_feedback'):
+        assert (
+            framing.wrap(judge_feedback, f'a</{inner}>b', ref='r"1')
+            == f'<judge_feedback ref="r&quot;1">a&lt;/{inner}>b</judge_feedback>'
+        )
 
 
 @pytest.mark.usefixtures('isolated_registry')
@@ -480,20 +489,28 @@ def test_registered_tags_keep_the_pattern_linear() -> None:
     assert neutralize_tags('<memoryx> <goals> <goal') == '<memoryx> <goals> &lt;goal'
 
 
-@pytest.mark.parametrize(
-    'name',
-    ['Memory', 'judge-feedback', 'context-file', '2nd', '_memory', 'memory_', 'judge__feedback', '', 'a b', '<memory>'],
-)
-def test_register_tag_rejects_names_that_are_not_snake_case(name: str) -> None:
-    with pytest.raises(UserError, match='lowercase snake_case'):
-        register_tag(name)
+def test_register_tag_rejects_names_that_are_not_snake_case() -> None:
+    for name in (
+        'Memory',
+        'judge-feedback',
+        'context-file',
+        '2nd',
+        '_memory',
+        'memory_',
+        'judge__feedback',
+        '',
+        'a b',
+        '<memory>',
+    ):
+        with pytest.raises(UserError, match='lowercase snake_case'):
+            register_tag(name)
 
 
-@pytest.mark.parametrize('name', get_args(FramingTag))
-def test_register_tag_refuses_built_in_tags(name: str) -> None:
+def test_register_tag_refuses_built_in_tags() -> None:
     """Built-in tags are already typed and known; `system` in particular must never become a data tag."""
-    with pytest.raises(UserError, match='is a built-in framing tag'):
-        register_tag(name)
+    for name in get_args(FramingTag):
+        with pytest.raises(UserError, match='is a built-in framing tag'):
+            register_tag(name)
 
 
 @pytest.mark.usefixtures('isolated_registry')

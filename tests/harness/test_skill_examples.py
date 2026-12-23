@@ -1,16 +1,21 @@
 from __future__ import annotations as _annotations
 
 import ast
+import json
 import os
 import re
+import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from textwrap import indent
+from typing import Any
 
 import pytest
 from _pytest.mark import ParameterSet
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
+from ruff.__main__ import find_ruff_bin
 
 import pydantic_ai.capabilities
 import pydantic_ai.durable_exec
@@ -195,8 +200,68 @@ def test_harness_skill_covers_every_capability_module():
     assert (missing_entries, missing_references, unlisted, without_section) == ([], [], [], [])
 
 
+def _skill_examples_config(line_length: int) -> ExamplesConfig:
+    return ExamplesConfig(
+        ruff_ignore=['D', 'Q001'],
+        target_version='py311',
+        line_length=line_length,
+        isort=True,
+        upgrade=True,
+        quotes='single',
+        known_first_party=['pydantic_ai_harness'],
+    )
+
+
+def _example_key(example: CodeExample) -> str:
+    return f'{example.path}:{example.start_line}'
+
+
+@pytest.fixture(scope='module')
+def skill_lint_errors(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[str]]:
+    by_length: dict[int, list[CodeExample]] = {}
+    for param in find_skill_examples():
+        example = param.values[0]
+        assert isinstance(example, CodeExample)
+        prefix = example.prefix_settings()
+        if prefix.get('lint', '').startswith('skip'):
+            continue
+        by_length.setdefault(int(prefix.get('line_length', '88')), []).append(example)
+
+    work_dir = tmp_path_factory.mktemp('harness-skill-ruff')
+    ruff = find_ruff_bin()
+    errors: dict[str, list[str]] = {}
+    for line_length, group in by_length.items():
+        group_dir = work_dir / f'len_{line_length}'
+        group_dir.mkdir(parents=True, exist_ok=True)
+        by_name: dict[str, CodeExample] = {}
+        files: list[str] = []
+        for idx, example in enumerate(group):
+            file_path = group_dir / f'ex_{idx:04d}.py'
+            file_path.write_text(example.source, encoding='utf-8')
+            by_name[file_path.name] = example
+            files.append(str(file_path))
+        completed = subprocess.run(
+            [ruff, 'check', '--output-format=json', *_skill_examples_config(line_length).ruff_config(), *files],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if completed.returncode not in (0, 1):  # pragma: no cover
+            raise RuntimeError(f'Error running ruff: {completed.stderr or completed.stdout}')
+        if completed.returncode == 1:  # pragma: no cover
+            diagnostics: list[dict[str, Any]] = json.loads(completed.stdout)
+            for diag in diagnostics:
+                example = by_name[Path(diag['filename']).name]
+                line_no = int(diag['location']['row']) + example.start_line
+                col = int(diag['location']['column'])
+                errors.setdefault(_example_key(example), []).append(
+                    f'{example.path}:{line_no}:{col}: {diag.get("code") or ""} {diag["message"]}'
+                )
+    return errors
+
+
 @pytest.mark.parametrize('example', list(find_skill_examples()))
-def test_skill_examples(example: CodeExample, eval_example: EvalExample):
+def test_skill_examples(example: CodeExample, eval_example: EvalExample, skill_lint_errors: dict[str, list[str]]):
     # Lint every snippet to catch stale imports/syntax, and additionally execute the ones
     # that need no live model, network, or external file -- those exercise the real
     # constructor/decorator signatures at runtime. Snippets that need a model, network, or
@@ -208,22 +273,13 @@ def test_skill_examples(example: CodeExample, eval_example: EvalExample):
     # Snippets default to black's 88-column width (matching pydantic-ai's docs examples);
     # a snippet can widen this with a `line_length="..."` fence directive.
     line_length = int(prefix.get('line_length', '88'))
-
-    eval_example.config = ExamplesConfig(
-        ruff_ignore=['D', 'Q001'],
-        target_version='py311',
-        line_length=line_length,
-        isort=True,
-        upgrade=True,
-        quotes='single',
-        known_first_party=['pydantic_ai_harness'],
-    )
+    eval_example.config = _skill_examples_config(line_length)
 
     if not prefix.get('lint', '').startswith('skip'):
         if eval_example.update_examples:  # pragma: lax no cover
             eval_example.format_ruff(example)
-        else:
-            eval_example.lint_ruff(example)
+        elif example_errors := skill_lint_errors.get(_example_key(example)):  # pragma: no cover
+            pytest.fail('ruff failed:\n' + indent('\n'.join(example_errors), '  '), pytrace=False)
 
     if prefix.get('test', '').startswith('skip'):
         pytest.skip('running skipped for this example')
