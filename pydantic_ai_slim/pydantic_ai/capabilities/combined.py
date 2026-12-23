@@ -929,9 +929,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             cap_ctx = _ctx_for_active_cap(capability, ctx)
             if cap_ctx is None:
                 continue
-            # Until the run's first node replaces it, `ctx.messages` is the history the run started from, which the
-            # run keeps: what the hook appends there stays, whether it recovers or raises. Later, it isn't stored.
-            history = _RunHistory.held_by(cap_ctx, _held_to_ceiling(cap_ctx, 'on_run_error'))
+            # `ctx.messages` is the history the run started from. Until the run's first node replaces it, the run keeps
+            # it, and what the hook appends there stays, whether it recovers or raises. Once replaced, nothing
+            # appended there is stored, so nothing is held, as after `wrap_run`'s handler returns.
+            kept = cap_ctx.messages is _kept_run_history.get()
+            history = _RunHistory.held_by(cap_ctx, _held_to_ceiling(cap_ctx, 'on_run_error')) if kept else None
             try:
                 recovered = await capability.on_run_error(cap_ctx, error=error)
             except BaseException as new_error:
@@ -2252,6 +2254,26 @@ class _RunHistory:
             yield
         finally:
             self.closed = True
+
+
+_kept_run_history: ContextVar[list[ModelMessage] | None] = ContextVar(
+    'pydantic_ai.capabilities.kept_run_history', default=None
+)
+"""The history the run keeps, while its `on_run_error` hooks run, see `_keeping_run_history`."""
+
+
+@contextmanager
+def _keeping_run_history(history: list[ModelMessage] | None) -> Generator[None]:
+    """Around the run's `on_run_error` hooks: `history` is the one the run keeps, `None` when it keeps none here.
+
+    Their `ctx.messages` is the history the run started from, which the run's first node replaces with a new list. So
+    what they append there is only stored, and held, while it's still `history`: when the run failed before that node.
+    """
+    token = _kept_run_history.set(history)
+    try:
+        yield
+    finally:
+        _kept_run_history.reset(token)
 
 
 def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMessage]) -> bool:

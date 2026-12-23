@@ -149,6 +149,7 @@ from ..capabilities.abstract import (
 )
 from ..capabilities.combined import (
     _gating_deferred_wrappers,  # pyright: ignore[reportPrivateUsage]
+    _keeping_run_history,  # pyright: ignore[reportPrivateUsage]
     _wraps_toolset_while_deferred,  # pyright: ignore[reportPrivateUsage]
     bind_capabilities_tier,
     is_deferred_group,
@@ -385,6 +386,8 @@ class _WrapRunHandoff:
     result_ready: Callable[[], bool] | None
     outer_context: contextvars.Context
     """The caller's context as `wrap_run` is entered, which `wrap_context` is measured against."""
+    kept_history: Callable[[], list[_messages.ModelMessage]] | None = None
+    """The history the run keeps, so `on_run_error` holds what its hooks append to it (see `_keeping_run_history`)."""
     run_ready: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_done: anyio.Event = dataclasses.field(default_factory=anyio.Event)
     run_error: BaseException | None = None
@@ -440,7 +443,8 @@ class _WrapRunHandoff:
             if isinstance(error, _SHUTDOWN_EXCEPTIONS):
                 raise error
             try:
-                result = await self.run_capability.on_run_error(self.run_ctx, error=error)
+                with _keeping_run_history(self.kept_history() if self.kept_history is not None else None):
+                    result = await self.run_capability.on_run_error(self.run_ctx, error=error)
             except BaseException as exc:
                 self.handler_errors.append(exc)
                 raise
@@ -541,6 +545,7 @@ async def _run_lifecycle_hooks(
     finalize: Callable[[AgentRunResult[Any]], Awaitable[None]],
     extract_error: Callable[[BaseException], BaseException] | None = None,
     result_ready: Callable[[], bool] | None = None,
+    kept_history: Callable[[], list[_messages.ModelMessage]] | None = None,
     restore_context_on: AsyncExitStack | None = None,
 ) -> AsyncGenerator[_RunLifecycle]:
     """Dispatch run hooks around a caller-owned run body.
@@ -562,6 +567,7 @@ async def _run_lifecycle_hooks(
         extract_error=extract_error,
         result_ready=result_ready,
         outer_context=contextvars.copy_context(),
+        kept_history=kept_history,
     )
     # Teardown after the run body returns, raises, or exits early waits for `wrap_run` through `ScopedTask`, so a
     # cancellation of the caller reaches it in the form it arrived: shielded cleanup in `wrap_run` finishes under a
@@ -6075,6 +6081,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 finalize=_finalize_result,
                 extract_error=_extract_error,
                 result_ready=lambda: agent_run.result is not None,
+                kept_history=agent_run.all_messages,
                 # Restore on `stack` in LIFO order (after toolset exit, before graph run exit).
                 restore_context_on=stack,
             ) as lifecycle:
