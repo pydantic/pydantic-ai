@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from urllib.parse import quote
 
+from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
@@ -120,9 +121,7 @@ class ElevenLabsSpeechModel(SpeechModel):
     ) -> None:
         self._model_name = model_name
         resolved = infer_provider(provider) if isinstance(provider, str) else provider
-        if not isinstance(resolved, ElevenLabsProvider):
-            raise UserError('`ElevenLabsSpeechModel` requires an `ElevenLabsProvider` or `provider="elevenlabs"`.')
-        self._provider = resolved
+        self._provider = require_provider(resolved, ElevenLabsProvider, 'ElevenLabsSpeechModel', 'elevenlabs')
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> SpeechModelProfile:

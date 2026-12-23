@@ -253,6 +253,25 @@ async def test_google_edge_cases_and_errors():
     chunk_pcm, _ = _convert_stream_chunk(wav_bytes, 'audio/wav', requested_format='pcm', emitted_wav_header=False)
     assert len(chunk_pcm) == 200
 
+    # Non-24 kHz provider WAV unwraps cleanly in streaming; malformed WAV raises UnexpectedModelBehavior (not UserError).
+    buf_16k = io.BytesIO()
+    with wave.open(buf_16k, 'wb') as wav_16k:
+        wav_16k.setnchannels(1)
+        wav_16k.setsampwidth(2)
+        wav_16k.setframerate(16000)
+        wav_16k.writeframes(b'\x00\x00' * 80)
+    chunk_16k, _ = _convert_stream_chunk(
+        buf_16k.getvalue(), 'audio/wav', requested_format='pcm', emitted_wav_header=False
+    )
+    assert len(chunk_16k) == 160
+    bad_wav = b'RIFF\x00\x00\x00\x00WAVEbad'
+    with pytest.raises(UnexpectedModelBehavior, match='invalid WAV audio') as batch_wav_err:
+        _normalize_google_audio(bad_wav, 'audio/wav', 'pcm')
+    assert 'Resample' not in str(batch_wav_err.value)
+    with pytest.raises(UnexpectedModelBehavior, match='invalid WAV audio') as stream_wav_err:
+        _convert_stream_chunk(bad_wav, 'audio/wav', requested_format='pcm', emitted_wav_header=False)
+    assert 'Resample' not in str(stream_wav_err.value)
+
     from google.genai.types import GenerateContentResponse
 
     with pytest.raises(UnexpectedModelBehavior, match='returned no audio data'):

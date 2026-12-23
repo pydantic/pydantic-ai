@@ -170,6 +170,20 @@ class SpeechGenerator:
         defer_model_check: bool = True,
         instrument: InstrumentationSettings | bool | None = None,
     ) -> None:
+        """Initialize a `SpeechGenerator`.
+
+        Args:
+            model: The speech model to use, as a `'provider:model-name'` string (e.g. `'openai:gpt-4o-mini-tts'`,
+                `'elevenlabs:eleven_flash_v2_5'`, `'google:gemini-3.8-flash-tts'`, `'fishaudio:s3-pro'`) or a
+                [`SpeechModel`][pydantic_ai.speech.SpeechModel] instance.
+            settings: Optional [`SpeechSettings`][pydantic_ai.speech.SpeechSettings] used as defaults for all calls.
+            defer_model_check: Whether to defer resolving the model name (and provider authentication) until the first
+                synthesis call. Set to `False` to resolve the model immediately on construction.
+            instrument: OpenTelemetry instrumentation settings. Set to `True` to enable with defaults, or pass an
+                [`InstrumentationSettings`][pydantic_ai.models.instrumented.InstrumentationSettings] instance to
+                customize. If `None`, uses the value set by
+                [`SpeechGenerator.instrument_all()`][pydantic_ai.speech.SpeechGenerator.instrument_all].
+        """
         self._model = model if defer_model_check else infer_speech_model(model)
         self._settings = settings
         self.instrument = instrument
@@ -177,7 +191,14 @@ class SpeechGenerator:
 
     @staticmethod
     def instrument_all(instrument: InstrumentationSettings | bool = True) -> None:
-        """Set default instrumentation options for all speech generators where `instrument` is unset."""
+        """Set default instrumentation options for all speech generators where `instrument` is unset.
+
+        Args:
+            instrument: Instrumentation settings to use as the default. Set to `True` for default settings,
+                `False` to disable, or pass an
+                [`InstrumentationSettings`][pydantic_ai.models.instrumented.InstrumentationSettings] instance to
+                customize.
+        """
         SpeechGenerator._instrument_default = instrument
 
     @property
@@ -191,7 +212,29 @@ class SpeechGenerator:
         *,
         model: SpeechModel | KnownSpeechModelName | str | _utils.Unset = _utils.UNSET,
     ) -> Generator[None]:
-        """Temporarily override the speech model inside this context."""
+        """Context manager to temporarily override the speech model.
+
+        Useful for testing or dynamically switching models within a scoped block.
+
+        Args:
+            model: The speech model to use within this context.
+
+        Example:
+        ```python
+        from pydantic_ai import SpeechGenerator
+        from pydantic_ai.speech import TestSpeechModel
+
+        generator = SpeechGenerator('openai:gpt-4o-mini-tts')
+
+
+        async def main():
+            test_model = TestSpeechModel()
+            with generator.override(model=test_model):
+                result = await generator.generate('Hello world!', settings={'voice': 'alloy'})
+                print(result.output_format)
+                #> wav
+        ```
+        """
         model_token = self._override_model.set(infer_speech_model(model)) if _utils.is_set(model) else None
         try:
             yield
@@ -208,7 +251,18 @@ class SpeechGenerator:
         return instrument_speech_model(model, instrument)
 
     async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
-        """Synthesize `text` into audio and return a complete [`SpeechResult`][pydantic_ai.speech.SpeechResult]."""
+        """Synthesize `text` into audio and return a complete [`SpeechResult`][pydantic_ai.speech.SpeechResult].
+
+        Args:
+            text: The non-empty input text to synthesize.
+            settings: Optional settings to override the generator's default settings for this call.
+
+        Returns:
+            A [`SpeechResult`][pydantic_ai.speech.SpeechResult] containing the synthesized audio and metadata.
+
+        Raises:
+            UserError: If `text` is empty, the provider is unsupported, or settings are invalid for the model.
+        """
         model = self._resolve_model()
         merged = merge_speech_settings(self._settings, settings)
         return await model.generate(text, settings=merged)
@@ -225,7 +279,24 @@ class SpeechGenerator:
         settings: SpeechSettings | None = None,
         retain_audio: bool = False,
     ) -> AsyncGenerator[StreamedSpeechResult]:
-        """Stream synthesized audio for `text`."""
+        """Stream synthesized audio for `text`.
+
+        Args:
+            text: The non-empty input text to synthesize.
+            settings: Optional settings to override the generator's default settings for this call.
+            retain_audio: Whether to buffer audio chunks during iteration so
+                [`StreamedSpeechResult.get_result()`][pydantic_ai.speech.StreamedSpeechResult.get_result] can return
+                complete audio after streaming. When `False`, chunks are dropped after yielding and calling
+                `get_result()` after iterating raises `UserError`.
+
+        Returns:
+            An async context manager yielding a
+            [`StreamedSpeechResult`][pydantic_ai.speech.StreamedSpeechResult].
+
+        Raises:
+            UserError: If `text` is empty, the provider is unsupported, or settings are invalid for the model.
+            ModelFeatureUnsupportedError: If the model does not support streaming.
+        """
         model = self._resolve_model()
         merged = merge_speech_settings(self._settings, settings)
         async with model.generate_stream(text, settings=merged) as response:

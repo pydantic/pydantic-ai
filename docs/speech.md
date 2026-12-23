@@ -124,16 +124,15 @@ class MyCustomSpeechModel(SpeechModel):
         return 'my-provider'
 
     async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
-        text, merged = self.prepare_generate(text, settings)
+        text, _ = self.prepare_generate(text, settings)
 
         # Call your TTS backend here
         audio_bytes = b'...'  # Placeholder
-        output_format = merged.get('output_format') or 'wav'
 
         return SpeechResult(
-            audio=BinaryAudio(data=audio_bytes, media_type=f'audio/{output_format}'),
+            audio=BinaryAudio(data=audio_bytes, media_type='audio/wav'),
             text=text,
-            output_format=output_format,
+            output_format='wav',
             model_name=self.model_name,
             provider_name=self.system,
         )

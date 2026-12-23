@@ -62,8 +62,7 @@ async def test_fishaudio_generate_with_timestamps(fishaudio_api_key: str, reques
     assert result.audio.media_type == 'audio/mpeg'
     assert len(result.audio.data) > 0
     assert [ts.text for ts in result.timestamps] == ['Hi', 'there']
-    assert result.provider_details is not None
-    assert 'alignment' in result.provider_details
+    assert result.provider_details is None
     assert request_capture.headers[0]['model'] == 's3-pro'
 
 

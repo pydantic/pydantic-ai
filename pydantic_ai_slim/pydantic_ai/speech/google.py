@@ -408,6 +408,23 @@ def _is_wav_chunk(data: bytes, raw_mime: str) -> bool:
     )
 
 
+def _unwrap_google_wav_to_pcm(data: bytes, *, fallback_rate: int) -> tuple[bytes, int]:
+    repaired = repair_wav_header(data)
+    wav_rate, _ = wav_metadata(repaired)
+    sample_rate = wav_rate or fallback_rate
+    try:
+        pcm = pcm_from_wav(
+            repaired,
+            sample_rate=sample_rate,
+            error_prefix='Cannot unwrap Google Gemini WAV audio to PCM',
+        )
+    except UserError as e:
+        raise UnexpectedModelBehavior(
+            'Google Gemini TTS returned invalid WAV audio that could not be unwrapped to PCM.'
+        ) from e
+    return pcm, sample_rate
+
+
 def _convert_stream_chunk(
     data: bytes,
     raw_mime: str,
@@ -417,11 +434,8 @@ def _convert_stream_chunk(
 ) -> tuple[bytes, bool]:
     is_wav = _is_wav_chunk(data, raw_mime)
     if requested_format == 'pcm' and is_wav:
-        pcm = pcm_from_wav(
-            repair_wav_header(data),
-            sample_rate=_GOOGLE_SAMPLE_RATE,
-            error_prefix='Cannot unwrap Google Gemini WAV audio to PCM',
-        )
+        fallback_rate = parse_pcm_sample_rate(raw_mime) or _GOOGLE_SAMPLE_RATE
+        pcm, _ = _unwrap_google_wav_to_pcm(data, fallback_rate=fallback_rate)
         return pcm, emitted_wav_header
     if requested_format == 'wav' and not is_wav and not emitted_wav_header:
         # Prefix raw PCM stream with a placeholder WAV header; `StreamedSpeechResult.get_result()` patches final length.
@@ -442,11 +456,7 @@ def _normalize_google_audio(
         wav_rate, wav_duration = wav_metadata(repaired)
         sample_rate = wav_rate or sample_rate
         if requested_format == 'pcm':
-            pcm = pcm_from_wav(
-                repaired,
-                sample_rate=sample_rate,
-                error_prefix='Cannot unwrap Google Gemini WAV audio to PCM',
-            )
+            pcm, sample_rate = _unwrap_google_wav_to_pcm(repaired, fallback_rate=sample_rate)
             return pcm, 'pcm', sample_rate, pcm_duration_seconds(len(pcm), sample_rate)
         return repaired, 'wav', sample_rate, wav_duration
 

@@ -4,8 +4,9 @@ from base64 import b64decode
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
+from pydantic_ai._utils import require_provider
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
@@ -94,9 +95,7 @@ class FishAudioSpeechModel(SpeechModel):
     ) -> None:
         self._model_name = model_name
         resolved = infer_provider(provider) if isinstance(provider, str) else provider
-        if not isinstance(resolved, FishAudioProvider):
-            raise UserError('`FishAudioSpeechModel` requires a `FishAudioProvider` or `provider="fishaudio"`.')
-        self._provider = resolved
+        self._provider = require_provider(resolved, FishAudioProvider, 'FishAudioSpeechModel', 'fishaudio')
         super().__init__(settings=settings, profile=profile)
 
     def _default_profile(self) -> SpeechModelProfile:
@@ -159,7 +158,7 @@ class FishAudioSpeechModel(SpeechModel):
             timeout=merged.get('timeout'),
         )
 
-        audio_bytes, timestamps, provider_details = _decode_fish_response(
+        audio_bytes, timestamps = _decode_fish_response(
             self.model_name, response.content, response.text, wants_timestamps=wants_timestamps
         )
         # Verified live (2026-12-22): Fish Audio emits placeholder `riff=0xffffff24 data=0xffffff00` WAV headers.
@@ -174,7 +173,6 @@ class FishAudioSpeechModel(SpeechModel):
             model_name=self.model_name,
             provider_name=self.system,
             usage=_fish_usage(text),
-            provider_details=provider_details or None,
             provider_response_id=response.headers.get('x-fish-trace-id'),
             provider_url=self.base_url,
         )
@@ -302,19 +300,14 @@ def _decode_fish_response(
     text: str,
     *,
     wants_timestamps: bool,
-) -> tuple[bytes, list[SpeechTimestamp], dict[str, Any]]:
+) -> tuple[bytes, list[SpeechTimestamp]]:
     if not wants_timestamps:
-        return content, [], {}
+        return content, []
     payload = parse_json_object(model_name, text)
     audio_b64 = payload.get('audio_base64')
     if not isinstance(audio_b64, str):
         raise UnexpectedModelBehavior(f'Invalid Fish Audio response from {model_name!r}: missing `audio_base64`.')
-    provider_details: dict[str, Any] = {}
-    alignment = payload.get('alignment')
-    timestamps = _map_word_segments(alignment)
-    if alignment is not None:
-        provider_details['alignment'] = alignment
-    return b64decode(audio_b64), timestamps, provider_details
+    return b64decode(audio_b64), _map_word_segments(payload.get('alignment'))
 
 
 async def _iter_fish_sse_events(
