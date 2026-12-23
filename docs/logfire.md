@@ -33,7 +33,7 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 ![Weather Agent Logfire](img/logfire-weather-agent.png)
 
-A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
+A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR, other than a durable engine's suspension, which the durable-engine paragraph below covers. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
 
 ## Using Logfire
 
@@ -413,6 +413,8 @@ Pydantic AI follows the [OpenTelemetry Semantic Conventions for Generative AI sy
 Versions 2, 3, and 4 are deprecated compatibility formats. Passing one of these versions to [`InstrumentationSettings`][pydantic_ai.models.instrumented.InstrumentationSettings] emits a [`PydanticAIDeprecationWarning`][pydantic_ai.agent.PydanticAIDeprecationWarning]; use version 5 unless you are temporarily preserving an older telemetry pipeline.
 
 Version 6 is opt-in: it changes the role of messages you already receive, so pass it explicitly once your telemetry consumer is ready for the new role.
+
+At every version, the error a durable engine suspends a run with (listed in its `control_flow_error_types`, such as pgtask's `TaskSuspended`) leaves the tool, agent-run, model-request and capability spans UNSET, since a suspension is control flow, not a failure — except in the cases tracked in [#19624](https://github.com/pydantic/pydantic-ai/issues/19624) (AWS Lambda streamed teardown) and [#19701](https://github.com/pydantic/pydantic-ai/issues/19701) (a nested agent run without its own durability capability).
 
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 

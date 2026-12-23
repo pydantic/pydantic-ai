@@ -20,11 +20,28 @@ pytest.importorskip('fastmcp')
 
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
+from logfire.testing import CaptureLogfire
+from opentelemetry.trace import StatusCode
 from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, Tool, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
-from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, RunCancelled, ToolFailed, UserError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Capability,
+    Instrumentation,
+    ValidatedToolArgs,
+    WrapToolExecuteHandler,
+    durable_operation,
+)
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    PydanticAIDeprecationWarning,
+    RunCancelled,
+    ToolFailed,
+    UserError,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -40,8 +57,10 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
@@ -52,13 +71,16 @@ from tests.harness._rate_limited_model import rate_limited_once, streaming_then_
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
 from ...conftest import try_import
-from .._background_job import BackgroundJobModel
+from .._background_job import BackgroundJobModel, StreamedBackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
 from ._task import PGTaskDatabase, checkpoints, run_in_task, tool_result
 
 with try_import() as code_mode_available:
     from pydantic_ai_harness import CodeMode
+
+# The error a pgtask run suspends with, through the public engine spec.
+_TASK_SUSPENDED = PGTaskDurability().engine_spec.control_flow_error_types
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -1412,6 +1434,84 @@ class TestCodeMode:
 
 
 class TestDurableSleep:
+    @pytest.mark.parametrize(
+        'version, status',
+        [
+            (2, StatusCode.UNSET),
+            (3, StatusCode.UNSET),
+            (4, StatusCode.UNSET),
+            (5, StatusCode.UNSET),
+            (6, StatusCode.UNSET),
+        ],
+    )
+    async def test_a_suspending_attempt_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire, version: Literal[2, 3, 4, 5, 6], status: StatusCode
+    ) -> None:
+        """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
+
+        Neither span reports it, at any instrumentation version.
+        """
+        engine = PGTaskDurability()
+        if version < 5:
+            with pytest.warns(
+                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+            ):
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=version))
+        else:
+            instrumentation = Instrumentation(settings=InstrumentationSettings(version=version))
+        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(0.0)
+            return 'awake'
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+        resumed: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 2:
+                await agent.run('hi')
+                spans = capfire.exporter.exported_spans
+                run_spans = [s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None]
+                run_span = run_spans[-1]
+                run_span_id = run_span.context.span_id if run_span.context is not None else None
+                tool_span = [
+                    s
+                    for s in spans
+                    if s.name.startswith(('execute_tool', 'running tool'))
+                    and s.parent is not None
+                    and s.parent.span_id == run_span_id
+                ][-1]
+                assert not any(e.name == 'exception' for e in tool_span.events)
+                assert not any(e.name == 'exception' for e in run_span.events)
+                resumed.append((tool_span.status.status_code, run_span.status.status_code))
+                return
+            try:
+                await agent.run('hi')
+            except _TASK_SUSPENDED:
+                spans = capfire.exporter.exported_spans
+                run_span = next(
+                    s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                )
+                run_span_id = run_span.context.span_id if run_span.context is not None else None
+                tool_span = next(
+                    s
+                    for s in spans
+                    if s.name.startswith(('execute_tool', 'running tool'))
+                    and s.parent is not None
+                    and s.parent.span_id == run_span_id
+                )
+                assert not any(e.name == 'exception' for e in tool_span.events)
+                assert not any(e.name == 'exception' for e in run_span.events)
+                suspended.append((tool_span.status.status_code, run_span.status.status_code))
+                raise
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        assert suspended == [(status, status)]
+        assert resumed == [(StatusCode.UNSET, StatusCode.UNSET)]
+
     async def test_wait_suspends_the_task_and_recovery_does_not_wait_again(self, pgtask_db: PGTaskDatabase) -> None:
         """Each wait between polls of a background job is a pgtask sleep, which suspends the task and keeps the job.
 
@@ -1437,6 +1537,184 @@ class TestDurableSleep:
             ('a__sleep', 1),
             ('a__model.request', 2),
         ]
+
+    async def test_the_chat_span_of_a_polling_wait_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire
+    ) -> None:
+        """The wait between polls of a background job suspends the run during the model request.
+
+        The `chat` span is control flow then, like its parent `invoke_agent` span: `UNSET`, with no
+        exception recorded.
+        """
+        model = BackgroundJobModel(delay=0.001, checks=2)
+        agent = Agent(model, name='a', capabilities=[PGTaskDurability(), Instrumentation()])
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                try:
+                    await agent.run('go')
+                except _TASK_SUSPENDED:
+                    spans = capfire.exporter.exported_spans
+                    # One `chat` span per poll; the suspending poll's span is among them.
+                    chat_spans = [s for s in spans if s.name.startswith('chat')]
+                    run_span = next(
+                        s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                    )
+                    assert chat_spans
+                    assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+                    assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+                    assert run_span.status.status_code is StatusCode.UNSET
+                    suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
+                    raise
+            assert (await agent.run('go')).output == 'ready'
+
+        await run_in_task(pgtask_db, body, attempts=3)
+
+        assert suspended == [(StatusCode.UNSET, StatusCode.UNSET)]
+
+    async def test_a_capability_span_around_a_suspending_tool_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire
+    ) -> None:
+        """A capability's span around a tool call the engine suspends in is control flow, like `execute_tool`."""
+
+        class TracedCall(AbstractCapability[object]):
+            telemetry_namespace = 'example'
+
+            async def wrap_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                handler: WrapToolExecuteHandler,
+            ) -> str:
+                with ctx.instrumentation.open_span('example tool call'):
+                    return await handler(args)
+
+        engine = PGTaskDurability()
+        agent = Agent(TestModel(), name='a', capabilities=[engine, TracedCall(), Instrumentation()])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(0.0)
+            return 'awake'
+
+        suspended: list[StatusCode] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                try:
+                    await agent.run('hi')
+                except _TASK_SUSPENDED:
+                    spans = capfire.exporter.exported_spans
+                    capability_spans = [s for s in spans if s.name == 'example tool call']
+                    assert capability_spans
+                    assert all(s.status.status_code is StatusCode.UNSET for s in capability_spans)
+                    assert not any(e.name == 'exception' for s in capability_spans for e in s.events)
+                    # The suspending span names the suspension, alongside the capability's namespace.
+                    attributes = capability_spans[-1].attributes or {}
+                    assert attributes.get('pydantic_ai.control_flow') == 'TaskSuspended'
+                    assert attributes.get('pydantic_ai.capability.namespace') == 'example'
+                    suspended.append(capability_spans[-1].status.status_code)
+                    raise
+            await agent.run('hi')
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        assert suspended == [StatusCode.UNSET]
+
+    async def test_the_chat_span_of_a_streamed_polling_wait_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire
+    ) -> None:
+        """A streamed request's polling wait suspends the run mid-stream.
+
+        The `chat` span records a streamed failure outside `record_uncaught_errors`, so it takes the
+        suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
+        """
+
+        model = StreamedBackgroundJobModel(delay=0.001)
+        agent = Agent(model, name='a', capabilities=[PGTaskDurability(), Instrumentation()])
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                try:
+                    async with agent.run_stream('go') as result:
+                        await result.get_output()
+                except _TASK_SUSPENDED:
+                    spans = capfire.exporter.exported_spans
+                    chat_spans = [s for s in spans if s.name.startswith('chat')]
+                    run_span = next(
+                        s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                    )
+                    assert chat_spans
+                    assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+                    assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+                    assert run_span.status.status_code is StatusCode.UNSET
+                    suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
+                    raise
+            async with agent.run_stream('go') as result:
+                assert (await result.get_output()).endswith('done')
+
+        await run_in_task(pgtask_db, body, attempts=3)
+
+        assert suspended == [(StatusCode.UNSET, StatusCode.UNSET)]
+
+    async def test_the_chat_span_of_a_streamed_retry_after_wait_is_not_an_error(
+        self, pgtask_db: PGTaskDatabase, capfire: CaptureLogfire
+    ) -> None:
+        """A streamed request failing with a 429 waits out `Retry-After` by suspending the run mid-stream.
+
+        The `chat` span is control flow then, like its parent `invoke_agent` span.
+        """
+        calls = {'n': 0}
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            calls['n'] += 1
+            if calls['n'] == 1:
+                yield 'Hel'
+                raise ModelHTTPError.for_category(
+                    ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0
+                )
+            yield 'Hello'
+
+        agent = Agent(
+            FunctionModel(stream_function=stream, model_name='fn'),
+            name='a',
+            capabilities=[PGTaskDurability(), Instrumentation()],
+        )
+
+        suspended: list[tuple[StatusCode, StatusCode]] = []
+
+        async def body(attempt: int) -> None:
+            if attempt == 1:
+                try:
+                    # The suspension lands while entering the stream: `run_stream` drains the node stream in
+                    # `_hand_events_to` before it yields, so this body line never runs on the suspending attempt.
+                    async with agent.run_stream('go') as result:
+                        await result.get_output()  # pragma: no cover
+                except _TASK_SUSPENDED:
+                    spans = capfire.exporter.exported_spans
+                    chat_spans = [s for s in spans if s.name.startswith('chat')]
+                    run_span = next(
+                        s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None
+                    )
+                    assert chat_spans
+                    assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+                    assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+                    assert run_span.status.status_code is StatusCode.UNSET
+                    suspended.append((chat_spans[-1].status.status_code, run_span.status.status_code))
+                    raise
+            async with agent.run_stream('go') as result:
+                assert (await result.get_output()).endswith('Hello')
+
+        await run_in_task(pgtask_db, body, attempts=2)
+
+        assert suspended == [(StatusCode.UNSET, StatusCode.UNSET)]
 
 
 class TestRetryAfter:

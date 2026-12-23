@@ -5,7 +5,7 @@ Public as `RunContext.instrumentation`, a `RunInstrumentation`, for capabilities
 
 from __future__ import annotations as _annotations
 
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -191,6 +191,7 @@ def _open_span(
     content: Mapping[str, AttributeValue] | None,
     links: Sequence[Link] = (),
     parent: Context | None = None,
+    is_control_flow: Callable[[Exception], bool] | None = None,
 ) -> Generator[Span]:
     if traced_run is None:
         yield INVALID_SPAN
@@ -210,6 +211,9 @@ def _open_span(
             span.set_attribute(_CONTROL_FLOW_ATTR, type(control_flow).__name__)
             raise
         except Exception as error:
+            if is_control_flow is not None and is_control_flow(error):
+                span.set_attribute(_CONTROL_FLOW_ATTR, type(error).__name__)
+                raise
             # The type never quotes content, so it is set whether or not the run captures content.
             span.set_attribute('error.type', exception_type_name(error))
             record_exception(span, error, include_content=traced_run.include_content, escaped=False)
@@ -505,11 +509,14 @@ class RunInstrumentation:
         Yields `INVALID_SPAN` when the run isn't traced. `attributes` and `content` are set at the start, so Logfire's
         console and pending spans show them. An uncaught `Exception` marks the span ERROR, sets `error.type` to the
         exception's type, and is recorded by its type only, unless the run captures content, as its message can quote
-        content. A cancellation is not an error, as in OpenTelemetry's own spans, and neither is a deferral, an
-        approval request, a skip or a retried model request (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`,
-        `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the status unset and set
-        `pydantic_ai.control_flow` to the exception's class name. A tool's `ModelRetry` or `ToolFailed` is an error, as
-        it is on the tool call's `execute_tool` span. `links` relate the span to spans that caused it
+        content. A cancellation is not an error, as in OpenTelemetry's own spans: it leaves the status unset and
+        sets no attribute. Neither is a deferral, an approval request, a skip or a retried model request
+        (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`,
+        `RetryModelRequest`): they leave the status unset and set `pydantic_ai.control_flow` to the exception's
+        class name. So is the error the run's durable engine suspends it with, listed in its
+        `control_flow_error_types` (AWS Lambda's is a `BaseException`, so it leaves the status unset without
+        setting that attribute). A tool's `ModelRetry` or `ToolFailed` is an error, as it is on the tool call's
+        `execute_tool` span. `links` relate the span to spans that caused it
         without making them its parent, such as the `execute_tool` span of the call that started background work. In a
         Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
 
@@ -538,6 +545,7 @@ class RunInstrumentation:
             content=content,
             links=links,
             parent=self._parent_context(parent),
+            is_control_flow=lambda error: self._ctx.durability.is_suspension_error(error),
         ) as span:
             yield span
 

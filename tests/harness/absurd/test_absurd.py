@@ -33,6 +33,8 @@ from absurd_sdk import (
 )
 from fastmcp import FastMCP
 from inline_snapshot import snapshot
+from logfire.testing import CaptureLogfire
+from opentelemetry.trace import StatusCode
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ImageUrl, ToolReturn
@@ -41,6 +43,7 @@ from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
     DynamicCapability,
+    Instrumentation,
     ModelFallback,
     Toolset,
     durable_operation,
@@ -48,7 +51,13 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
-from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRetry,
+    PydanticAIDeprecationWarning,
+    UserError,
+)
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -67,6 +76,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
@@ -80,7 +91,7 @@ from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
-from .._background_job import BackgroundJobModel
+from .._background_job import BackgroundJobModel, StreamedBackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
 from .._tool_calls import StartSecondCallFirst
 from ._task import checkpoints, reenter_running_task, running_task_context, tool_result, wake_sleeping_task
@@ -1464,6 +1475,114 @@ class TestDurableSleep:
             'a__sleep#2',
             'a__model.request#3',
         ]
+
+    @pytest.mark.parametrize(
+        'version, status',
+        [
+            (2, StatusCode.UNSET),
+            (3, StatusCode.UNSET),
+            (4, StatusCode.UNSET),
+            (5, StatusCode.UNSET),
+            (6, StatusCode.UNSET),
+        ],
+    )
+    async def test_a_suspending_attempt_is_not_an_error(
+        self,
+        absurd: AsyncAbsurd,
+        capfire: CaptureLogfire,
+        monkeypatch: pytest.MonkeyPatch,
+        version: Literal[2, 3, 4, 5, 6],
+        status: StatusCode,
+    ) -> None:
+        """A tool's `durable_sleep` suspends the task; that is control flow, not a failure.
+
+        Neither span reports it, at any instrumentation version.
+        """
+        engine = AbsurdDurability()
+        if version < 5:
+            with pytest.warns(
+                PydanticAIDeprecationWarning, match=r'Instrumentation format versions 2, 3, and 4 are deprecated'
+            ):
+                instrumentation: Instrumentation = Instrumentation(settings=InstrumentationSettings(version=version))
+        else:
+            instrumentation = Instrumentation(settings=InstrumentationSettings(version=version))
+        agent = Agent(TestModel(), name='a', capabilities=[engine, instrumentation])
+
+        @agent.tool_plain(durable=False)
+        async def wait_once() -> str:
+            await engine.durable_sleep(1)
+            return 'awake'
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(SuspendTask):
+                await agent.run('go')
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is status
+        assert run_span.status.status_code is status
+        assert not any(e.name == 'exception' for e in tool_span.events)
+        assert not any(e.name == 'exception' for e in run_span.events)
+
+        capfire.exporter.clear()
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            await agent.run('go')
+
+        spans = capfire.exporter.exported_spans
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        run_span_id = run_span.context.span_id if run_span.context is not None else None
+        tool_span = next(
+            s
+            for s in spans
+            if s.name.startswith(('execute_tool', 'running tool'))
+            and s.parent is not None
+            and s.parent.span_id == run_span_id
+        )
+        assert tool_span.status.status_code is StatusCode.UNSET
+        assert run_span.status.status_code is StatusCode.UNSET
+        assert not any(e.name == 'exception' for e in tool_span.events)
+        assert not any(e.name == 'exception' for e in run_span.events)
+
+    async def test_the_chat_span_of_a_streamed_polling_wait_is_not_an_error(
+        self, absurd: AsyncAbsurd, capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A streamed request's polling wait suspends the task mid-stream.
+
+        The `chat` span records a streamed failure outside `record_uncaught_errors`, so it takes the
+        suspension check explicitly: `UNSET` with no exception, like its parent `invoke_agent` span.
+        """
+
+        model = StreamedBackgroundJobModel(delay=60)
+        agent = Agent(model, name='a', capabilities=[AbsurdDurability(), Instrumentation()])
+
+        async with running_task_context(absurd) as ctx:
+            with pytest.raises(SuspendTask):
+                async with agent.run_stream('go') as result:
+                    await result.get_output()
+
+        spans = capfire.exporter.exported_spans
+        chat_spans = [s for s in spans if s.name.startswith('chat')]
+        run_span = next(s for s in spans if s.name.startswith(('invoke_agent', 'agent run')) and s.parent is None)
+        assert chat_spans
+        assert all(s.status.status_code is StatusCode.UNSET for s in chat_spans)
+        assert not any(e.name == 'exception' for s in chat_spans for e in s.events)
+        assert run_span.status.status_code is StatusCode.UNSET
+
+        later = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch.setattr(absurd_sdk, '_get_current_time', lambda: later)
+        async with wake_sleeping_task(absurd, ctx.task_id, later):
+            async with agent.run_stream('go') as result:
+                assert (await result.get_output()).endswith('done')
 
 
 class TestRetryAfter:

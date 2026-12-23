@@ -83,6 +83,7 @@ from pydantic_ai._utils import (
     validate_model_response,
 )
 from pydantic_ai._uuid import uuid7
+from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader, lowered_catalog_block_id
 from pydantic_ai.capabilities._dynamic import has_per_step_capabilities, refresh_per_step_capabilities
 from pydantic_ai.capabilities.abstract import (
@@ -186,6 +187,7 @@ from ._run_context import (
     ContextValues,
     EventStreamBuffer,
     dispatch_event_stream,
+    get_current_run_context,
     recorded_workspace_ref,
     run_step_scope,
     set_current_request_attempt,
@@ -4789,6 +4791,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             and (failure := stream.iteration_error) is not None
             and (policy := open_request_policy()) is not None
         ):
+            # A failure the run's durable engine suspends it with (a polling or Retry-After wait) is
+            # control flow, not a failure: the span stays UNSET, as it does for a non-streamed request.
+            if (run_context := get_current_run_context()) is not None and suspends_run(run_context, failure):
+                return
             record_exception(policy.span, failure, include_content=policy.include_content, escaped=False)
             set_error_status(policy.span, failure, include_content=policy.include_content)
             set_provider_request_id(policy.span, failure)

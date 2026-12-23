@@ -1648,6 +1648,7 @@ def record_uncaught_errors(
     *,
     include_content: bool,
     event_attributes: Callable[[Exception], Mapping[str, AttributeValue]] | None = None,
+    is_control_flow: Callable[[Exception], bool] | None = None,
 ) -> Generator[None]:
     """Record exceptions leaving `span`'s scope the way `use_span` would have.
 
@@ -1657,10 +1658,14 @@ def record_uncaught_errors(
     the span's whole scope -- the scope `use_span` covered -- not just the call that may fail, so
     that failures while finalizing the span still mark it. `event_attributes` adds attributes to the
     exception event for an error, for what the event needs to say even when content is withheld.
+    `is_control_flow`, when given and true for an error, leaves the span unrecorded and the status
+    unset: the error is control flow rather than a failure, so it is re-raised unrecorded.
     """
     try:
         yield
     except Exception as error:
+        if is_control_flow is not None and is_control_flow(error):
+            raise
         attributes = event_attributes(error) if event_attributes else None
         record_exception(span, error, include_content=include_content, escaped=False, attributes=attributes)
         set_error_status(span, error, include_content=include_content)
@@ -1699,6 +1704,7 @@ def open_model_request_span(
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
     run_metadata: Mapping[str, Any] | None = None,
+    is_control_flow: Callable[[Exception], bool] | None = None,
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1715,6 +1721,9 @@ def open_model_request_span(
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
     `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
+    `is_control_flow` marks errors that end the request as control flow, left unrecorded with the status
+    unset; the agent flow passes the run's durable suspension check, while standalone `InstrumentedModel`
+    requests pass none.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
@@ -1741,7 +1750,7 @@ def open_model_request_span(
                 record_exception=False,
                 set_status_on_exception=False,
             ) as span,
-            record_uncaught_errors(span, include_content=settings.include_content),
+            record_uncaught_errors(span, include_content=settings.include_content, is_control_flow=is_control_flow),
             record_provider_request_id(span),
         ):
             # Set inside the `with`, because the policy names the span it speaks for.
