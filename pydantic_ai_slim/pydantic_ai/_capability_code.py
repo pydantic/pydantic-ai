@@ -16,8 +16,11 @@ conversation's system prompt, and goes out as one. The part keeps its source, so
 conversation the capability doesn't own is framed data there. The user content the capability passes into it, such as
 the task of the agent run it starts or a `UserPromptPart` its code builds, is held to the capability's authority, as a
 sub-agent's task is: framed data at `'none'`, the user's words at `'user'`. History it only forwards, such as the
-application's conversation it compacts, keeps its own voice. That provenance is kept in memory only
-(`capability_content`), so a stored history resumed later sends such content as it was stored: the user's words.
+application's conversation it compacts, keeps its own voice. That provenance isn't stored with the part
+(`capability_content`): it's recorded when the part is built, which includes when the capability's own code loads a
+stored history. So a stored conversation the capability loads back in its own code is framed again, including any
+history it had only forwarded, while one loaded anywhere else sends such content as the user's words. It's best
+effort: a copy made with `copy` or `deepcopy`, or a part built where the context doesn't reach, isn't recorded either.
 
 A capability with no `id` owns no conversation: the key a run gives it differs every run, so a conversation resumed in
 a later run couldn't be recognized as the same capability's, and would be sent differently.
@@ -77,19 +80,17 @@ def conversation_owner() -> tuple[str, Authority] | None:
     return CONVERSATION_OWNER_VAR.get()
 
 
-def mark_capability_content(part: object, capability_id: str | None = None) -> None:
-    """Record `part`, a user prompt part, as content a capability at `'none'` passes into its own conversation.
+def mark_capability_content(part: object) -> None:
+    """Record `part`, a user prompt part being built, as what a capability at `'none'` passes into its conversation.
 
     That's the capability whose code is running, or, when the framework builds the part, the `'none'` owner of the
     conversation, such as the task of an agent run the capability starts. Nothing else is marked.
     """
-    if capability_id is None:
-        owner = running_capability() or CONVERSATION_OWNER_VAR.get()
-        if owner is None or owner[1] != 'none':
-            return
-        capability_id = owner[0]
+    owner = running_capability() or CONVERSATION_OWNER_VAR.get()
+    if owner is None or owner[1] != 'none':
+        return
     key = id(part)
-    _CAPABILITY_CONTENT[key] = capability_id
+    _CAPABILITY_CONTENT[key] = owner[0]
     weakref.finalize(part, _CAPABILITY_CONTENT.pop, key, None)
 
 

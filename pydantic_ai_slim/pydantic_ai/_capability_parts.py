@@ -130,7 +130,7 @@ def _is_owners_content(part: ModelRequestPart, owner: tuple[str, Authority] | No
 def _as_data(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> ModelRequestPart:
     if is_lowered_system_prompt_part(part, owner):
         return system_prompt_as_instruction(part, part.source)
-    if _is_owners_content(part, owner):
+    if owner is not None and _is_owners_content(part, owner):
         # As `ctx.enqueue` holds user content a capability at `'none'` adds, and a sub-agent's task at `'none'` is.
         source = CapabilitySource(owner[0], authority='none')
         return _CapabilityContentPart(content=part.content, source=source, timestamp=part.timestamp)

@@ -919,10 +919,11 @@ def test_history_a_lowered_capability_forwards_to_its_own_request_keeps_its_voic
     _run_plugin_tool(plugin)
     [[inner_request]] = inner_received
     assert isinstance(inner_request, ModelRequest)
-    [application_request] = forwarded
-    assert isinstance(application_request, ModelRequest)
-    assert not _system_prompts([inner_request])
-    assert _contents(inner_request) == _contents(application_request) == ['Browse.']
+    # Rendered as the application's own request renders it, the run's notes included, with its words as they were.
+    [as_the_application_sends_it] = FunctionModel(_respond_never, profile=INLINE).prepare_messages(forwarded)
+    assert isinstance(as_the_application_sends_it, ModelRequest)
+    assert _contents(inner_request) == _contents(as_the_application_sends_it)
+    assert 'Browse.' in _contents(inner_request)
 
 
 def test_an_owned_conversation_resumed_in_a_later_run_is_sent_as_before() -> None:
@@ -953,6 +954,72 @@ def test_an_owned_conversation_resumed_in_a_later_run_is_sent_as_before() -> Non
     assert isinstance(resumed_request, ModelRequest)
     assert _system_prompts([first_request])[0].content == 'You drive a browser.'
     assert _contents(resumed_request) == _contents(first_request)
+    for request in (first_request, resumed_request):
+        assert _framed('Open the page.') in _contents(request)
+
+
+def _framed(text: str) -> list[TextContent]:
+    """`text` as the `plugin` capability's framed data, as `_contents` lists it."""
+    return [
+        TextContent(content='<pyai:data capability="plugin">'),
+        TextContent(content=text),
+        TextContent(content='</pyai:data>'),
+    ]
+
+
+def test_an_owned_conversation_loaded_outside_the_capabilitys_code_sends_its_task_as_the_users() -> None:
+    """Which content the capability passed in isn't stored: a history loaded anywhere but in its own code sends that
+    content as the user's words, never with more authority than that."""
+    stored: list[bytes] = []
+    loaded: list[ModelMessage] = []
+    inner_received: list[list[ModelMessage]] = []
+    plugin = Capability[None](id='plugin')
+
+    @plugin.tool
+    async def browse(ctx: RunContext[None]) -> str:
+        agent = _nested_agent(inner_received)
+        if loaded:
+            return (await agent.run(message_history=loaded)).output
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[SystemPromptPart('You drive a browser.'), UserPromptPart('Open the page.')])
+        ]
+        result = await agent.run(message_history=history)
+        stored.append(ModelMessagesTypeAdapter.dump_json(result.all_messages()[:1]))
+        return result.output
+
+    _run_plugin_tool(plugin)
+    loaded.extend(ModelMessagesTypeAdapter.validate_json(stored[0]))
+    _run_plugin_tool(plugin)
+    first, resumed = inner_received
+    first_request, resumed_request = first[0], resumed[0]
+    assert isinstance(first_request, ModelRequest)
+    assert isinstance(resumed_request, ModelRequest)
+    assert _framed('Open the page.') in _contents(first_request)
+    assert 'Open the page.' in _contents(resumed_request)
+    assert _system_prompts([resumed_request])[0].content == 'You drive a browser.'
+
+
+def test_forwarded_history_the_capability_loads_back_in_its_own_code_is_framed() -> None:
+    """A part loaded in the capability's own code counts as one it built: the application's turns it stored and loads
+    back are framed as its data, which a cache prefix the first send shared doesn't survive."""
+    inner_received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        inner_received.append(messages)
+        return ModelResponse(parts=[TextPart('Summarized.')])
+
+    plugin = Capability[None](id='plugin')
+
+    @plugin.tool
+    async def browse(ctx: RunContext[None]) -> str:
+        reloaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(ctx.messages[:1]))
+        response = await model_request(FunctionModel(respond, profile=INLINE), reloaded)
+        return response.text or ''
+
+    _run_plugin_tool(plugin)
+    [[inner_request]] = inner_received
+    assert isinstance(inner_request, ModelRequest)
+    assert _framed('Browse.') in _contents(inner_request)
 
 
 def test_a_lowered_capability_without_an_id_owns_no_conversation() -> None:
