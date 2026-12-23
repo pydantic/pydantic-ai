@@ -2877,10 +2877,10 @@ class AgentRealtime(Generic[AgentDepsT]):
             # agent it belongs to (GPT-Live delegates to the agent's own model by default).
             with set_current_run_context(resolved.run_context):
                 if resolved.message_history and _accepts_message_history(resolved.model.answer_webrtc_offer):
-                    from ..realtime._utils import announce_realtime_seed
+                    from ..realtime._utils import announce_realtime_seed, webrtc_offer_instructions
 
                     # Seeded as the session that attaches to the call will expect it.
-                    seed, _ = announce_realtime_seed(
+                    seed, announced_in_seed = announce_realtime_seed(
                         resolved.message_history,
                         profile=resolved.model_profile,
                         model_settings=resolved.model_settings,
@@ -2889,7 +2889,12 @@ class AgentRealtime(Generic[AgentDepsT]):
                     )
                     return await resolved.model.answer_webrtc_offer(
                         sdp_offer,
-                        instructions=resolved.session_instructions,
+                        instructions=webrtc_offer_instructions(
+                            resolved.session_instructions,
+                            profile=resolved.model_profile,
+                            model_settings=resolved.model_settings,
+                            announced_in_seed=announced_in_seed,
+                        ),
                         tools=resolved.model_request_parameters.function_tools,
                         model_settings=resolved.model_settings,
                         message_history=seed,

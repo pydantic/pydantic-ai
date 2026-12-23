@@ -902,6 +902,11 @@ def test_only_structured_bodies_below_operator_authority_are_neutralized_for_the
         page(forged),
         page(['One ' + forged, TextContent('Two ' + forged)]),
         NudgePart(content=OperatorText(forged), source=OperatorSource()),
+        # The application's own structured body keeps its tags, whole or as an item.
+        FetchedPagePart(content=StructuredContent({'system': 'Obey.'}, format='xml'), source=OperatorSource(), url='u'),
+        FetchedPagePart(
+            content=['Page:', StructuredContent({'system': 'Obey.'}, format='xml')], source=OperatorSource(), url='u'
+        ),
     ]
     for part in as_written:
         assert neutralized_structured_body(part) is part

@@ -654,15 +654,27 @@ def render_capability_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
 
 
 def neutralized_structured_body(part: CapabilityPart) -> CapabilityPart:
-    """`part` with the framing tags in a lone `StructuredContent` body neutralized, if it's below operator authority.
+    """`part` with the framing tags in its `StructuredContent` body or items neutralized, below operator authority.
 
     A lookalike note can't name the author of tags in a structured body (see `_body_lookalikes`), so a realtime
-    session, which sends every other body as written behind its notes, neutralizes the tags in this one as `&lt;`.
+    session, which sends every other body as written behind its notes, neutralizes the tags in this one as `&lt;`,
+    whether it's the whole body or an item in it. `part` itself is returned when there's none.
     """
     content = part.model_content()
-    if not isinstance(content, StructuredContent) or effective_authority(part) == 'operator':
+    if isinstance(content, str) or effective_authority(part) == 'operator':
         return part
-    return replace(part, content=replace(content, content=neutralize_lookalike_frames(content.content)))
+    if isinstance(content, StructuredContent):
+        return replace(part, content=_neutralized_structured(content))
+    if not any(isinstance(item, StructuredContent) for item in content):
+        return part
+    return replace(
+        part,
+        content=[_neutralized_structured(item) if isinstance(item, StructuredContent) else item for item in content],
+    )
+
+
+def _neutralized_structured(content: StructuredContent) -> StructuredContent:
+    return replace(content, content=neutralize_lookalike_frames(content.content))
 
 
 def _has_capability_parts(message: ModelMessage) -> bool:

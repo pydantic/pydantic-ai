@@ -358,6 +358,29 @@ def announce_realtime_seed(
     )
 
 
+def webrtc_offer_instructions(
+    instructions: str | None,
+    *,
+    profile: RealtimeModelProfile,
+    model_settings: RealtimeModelSettings | None,
+    announced_in_seed: bool,
+) -> str | None:
+    """The instructions a WebRTC offer is answered with: opening with the announcement where they carry it.
+
+    They do under `framing_announcement='always'`, as a session's do, unless the offer's seed carries it, as it does
+    where the session that attaches to the call doesn't apply instructions (`announce_realtime_seed`).
+    """
+    if (
+        (model_settings or {}).get('framing_announcement') != 'always'
+        or announced_in_seed
+        or instructions is None
+        or not profile.get('webrtc_attach_applies_instructions', True)
+    ):
+        return instructions
+    announcement = lookalike_note_announcement(system_role=profile.get('supports_system_messages', False))
+    return f'{announcement}\n\n{instructions}'
+
+
 def wrap_seeded_system_prompts(messages: Sequence[ModelMessage], *, system_role: bool = False) -> list[ModelMessage]:
     """Turn the mid-conversation `SystemPromptPart`s in seeded history into `<system>`-tagged user text.
 
