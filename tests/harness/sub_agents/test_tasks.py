@@ -22,7 +22,7 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, AgentRunResult, RunContext
+from pydantic_ai import Agent, AgentRunResult, RunContext, capture_run_messages
 from pydantic_ai.capabilities import ReinjectSystemPrompt
 from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded
 from pydantic_ai.framing import close_tag, open_tag, register_tag
@@ -3160,10 +3160,8 @@ async def test_report_delivered_into_a_request_whose_model_fails_is_queued_again
     The parent's model fails after the report entered its request, so the report stays undelivered, and a run
     started from the history before that run gets it once and settles it.
     """
-    seen: list[bool] = []
 
     async def failing(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen.append('subagents.task_output' in str(messages))
         raise RuntimeError('model crashed')
         yield  # pragma: no cover
 
@@ -3179,9 +3177,16 @@ async def test_report_delivered_into_a_request_whose_model_fails_is_queued_again
                 FunctionModel(stream_function=failing),
                 capabilities=[DelegationReports(owner, conversation_id='parent', priority='asap')],
             )
-            with pytest.raises(RuntimeError, match='model crashed'):
+            with capture_run_messages() as failed, pytest.raises(RuntimeError, match='model crashed'):
                 await agent.run('next turn', conversation_id='parent')
-            assert seen == [True]
+            # The report was in the request the model failed on.
+            assert [
+                part
+                for message in failed
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if is_task_report(part)
+            ]
             assert not record.delivered
             assert owner.reports(conversation_id='parent')
 

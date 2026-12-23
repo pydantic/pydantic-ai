@@ -1295,7 +1295,7 @@ class TestShellJobWatcherAndReports:
             assert not watcher.waiting('conv-a')
 
     @pytest.mark.parametrize('streaming', [False, True], ids=['run', 'run_stream'])
-    async def test_notice_a_run_cancelled_before_the_first_token_took_is_not_queued_again(
+    async def test_notice_a_run_cancelled_before_the_first_token_took_is_not_delivered_twice(
         self, streaming: bool
     ) -> None:
         """Not a VCR test: a notice a run took into its request, then was cancelled before its first token, comes once.
