@@ -200,11 +200,8 @@ class FakeChrome:
         return ws
 
     def _connection_launch(self) -> tuple[FakeProcess, Path]:
-        path = self.ws.request.path if self.ws.request is not None else None
-        if path in self._launches_by_path:
-            return self._launches_by_path[path]
-        profile = Path(next(arg for arg in self.launches[-1] if arg.startswith('--user-data-dir=')).split('=', 1)[1])
-        return self.process, profile
+        assert self.ws.request is not None
+        return self._launches_by_path[self.ws.request.path]
 
     async def handle(self, ws: ServerConnection) -> None:
         self._ws = ws
