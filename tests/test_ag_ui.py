@@ -15633,6 +15633,8 @@ async def test_replaced_response_answers_its_tool_calls_and_gets_a_new_message()
     Without the result, a client like CopilotKit would run the frontend tool call once the run ends, although the
     run never executes it. The replacement streams under a new message ID.
     https://github.com/pydantic/pydantic-ai/issues/13260
+
+    Not a VCR test: the test capability stops the stream mid-response, which no provider recording does.
     """
     first_chunk_sent = asyncio.Event()
 
@@ -15758,6 +15760,8 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Li
     """A failed response's streamed tool call is ended and answered; a superseded one's is ended but left unanswered.
 
     The successor of a superseded response streams the same call again, so answering it would duplicate its result.
+
+    Not a VCR test: no provider emits a failed or superseded response on demand, so the events are built by hand.
     """
     events = _boundary_events(status)
 
@@ -15830,6 +15834,8 @@ async def test_rejected_response_answers_its_tool_calls():
 
     Otherwise a client like CopilotKit would run the frontend tool call once the run ends.
     https://github.com/pydantic/pydantic-ai/issues/13260
+
+    Not a VCR test: the test capability raises the rejection, which no provider recording produces.
     """
     agent = Agent(
         FunctionModel(stream_function=_call_tool_then_answer), deps_type=type(None), capabilities=[_RejectToolCalls()]
