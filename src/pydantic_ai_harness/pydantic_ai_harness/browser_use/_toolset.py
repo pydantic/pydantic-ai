@@ -17,6 +17,7 @@ import anyio
 import anyio.to_thread
 from pydantic import BaseModel, JsonValue, ValidationError
 
+from pydantic_ai._utils import is_async_callable, run_in_executor
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
@@ -122,11 +123,12 @@ async def _call_resolver(
     resolver: Callable[[RunContext[AgentDepsT]], object],
     ctx: RunContext[AgentDepsT],
 ) -> object:
-    """Invoke a sync or async per-run resolver, running sync callables off the event loop."""
-    if inspect.iscoroutinefunction(resolver):
-        return await resolver(ctx)
-    raw = await anyio.to_thread.run_sync(resolver, ctx)
-    return await raw if inspect.isawaitable(raw) else raw
+    """Invoke a sync or async per-run resolver, running sync callables via `run_in_executor`."""
+    outcome: object = resolver(ctx) if is_async_callable(resolver) else await run_in_executor(resolver, ctx)
+    if inspect.isawaitable(outcome):
+        result: object = await outcome
+        return result
+    return outcome
 
 
 def _build_secret_redactor(

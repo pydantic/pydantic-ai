@@ -2615,3 +2615,24 @@ class TestPerRunCallables:
         await toolset.browse_web(_ctx(), 'task')
 
         assert factory.requests[0].browser_session.browser_profile.user_agent == 'updated-ua'
+
+    async def test_sync_resolver_uses_configured_thread_executor(self, kill_calls: list[BrowserSession]) -> None:
+        """Sync per-run resolvers honor `Agent.using_thread_executor()` via `run_in_executor`."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        seen_threads: list[str] = []
+
+        def resolve_cdp(ctx: RunContext[object]) -> str:
+            seen_threads.append(threading.current_thread().name)
+            return 'ws://executor.example:9222'
+
+        factory = _success_factory()
+        agent = Agent(TestModel(), capabilities=[BrowserUse(cdp_url=resolve_cdp, browser_agent=factory)])
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='browser-use-resolver') as executor:
+            with Agent.using_thread_executor(executor):
+                await agent.run('Browse.')
+
+        assert len(seen_threads) == 1
+        assert seen_threads[0].startswith('browser-use-resolver')
