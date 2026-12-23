@@ -221,20 +221,7 @@ def _part_with_lookalike_notes(part: ModelRequestPart, *, system_role: bool) -> 
         # The application's own text, whose tag is genuine.
         return [part], False
     if isinstance(part, CapabilityPart):
-        # A structured body's tags can't be named in a note, so they're neutralized, as on the live channel. The live
-        # channel sends every mid-conversation system message as a `<system>` block in the user turn.
-        rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
-        notes = [
-            _lookalike_note(source, found.tags, part, system_role=system_role, naming=rendered.naming)
-            for source, found in rendered.lookalikes
-        ]
-        if rendered.body is None:
-            return [*rendered.parts], False
-        others = [p for p in rendered.parts if p is not rendered.body]
-        if isinstance(part, _ConversationSummaryPart):
-            # A summary's note follows it, as in a standard request (`Model.prepare_messages`).
-            return [*notes, rendered.body, *others], True
-        return [*others, *notes, rendered.body], True
+        return _capability_part_with_lookalike_notes(part, system_role=system_role)
     if isinstance(part, SpeechPart):
         tags = lookalike_tags(part.transcript or '')
         sources: list[tuple[LookalikeSource, list[str]]] = [('user', tags)] if tags else []
@@ -263,6 +250,28 @@ def _part_with_lookalike_notes(part: ModelRequestPart, *, system_role: bool) -> 
         ),
         part,
     ], True
+
+
+def _capability_part_with_lookalike_notes(
+    part: CapabilityPart, *, system_role: bool
+) -> tuple[list[ModelRequestPart], bool]:
+    """`part` as it's seeded, with a note ahead of its body for each lookalike in it, and whether it has a body.
+
+    A structured body's tags can't be named in a note, so they're neutralized, as on the live channel. The live channel
+    sends every mid-conversation system message as a `<system>` block in the user turn.
+    """
+    rendered = render_capability_part(neutralized_structured_body(part), inline_system=False)
+    if rendered.body is None:
+        return [*rendered.parts], False
+    notes = [
+        _lookalike_note(source, found.tags, part, system_role=system_role, naming=rendered.naming)
+        for source, found in rendered.lookalikes
+    ]
+    others = [p for p in rendered.parts if p is not rendered.body]
+    if isinstance(part, _ConversationSummaryPart):
+        # A summary's note follows it, as in a standard request (`Model.prepare_messages`).
+        return [*notes, rendered.body, *others], True
+    return [*others, *notes, rendered.body], True
 
 
 def _lookalike_note(
