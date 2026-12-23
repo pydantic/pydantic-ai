@@ -117,8 +117,8 @@ def _dropped_stale_thinking_block_reported(transformations: object) -> bool:
 
 def _response_dropped_stale_thinking_blocks(response: ModelResponse) -> bool:
     # Read both signals: the reserved mark Pydantic AI set, and the `provider_details` report that
-    # `sanitize_messages` keeps on client-held history. A forged report only asks Anthropic to drop
-    # blocks bound to a different prefix, which Anthropic would reject anyway.
+    # `sanitize_messages` keeps on client-held history. A forged report makes Anthropic drop blocks
+    # whose prefix changed, even on an older account that would have replayed them.
     namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return (
         _utils.is_str_dict(namespace) and namespace.get(_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
