@@ -55,7 +55,8 @@ A request to a model in `pydantic_ai_slim/pydantic_ai/providers/_model_deprecati
    for its announcement, with the retirement date and the provider's tracking issue. Add the id to that issue's
    checklist.
 4. A test that sets its own warnings filter, such as `simplefilter('always')` or `simplefilter('error')`, overrides
-   `replay_deprecated_models`. Leave `DeprecatedModelWarning` out of what that test asserts instead.
+   the session-level `ignore_deprecated_models_in_recordings` filters installed in `tests/conftest.py`. Leave
+   `DeprecatedModelWarning` out of what that test asserts instead.
 5. Run `tests/models/test_deprecated_model_warning.py` and `tests/profiles/test_resolution_matrix.py`.
 
 ## Image generation models
