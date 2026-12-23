@@ -511,9 +511,18 @@ The working directory is "/remote".\
         assert after.instructions == before.instructions
         *_, last = messages
         assert isinstance(last, ModelRequest)
-        # The model is sent the change after the tool's return, in a part of its own.
+        # The model is sent the change after the tool's return, in a framed part of its own.
         appended = [part.content for part in last.parts if isinstance(part, UserPromptPart)]
-        assert any(isinstance(content, str) and 'Your shell runs on this computer' in content for content in appended)
+        assert appended == snapshot(
+            [
+                '<system>The following tool(s) are now available: `run`</system>',
+                """\
+<system><pyai:context id="capability:computer_use:shell">
+Your shell runs on this computer, so a program you start from it opens on this screen. Start a program that opens a window in the background, or the command waits until the program exits. Use the `computer` tool only for work that needs the screen: operating a program's window, reading what the screen shows, and work the user asked to be done on the screen.
+</pyai:context></system>\
+""",
+            ]
+        )
 
     @pytest.mark.moves_cache_prefix(reason='loading the capability adds the native computer tool to `tools`')
     async def test_a_deferred_computer_is_described_until_the_model_loads_it(self) -> None:
