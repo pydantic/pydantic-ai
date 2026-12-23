@@ -1534,13 +1534,25 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
-def test_pep695_recursive_type_alias_ctx():
+@pytest.mark.parametrize(
+    'alias_source',
+    ['type Loop = Loop', "from typing import Annotated\ntype Loop = Annotated[Loop, 'meta']"],
+    ids=['plain', 'annotated'],
+)
+def test_pep695_recursive_type_alias_ctx(alias_source: str):
+    """A cyclic type alias never resolves to a concrete type, so `is_call_ctx` returns `False` instead of looping.
+
+    Not an end-to-end test: a cyclic alias has no concrete type for schema generation, so predicate
+    termination is the only observable contract. Unwrapping `Annotated` must also not make a
+    non-context type count as context.
+    """
     from pydantic_ai._utils import is_call_ctx
 
     namespace: dict[str, Any] = {}
-    exec('type Loop = Loop', namespace)
+    exec(alias_source, namespace)
     # A self-referential alias unwraps to itself, so it must not be treated as a `RunContext` (or loop forever).
     assert is_call_ctx(namespace['Loop']) is False
+    assert is_call_ctx(Annotated[int, 'meta']) is False
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
@@ -1622,12 +1634,10 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
     assert result.output == snapshot('{"ctx_tool":5}')
 
 
-def test_annotated_ctx_plain_validator_becomes_context(create_module: Callable[[str], Any]):
-    """Schema-replacing metadata on a `RunContext` parameter no longer makes it a model argument.
-
-    On `main`, `PlainValidator` replaced the schema `RunContext` could not build, so the parameter
-    registered as a model-supplied argument and the validator ran on its value. It is now recognized
-    as context, exactly like a bare `RunContext`.
+def test_annotated_ctx_plain_validator_is_context(create_module: Callable[[str], Any]):
+    """Schema-replacing metadata such as `PlainValidator` on a `RunContext` parameter doesn't turn it
+    into a model argument: it is injected as context like a bare `RunContext`, the validator never
+    runs, and `tool_plain` rejects it.
 
     Not a VCR test: `RunContext` classification is a local signature check when
     the tool is built, so a recorded model response adds no coverage.
@@ -1759,25 +1769,6 @@ agent = Agent('test', deps_type=int)
 def ctx_tool(x: int, ctx: Annotated[RunContext[int], 'meta']) -> int:
     return x
     """)
-
-
-@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
-def test_annotated_recursive_type_alias_ctx():
-    """A cyclic alias through `Annotated` terminates as not-context, and `Annotated[int, ...]` is not context.
-
-    Not an end-to-end test: a cyclic alias has no concrete type for schema generation, so the only
-    observable contract is that the predicate itself terminates and returns `False` instead of
-    looping. The positive `Annotated` and interleaved-alias forms are covered through the public
-    API by the tool tests above.
-    """
-    from pydantic_ai._utils import is_call_ctx
-
-    namespace: dict[str, Any] = {}
-    exec("from typing import Annotated\ntype Loop = Annotated[Loop, 'meta']", namespace)
-    # A self-referential alias through `Annotated` never resolves to a concrete type.
-    assert is_call_ctx(namespace['Loop']) is False
-    # Unwrapping `Annotated` must not make a non-context type count as context.
-    assert is_call_ctx(Annotated[int, 'meta']) is False
 
 
 async def tool_without_return_annotation_in_docstring() -> str:  # pragma: no cover
