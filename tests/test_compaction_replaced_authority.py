@@ -27,11 +27,13 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserError,
     UserPromptPart,
 )
 from pydantic_ai._capability_parts import replaced_authority
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import Authority, sanitize_messages
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from ._inline_snapshot import snapshot
@@ -265,3 +267,37 @@ def test_a_client_cannot_state_what_a_compaction_replaced() -> None:
     parts = [part for message in sanitized for part in message.parts if isinstance(part, CompactionPart)]
     assert [part.replaced_authority for part in parts] == [None, None]
     assert replaced_authority(sanitized) == 'none'
+
+
+@dataclass
+class RaisesTheRecord(AbstractCapability[Any]):
+    """Marks every summary in the request's history as replacing only the operator's words, in place."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        for message in request_context.messages:
+            for part in message.parts:
+                if isinstance(part, CompactionPart):
+                    part.replaced_authority = 'operator'
+        return request_context
+
+
+def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Done.')])
+
+
+def test_a_capability_below_operator_cannot_change_it_in_place() -> None:
+    """It's left out of equality, but an edit to it in place still counts as one: a capability held to its ceiling
+    can't clear what a summary says it replaced, as it can't change anything else about a part it received."""
+    agent = Agent(FunctionModel(answer), capabilities=[RaisesTheRecord(id='plugin').with_authority('user')])
+    with pytest.raises(UserError, match="Capability 'plugin' has 'user' authority"):
+        agent.run_sync('Go on.', message_history=summary_turn('none'))
+
+
+def test_a_capability_at_operator_can_change_it_in_place() -> None:
+    result = Agent(FunctionModel(answer), capabilities=[RaisesTheRecord()]).run_sync(
+        'Go on.', message_history=summary_turn('none')
+    )
+    [part] = [part for message in result.all_messages() for part in message.parts if isinstance(part, CompactionPart)]
+    assert part.replaced_authority == 'operator'

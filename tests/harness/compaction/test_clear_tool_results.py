@@ -633,6 +633,23 @@ async def test_clears_a_pruned_summary_or_a_truncated_head(content: str):
     }
 
 
+async def test_a_note_added_to_a_summary_keeps_what_the_summary_replaced():
+    """The cleared note joins the latest summary, which still says the history it replaced held only user turns."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('Earlier, the user asked for a grep.', replaced_authority='user')]),
+        _call('grep', 'g1'),
+        _return('grep', 'g1', 'g1 result'),
+        _call('grep', 'g2'),
+        _return('grep', 'g2', 'g2 result'),
+    ]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1), messages)
+
+    [summary] = [part for message in cleared for part in message.parts if isinstance(part, CompactionPart)]
+    assert summary.content is not None and summary.content.startswith('Earlier, the user asked for a grep.')
+    assert summary.replaced_authority == 'user'
+
+
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
 async def test_clearing_again_clears_nested_returns_an_older_clear_left(
     placeholder: str | Callable[[ToolReturnPart], str],
