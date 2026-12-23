@@ -1202,3 +1202,22 @@ async def main(user_id: str):
 ```
 
 The tools are bound to the `user_id`, `session_id` or `run_id` you pass: give the authenticated ID of the user the run serves. Pass `only=[...]` to keep a subset of the tools by name. See Loom's [Pydantic AI guide](https://loom.clickhouse.com/docs/features/integrations/frameworks#pydantic-ai) for the other options.
+
+
+### pydantic-ai-agent-memory-mini {#agent-memory-mini-tools}
+
+[`pydantic-ai-agent-memory-mini`](https://github.com/Xylos-Labs/pydantic-ai-agent-memory-mini) provides local persistent memory tools for Pydantic AI agents, backed by SQLite FTS5. It needs no API key or external service. Created by Umesh Tharuka Malaviarachchi at Xylos Labs.
+
+Install the package with `pip install pydantic-ai-agent-memory-mini`, then add its toolset to an agent:
+
+```python {test="skip - needs pydantic-ai-agent-memory-mini, which the docs tests do not provide"}
+from pydantic_ai import Agent
+from pydantic_ai_agent_memory_mini import memory_toolset
+
+agent = Agent(
+    '{{ openai:medium }}',
+    toolsets=[memory_toolset('./.memory', namespace='support')],
+)
+```
+
+The toolset lets the agent remember, recall and forget namespaced facts across runs.
