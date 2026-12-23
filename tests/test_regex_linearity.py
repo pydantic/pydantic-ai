@@ -279,7 +279,8 @@ def test_the_hidden_use_scan():
     ],
 )
 def test_a_super_linear_pattern_fails(pattern: str, failure: str):
-    """The check catches each way a backtracking pattern goes super-linear, with step counts that show it."""
+    """The check catches each way a backtracking pattern goes super-linear: pumping rows show step counts, and the
+    refusal rows name the ambiguous string instead, because those patterns are refused before pumping runs."""
     assert linearity_failure(pattern, 0) == failure
 
 
@@ -294,6 +295,14 @@ def test_a_super_linear_pattern_fails(pattern: str, failure: str):
             id='one-attempt-backtracks-through-nested-repeats',
         ),
         pytest.param(r'(?:a|aa)*', 'scan', None, id='a-scan-takes-the-first-match'),
+        # The git controls above with the options repeat made possessive: its body still matches one text two ways,
+        # but a possessive repeat commits to its first reading, so it is exempt from the refusal and scans linear.
+        pytest.param(
+            r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*+\s+push\b""",
+            'scan',
+            None,
+            id='a-possessive-repeat-commits-to-its-first-reading',
+        ),
         pytest.param(
             r'(?:a|aa)*',
             'fullmatch',
