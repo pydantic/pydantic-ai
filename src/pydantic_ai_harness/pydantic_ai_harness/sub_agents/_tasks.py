@@ -1792,6 +1792,9 @@ class DelegationTasks:
         A run that fails before acknowledging a report or question it took into a request leaves it in the request it
         saved, while this owner still holds it undelivered. A run that continues from those messages would otherwise
         get it a second time. A question stays counted as queued, as one a run acknowledged does, until it's answered.
+
+        `DelegationReports` no longer calls this: core skips enqueued content that the history a run starts from
+        already holds, and acknowledges it, which settles it as a delivery does.
         """
         for part in [
             part
@@ -2077,7 +2080,6 @@ class DelegationReports(AbstractCapability[object]):
         self.id = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        await self.owner.held_in_history(ctx.messages)
         with self.owner.receiving(
             conversation_id=self.conversation_id,
             parent_id=self.task_id,
