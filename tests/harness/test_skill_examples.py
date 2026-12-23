@@ -4,7 +4,7 @@ import ast
 import os
 import re
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from textwrap import indent
@@ -20,6 +20,7 @@ from typing_extensions import TypedDict
 import pydantic_ai.capabilities
 import pydantic_ai.durable_exec
 from pydantic_ai.capabilities import AbstractCapability
+from tests.harness.conftest import IsStr
 
 
 @dataclass
@@ -231,18 +232,12 @@ def _example_key(example: CodeExample) -> str:
     return f'{example.path}:{example.start_line}'
 
 
-@pytest.fixture(scope='module')
-def skill_lint_errors(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[str]]:
+def _lint_skill_examples(examples: Sequence[CodeExample], work_dir: Path) -> dict[str, list[str]]:
     by_length: dict[int, list[CodeExample]] = {}
-    for param in find_skill_examples():
-        example = param.values[0]
-        assert isinstance(example, CodeExample)
+    for example in examples:
         prefix = example.prefix_settings()
-        if prefix.get('lint', '').startswith('skip'):
-            continue
         by_length.setdefault(int(prefix.get('line_length', '88')), []).append(example)
 
-    work_dir = tmp_path_factory.mktemp('harness-skill-ruff')
     ruff = find_ruff_bin()
     errors: dict[str, list[str]] = {}
     for line_length, group in by_length.items():
@@ -263,7 +258,7 @@ def skill_lint_errors(tmp_path_factory: pytest.TempPathFactory) -> dict[str, lis
         )
         if completed.returncode not in (0, 1):  # pragma: no cover
             raise RuntimeError(f'Error running ruff: {completed.stderr or completed.stdout}')
-        if completed.returncode == 1:  # pragma: no cover
+        if completed.returncode == 1:
             for diag in _RUFF_DIAGNOSTICS.validate_json(completed.stdout):
                 example = by_name[Path(diag['filename']).name]
                 line_no = diag['location']['row'] + example.start_line
@@ -272,6 +267,35 @@ def skill_lint_errors(tmp_path_factory: pytest.TempPathFactory) -> dict[str, lis
                     f'{example.path}:{line_no}:{col}: {diag["code"] or ""} {diag["message"]}'
                 )
     return errors
+
+
+def _check_skill_lint(example: CodeExample, lint_errors: dict[str, list[str]]) -> None:
+    if example_errors := lint_errors.get(_example_key(example)):
+        pytest.fail('ruff failed:\n' + indent('\n'.join(example_errors), '  '), pytrace=False)
+
+
+@pytest.fixture(scope='module')
+def skill_lint_errors(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[str]]:
+    examples: list[CodeExample] = []
+    for param in find_skill_examples():
+        example = param.values[0]
+        assert isinstance(example, CodeExample)
+        if not example.prefix_settings().get('lint', '').startswith('skip'):
+            examples.append(example)
+    return _lint_skill_examples(examples, tmp_path_factory.mktemp('harness-skill-ruff'))
+
+
+def test_lint_skill_examples_reports_errors_at_their_source(tmp_path: Path) -> None:
+    """Batched ruff linting reports errors at the example's markdown line offset and passes clean snippets."""
+    bad = CodeExample.create('import os\n\nx = 1\n', path=Path('skills/example.md'), start_line=10)
+    good = CodeExample.create('x = 1\n', path=Path('skills/example.md'), start_line=20, prefix='line_length="100"')
+
+    errors = _lint_skill_examples([bad, good], tmp_path)
+
+    assert errors == {'skills/example.md:10': [IsStr(regex=r'skills/example\.md:11:8: F401 .*')]}
+    _check_skill_lint(good, errors)
+    with pytest.raises(pytest.fail.Exception, match='ruff failed:'):
+        _check_skill_lint(bad, errors)
 
 
 @pytest.mark.parametrize('example', list(find_skill_examples()))
@@ -292,8 +316,8 @@ def test_skill_examples(example: CodeExample, eval_example: EvalExample, skill_l
     if not prefix.get('lint', '').startswith('skip'):
         if eval_example.update_examples:  # pragma: lax no cover
             eval_example.format_ruff(example)
-        elif example_errors := skill_lint_errors.get(_example_key(example)):  # pragma: no cover
-            pytest.fail('ruff failed:\n' + indent('\n'.join(example_errors), '  '), pytrace=False)
+        else:
+            _check_skill_lint(example, skill_lint_errors)
 
     if prefix.get('test', '').startswith('skip'):
         pytest.skip('running skipped for this example')

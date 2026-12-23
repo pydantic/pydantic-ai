@@ -194,12 +194,11 @@ def test_doc_snippets_discovered() -> None:
     assert len(_doc_snippets()) >= 100
 
 
-_F821 = re.compile(r'^-:(\d+):(\d+): (F821 .+)$', re.MULTILINE)
 _F821_FILE = re.compile(r'^(.+?):(\d+):(\d+): (F821 .+)$', re.MULTILINE)
 
 
-def _undefined_names(example: CodeExample) -> list[str]:
-    """`path:line:column` and ruff's message for every name the snippet uses but never binds.
+def _undefined_names_batch(examples: Sequence[CodeExample], tmp_path: Path) -> list[str]:
+    """`path:line:column` and ruff's message for every name any snippet uses but never binds.
 
     Ruff rather than `exec`, because an `exec` sees neither shape of this bug.
     Annotations: a plain `exec` inherits this module's `from __future__ import
@@ -209,44 +208,9 @@ def _undefined_names(example: CodeExample) -> list[str]:
     repo's own ruff config out of the verdict, so a snippet is judged the way a
     reader's fresh file would be.
     """
-    result = subprocess.run(
-        [
-            find_ruff_bin(),
-            'check',
-            '--isolated',
-            '--no-cache',
-            '--select',
-            'F821',
-            '--target-version',
-            'py311',
-            '--output-format',
-            'concise',
-            '-',
-        ],
-        input=example.source,
-        capture_output=True,
-        text=True,
-        # A snippet measures ~12ms, so this cannot flake; it bounds a wedged ruff well
-        # under the CI job's own timeout.
-        timeout=60,
-    )
-    if result.returncode > 1:  # pragma: no cover - ruff itself failed, not the snippet
-        raise RuntimeError(f'ruff failed on {example.path}:{example.start_line}: {result.stderr or result.stdout}')
-    # ruff numbers the snippet from 1; the fence line is `start_line`, so its first
-    # line of code is the next one. `indent` is what `find_examples` dedented away.
-    problems = [
-        f'{example.path}:{example.start_line + int(row)}:{int(column) + example.indent} {message}'
-        for row, column, message in _F821.findall(result.stdout)
-    ]
-    if result.returncode == 1 and not problems:
-        raise RuntimeError(f'ruff reported a violation this cannot read: {result.stdout}')
-    return problems
-
-
-def _undefined_names_batch(examples: Sequence[CodeExample], tmp_path: Path) -> list[str]:
-    """Check `F821` across all `examples` in one ruff invocation."""
-    if not examples:  # pragma: no cover
+    if not examples:
         return []
+    tmp_path.mkdir(parents=True, exist_ok=True)
     by_name: dict[str, CodeExample] = {}
     files: list[str] = []
     for idx, example in enumerate(examples):
@@ -270,11 +234,15 @@ def _undefined_names_batch(examples: Sequence[CodeExample], tmp_path: Path) -> l
         ],
         capture_output=True,
         text=True,
+        # A batch measures milliseconds, so this cannot flake; it bounds a wedged ruff well
+        # under the CI job's own timeout.
         timeout=60,
     )
     if result.returncode > 1:  # pragma: no cover - ruff itself failed, not the snippet
         raise RuntimeError(f'ruff failed on doc snippets: {result.stderr or result.stdout}')
-    if result.returncode == 1:  # pragma: no cover
+    if result.returncode == 1:
+        # ruff numbers each snippet from 1; the fence line is `start_line`, so its first
+        # line of code is the next one. `indent` is what `find_examples` dedented away.
         problems: list[str] = []
         for raw_path, row, column, message in _F821_FILE.findall(result.stdout):
             example = by_name[Path(raw_path).name]
@@ -315,23 +283,28 @@ def test_name_checked_snippets_bind_every_name(tmp_path: Path) -> None:
     )
 
 
-def test_undefined_names_detects_both_shapes() -> None:
+def test_undefined_names_detects_both_shapes(tmp_path: Path) -> None:
+    assert _undefined_names_batch([], tmp_path) == []
     annotated = CodeExample.create('def report(limits: SpendLimits[None]) -> None: ...\n', start_line=40)
-    assert _undefined_names(annotated) == ['testing.md:41:20 F821 Undefined name `SpendLimits`']
     in_body = CodeExample.create('async def start() -> None:\n    await workflow_handle.execute()\n', start_line=40)
-    assert _undefined_names(in_body) == ['testing.md:42:11 F821 Undefined name `workflow_handle`']
-    assert _undefined_names(CodeExample.create('x = 1\nprint(x)\n')) == []
+    clean = CodeExample.create('x = 1\nprint(x)\n')
     # `find_examples` dedents an indented fence, so the column has to be shifted back onto it.
     indented = CodeExample.create('print(undefined_here)\n', start_line=40, indent=2)
-    assert _undefined_names(indented) == ['testing.md:41:9 F821 Undefined name `undefined_here`']
+
+    assert _undefined_names_batch([annotated, in_body, clean, indented], tmp_path / 'mixed') == [
+        'testing.md:41:20 F821 Undefined name `SpendLimits`',
+        'testing.md:42:11 F821 Undefined name `workflow_handle`',
+        'testing.md:41:9 F821 Undefined name `undefined_here`',
+    ]
+    assert _undefined_names_batch([clean], tmp_path / 'clean') == []
 
 
-def test_undefined_names_refuses_a_verdict_it_cannot_read() -> None:
+def test_undefined_names_refuses_a_verdict_it_cannot_read(tmp_path: Path) -> None:
     # ruff exits 1 on a snippet it cannot parse and emits no `F821` at all, because it
     # cannot resolve names in a file it cannot parse. Returning `[]` would report that
     # snippet clean -- and so would an output format that has moved.
     with pytest.raises(RuntimeError, match='cannot read'):
-        _undefined_names(CodeExample.create('x: Foo = 1\ndef (:\n'))
+        _undefined_names_batch([CodeExample.create('x: Foo = 1\ndef (:\n')], tmp_path)
 
 
 def test_snippet_problem_detects_each_failure_mode() -> None:
