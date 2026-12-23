@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import BackgroundTools, CodeMode, SubAgent, SubAgents, ToolBridge
+from pydantic_ai_harness.code_mode import CodeModeReturnSchemaWarning
 
 from ..append_only import OneCallPerResponse, ToolArgs, ToolCall, drain_events, run_through_ui, ui_imports_successful
 from ..conftest import try_import
@@ -198,7 +199,6 @@ INAPPLICABLE: dict[tuple[str, Route], str] = {
 
 _BRIDGED_BY_CODE_MODE = {('CodeMode', 'tool_bridge'), ('ToolBridge', 'code_mode')}
 """Code Mode over `ToolBridge`, whose dispatcher tools declare no return schema, which Code Mode warns about."""
-_BRIDGE_RETURN_SCHEMAS = 'ignore::pydantic_ai_harness.code_mode.CodeModeReturnSchemaWarning'
 
 
 async def _rebuild_definitions(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -384,7 +384,7 @@ async def test_calls_reach_the_model_the_same_on_every_route(
                 # It loses only what the client sends back; the server-held history this route compares keeps it.
                 warnings.filterwarnings('ignore', 'ag-ui-protocol .* predates the `encrypted_value`')
             if (name, route) in _BRIDGED_BY_CODE_MODE:
-                warnings.filterwarnings('ignore', category=UserWarning, module=r'pydantic_ai_harness\.code_mode')
+                warnings.filterwarnings('ignore', category=CodeModeReturnSchemaWarning)
             if (known := KNOWN.get((name, route))) is not None:
                 _, raises = known
                 with pytest.raises(raises):

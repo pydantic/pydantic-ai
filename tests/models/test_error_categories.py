@@ -2855,10 +2855,13 @@ def _group_cases_by_model(cases: list[Case], *, chunk_size: int = 8) -> list[tup
     return result
 
 
+_GROUPED_CASES = _group_cases_by_model(CASES)
+
+
 @pytest.mark.parametrize(
     ('provider', 'cases'),
-    _group_cases_by_model(CASES),
-    ids=[provider for provider, _ in _group_cases_by_model(CASES)],
+    _GROUPED_CASES,
+    ids=[provider for provider, _ in _GROUPED_CASES],
 )
 async def test_http_provider_error_category(allow_model_requests: None, provider: str, cases: tuple[Case, ...]):
     del provider
@@ -2982,10 +2985,13 @@ def _error_summary(exc: ModelHTTPError) -> tuple[object, ...]:
     )
 
 
+_GROUPED_GAVE_UP_TWINS = _group_cases_by_model(_GAVE_UP_TWINS)
+
+
 @pytest.mark.parametrize(
     ('provider', 'cases'),
-    _group_cases_by_model(_GAVE_UP_TWINS),
-    ids=[provider for provider, _ in _group_cases_by_model(_GAVE_UP_TWINS)],
+    _GROUPED_GAVE_UP_TWINS,
+    ids=[provider for provider, _ in _GROUPED_GAVE_UP_TWINS],
 )
 async def test_transport_gave_up_status_error_category(
     allow_model_requests: None, provider: str, cases: tuple[Case, ...]

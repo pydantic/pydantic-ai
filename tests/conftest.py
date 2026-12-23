@@ -131,7 +131,9 @@ collect_ignore = [
     )
     if importlib.util.find_spec(package) is None
 ]
-if not (Path(__file__).parent / 'ui_roundtrip' / 'node_modules').is_dir():
+if not (Path(__file__).parent / 'ui_roundtrip' / 'node_modules').is_dir() and not os.environ.get(
+    'UI_ROUNDTRIP_REQUIRED'
+):
     collect_ignore.append('ui_roundtrip')
 
 __all__ = (

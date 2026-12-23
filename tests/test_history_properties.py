@@ -471,31 +471,43 @@ CheckedProperty = Literal[
 ]
 
 
-async def _violations(checked: CheckedProperty, case: MapperCase, history: list[ModelMessage]) -> list[str]:
-    """What the `checked` property finds wrong with the body `case` maps `history` to."""
+async def _property_violations(
+    case: MapperCase, history: list[ModelMessage], props: list[CheckedProperty]
+) -> dict[CheckedProperty, list[str]]:
+    """Evaluate `props` on `case` against a single mapped body and wire projection."""
     body = await case.body(history)
     wire = case.wire(body.messages)
-    match checked:
-        case 'call_ids_are_unique':
-            return duplicate_call_id_violations(
-                wire, across_messages=case.id in REPEATED_CALL_ID_ACROSS_RESPONSES_REJECTIONS
-            )
-        case 'results_answer_calls':
-            return call_pairing_violations(wire, results_follow_their_call=case.results_follow_their_call)
-        case 'messages_are_not_empty':
-            return empty_message_violations(
-                wire,
-                system_suffices=case.takes_system_alone and body.system is not None,
-                empty_assistant_turns_pass=case.takes_empty_assistant_turns,
-                empty_user_turns_pass=case.takes_empty_user_turns,
-            )
-        case 'text_is_not_empty':
-            return empty_text_violations(wire)
-        case 'deterministic':
-            stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
-            return body_changes(body, await case.body(history)) + body_changes(body, await case.body(stored))
-        case _:
-            assert_never(checked)
+    results: dict[CheckedProperty, list[str]] = {}
+    for prop in props:
+        match prop:
+            case 'call_ids_are_unique':
+                results[prop] = duplicate_call_id_violations(
+                    wire, across_messages=case.id in REPEATED_CALL_ID_ACROSS_RESPONSES_REJECTIONS
+                )
+            case 'results_answer_calls':
+                results[prop] = call_pairing_violations(wire, results_follow_their_call=case.results_follow_their_call)
+            case 'messages_are_not_empty':
+                results[prop] = empty_message_violations(
+                    wire,
+                    system_suffices=case.takes_system_alone and body.system is not None,
+                    empty_assistant_turns_pass=case.takes_empty_assistant_turns,
+                    empty_user_turns_pass=case.takes_empty_user_turns,
+                )
+            case 'text_is_not_empty':
+                results[prop] = empty_text_violations(wire)
+            case 'deterministic':
+                stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+                results[prop] = body_changes(body, await case.body(history)) + body_changes(
+                    body, await case.body(stored)
+                )
+            case _:
+                assert_never(prop)
+    return results
+
+
+async def _violations(checked: CheckedProperty, case: MapperCase, history: list[ModelMessage]) -> list[str]:
+    """What the `checked` property finds wrong with the body `case` maps `history` to."""
+    return (await _property_violations(case, history, [checked]))[checked]
 
 
 # --- known findings ------------------------------------------------------------------------------------
@@ -787,44 +799,41 @@ def test_repair_makes_tool_calls_pair_up(history: list[ModelMessage]):
 # inside an async test breaks the anyio test runner for every later example.
 
 
-async def _all_violations(case: MapperCase, history: list[ModelMessage]) -> dict[CheckedProperty, list[str]]:
-    """Evaluate every property on `case` against a single mapped body and wire projection."""
-    body = await case.body(history)
-    wire = case.wire(body.messages)
-    stored = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
-    results: dict[CheckedProperty, list[str]] = {
-        'results_answer_calls': call_pairing_violations(wire, results_follow_their_call=case.results_follow_their_call),
-        'messages_are_not_empty': empty_message_violations(
-            wire,
-            system_suffices=case.takes_system_alone and body.system is not None,
-            empty_assistant_turns_pass=case.takes_empty_assistant_turns,
-            empty_user_turns_pass=case.takes_empty_user_turns,
-        ),
-        'deterministic': body_changes(body, await case.body(history)) + body_changes(body, await case.body(stored)),
-    }
-    if case.id in REPEATED_CALL_ID_REJECTIONS:
-        results['call_ids_are_unique'] = duplicate_call_id_violations(
-            wire, across_messages=case.id in REPEATED_CALL_ID_ACROSS_RESPONSES_REJECTIONS
-        )
-    if case.rejects_empty_text:
-        results['text_is_not_empty'] = empty_text_violations(wire)
-    return results
+def _run_property_group(
+    runner: asyncio.Runner,
+    case: MapperCase,
+    without: frozenset[Damage],
+    props: list[CheckedProperty],
+) -> None:
+    @PROPERTY_SETTINGS
+    @given(history=histories(well_formed=False, without=without))
+    def check(history: list[ModelMessage]) -> None:
+        violations = runner.run(_property_violations(case, history, props))
+        assert {prop: issues for prop, issues in violations.items() if issues} == {}
+
+    check()
 
 
 @pytest.mark.parametrize('case', _params(MAPPER_CASES))
 def test_mapped_body_properties(case: MapperCase):
     """P1-P5: call id uniqueness, call/result pairing, non-empty messages/text, and mapping determinism.
 
-    Shares one `asyncio.Runner` and one mapped body per drawn history across all five properties.
+    Groups properties that share the exact same per-property `KNOWN_FINDINGS` exclusion set so each
+    property excludes only its own known damage while still sharing one `asyncio.Runner` and mapped body.
     """
-    without = frozenset[Damage]().union(*(finding.damage for finding in KNOWN_FINDINGS if case.id in finding.providers))
+    applicable: list[CheckedProperty] = ['results_answer_calls', 'messages_are_not_empty', 'deterministic']
+    if case.id in REPEATED_CALL_ID_REJECTIONS:
+        applicable.append('call_ids_are_unique')
+    if case.rejects_empty_text:
+        applicable.append('text_is_not_empty')
+
+    groups: dict[frozenset[Damage], list[CheckedProperty]] = {}
+    for prop in applicable:
+        without = frozenset[Damage]().union(
+            *(finding.damage for finding in KNOWN_FINDINGS if finding.fails == prop and case.id in finding.providers)
+        )
+        groups.setdefault(without, []).append(prop)
 
     with asyncio.Runner() as runner:
-
-        @PROPERTY_SETTINGS
-        @given(history=histories(well_formed=False, without=without))
-        def check(history: list[ModelMessage]) -> None:
-            violations = runner.run(_all_violations(case, history))
-            assert {prop: issues for prop, issues in violations.items() if issues} == {}
-
-        check()
+        for without, props in groups.items():
+            _run_property_group(runner, case, without, props)

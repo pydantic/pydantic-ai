@@ -52,7 +52,7 @@ def test_skill_examples_lint(tmp_path: Path) -> None:
         files.append(str(file_path))
 
     result = subprocess.run(
-        [find_ruff_bin(), 'check', *config.ruff_config(), *files],
+        [find_ruff_bin(), 'check', '--output-format=concise', *config.ruff_config(), *files],
         capture_output=True,
         text=True,
         timeout=60,

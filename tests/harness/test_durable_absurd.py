@@ -137,10 +137,6 @@ class AbsurdEngine:
         raise _Recover
 
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
-        # Cancel any prior test's retryable task in the shared queue so `work_batch(batch_size=1)` claims this task.
-        for prior_id in list(self.runs):
-            await self._client_instance.cancel_task(prior_id)
-            self.runs.pop(prior_id, None)
         # No delay between attempts, and enough of them for the suite to recover the run more than once.
         spawned = await self._client_instance.spawn(
             _TASK, None, max_attempts=10, retry_strategy={'kind': 'fixed', 'base_seconds': 0}
@@ -150,6 +146,12 @@ class AbsurdEngine:
         engine_run = await self._engine_run(self.conn, run, ran_again=False)
         run.record = [name for name, _ in await self._checkpoints(self.conn, run)]
         return engine_run
+
+    async def cancel_all_runs(self) -> None:
+        """Cancel all active retryable tasks in the shared queue during per-test teardown."""
+        for task_id in list(self.runs):
+            await self._client_instance.cancel_task(task_id)
+            self.runs.pop(task_id, None)
 
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         """Let Absurd retry the task, which runs the handler again from the checkpoints stored in PostgreSQL.
@@ -238,6 +240,11 @@ class TestAbsurd(BuiltInEngineSuite):
                 yield engine
             finally:
                 await engine.close()
+
+    @pytest.fixture(autouse=True)
+    async def _cleanup_tasks(self, engine: AbsurdEngine) -> AsyncIterator[None]:
+        yield
+        await engine.cancel_all_runs()
 
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:

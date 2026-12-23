@@ -68,7 +68,6 @@ from ..append_only import (
     ConversationResult,
     Fixture,
     Known,
-    Provider,
     Scenario,
     Turn,
     build_capabilities,
@@ -826,59 +825,37 @@ def test_only_coder_repairs_tool_arguments_by_default(tmp_path: Path, monkeypatc
             assert repairs == (name in {'Coder', 'RepairToolArguments'}), name
 
 
-# Capabilities with custom scenarios, provider-specific prefix behavior, or compaction/framing hooks run against all
-# three providers; plain default-scenario capabilities are provider-agnostic and run against one representative provider.
-_MULTI_PROVIDER_CASES: frozenset[str] = frozenset(
-    SCENARIOS.keys()
-    | VARIANTS.keys()
-    | CONVERSATIONS.keys()
-    | ALLOWED.keys()
-    | KNOWN.keys()
-    | {
-        'Coder',
-        'Researcher',
-        'ClearToolResults',
-        'ClampOversizedMessages',
-        'SlidingWindowCompaction',
-        'ResetCompaction',
-        'TieredCompaction',
-        'RelevanceCompaction',
-    }
-)
 _ALL_CASE_NAMES: list[str] = sorted(CAPABILITIES.keys() - UNBUILDABLE) + sorted(
     VARIANTS.keys() | CONVERSATIONS.keys() - CAPABILITIES.keys() | (CONVERSATIONS.keys() & UNBUILDABLE)
 )
 
 
-@pytest.mark.parametrize(
-    ('name', 'provider'),
-    [
-        pytest.param(name, provider, id=f'{name}-{provider}')
-        for name in _ALL_CASE_NAMES
-        for provider in (PROVIDERS if name in _MULTI_PROVIDER_CASES else ('anthropic',))
-    ],
-)
+@pytest.mark.parametrize('name', _ALL_CASE_NAMES)
 async def test_conversation_only_appends(
-    name: str, provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
 ):
     if (case := CASES.get(name)) is not None:
         skip_unless_installed(name, case.requires)
         for key, value in case.env.items():
             monkeypatch.setenv(key, value)
-    check: Callable[[ConversationResult], None] | None = None
-    if name in CONVERSATIONS:
-        capabilities, scenario, check = CONVERSATIONS[name](tmp_path)
-    elif name in VARIANTS:
-        fixture, scenario = VARIANTS[name]
-        capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, tmp_path)
-    else:
-        # A case's build may write the files its stand-ins read, so it runs off the event loop.
-        capabilities = await anyio.to_thread.run_sync(
-            build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, tmp_path
-        )
-        scenario = SCENARIOS.get(name, Scenario())
-    clock = inject_clock(monkeypatch)
-    result = await run_conversation(provider, capabilities, scenario, clock)
-    if check is not None:
-        check(result)
-    check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))
+    for provider in PROVIDERS:
+        provider_dir = tmp_path / provider
+        provider_dir.mkdir()
+        check: Callable[[ConversationResult], None] | None = None
+        if name in CONVERSATIONS:
+            capabilities, scenario, check = CONVERSATIONS[name](provider_dir)
+        elif name in VARIANTS:
+            fixture, scenario = VARIANTS[name]
+            capabilities = build_capabilities(name, lambda: AbstractCapability, fixture, provider_dir)
+        else:
+            # A case's build may write the files its stand-ins read, so it runs off the event loop.
+            capabilities = await anyio.to_thread.run_sync(
+                build_capabilities, name, CAPABILITIES[name].load, CASES[name].fixture, provider_dir
+            )
+            scenario = SCENARIOS.get(name, Scenario())
+        with monkeypatch.context() as mp:
+            clock = inject_clock(mp)
+            result = await run_conversation(provider, capabilities, scenario, clock)
+        if check is not None:
+            check(result)
+        check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name))
