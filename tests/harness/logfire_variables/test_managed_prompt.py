@@ -20,7 +20,7 @@ import warnings
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import logfire
@@ -361,7 +361,7 @@ async def test_records_variable_resolution_span(capfire: CaptureLogfire) -> None
                 'name': 'Resolve variable prompt__span_slug',
                 'attributes': {
                     'code.filepath': '_managed_prompt.py',
-                    'code.function': 'wrap_run',
+                    'code.function': '_resolve',
                     'targeting_key': 'null',
                     'logfire.msg_template': 'Resolve variable prompt__span_slug',
                     'logfire.msg': 'Resolve variable prompt__span_slug',
@@ -790,12 +790,11 @@ async def test_a_durable_run_records_the_resolution() -> None:
     assert instructions_seen(result.all_messages()) == [DEFAULT]
     bound = RecordingDurability.from_agent(agent)
     assert bound is not None
-    recorded = [
-        cast(dict[str, object], value)['value']
-        for name, value in bound.results
-        if name.endswith('__capability__managed-prompt-durable_slug.resolve')
+    operation = 'prompted__capability__managed-prompt-durable_slug.resolve'
+    recorded = [value for name, value in bound.results if name == operation]
+    assert recorded == [
+        {'value': {'value': DEFAULT, 'label': None, 'version': None, 'reason': 'code_default'}, 'usage_delta': {}}
     ]
-    assert recorded == snapshot([{'value': DEFAULT, 'label': None, 'version': None, 'reason': 'code_default'}])
 
 
 async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
