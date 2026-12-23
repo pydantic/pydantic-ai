@@ -39,6 +39,8 @@ class SpeechFinishEvent:
     """Final usage event yielded when a speech stream completes."""
 
     usage: RequestUsage
+    model_name: str | None = None
+    provider_response_id: str | None = None
 
 
 SpeechStreamEvent: TypeAlias = SpeechAudioChunk | SpeechTimestampEvent | SpeechFinishEvent
@@ -224,6 +226,8 @@ class StreamedSpeechResponse:
                     self.timestamps.extend(event.timestamps)
                 elif isinstance(event, SpeechFinishEvent):
                     self.usage = event.usage
+                    self.model_name = event.model_name or self.model_name
+                    self.provider_response_id = event.provider_response_id or self.provider_response_id
                 else:
                     assert_never(event)
                 yield event

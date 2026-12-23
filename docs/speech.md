@@ -9,7 +9,7 @@ For live bidirectional voice conversations with tools and turn-taking, use [Real
 ```python
 from pydantic_ai import SpeechGenerator
 
-generator = SpeechGenerator('openai:gpt-4o-mini-tts')
+generator = SpeechGenerator('{{ openai:speech }}')
 
 
 async def main():
@@ -41,7 +41,7 @@ Use `generate_stream()` (or `generate_stream_sync()`, backed by `SyncStreamBridg
 ```python
 from pydantic_ai import SpeechGenerator
 
-generator = SpeechGenerator('elevenlabs:eleven_flash_v2_5')
+generator = SpeechGenerator('{{ elevenlabs:speech }}')
 
 
 async def main():
@@ -93,7 +93,7 @@ from pydantic_ai import SpeechGenerator
 from pydantic_ai.speech import TestSpeechModel
 
 test_model = TestSpeechModel()
-generator = SpeechGenerator('openai:gpt-4o-mini-tts')
+generator = SpeechGenerator('{{ openai:speech }}')
 
 
 async def main():

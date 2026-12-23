@@ -74,7 +74,7 @@ async def test_google_gemini_38_flash_tts_native_wav(gemini_api_key: str):
 @pytest.mark.vcr
 async def test_google_gemini_38_flash_tts_stream(gemini_api_key: str):
     model = GoogleSpeechModel('gemini-3.8-flash-lite-tts', provider=GoogleProvider(api_key=gemini_api_key))
-    generator = SpeechGenerator(model)
+    generator = SpeechGenerator(model, instrument=True)
 
     async with generator.generate_stream('Say: Hello there.', settings={'voice': 'Kore'}, retain_audio=True) as stream:
         chunks = [chunk async for chunk in stream.stream_audio()]
@@ -84,7 +84,7 @@ async def test_google_gemini_38_flash_tts_stream(gemini_api_key: str):
     assert result.output_format == 'wav'
     assert result.usage.output_tokens > 0
     assert result.model_name == 'gemini-3.8-flash-lite-tts'
-    assert result.provider_response_id is not None
+    assert result.provider_response_id == 'Yzsqa5iLM_XGxdIPtJOumAs'
     assert result.audio.data[:4] == b'RIFF'
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
@@ -99,6 +99,8 @@ async def test_google_validation_and_warnings():
             {'content': {'parts': [{'inlineData': {'mimeType': 'audio/L16;codec=pcm;rate=24000', 'data': pcm_b64}}]}}
         ],
         'usageMetadata': {'promptTokenCount': 2, 'candidatesTokenCount': 5, 'totalTokenCount': 7},
+        'modelVersion': 'gemini-2.5-flash-preview-tts-001',
+        'responseId': 'resp-25',
     }
 
     def ok_google(request: httpx2.Request) -> httpx2.Response:
@@ -145,6 +147,17 @@ async def test_google_validation_and_warnings():
     with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
         assert wav.getframerate() == 24000
         assert wav.getnframes() == 480
+
+    # Gemini 2.5 defaults to raw PCM when streaming without explicit `output_format`,
+    # and late identity fields propagate through `InstrumentedSpeechModel`.
+    instrumented = SpeechGenerator(model, instrument=True)
+    async with instrumented.generate_stream('Say: Hi.', settings={'voice': 'Kore'}, retain_audio=True) as stream:
+        pcm_result = await stream.get_result()
+    assert pcm_result.output_format == 'pcm'
+    assert pcm_result.audio.media_type == 'audio/pcm'
+    assert not pcm_result.audio.data.startswith(b'RIFF')
+    assert pcm_result.model_name == 'gemini-2.5-flash-preview-tts-001'
+    assert pcm_result.provider_response_id == 'resp-25'
 
 
 async def test_google_stream_empty_audio_raises():

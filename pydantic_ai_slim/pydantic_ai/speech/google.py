@@ -267,11 +267,10 @@ class GoogleSpeechModel(SpeechModel):
             output_format=stream_format,
             model_name=self.model_name,
             provider_name=self.system,
-            event_stream=iter(()),  # type: ignore[arg-type]
+            event_stream=self._iter_stream_events(stream, stream_format),
             sample_rate=_GOOGLE_SAMPLE_RATE,
             provider_url=self.base_url,
         )
-        streamed_response._event_stream = self._iter_stream_events(stream, stream_format, streamed_response)  # pyright: ignore[reportPrivateUsage]
         try:
             yield streamed_response
         finally:
@@ -283,7 +282,6 @@ class GoogleSpeechModel(SpeechModel):
         self,
         stream: AsyncIterator[GenerateContentResponse],
         requested_format: SpeechOutputFormat | None,
-        streamed_response: StreamedSpeechResponse,
     ) -> AsyncIterator[SpeechStreamEvent]:
         last_response: GenerateContentResponse | None = None
         emitted_wav_header = False
@@ -310,12 +308,13 @@ class GoogleSpeechModel(SpeechModel):
             raise UnexpectedModelBehavior(f'Google Gemini TTS model {self.model_name!r} returned no audio data.')
 
         if last_response is not None:
-            streamed_response.model_name = last_response.model_version or self.model_name
-            streamed_response.provider_response_id = last_response.response_id
-            usage = _metadata_as_usage(last_response, self.system, self.base_url)
-        else:
-            usage = RequestUsage(unmeasured_requests=1)  # pragma: no cover
-        yield SpeechFinishEvent(usage=usage)
+            yield SpeechFinishEvent(
+                usage=_metadata_as_usage(last_response, self.system, self.base_url),
+                model_name=last_response.model_version or self.model_name,
+                provider_response_id=last_response.response_id,
+            )
+        else:  # pragma: no cover
+            yield SpeechFinishEvent(usage=RequestUsage(unmeasured_requests=1))
 
 
 def _build_google_http_options(
