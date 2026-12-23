@@ -8,9 +8,8 @@ from typing import Any, Generic, TypeGuard
 
 from typing_extensions import TypeIs
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities.abstract import _held_to_ceiling  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
-    Authority,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -168,13 +167,7 @@ class MigratesLegacySummaries(Generic[AgentDepsT]):
     """
 
     async def process_history(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> list[ModelMessage]:
-        # Only ever mixed into a capability; checked rather than cast so the authority reads type-check.
-        assert isinstance(self, AbstractCapability)
-        running = ctx._capability  # pyright: ignore[reportPrivateUsage]
-        authorities: list[Authority] = [
-            self._effective_authority,  # pyright: ignore[reportPrivateUsage]
-            *([running._effective_authority] if running is not None else []),  # pyright: ignore[reportPrivateUsage]
-        ]
-        if any(authority != 'operator' for authority in authorities):
+        # The same test core uses to hold what `process_history` returns, so the two can't drift apart.
+        if _held_to_ceiling(ctx, 'process_history') is not None:
             return messages
         return migrate_legacy_summaries(messages)
