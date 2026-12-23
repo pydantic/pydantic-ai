@@ -533,10 +533,9 @@ class DurableEngineSuite:
         self._assert_cell(name, engine, run, breaks)
 
     def _check_foreground_cells(self, name: str, engine: DurableEngine, foreground: bool) -> None:
-        """Fail a case whose calls cause follow-ups when its capability's cells disagree with
-        `runs_background_in_foreground`.
+        """Fail a follow-up case when its capability's cells disagree with `runs_background_in_foreground`.
 
-        The capability's cells are its case's and its scenarios', named `<owner>.<scenario>` after it. With the fixture,
+        A follow-up case is one whose calls cause follow-ups. The capability's cells are its case's and its scenarios', named `<owner>.<scenario>` after it. With the fixture,
         none may be declared `supported`, and one must be `limited`, as a cell `support` doesn't list is `supported`;
         without it, none may be `limited` by `ran_in_foreground`, the check of a call that ran in the foreground.
         """
