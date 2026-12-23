@@ -41,7 +41,6 @@ READERS: dict[str, str] = {
     'pydantic_ai/_utils.py:guard_tool_call_id': 'a tool call id, no history text',
     'pydantic_ai/models/decision.py:_prompt_text': 'the text of one prompt, in a JSON entry keyed by who spoke',
     'pydantic_ai/realtime/_session.py:_user_prompt_text': 'the text of one prompt, sent to the session as the user',
-    'pydantic_ai/realtime/_session.py:_deliver_tool_result': 'tool names its reveal records, no history text',
     'pydantic_ai/realtime/openai_live.py:_prompt_text': 'the text of one prompt, seeded into the session as the user',
     'pydantic_ai/result.py:_output_text': "the model's own output text, validated as output",
     'pydantic_ai/ui/ag_ui/_event_stream.py:_tool_return_content': 'serialized for the UI event stream',
@@ -76,6 +75,7 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/conversation_search/_toolset.py:format_message': 'search excerpt returned to the agent as its own tool output',
     'pydantic_ai_harness/planning/_capability.py:_nested_plan': "reads the agent's own plan from a tool return's metadata",
     'pydantic_ai_pax/runtime/session.py:_steering_text': 'steering text for the session, not a model prompt',
+    'pydantic_ai_pax/runtime/session.py:_steering_texts': 'held steering text for notices, not a model prompt',
     'pydantic_ai_pax/ui/menus/task_view.py:_part_block': 'rendering for the terminal UI',
     'pydantic_ai_pax/ui/menus/task_view.py:_settled_output_block': 'rendering for the terminal UI',
 }

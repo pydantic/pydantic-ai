@@ -254,6 +254,16 @@ class DurableTraits:
     recorded before it.
     """
 
+    deferred_replay_patches: tuple[str, ...] = ()
+    """IDs of replay patches the run asks as it starts only when the capability is deferred, after `replay_patches`.
+
+    For a patch the capability first asks when it's loaded mid-run, such as in `on_activate` doing what `before_run`
+    does for a copy that missed it. The run asks it at its start instead, so an engine that resumes a run in a later
+    attempt finds the answer the first attempt recorded. Deferred means loaded on demand: with the capability's own
+    [`defer_loading`][pydantic_ai.capabilities.AbstractCapability.defer_loading], a wrapper's, or as a member of a
+    deferred group, whose own `defer_loading` is `False`. A capability that's always on doesn't ask them up front.
+    """
+
     runs_concurrent_work: bool = False
     """Whether the capability runs durable work alongside the run's own, such as a parallel guard or sub-agents.
 
@@ -357,8 +367,9 @@ _ModelRequestHook: TypeAlias = Literal[
     'wrap_model_request',
     'after_model_request',
     'on_model_request_error',
-    # Not a model request hook, but it shapes the request's tool definitions.
+    # Not model request hooks, but they shape the request's tool definitions.
     'prepare_tools',
+    'prepare_output_tools',
 ]
 _RunHook: TypeAlias = Literal[
     'before_run',
@@ -368,8 +379,19 @@ _RunHook: TypeAlias = Literal[
     'wrap_node_run',
     'on_node_run_error',
 ]
-_HeldHook: TypeAlias = _ModelRequestHook | _RunHook
-"""A hook in which what a capability below `'operator'` adds to the run's history is held to its authority."""
+_OutputHook: TypeAlias = Literal[
+    'before_output_validate',
+    'after_output_validate',
+    'wrap_output_validate',
+    'on_output_validate_error',
+    'before_output_process',
+    'after_output_process',
+    'wrap_output_process',
+    'on_output_process_error',
+]
+_HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook
+"""A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
+its authority."""
 
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
