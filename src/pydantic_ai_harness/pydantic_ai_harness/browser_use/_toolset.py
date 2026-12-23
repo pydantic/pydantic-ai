@@ -101,6 +101,20 @@ def has_per_run_callables(
     )
 
 
+def reject_per_run_callables_in_agent_scope(
+    *,
+    owner: str,
+    session_scope: Literal['call', 'agent'],
+    has_callables: bool,
+) -> None:
+    if session_scope == 'agent' and has_callables:
+        raise UserError(
+            f"`{owner}(session_scope='agent')` shares one browser session across calls and cannot be combined "
+            'with per-run callable configuration (`cdp_url`, `browser_profile`, `allowed_domains`, '
+            "`sensitive_data`); use `session_scope='call'`."
+        )
+
+
 def _is_str_list(value: object) -> TypeGuard[list[str]]:
     return is_object_list(value) and all(isinstance(item, str) for item in value)
 
@@ -725,17 +739,17 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         id: str | None = None,
     ) -> None:
         super().__init__(id=id)
-        if session_scope == 'agent' and has_per_run_callables(
+        self._has_per_run_callables = has_per_run_callables(
             browser_profile=browser_profile,
             allowed_domains=allowed_domains,
             sensitive_data=sensitive_data,
             cdp_url=cdp_url,
-        ):
-            raise UserError(
-                "`BrowserUse(session_scope='agent')` shares one browser session across calls and cannot be combined "
-                'with per-run callable configuration (`cdp_url`, `browser_profile`, `allowed_domains`, '
-                "`sensitive_data`); use `session_scope='call'`."
-            )
+        )
+        reject_per_run_callables_in_agent_scope(
+            owner='BrowserUseToolset',
+            session_scope=session_scope,
+            has_callables=self._has_per_run_callables,
+        )
         self._browser_agent = browser_agent
         self._llm = llm
         self._browser_use_telemetry = browser_use_telemetry
@@ -837,12 +851,7 @@ class BrowserUseToolset(FunctionToolset[AgentDepsT]):
         sensitive_data, secret_placeholders, secret_pattern = await self._resolve_sensitive_data(ctx)
         cdp_url = await self._resolve_cdp_url(ctx)
 
-        if has_per_run_callables(
-            browser_profile=self._browser_profile,
-            allowed_domains=self._allowed_domains,
-            sensitive_data=self._sensitive_data,
-            cdp_url=self._cdp_url,
-        ):
+        if self._has_per_run_callables:
             effective_domains = (
                 allowed_domains
                 if allowed_domains is not None

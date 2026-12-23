@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.browser_use._model import ChatModelInput, resolve_chat_model
@@ -22,6 +21,7 @@ from pydantic_ai_harness.browser_use._toolset import (
     has_per_run_callables,
     is_profile_resolver,
     normalize_allowed_domains,
+    reject_per_run_callables_in_agent_scope,
     session_prohibited_domains,
     validate_flat_secrets,
 )
@@ -190,9 +190,10 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     """Secrets the sub-agent may type without the values entering its own messages.
 
     Accepts a static mapping, or a sync/async callable `(ctx: RunContext) -> dict | None`
-    resolved per `browse_web` call so concurrent tenant runs use isolated secrets and output
-    redactors (requires `session_scope='call'`). When paired with a custom `agent_settings.tools`
-    instance, `evaluate` is excluded upfront so tool availability does not depend on tenant call order.
+    resolved per `browse_web` call so each call resolves its own secrets and redacts only
+    the values it resolved (requires `session_scope='call'`). When paired with a custom
+    `agent_settings.tools` instance, `evaluate` is excluded upfront so tool availability does
+    not depend on call order.
 
     Kept out of `repr()`, so the values do not reach a traceback, a log line, or a span
     attribute.
@@ -305,17 +306,16 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         browser-use would match by exact hostname at construction rather than on the
         first `browse_web` call.
         """
-        if self.session_scope == 'agent' and has_per_run_callables(
-            browser_profile=self.browser_profile,
-            allowed_domains=self.allowed_domains,
-            sensitive_data=self.sensitive_data,
-            cdp_url=self.cdp_url,
-        ):
-            raise UserError(
-                "`BrowserUse(session_scope='agent')` shares one browser session across calls and cannot be combined "
-                'with per-run callable configuration (`cdp_url`, `browser_profile`, `allowed_domains`, '
-                "`sensitive_data`); use `session_scope='call'`."
-            )
+        reject_per_run_callables_in_agent_scope(
+            owner='BrowserUse',
+            session_scope=self.session_scope,
+            has_callables=has_per_run_callables(
+                browser_profile=self.browser_profile,
+                allowed_domains=self.allowed_domains,
+                sensitive_data=self.sensitive_data,
+                cdp_url=self.cdp_url,
+            ),
+        )
         self._validate_sensitive_data()
         if isinstance(self.browser_profile, BrowserProfile) and not callable(self.allowed_domains):
             session_prohibited_domains(

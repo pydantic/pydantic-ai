@@ -2611,10 +2611,14 @@ class TestPerRunCallables:
         }
         kwargs: dict[str, object] = {field_name: resolvers[field_name]}
 
-        with pytest.raises(UserError, match=r"session_scope='agent'.*cannot be combined with per-run callable"):
+        with pytest.raises(
+            UserError, match=r"`BrowserUse\(session_scope='agent'\)`.*cannot be combined with per-run callable"
+        ):
             BrowserUse[None](session_scope='agent', **kwargs)  # type: ignore[arg-type]
 
-        with pytest.raises(UserError, match=r"session_scope='agent'.*cannot be combined with per-run callable"):
+        with pytest.raises(
+            UserError, match=r"`BrowserUseToolset\(session_scope='agent'\)`.*cannot be combined with per-run callable"
+        ):
             BrowserUseToolset[None](
                 browser_agent=_success_factory(),
                 llm=None,
