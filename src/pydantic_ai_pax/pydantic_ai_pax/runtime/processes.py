@@ -17,8 +17,7 @@ def absolute_program(
     """The executable `name` in an absolute `PATH` directory, else `None`.
 
     Relative and empty `PATH` entries are skipped, so a program in the working directory is not
-    picked up through an entry such as `.`. On Windows, each `PATHEXT` extension is tried in turn,
-    as `find_uv` does.
+    picked up through an entry such as `.`. On Windows, each `PATHEXT` extension is tried in turn.
     """
     extensions = environ.get('PATHEXT', '.EXE').split(os.pathsep) if windows else ['']
     for directory in environ.get('PATH', '').split(os.pathsep):

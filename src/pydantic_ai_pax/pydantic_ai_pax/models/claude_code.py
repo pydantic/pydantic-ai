@@ -652,4 +652,5 @@ def model(name: str) -> ClaudeAgentModel:
     settings = (
         ClaudeAgentModelSettings(claude_agent_config_dir=profile_config_dir(ref.profile)) if ref.profile else None
     )
-    return ClaudeAgentModel(ref.name, provider=ClaudeAgentProvider(), settings=settings)
+    # The SDK would otherwise fall back to its own `PATH` lookup for `claude`.
+    return ClaudeAgentModel(ref.name, provider=ClaudeAgentProvider(cli_path=claude_command()[0]), settings=settings)

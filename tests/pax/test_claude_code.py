@@ -671,7 +671,7 @@ def test_claude_command_finds_the_users_cli(monkeypatch: pytest.MonkeyPatch) -> 
 def test_claude_command_skips_relative_path_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     planted = tmp_path / 'repo'
     trusted = tmp_path / 'bin'
-    for directory in (planted, trusted):
+    for directory in (planted, trusted, planted / 'repo'):
         directory.mkdir()
         executable = directory / 'claude'
         executable.write_text('')
@@ -930,7 +930,8 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
             calls.update(name=name, provider=provider, settings=settings)
 
     class FakeProvider:
-        pass
+        def __init__(self, *, cli_path: str | None = None) -> None:
+            calls['cli_path'] = cli_path
 
     def fake_settings(**kwargs: object) -> dict[str, object]:
         return kwargs
@@ -941,8 +942,10 @@ def test_model_uses_core_claude_agent_provider(monkeypatch: pytest.MonkeyPatch) 
     vars(providers_mod).update(ClaudeAgentProvider=FakeProvider)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.models.claude_agent', models_mod)
     monkeypatch.setitem(sys.modules, 'pydantic_ai.providers.claude_agent', providers_mod)
+    monkeypatch.setattr(claude_code, 'claude_command', lambda: ['/bin/claude'])
 
     claude_code.model('claude-agent@work:claude-opus-5-5')
+    assert calls['cli_path'] == '/bin/claude'
     assert calls['name'] == 'claude-opus-5-5'
     assert isinstance(calls['provider'], FakeProvider)
     assert calls['settings'] == {'claude_agent_config_dir': claude_code.profile_config_dir('work')}
