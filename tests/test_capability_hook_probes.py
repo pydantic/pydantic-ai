@@ -599,6 +599,19 @@ async def _sent_after(
     return received
 
 
+_EDITS_THE_STORED_HISTORY = (
+    "the hook's `ctx.messages` holds the stored history's messages, and nothing holds an edit made there in place "
+    '(https://github.com/pydantic/pydantic-ai/issues/19941)'
+)
+
+KNOWN: dict[str, str] = {
+    f'{point}-edit_in_place-{ceiling}': _EDITS_THE_STORED_HISTORY
+    for point in ('after_run', 'wrap_run_after_its_handler')
+    for ceiling in ('none', 'user')
+}
+"""Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""
+
+
 def _cells() -> list[Any]:
     cells: list[Any] = []
     for driver in HOOK_DRIVERS.values():
@@ -609,7 +622,9 @@ def _cells() -> list[Any]:
                     # middle of a request makes a well-formed history is the hook's own business, not its voice.
                     if action == 'append_response' and ceiling == 'operator':
                         continue
-                    cells.append(pytest.param(point, action, ceiling, id=f'{point.id}-{action}-{ceiling}'))
+                    cell = f'{point.id}-{action}-{ceiling}'
+                    marks = [pytest.mark.xfail(reason=KNOWN[cell], strict=True)] if cell in KNOWN else []
+                    cells.append(pytest.param(point, action, ceiling, id=cell, marks=marks))
     return cells
 
 
@@ -643,6 +658,10 @@ async def test_what_a_hook_writes_is_held_to_its_capabilitys_authority(
     if point.stores and ceiling == 'operator':
         # The operator's text keeps its voice and is sent on, so the lower levels' checks have something to find.
         assert [text for text in WRITES[action] if text not in _text(received)] == []
+
+
+def test_every_known_gap_names_a_cell() -> None:
+    assert sorted(set(KNOWN) - {cell.id for cell in _cells()}) == []
 
 
 def test_each_probe_overrides_only_the_hook_it_is_listed_for() -> None:
