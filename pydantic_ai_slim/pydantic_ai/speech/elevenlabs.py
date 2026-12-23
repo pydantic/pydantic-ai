@@ -362,6 +362,7 @@ def _media_type_for_spec(output_format: str, format_spec: str) -> str:
 
 
 def _usage_from_headers(headers: Mapping[str, str], text: str) -> RequestUsage:
+    # Source: ElevenLabs TTS response headers (`character-cost`, verified in `tests/cassettes/test_speech_elevenlabs/`).
     raw_cost = headers.get('character-cost')
     if raw_cost is not None:
         try:

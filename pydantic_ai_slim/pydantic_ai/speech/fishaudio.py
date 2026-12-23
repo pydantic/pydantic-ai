@@ -40,7 +40,11 @@ LatestFishAudioSpeechModelNames = Literal[
 FishAudioSpeechModelName = str | LatestFishAudioSpeechModelNames
 """Possible Fish Audio speech model names."""
 
+# Source: Fish Audio `POST /v1/tts` API reference (`docs.fish.audio`): `format` enum is
+# `mp3`, `wav`, `pcm`, `opus` (live probe on 2026-12-22 confirmed `flac` returns HTTP 400).
 _SUPPORTED_FORMATS: frozenset[SpeechOutputFormat] = frozenset({'mp3', 'wav', 'pcm', 'opus'})
+# Source: Fish Audio `POST /v1/tts` API reference (`docs.fish.audio`): default `sample_rate` is
+# 44100 Hz for `mp3`/`wav`/`pcm` (vs 48000 Hz for `opus`). Only applied when `output_format in {'wav', 'pcm'}`.
 _DEFAULT_SAMPLE_RATE = 44100
 
 

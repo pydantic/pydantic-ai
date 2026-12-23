@@ -45,7 +45,11 @@ LatestOpenAISpeechModelNames = Literal[
 OpenAISpeechModelName = str | LatestOpenAISpeechModelNames
 """Possible OpenAI speech model names."""
 
+# Source: installed `openai.types.audio.speech_create_params.SpeechCreateParams.response_format`
+# (`Literal['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm']`).
 _SUPPORTED_FORMATS: frozenset[SpeechOutputFormat] = frozenset({'mp3', 'wav', 'pcm', 'opus', 'flac', 'aac'})
+# Source: OpenAI `POST /v1/audio/speech` API reference ("raw samples in 24kHz (16-bit signed, low-endian)");
+# also pinned by the recorded OpenAI speech cassettes.
 _OPENAI_SAMPLE_RATE = 24000
 
 
@@ -237,7 +241,8 @@ class OpenAISpeechModel(SpeechModel):
         return error  # pragma: lax no cover
 
     def _default_usage(self, text: str) -> RequestUsage:
-        # OpenAI's `gpt-4o-mini-tts*` models are token-billed (`stream_format='audio'` omits usage);
+        # Source: OpenAI TTS pricing (https://developers.openai.com/api/docs/pricing) and `genai-prices` `openai`
+        # entries: `gpt-4o-mini-tts*` models are token-billed (`stream_format='audio'` omits usage);
         # `tts-1` and `tts-1-hd` are character-billed. Keep billing independent of `openai_supports_sse_stream_format`.
         if self._model_name.startswith('gpt-4o-mini-tts'):
             return RequestUsage(unmeasured_requests=1)

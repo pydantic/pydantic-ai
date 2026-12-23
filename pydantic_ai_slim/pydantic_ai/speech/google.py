@@ -73,6 +73,8 @@ LatestGoogleSpeechModelNames = Literal[
 GoogleSpeechModelName = str | LatestGoogleSpeechModelNames
 """Possible Google speech model names."""
 
+# Source: Gemini speech-generation docs (`audio/L16;codec=pcm;rate=24000`, 24 kHz mono 16-bit PCM only;
+# `wav` is produced locally by wrapping/repairing the PCM stream via `pcm_to_wav`/`placeholder_wav_header`).
 _SUPPORTED_FORMATS: frozenset[SpeechOutputFormat] = frozenset({'pcm', 'wav'})
 _GOOGLE_SAMPLE_RATE = 24000
 
@@ -167,6 +169,8 @@ class GoogleSpeechModel(SpeechModel):
                 f'Google Gemini TTS uses a fixed {_GOOGLE_SAMPLE_RATE} Hz sample rate; got `sample_rate={sample_rate}`.'
             )
 
+        # `google.genai.types.SpeechConfig` only exposes `voice_config`, `language_code`,
+        # `multi_speaker_voice_config`, and `text_normalization` (no speaking-rate/speed field).
         if settings.get('speed') is not None:
             warn_unsupported_setting(self.model_name, 'speed', stacklevel=4)
         # `google.genai.types.SpeechConfig.language_code` exists in the SDK, but is not yet live-verified on Gemini TTS.
@@ -182,6 +186,8 @@ class GoogleSpeechModel(SpeechModel):
             speech_config=speech_config,
             http_options=http_options or None,
         )
+        # Gemini speech-generation docs guide style/tone through the prompt text itself rather than a
+        # separate system-instruction parameter.
         instructions = settings.get('google_instructions')
         contents = f'{instructions}\n\n{text}' if instructions else text
         return contents, config, requested_format
