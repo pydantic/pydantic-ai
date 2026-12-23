@@ -107,14 +107,17 @@ annotated `ToolAnnotations(read_only=False)`."""
 
 _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write', 'tool': 'tool call'}
 
+_PROGRAM_END = PROGRAM_END
+"""What may follow a program's name before its arguments, as in `_command_readings.PROGRAM_END`."""
+
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
-    rf'\brm{PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
-    rf'\bgit{PROGRAM_END}\s+push\b',
-    rf'\bgit{PROGRAM_END}\s+(reset\s+--hard|clean)\b',
+    rf'\brm{_PROGRAM_END}\s+(-\S*[rRf]|--recursive\b|--force\b)',
+    rf'\bgit{_PROGRAM_END}\s+push\b',
+    rf'\bgit{_PROGRAM_END}\s+(reset\s+--hard|clean)\b',
     r'\bsudo\b',
     r'\b(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat)\b',
-    rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){PROGRAM_END}\s+(install|add)\b',
-    rf'\buv{PROGRAM_END}\s+(add|pip\s+install|tool\s+install)\b',
+    rf'\b(pip3?|npm|pnpm|yarn|gem|cargo|brew|apt|apt-get){_PROGRAM_END}\s+(install|add)\b',
+    rf'\buv{_PROGRAM_END}\s+(add|pip\s+install|tool\s+install)\b',
     r'\b(mkfs|dd)\b',
 )
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
