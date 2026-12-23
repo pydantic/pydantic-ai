@@ -307,6 +307,8 @@ class TaskView:
         self.refresh()
         for problem in problems:
             self.say(f'Skipped damaged saved task {problem.path.name} ({problem.reason}); its file is kept.')
+        if problems:
+            self._show()  # So the first frame shows the last one over the input too.
 
     @property
     def current(self) -> InspectorRow | None:
