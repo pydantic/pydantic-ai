@@ -1626,7 +1626,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         return (*self.plugins, *self.loader.run_capabilities(), *(agent_capabilities(self.agent) or ()))
 
     def _has_external_plan_mode(self) -> bool:
-        """Whether the supplied agent or a plugin already binds its own `PlanModeGuard`."""
+        """Whether the supplied agent or a plugin binds its own `PlanMode`; a lone `PlanModeGuard` doesn't count."""
         return has_plan_mode_guard(self._existing_capabilities())
 
     def _plan_approval_handler(self) -> HandleDeferredToolCalls[DepsT]:

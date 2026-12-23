@@ -75,7 +75,7 @@ async def plan_again(history: list[ModelMessage]) -> str:
     return agent_run.result.output
 ```
 
-`PlanMode(active=False)` starts a conversation with plan mode off, for your code to switch on. `PlanModeGuard` on its own, without `PlanMode`, is never loaded unless your code loads it.
+`PlanMode(active=False)` starts a conversation with plan mode off, for your code to switch on. `PlanModeGuard` on its own, without `PlanMode`, is never loaded unless your code loads it, so it enforces nothing until then. Pass `PlanModeGuard(active=False)` to say your code loads it: a guard on its own with `active` set emits a `HarnessDeprecationWarning` as each run starts, since nothing reads `active` without `PlanMode`, and will raise an error in the next major version of Pydantic AI Harness.
 
 To drive plan mode from your own session state instead (as [Pax](pax.md) does with `/plan` and `Shift+Tab`), pass a function as `active` and clear that state in `on_approve`:
 

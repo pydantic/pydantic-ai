@@ -23,6 +23,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, plan_mode_guards
+from pydantic_ai_harness.plan_mode._capability import plan_mode_started
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, PlanStore, SqlitePlanStore
 from pydantic_ai_pax.builtin_plugins.planning import PlanPanels, clear_plan
 from pydantic_ai_pax.runtime.permissions import is_capability, printable
@@ -90,8 +91,12 @@ def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:
 
 
 def has_plan_mode_guard(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
-    """Whether `capabilities` already binds harness `PlanMode` (e.g. via `pax --agent`)."""
-    return bool(plan_mode_guards([capability for capability in capabilities if is_capability(capability)]))
+    """Whether `capabilities` already binds harness `PlanMode` (e.g. via `pax --agent`).
+
+    A `PlanModeGuard` bound on its own doesn't count: nothing loads it as a run starts, so it enforces nothing.
+    """
+    guards = plan_mode_guards([capability for capability in capabilities if is_capability(capability)])
+    return any(plan_mode_started(guard) for guard in guards)
 
 
 def has_planning_capability(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:

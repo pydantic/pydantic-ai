@@ -791,7 +791,7 @@ async def test_plan_mode_guard_renamed_by_a_wrapper_is_switched_under_the_wrappe
         deps_type=type(None),
         capabilities=[
             CodeMode(mount=MountDir(virtual_path='/w', host_path=str(tmp_path), mode='read-write')),
-            PrefixTools(PlanModeGuard[None](), prefix='pm', id='planning'),
+            PrefixTools(PlanModeGuard[None](active=False), prefix='pm', id='planning'),
             HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
         ],
     )
@@ -808,8 +808,8 @@ async def test_plan_mode_guard_renamed_by_a_wrapper_is_switched_under_the_wrappe
     assert _plan_mode_records(run.all_messages()) == [(['planning'], [], None), ([], ['planning'], False)]
 
 
-async def test_plan_mode_guard_on_its_own_waits_for_the_application_to_load_it() -> None:
-    """Without `PlanMode` to load it, a `PlanModeGuard` offers nothing until the application loads it."""
+async def test_plan_mode_guard_on_its_own_with_active_set_warns() -> None:
+    """Nothing reads `active` on a guard bound without `PlanMode`, so it enforces nothing until loaded: it says so."""
     seen_tools: list[list[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -817,7 +817,43 @@ async def test_plan_mode_guard_on_its_own_waits_for_the_application_to_load_it()
         seen_tools.append([tool.name for tool in info.function_tools])
         return ModelResponse(parts=[TextPart('ok')])
 
-    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[PlanModeGuard[None]()])
+    def always(ctx: RunContext[None]) -> bool:  # pragma: no cover
+        del ctx
+        return True
+
+    for active in (True, always):
+        agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[PlanModeGuard[None](active)])
+        with pytest.warns(
+            HarnessDeprecationWarning,
+            match=r'`PlanModeGuard` on its own does nothing until application code loads it with '
+            r'`AgentRun\.load_capability`.*Use `PlanMode`.*`PlanModeGuard\(active=False\)`.*next major version',
+        ):
+            result = await agent.run('go')
+        assert _plan_mode_records(result.all_messages()) == []
+    assert seen_tools == [[], []]
+
+
+async def test_plan_mode_does_not_warn_about_its_guard() -> None:
+    """`PlanMode` loads its guard, so neither it nor a wrapped `PlanMode` warns, with `active` set or not."""
+    for capability in (PlanMode[None](), PlanMode[None](False), PrefixTools(PlanMode[None](), prefix='pm')):
+        agent = Agent(TestModel(call_tools=[]), deps_type=type(None), capabilities=[capability])
+        # `filterwarnings = error` fails the run on any warning.
+        await agent.run('go')
+
+
+async def test_plan_mode_guard_on_its_own_waits_for_the_application_to_load_it() -> None:
+    """Without `PlanMode` to load it, a `PlanModeGuard(active=False)` offers nothing until the application loads it.
+
+    It doesn't warn: `active=False` says the application loads it.
+    """
+    seen_tools: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_tools.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(FunctionModel(respond), deps_type=type(None), capabilities=[PlanModeGuard[None](active=False)])
     off = await agent.run('go')
     assert _plan_instructions(off.all_messages()) == []
     assert _plan_mode_records(off.all_messages()) == []

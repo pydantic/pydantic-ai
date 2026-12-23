@@ -39,6 +39,7 @@ from pydantic_ai_harness.plan_mode import (
     PlanApprovalDecision,
     PlanApprovalRequest,
     PlanMode,
+    PlanModeGuard,
     plan_approval_ask,
 )
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, SqlitePlanStore
@@ -898,8 +899,45 @@ async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path:
 
     assert has_plan_mode_guard([_cap_fn, PrefixTools(PlanMode[None](planning=False), prefix='pm')]) is True
     assert has_plan_mode_guard([_cap_fn]) is False
+    # A guard on its own counts for nothing: without `PlanMode`, nothing loads it.
+    assert has_plan_mode_guard([PrefixTools(PlanModeGuard[None](), prefix='pm')]) is False
     assert has_planning_capability([_cap_fn, PrefixTools(Planning[None](), prefix='p')]) is True
     assert has_planning_capability([_cap_fn]) is False
+
+
+async def test_lone_plan_mode_guard_does_not_block_slash_plan(tmp_path: Path) -> None:
+    """A `PlanModeGuard` bound without `PlanMode` enforces nothing, so `/plan` stays Pax's to switch."""
+    calls = [ToolCallPart('write_file', {'path': 'blocked.txt', 'content': 'nope'})]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        if calls:
+            return ModelResponse(parts=[calls.pop(0)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    guard_agent = Agent(
+        _streamed(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanModeGuard[None](active=False)],
+    )
+    shell, _ = _shell(tmp_path, guard_agent)
+
+    assert 'Plan mode on' in await shell.commands.execute_async('/plan on')
+    assert shell.plan_mode.active is True
+    assert has_plan_mode_guard(shell.run_plugins())
+
+    shell.session.plugins = shell.run_plugins()
+    result = await shell.session.prompt('try to write')
+    returns = [
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    # Pax's own `PlanMode` is bound and denies the write.
+    assert [part.outcome for part in returns] == ['denied']
+    assert not (tmp_path / 'blocked.txt').exists()
 
 
 async def test_external_agent_plan_mode_cannot_be_overridden_by_slash_plan(tmp_path: Path) -> None:

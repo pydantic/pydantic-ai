@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
@@ -121,7 +122,8 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     starts, following `active`, and it unloads itself when the user approves `exit_plan_mode`. Your code switches plan
     mode on or off with [`AgentRun.load_capability`][pydantic_ai.run.AgentRun.load_capability] and
     [`AgentRun.unload_capability`][pydantic_ai.run.AgentRun.unload_capability], or `ctx.load_capability()` and
-    `ctx.unload_capability()` from a hook. On its own, without `PlanMode`, nothing loads it until your code does.
+    `ctx.unload_capability()` from a hook. On its own, without `PlanMode`, nothing loads it until your code does: pass
+    `active=False` to say so, as a guard on its own with `active` set emits a `HarnessDeprecationWarning`.
     """
 
     telemetry_namespace = 'plan_mode'
@@ -149,6 +151,8 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     defer_loading: bool = field(default=True, init=False)
     model_loadable: bool = field(default=False, init=False)
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    _started: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether a `_PlanModeStart` loads this guard as a run starts, as in `PlanMode`."""
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -157,6 +161,20 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     def get_ordering(self) -> CapabilityOrdering:
         """Run outside `Permissions` so plan-mode denials happen before permission prompts."""
         return CapabilityOrdering(wraps=[Permissions])
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        """Warn when `active` asks for plan mode but nothing loads this guard, as it's bound without `PlanMode`."""
+        if self.active and not self._started:
+            # TODO(harness 2.0): raise a UserError instead of warning
+            warnings.warn(
+                '`PlanModeGuard` on its own does nothing until application code loads it with '
+                '`AgentRun.load_capability` (or `ctx.load_capability()` from a hook), so its `active` is never read. '
+                'Use `PlanMode` to start plan mode as `active` says, or pass `PlanModeGuard(active=False)` if your '
+                'code loads it. This will raise an error in the next major version of Pydantic AI Harness.',
+                category=HarnessDeprecationWarning,
+                stacklevel=2,
+            )
+        return self
 
     @deprecated(
         '`PlanModeGuard.is_active(ctx)` is deprecated; plan mode is on while the guard is loaded, so check '
@@ -262,6 +280,9 @@ class _PlanModeStart(AbstractCapability[AgentDepsT]):
     """
 
     guard: PlanModeGuard[AgentDepsT]
+
+    def __post_init__(self) -> None:
+        self.guard._started = True  # pyright: ignore[reportPrivateUsage]
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -507,6 +528,11 @@ def plan_mode_loaded(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
     """Whether `guard` is active in `ctx`, which is whether plan mode is on."""
     capability_id = _registered_id(guard, ctx)
     return capability_id is not None and capability_id in ctx.active_capability_ids
+
+
+def plan_mode_started(guard: PlanModeGuard[Any]) -> bool:
+    """Whether `guard` is bound with what loads it as a run starts, as in `PlanMode`, rather than on its own."""
+    return guard._started  # pyright: ignore[reportPrivateUsage]
 
 
 def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str | None:
