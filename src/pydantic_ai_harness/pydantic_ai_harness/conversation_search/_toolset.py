@@ -121,8 +121,9 @@ _RECALLED_ENTRY = register_tag('recalled_entry')
 """The tag of each part of a matched excerpt, as `render_history_as_data` renders it."""
 
 _RESULTS_NOTE = (
-    '\n\nEach result is a line saying where it came from, then the matched messages as one `recalled_entry` '
-    f'element per part. {HARNESS_HISTORY_NOTE}'
+    '\n\nEach result is a line saying where it came from, with the positions of its messages in their run when '
+    'known, then the matched messages as one `recalled_entry` element per part. A part\'s `step` only orders the '
+    f'parts within that result; it is not a position in the run. {HARNESS_HISTORY_NOTE}'
 )
 """How to read a result, which every description ends with."""
 
