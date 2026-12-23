@@ -69,6 +69,7 @@ with try_import() as dbos_imports:
     from dbos import DBOS, DBOSConfig
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
 with try_import() as prefect_imports:
     from prefect import flow
@@ -422,7 +423,7 @@ async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
 
 
 @pytest.mark.temporal
-@pytest.mark.xdist_group(name='harness-temporal')
+@pytest.mark.xdist_group(name='harness-temporal-background-tools-durable-engines')
 @ignore_source_reads_left_open
 @pytest.mark.skipif(not temporal_imports(), reason='temporalio not installed')
 @parametrize_scenarios
@@ -469,8 +470,7 @@ async def test_dbos(scenario: Scenario, tmp_path: Path) -> None:
         async def workflow() -> str:
             return (await agent.run('go')).output
 
-        DBOS(config=DBOSConfig(name='background_tools', system_database_url=f'sqlite:///{tmp_path / "db.sqlite"}'))
-        DBOS.launch()
+        launch_dbos(DBOSConfig(name='background_tools', system_database_url=f'sqlite:///{tmp_path / "db.sqlite"}'))
         try:
             return await workflow()
         finally:

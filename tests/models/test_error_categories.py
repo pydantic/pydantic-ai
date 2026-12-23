@@ -2837,21 +2837,48 @@ CASES.extend(
 )
 
 
-@pytest.mark.parametrize('case', CASES, ids=[case.id for case in CASES])
-async def test_http_provider_error_category(allow_model_requests: None, case: Case):
-    agent = Agent(case.model(case.handler))
-    with pytest.raises(ModelAPIError) as exc_info:
-        if case.stream:
-            # The error arrives before the first output part, while the stream is being opened.
-            await agent.run_stream('hello').__aenter__()
-        else:
-            await agent.run('hello')
+_MAX_GROUP_SIZE: dict[str, int] = {'cohere': 1}
 
-    exc = exc_info.value
-    assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == case.categories
-    for attr, expected in case.attrs.items():
-        assert getattr(exc, attr) == expected, attr
-    assert (exc.__cause__ is not None) == case.has_cause
+
+def _group_cases_by_model(cases: list[Case], *, chunk_size: int = 8) -> list[tuple[str, tuple[Case, ...]]]:
+    grouped: dict[str, list[Case]] = {}
+    for case in cases:
+        grouped.setdefault(case.model.__name__.lstrip('_'), []).append(case)
+    result: list[tuple[str, tuple[Case, ...]]] = []
+    for provider, group in grouped.items():
+        limit = _MAX_GROUP_SIZE.get(provider, chunk_size)
+        if len(group) <= limit:
+            result.append((provider, tuple(group)))
+        else:
+            for idx in range(0, len(group), limit):
+                result.append((f'{provider}-{idx // limit}', tuple(group[idx : idx + limit])))
+    return result
+
+
+_GROUPED_CASES = _group_cases_by_model(CASES)
+
+
+@pytest.mark.parametrize(
+    ('provider', 'cases'),
+    _GROUPED_CASES,
+    ids=[provider for provider, _ in _GROUPED_CASES],
+)
+async def test_http_provider_error_category(allow_model_requests: None, provider: str, cases: tuple[Case, ...]):
+    del provider
+    for case in cases:
+        agent = Agent(case.model(case.handler))
+        with pytest.raises(ModelAPIError) as exc_info:
+            if case.stream:
+                # The error arrives before the first output part, while the stream is being opened.
+                await agent.run_stream('hello').__aenter__()
+            else:
+                await agent.run('hello')
+
+        exc = exc_info.value
+        assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == case.categories, case.id
+        for attr, expected in case.attrs.items():
+            assert getattr(exc, attr) == expected, f'{case.id}: {attr}'
+        assert (exc.__cause__ is not None) == case.has_cause, case.id
 
 
 _LEGACY_GOOGLE_ERRORS = [
@@ -2958,21 +2985,32 @@ def _error_summary(exc: ModelHTTPError) -> tuple[object, ...]:
     )
 
 
-@pytest.mark.parametrize('case', _GAVE_UP_TWINS, ids=[case.id for case in _GAVE_UP_TWINS])
-async def test_transport_gave_up_status_error_category(allow_model_requests: None, case: Case):
+_GROUPED_GAVE_UP_TWINS = _group_cases_by_model(_GAVE_UP_TWINS)
+
+
+@pytest.mark.parametrize(
+    ('provider', 'cases'),
+    _GROUPED_GAVE_UP_TWINS,
+    ids=[provider for provider, _ in _GROUPED_GAVE_UP_TWINS],
+)
+async def test_transport_gave_up_status_error_category(
+    allow_model_requests: None, provider: str, cases: tuple[Case, ...]
+):
     """A status a retrying transport gave up on raises what the provider SDK raises for the same response.
 
     That's the same error category, provider error code and type, suggested model ID, hint and `retry_after`.
     """
+    del provider
 
-    async def error(handler: Handler) -> ModelHTTPError:
+    async def error(case: Case, handler: Handler) -> ModelHTTPError:
         with pytest.raises(ModelHTTPError) as exc_info:
             await Agent(case.model(handler)).run('hello')
         return exc_info.value
 
-    sdk_error = await error(case.handler)
-    gave_up_error = await error(gave_up_on(case.handler))
-    assert _error_summary(gave_up_error) == _error_summary(sdk_error)
+    for case in cases:
+        sdk_error = await error(case, case.handler)
+        gave_up_error = await error(case, gave_up_on(case.handler))
+        assert _error_summary(gave_up_error) == _error_summary(sdk_error), case.id
 
 
 def _retrying_openai(client: httpx2.AsyncClient) -> Model:
