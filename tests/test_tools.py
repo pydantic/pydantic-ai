@@ -1728,41 +1728,22 @@ def ctx_tool(x: int, ctx: Annotated[RunContext[int], 'meta']) -> int:
     """)
 
 
-def test_is_call_ctx_annotated_run_context():
-    from pydantic_ai._utils import is_call_ctx
-
-    assert is_call_ctx(Annotated[RunContext[int], 'meta']) is True
-    assert is_call_ctx(Annotated[Annotated[RunContext[int], 'outer'], 'inner']) is True
-
-
-@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
-def test_is_call_ctx_annotated_interleaved_aliases():
-    from pydantic_ai._utils import is_call_ctx
-
-    namespace: dict[str, Any] = {'Annotated': Annotated, 'RunContext': RunContext}
-    exec(
-        'type Ctx = RunContext[int]\n'
-        "type AnnCtx = Annotated[Ctx, 'meta']\n"
-        "type DirectAnn = Annotated[RunContext[int], 'meta']\n",
-        namespace,
-    )
-    assert is_call_ctx(namespace['AnnCtx']) is True
-    assert is_call_ctx(namespace['DirectAnn']) is True
-
-
 @pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
 def test_annotated_recursive_type_alias_ctx():
+    """A cyclic alias through `Annotated` terminates as not-context, and `Annotated[int, ...]` is not context.
+
+    Not an end-to-end test: a cyclic alias has no concrete type for schema generation, so the only
+    observable contract is that the predicate itself terminates and returns `False` instead of
+    looping. The positive `Annotated` and interleaved-alias forms are covered through the public
+    API by the tool tests above.
+    """
     from pydantic_ai._utils import is_call_ctx
 
     namespace: dict[str, Any] = {}
     exec("from typing import Annotated\ntype Loop = Annotated[Loop, 'meta']", namespace)
     # A self-referential alias through `Annotated` never resolves to a concrete type.
     assert is_call_ctx(namespace['Loop']) is False
-
-
-def test_annotated_non_context_is_not_ctx():
-    from pydantic_ai._utils import is_call_ctx
-
+    # Unwrapping `Annotated` must not make a non-context type count as context.
     assert is_call_ctx(Annotated[int, 'meta']) is False
 
 
