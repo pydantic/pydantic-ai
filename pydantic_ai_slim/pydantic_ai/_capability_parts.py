@@ -119,10 +119,11 @@ def replaced_authority(messages: Sequence[ModelMessage]) -> Authority:
     """
     lowest: Authority = 'operator'
     for message in messages:
-        if isinstance(message, ModelRequest):
-            authorities: list[Authority] = [_request_part_authority(part) for part in message.parts]
-        else:
-            authorities = [_response_part_authority(part) for part in message.parts]
+        authorities: list[Authority] = (
+            [_request_part_authority(part) for part in message.parts]
+            if isinstance(message, ModelRequest)
+            else [_response_part_authority(part) for part in message.parts]
+        )
         for authority in authorities:
             lowest = _lower_authority(lowest, authority)
     return lowest
