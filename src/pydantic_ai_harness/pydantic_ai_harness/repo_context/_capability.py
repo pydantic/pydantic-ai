@@ -392,6 +392,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     _run_prepared: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether `_prepare_run` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
+
     _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
     """Labels of files autoloaded during `_prepare_run` (excluding the unloaded working-dir file), for inventory."""
 
