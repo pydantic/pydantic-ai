@@ -1323,9 +1323,7 @@ class TestShellJobWatcherAndReports:
                 model_settings: ModelSettings | None,
                 model_request_parameters: ModelRequestParameters,
             ) -> ModelResponse:
-                priming.set()
-                await anyio.sleep_forever()
-                raise AssertionError  # pragma: no cover
+                raise NotImplementedError('both runs stream')  # pragma: no cover
 
             @asynccontextmanager
             async def request_stream(
@@ -1334,7 +1332,7 @@ class TestShellJobWatcherAndReports:
                 model_settings: ModelSettings | None,
                 model_request_parameters: ModelRequestParameters,
                 run_context: RunContext[object] | None = None,
-            ) -> AsyncIterator[StreamedResponse]:
+            ) -> AsyncGenerator[StreamedResponse]:
                 priming.set()
                 await anyio.sleep_forever()
                 raise AssertionError  # pragma: no cover
