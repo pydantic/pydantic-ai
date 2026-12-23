@@ -655,15 +655,14 @@ async def test_a_streamed_run_ending_on_its_streamed_response_keeps_what_a_capab
     expected_run = await agent.run('two', conversation=conversation)
     expected = expected_run.conversation.messages
 
-    if read_inside:
-        async with agent.run_stream('two', conversation=conversation) as stream:
-            await stream.get_output()
-            expected_parts = [part for message in copy.deepcopy(stream.new_messages()) for part in message.parts]
-            settled = stream.result
-    else:
-        async with agent.run_stream('two', conversation=conversation) as stream:
-            await stream.get_output()
+    settled: AgentRunResult[Any] | None = None
+    async with agent.run_stream('two', conversation=conversation) as stream:
+        await stream.get_output()
         expected_parts = [part for message in copy.deepcopy(stream.new_messages()) for part in message.parts]
+        if read_inside:
+            settled = stream.result
+
+    if settled is None:
         settled = stream.result
 
     assert len(stream.all_messages()) < len(expected)

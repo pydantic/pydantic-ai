@@ -912,15 +912,13 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         streamed = self._all_messages[start:]
         if not self._stream_exited:
             # The graph commits the streamed response only when the model-request stream exits, which an
-            # in-block first read precedes, so the copy's tail holds the response and the tool returns the
-            # stream added after it. Take them from the copy, in its order, as the requests below.
-            in_copy = {id(message) for message in streamed}
-            kept = [message for message in record.messages if id(message) not in in_copy]
-            return AppendedMessages([*kept, *streamed], record.new_message_index, full=True)
-        # The run kept its full history when it ended, with the streamed response, which the run commits itself, but
-        # not the request with the tool returns the stream added to its copy after it. Content queued at a deferred
-        # pause is in both, recorded before the run committed the response, so the copy's order is kept for it.
-        added = [message for message in streamed if isinstance(message, _messages.ModelRequest)]
+            # in-block first read precedes, so the copy's tail holds the response and its tool returns.
+            added = streamed
+        else:
+            # The record already holds the committed response, but not the request with the tool returns the
+            # stream added to its copy after it. Content queued at a deferred pause is in both, recorded before
+            # the response was committed, so the copy's order is kept for it.
+            added = [message for message in streamed if isinstance(message, _messages.ModelRequest)]
         in_copy = {id(message) for message in added}
         kept = [message for message in record.messages if id(message) not in in_copy]
         return AppendedMessages([*kept, *added], record.new_message_index, full=True)
