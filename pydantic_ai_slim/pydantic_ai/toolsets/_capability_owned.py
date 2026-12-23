@@ -373,7 +373,7 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
             if beneath or (isinstance(node, _AttributingToolset) and node.capability is None and node.key is self.key):
                 beneath = True
                 tree.add(id(node))
-            pending.extend((child, beneath) for child in node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+            pending.extend((child, beneath) for child in node._instruction_children())
         return tree
 
 
