@@ -6,13 +6,14 @@ from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
+from urllib.parse import quote
 
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
-from pydantic_ai.transcription._helpers import merge_headers
+from pydantic_ai.transcription._helpers import merge_headers, warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
@@ -150,7 +151,9 @@ class ElevenLabsSpeechModel(SpeechModel):
         if not voice:
             raise UserError('ElevenLabs speech synthesis requires `settings={"voice": "<voice_id>"}`.')
 
-        format_spec, output_format, sample_rate = _resolve_output_format(self.model_name, settings)
+        format_spec, output_format, sample_rate = _resolve_output_format(
+            self.model_name, settings, supported_formats=self.profile.get('supported_output_formats')
+        )
         body: dict[str, object] = {'text': text, 'model_id': self.model_name}
         if (language := settings.get('language')) is not None:
             body['language_code'] = language
@@ -192,6 +195,9 @@ class ElevenLabsSpeechModel(SpeechModel):
 
         headers = merge_headers({'xi-api-key': self._provider.api_key}, settings.get('extra_headers'))
         wants_timestamps = bool(settings.get('timestamps'))
+        if wants_timestamps and not self.profile.get('supports_timestamps'):
+            warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
+            wants_timestamps = False
         return voice, format_spec, output_format, sample_rate, headers, body, wants_timestamps
 
     async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
@@ -203,7 +209,7 @@ class ElevenLabsSpeechModel(SpeechModel):
             text, cast(ElevenLabsSpeechSettings, merged)
         )
         suffix = '/with-timestamps' if wants_timestamps else ''
-        url = f'{self.base_url}/v1/text-to-speech/{voice}{suffix}'
+        url = f'{self.base_url}/v1/text-to-speech/{quote(voice, safe="")}{suffix}'
         response = await post_speech(
             self._provider.client,
             url,
@@ -248,7 +254,7 @@ class ElevenLabsSpeechModel(SpeechModel):
             text, cast(ElevenLabsSpeechSettings, merged)
         )
         suffix = '/stream/with-timestamps' if wants_timestamps else '/stream'
-        url = f'{self.base_url}/v1/text-to-speech/{voice}{suffix}'
+        url = f'{self.base_url}/v1/text-to-speech/{quote(voice, safe="")}{suffix}'
         async with stream_speech(
             self._provider.client,
             url,
@@ -280,7 +286,12 @@ class ElevenLabsSpeechModel(SpeechModel):
             )
 
 
-def _resolve_output_format(model_name: str, settings: ElevenLabsSpeechSettings) -> tuple[str, str, int | None]:
+def _resolve_output_format(
+    model_name: str,
+    settings: ElevenLabsSpeechSettings,
+    *,
+    supported_formats: frozenset[SpeechOutputFormat] | None = None,
+) -> tuple[str, str, int | None]:
     explicit = settings.get('elevenlabs_output_format')
     shared_format = settings.get('output_format')
     sample_rate = settings.get('sample_rate')
@@ -300,10 +311,11 @@ def _resolve_output_format(model_name: str, settings: ElevenLabsSpeechSettings) 
         return explicit, prefix, parsed_rate
 
     fmt: SpeechOutputFormat = shared_format or 'mp3'
-    if fmt not in _SUPPORTED_FORMATS:
+    allowed_formats = _SUPPORTED_FORMATS if supported_formats is None else supported_formats
+    if fmt not in allowed_formats:
         raise UserError(
             f'ElevenLabs speech synthesis does not support `output_format={fmt!r}`. '
-            f'Expected one of {sorted(_SUPPORTED_FORMATS)!r}, or pass `elevenlabs_output_format`.'
+            f'Expected one of {sorted(allowed_formats)!r}, or pass `elevenlabs_output_format`.'
         )
     if sample_rate is None:
         spec = _DEFAULT_FORMAT_SPECS[fmt]

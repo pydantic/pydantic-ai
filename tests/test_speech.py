@@ -490,7 +490,6 @@ async def test_instrumented_speech_model_spans_and_metrics():
             'output_format': 'wav',
             'extra_headers': {'Authorization': 'secret'},
             'extra_body': {'token': 'secret'},
-            'extra_query': {'key': 'secret'},  # type: ignore[typeddict-item]
         },
     )
 
@@ -507,7 +506,6 @@ async def test_instrumented_speech_model_spans_and_metrics():
     recorded_settings = json.loads(str(attrs['pydantic_ai.speech.settings']))
     assert 'extra_headers' not in recorded_settings
     assert 'extra_body' not in recorded_settings
-    assert 'extra_query' not in recorded_settings
 
     # include_content=False omits input_text and settings, and early break still finalizes span/metrics.
     exporter.clear()

@@ -144,9 +144,11 @@ class GoogleSpeechModel(SpeechModel):
         self, text: str, settings: GoogleSpeechSettings
     ) -> tuple[str, GenerateContentConfigDict, SpeechOutputFormat | None]:
         requested_format = settings.get('output_format')
-        if requested_format is not None and requested_format not in _SUPPORTED_FORMATS:
+        supported_formats = self.profile.get('supported_output_formats') or frozenset()
+        if requested_format is not None and requested_format not in supported_formats:
             raise UserError(
-                f'Google Gemini TTS only supports `output_format` of `"pcm"` or `"wav"`, got {requested_format!r}.'
+                f'Google Gemini TTS does not support `output_format={requested_format!r}`. '
+                f'Expected one of {sorted(supported_formats)!r}.'
             )
 
         sample_rate = settings.get('sample_rate')
@@ -157,7 +159,7 @@ class GoogleSpeechModel(SpeechModel):
 
         if settings.get('speed') is not None:
             warn_unsupported_setting(self.model_name, 'speed', stacklevel=4)
-        if settings.get('timestamps'):
+        if settings.get('timestamps') and not self.profile.get('supports_timestamps'):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 
         speech_config = _build_speech_config(self.model_name, settings)
@@ -168,6 +170,9 @@ class GoogleSpeechModel(SpeechModel):
             http_options=http_options or None,
         )
         instructions = settings.get('google_instructions')
+        if instructions and not self.profile.get('supports_instructions'):
+            warn_unsupported_setting(self.model_name, 'google_instructions', stacklevel=4)
+            instructions = None
         contents = f'{instructions}\n\n{text}' if instructions else text
         return contents, config, requested_format
 

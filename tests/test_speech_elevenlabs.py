@@ -399,3 +399,32 @@ async def test_elevenlabs_edge_cases_and_errors():
     with pytest.raises(ModelAPIError):
         async with fail_model.generate_stream('Hi.', settings={'voice': _VOICE_ID}) as stream:
             _ = [e async for e in stream.stream_events()]
+
+
+async def test_elevenlabs_voice_path_encoding_and_profile_overrides():
+    """Not a VCR test: verifies `voice` is percent-encoded in URLs and `profile=` overrides gate formats/timestamps."""
+    captured_urls: list[str] = []
+
+    def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        captured_urls.append(request.url.raw_path.decode())
+        return httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
+
+    model = ElevenLabsSpeechModel(
+        'eleven_flash_v2_5',
+        provider=ElevenLabsProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
+        ),
+        profile={'supported_output_formats': frozenset({'mp3'}), 'supports_timestamps': False},
+    )
+    with pytest.raises(UserError, match="\\['mp3'\\]"):
+        await model.generate('Hi.', settings={'voice': _VOICE_ID, 'output_format': 'wav'})
+
+    tricky_voice = '../../v1/voices/add?foo=1#bar'
+    with pytest.warns(UserWarning, match='timestamps'):
+        await model.generate('Hi.', settings={'voice': tricky_voice, 'timestamps': True})
+    async with model.generate_stream('Hi.', settings={'voice': tricky_voice, 'timestamps': False}) as stream:
+        _ = [e async for e in stream.stream_events()]
+
+    expected_voice = '..%2F..%2Fv1%2Fvoices%2Fadd%3Ffoo%3D1%23bar'
+    assert captured_urls[0].startswith(f'/v1/text-to-speech/{expected_voice}?')
+    assert captured_urls[1].startswith(f'/v1/text-to-speech/{expected_voice}/stream?')

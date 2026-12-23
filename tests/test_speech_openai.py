@@ -333,3 +333,29 @@ async def test_openai_edge_cases_and_errors():
     with pytest.raises(ModelAPIError):
         async with fail_stream_model.generate_stream('Hi.', settings={'voice': 'alloy'}) as stream:
             _ = [e async for e in stream.stream_events()]
+
+
+async def test_openai_profile_overrides_and_audio_stream_format():
+    """Not a VCR test: verifies `profile=` overrides and `openai_stream_format='audio'` wire body/usage."""
+    import json
+
+    captured: list[httpx2.Request] = []
+
+    def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
+
+    model = OpenAISpeechModel(
+        'gpt-4o-mini-tts',
+        provider=OpenAIProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
+        ),
+        profile={'supported_output_formats': frozenset({'mp3'}), 'supports_timestamps': True},
+    )
+    with pytest.raises(UserError, match="\\['mp3'\\]"):
+        await model.generate('Hi.', settings={'voice': 'alloy', 'output_format': 'wav'})
+
+    audio_settings: OpenAISpeechSettings = {'voice': 'alloy', 'openai_stream_format': 'audio', 'timestamps': True}
+    result = await model.generate('Hi.', settings=audio_settings)
+    assert json.loads(captured[0].content)['stream_format'] == 'audio'
+    assert result.usage.unmeasured_requests == 1

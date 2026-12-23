@@ -146,10 +146,11 @@ class OpenAISpeechModel(SpeechModel):
             raise UserError('OpenAI speech synthesis requires `settings={"voice": ...}`.')
 
         output_format: SpeechOutputFormat = settings.get('output_format') or 'mp3'
-        if output_format not in _SUPPORTED_FORMATS:
+        supported_formats = self.profile.get('supported_output_formats') or frozenset()
+        if output_format not in supported_formats:
             raise UserError(
                 f'OpenAI speech synthesis does not support `output_format={output_format!r}`. '
-                f'Expected one of {sorted(_SUPPORTED_FORMATS)!r}.'
+                f'Expected one of {sorted(supported_formats)!r}.'
             )
 
         sample_rate = settings.get('sample_rate')
@@ -159,7 +160,7 @@ class OpenAISpeechModel(SpeechModel):
                 f'got `sample_rate={sample_rate}`.'
             )
 
-        if settings.get('timestamps'):
+        if settings.get('timestamps') and not self.profile.get('supports_timestamps'):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 
         supports_instructions = bool(self.profile.get('supports_instructions'))

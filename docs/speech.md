@@ -25,12 +25,12 @@ Synchronous wrappers are also available via `generator.generate_sync(...)` and `
 
 ## Supported Providers
 
-| Provider | Prefix | Models | Streaming | Timestamps | Usage / Cost |
-|---|---|---|---|---|---|
-| OpenAI | `openai:` | `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-12-15`, `tts-1`, `tts-1-hd` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`gpt-4o-mini-tts*`, `sse` default) or `input_characters` (`tts-1*`) |
-| ElevenLabs | `elevenlabs:` | `eleven_v3`, `eleven_flash_v2_5`, `eleven_turbo_v2_5`, `eleven_multilingual_v2` | Yes | Yes (word-level from character alignment) | `input_characters` (`character-cost` header, fallback `len(text)`) |
-| Google Gemini TTS | `google:`, `google-cloud:` | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`input_tokens`, `output_tokens`, `output_audio_tokens`) |
-| Fish Audio | `fishaudio:` | `s3-pro`, `s3-pro-free`, `drama-3`, `s2-pro`, `s1` | Yes | Yes (word-level alignment) | `usage.details['input_utf8_bytes']` (no `genai-prices` v2 byte unit yet) |
+| Provider | Prefix | Install Extra | Env Var | Models | Streaming | Timestamps | Usage / Cost |
+|---|---|---|---|---|---|---|---|
+| OpenAI | `openai:` | `openai` | `OPENAI_API_KEY` | `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-12-15`, `tts-1`, `tts-1-hd` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`gpt-4o-mini-tts*`, `sse` default) or `input_characters` (`tts-1*`) |
+| ElevenLabs | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | `eleven_v3`, `eleven_flash_v2_5`, `eleven_turbo_v2_5`, `eleven_multilingual_v2` | Yes | Yes (word-level from character alignment) | `input_characters` (`character-cost` header, fallback `len(text)`) |
+| Google Gemini TTS | `google:`, `google-cloud:` | `google` | `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`input_tokens`, `output_tokens`, `output_audio_tokens`) |
+| Fish Audio | `fishaudio:` | _(core)_ | `FISH_API_KEY` | `s3-pro`, `s3-pro-free`, `drama-3`, `s2-pro`, `s1` | Yes | Yes (word-level alignment) | `usage.details['input_utf8_bytes']` (no `genai-prices` v2 byte unit yet) |
 
 Gateway routes `gateway/openai:<model>` and `gateway/google:<model>` are also supported. Unsupported provider prefixes raise `UserError` before credential lookup.
 
@@ -105,6 +105,42 @@ async def main():
         #> wav
 ```
 
+## Building Custom Speech Models
+
+To integrate a text-to-speech backend Pydantic AI does not ship (such as a local TTS server), subclass [`SpeechModel`][pydantic_ai.speech.SpeechModel]:
+
+```python {title="custom_speech_model.py"}
+from pydantic_ai.messages import BinaryAudio
+from pydantic_ai.speech import SpeechModel, SpeechResult, SpeechSettings
+
+
+class MyCustomSpeechModel(SpeechModel):
+    @property
+    def model_name(self) -> str:
+        return 'my-custom-tts'
+
+    @property
+    def system(self) -> str:
+        return 'my-provider'
+
+    async def generate(self, text: str, *, settings: SpeechSettings | None = None) -> SpeechResult:
+        text, merged = self.prepare_generate(text, settings)
+
+        # Call your TTS backend here
+        audio_bytes = b'...'  # Placeholder
+        output_format = merged.get('output_format') or 'wav'
+
+        return SpeechResult(
+            audio=BinaryAudio(data=audio_bytes, media_type=f'audio/{output_format}'),
+            text=text,
+            output_format=output_format,
+            model_name=self.model_name,
+            provider_name=self.system,
+        )
+```
+
+`prepare_generate()` validates non-empty text, merges default settings under per-call overrides, and checks portable setting invariants. Override `generate_stream()` for incremental streaming and `_default_profile()` to advertise capabilities.
+
 ## OpenTelemetry Instrumentation
 
 Enable tracing and metrics with `SpeechGenerator(..., instrument=True)` or `SpeechGenerator.instrument_all(True)`:
@@ -113,6 +149,6 @@ Enable tracing and metrics with `SpeechGenerator(..., instrument=True)` or `Spee
 - Operational settings (`timeout`, `voice`, `output_format`, `sample_rate`, `speed`, `language`, `timestamps`) are always recorded on spans.
 - `pydantic_ai.speech.input_text` is recorded only when `include_content=True`; `pydantic_ai.speech.settings` is recorded only when both `include_content=True` and `include_model_request_parameters=True`.
 - Speech response metadata is recorded under `pydantic_ai.speech.*` (`output_format`, `media_type`, `audio_bytes`, `timestamp_count`, `sample_rate`, `duration_seconds`).
-- Synthesized audio bytes, `extra_headers`, `extra_body`, and `extra_query` are excluded from speech span attributes even when `include_content=True`; uncaught error messages and tracebacks are recorded on spans only when `include_content=True`.
+- Synthesized audio bytes, `extra_headers`, and `extra_body` are excluded from speech span attributes even when `include_content=True`; uncaught error messages and tracebacks are recorded on spans only when `include_content=True`.
 - Cost prefers gateway-reported `result.usage.cost`, falling back to `genai-prices`.
 - Streaming calls record `time_to_first_chunk_histogram` (`gen_ai.client.operation.time_to_first_chunk`).

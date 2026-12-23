@@ -11,7 +11,7 @@ from pydantic_ai.messages import BinaryAudio, SpeechTimestamp
 from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.providers import infer_provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
-from pydantic_ai.transcription._helpers import merge_headers
+from pydantic_ai.transcription._helpers import merge_headers, warn_unsupported_setting
 from pydantic_ai.usage import RequestUsage
 
 from ._audio import finalize_audio_metadata, output_format_media_type
@@ -122,16 +122,20 @@ class FishAudioSpeechModel(SpeechModel):
         self, text: str, settings: FishAudioSpeechSettings
     ) -> tuple[SpeechOutputFormat, int | None, dict[str, str], dict[str, object], bool]:
         output_format: SpeechOutputFormat = settings.get('output_format') or 'mp3'
-        if output_format not in _SUPPORTED_FORMATS:
+        supported_formats = self.profile.get('supported_output_formats') or frozenset()
+        if output_format not in supported_formats:
             raise UserError(
                 f'Fish Audio speech synthesis does not support `output_format={output_format!r}`. '
-                f'Expected one of {sorted(_SUPPORTED_FORMATS)!r}.'
+                f'Expected one of {sorted(supported_formats)!r}.'
             )
 
         sample_rate = settings.get('sample_rate')
         headers = _build_fish_headers(self.model_name, self._provider.api_key, settings.get('extra_headers'))
         body = _build_fish_body(text, output_format, sample_rate, settings)
         wants_timestamps = bool(settings.get('timestamps'))
+        if wants_timestamps and not self.profile.get('supports_timestamps'):
+            warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
+            wants_timestamps = False
         raw_rate = body.get('sample_rate')
         body_rate = raw_rate if isinstance(raw_rate, int) and not isinstance(raw_rate, bool) and raw_rate > 0 else None
         effective_rate = body_rate or (_DEFAULT_SAMPLE_RATE if output_format in {'wav', 'pcm'} else None)

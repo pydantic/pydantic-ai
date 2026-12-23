@@ -348,3 +348,51 @@ async def test_google_stream_closes_provider_stream_on_early_exit():
             pass
 
     assert uniterated.closed is True
+
+
+async def test_google_profile_overrides_and_multi_speaker_payload():
+    """Not a VCR test: verifies `profile=` overrides and `google_multi_speaker_voices` wire payload."""
+    captured: list[httpx2.Request] = []
+    pcm_b64 = base64.b64encode(b'\x00\x00' * 120).decode()
+    body = {
+        'candidates': [
+            {'content': {'parts': [{'inlineData': {'mimeType': 'audio/L16;codec=pcm;rate=24000', 'data': pcm_b64}}]}}
+        ]
+    }
+
+    def ok_google(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return httpx2.Response(200, json=body)
+
+    model = GoogleSpeechModel(
+        'gemini-2.5-flash-preview-tts',
+        provider=GoogleProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_google))
+        ),
+        profile={
+            'supported_output_formats': frozenset({'pcm'}),
+            'supports_timestamps': True,
+            'supports_instructions': False,
+        },
+    )
+    with pytest.raises(UserError, match="\\['pcm'\\]"):
+        await model.generate('Hi.', settings={'voice': 'Kore', 'output_format': 'wav'})
+
+    ms_settings: GoogleSpeechSettings = {
+        'google_multi_speaker_voices': {'Alice': 'Kore', 'Bob': 'Puck'},
+        'google_instructions': 'calm',
+        'timestamps': True,
+    }
+    with pytest.warns(UnsupportedSettingWarning, match='google_instructions'):
+        await model.generate('Hello.', settings=ms_settings)
+
+    payload = json.loads(captured[0].content)
+    assert payload['contents'][0]['parts'][0]['text'] == 'Hello.'
+    assert payload['generationConfig']['speechConfig'] == {
+        'multi_speaker_voice_config': {
+            'speaker_voice_configs': [
+                {'speaker': 'Alice', 'voice_config': {'prebuilt_voice_config': {'voice_name': 'Kore'}}},
+                {'speaker': 'Bob', 'voice_config': {'prebuilt_voice_config': {'voice_name': 'Puck'}}},
+            ]
+        }
+    }

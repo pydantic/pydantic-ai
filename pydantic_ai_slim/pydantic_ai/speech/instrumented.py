@@ -40,7 +40,7 @@ _OPERATIONAL_SETTING_ATTRIBUTES: dict[str, str] = {
     'timestamps': 'pydantic_ai.request.timestamps',
 }
 _CODE_VALUED_SETTINGS = frozenset({'voice', 'output_format', 'language'})
-_UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
+_UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body'})
 
 
 def _operational_setting_attributes(settings: Mapping[str, object] | None) -> dict[str, AttributeValue]:

@@ -147,7 +147,10 @@ async def test_fishaudio_edge_cases_and_errors():
     with pytest.raises(UserError, match='FishAudioProvider'):
         FishAudioSpeechModel('s3-pro', provider=ElevenLabsProvider(api_key='k'))  # type: ignore[arg-type]
 
+    captured_requests: list[httpx2.Request] = []
+
     def ok_mp3(request: httpx2.Request) -> httpx2.Response:
+        captured_requests.append(request)
         return httpx2.Response(200, content=b'ID3', headers={'content-type': 'audio/mpeg'})
 
     model = FishAudioSpeechModel(
@@ -175,8 +178,38 @@ async def test_fishaudio_edge_cases_and_errors():
         'extra_headers': {'X-Test': '1'},
     }
     assert (await model.generate('Hi.', settings=settings)).output_format == 'mp3'
+    assert captured_requests[0].headers['authorization'] == 'Bearer test-key'
+    assert captured_requests[0].headers['model'] == 's3-pro'
+    assert captured_requests[0].headers['x-test'] == '1'
+    assert json.loads(captured_requests[0].content) == {
+        'text': 'Hi.',
+        'format': 'mp3',
+        'reference_id': 'ref-1',
+        'language': 'en',
+        'prosody': {'speed': 1.1, 'volume': 0},
+        'temperature': 0.7,
+        'top_p': 0.9,
+        'latency': 'low',
+        'chunk_length': 200,
+        'normalize': True,
+        'mp3_bitrate': 128,
+        'opus_bitrate': 64,
+        'pronunciation_dictionary': {'API': 'A P I'},
+    }
     async with model.generate_stream('Hi.', settings={'output_format': 'mp3'}) as stream:
         assert [e async for e in stream.stream_events()]
+
+    restricted_fish = FishAudioSpeechModel(
+        's3-pro',
+        provider=FishAudioProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ok_mp3))
+        ),
+        profile={'supported_output_formats': frozenset({'mp3'}), 'supports_timestamps': False},
+    )
+    with pytest.raises(UserError, match="\\['mp3'\\]"):
+        await restricted_fish.generate('Hi.', settings={'output_format': 'wav'})
+    with pytest.warns(UserWarning, match='timestamps'):
+        await restricted_fish.generate('Hi.', settings={'timestamps': True})
 
     with pytest.raises(ModelAPIError, match='Invalid JSON'):
         parse_json_object('s3-pro', '{bad')

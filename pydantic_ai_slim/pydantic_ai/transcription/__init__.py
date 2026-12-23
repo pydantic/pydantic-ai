@@ -2,7 +2,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, TypeVar, get_args
+from typing import Any, ClassVar, Literal, get_args
 
 from typing_extensions import TypeAliasType
 
@@ -11,7 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import OpenAIChatCompatibleProvider, OpenAIResponsesCompatibleProvider
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.providers import Provider, _require_provider, infer_provider  # pyright: ignore[reportPrivateUsage]
 
 from .base import TranscriptionInput, TranscriptionModel
 from .instrumented import InstrumentedTranscriptionModel, instrument_transcription_model
@@ -76,15 +76,6 @@ KnownTranscriptionModelName = TypeAliasType(
 # As with embeddings, we assume that every chat and responses-compatible provider also supports the
 # transcriptions endpoint, as at worst the user would get a `ModelHTTPError`.
 OpenAITranscriptionCompatibleProvider = OpenAIChatCompatibleProvider | OpenAIResponsesCompatibleProvider
-
-
-_ProviderT = TypeVar('_ProviderT', bound=Provider[Any])
-
-
-def _require_provider(resolved: Provider[Any], expected: type[_ProviderT], model_cls: str, prefix: str) -> _ProviderT:
-    if not isinstance(resolved, expected):
-        raise UserError(f'`{model_cls}` requires a `{expected.__name__}` or `provider={prefix!r}`.')
-    return resolved
 
 
 def infer_transcription_model(

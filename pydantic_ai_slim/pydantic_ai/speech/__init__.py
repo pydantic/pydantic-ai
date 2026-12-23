@@ -2,7 +2,7 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, TypeVar
+from typing import Any, ClassVar, Literal
 
 from typing_extensions import TypeAliasType
 
@@ -11,7 +11,7 @@ from pydantic_ai._sync_stream import SyncStreamBridge
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models.instrumented import InstrumentationSettings
-from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.providers import Provider, _require_provider, infer_provider  # pyright: ignore[reportPrivateUsage]
 
 from .base import SpeechModel
 from .instrumented import InstrumentedSpeechModel, instrument_speech_model
@@ -86,14 +86,6 @@ KnownSpeechModelName = TypeAliasType(
     ],
 )
 """Known model names that can be used with the `model` parameter of [`SpeechGenerator`][pydantic_ai.speech.SpeechGenerator]."""
-
-_ProviderT = TypeVar('_ProviderT', bound=Provider[Any])
-
-
-def _require_provider(resolved: Provider[Any], expected: type[_ProviderT], model_cls: str, prefix: str) -> _ProviderT:
-    if not isinstance(resolved, expected):
-        raise UserError(f'`{model_cls}` requires a `{expected.__name__}` or `provider={prefix!r}`.')
-    return resolved
 
 
 def infer_speech_model(
