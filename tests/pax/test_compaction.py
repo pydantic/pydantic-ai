@@ -2093,7 +2093,11 @@ def summarization_host(
     conversation: Transcript | None = None,
     strategy: str = 'summarization',
 ) -> PluginHost[None]:
-    """A host whose resolver records calls and returns (or raises) `resolved` for the summarization model."""
+    """A host whose resolver records calls and returns (or raises) `resolved` for the summarization model.
+
+    Not a VCR test: a `claude-agent:` summarizer runs through the Claude Agent SDK's local
+    `claude` process, so there is no provider exchange to record.
+    """
 
     async def resolve(model: str) -> Model | str:
         calls.append(model)
@@ -2113,6 +2117,8 @@ def summarization_host(
 
 @pytest.mark.usefixtures('allow_model_requests')  # The sentinel summary model sends nothing.
 async def test_a_claude_agent_summarization_model_resolves_for_both_chains() -> None:
+    """Not a VCR test: the summarizer is a local stub; a real `claude-agent:` one runs through the
+    Claude Agent SDK's local `claude` process, which has no provider exchange to record."""
     sentinel, requests = summariser('the gist')
     calls: list[str] = []
     transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
@@ -2143,7 +2149,11 @@ async def test_a_claude_agent_summarization_model_resolves_for_both_chains() -> 
     ],
 )
 async def test_other_summarization_names_stay_raw_strings(name: str) -> None:
-    """Only a plain `claude-agent:NAME` resolves; every other name keeps today's raw-string path."""
+    """Only a plain `claude-agent:NAME` resolves; every other name keeps today's raw-string path.
+
+    Not a VCR test: no model request is made; the claim is which string reaches the summarizer,
+    and a `claude-agent:` summarizer would run through the SDK's local `claude` process anyway.
+    """
     calls: list[str] = []
     host = summarization_host(name, TestModel(), calls=calls)
     compaction = (await load_prepared(CompactionPlugin, host)).plugin
@@ -2154,6 +2164,7 @@ async def test_other_summarization_names_stay_raw_strings(name: str) -> None:
 
 
 async def test_a_summarization_model_the_resolver_leaves_as_a_string_stays_a_string() -> None:
+    """Not a VCR test: no model request is made; the claim is the string handed to the summarizer."""
     calls: list[str] = []
     host = summarization_host('claude-agent:claude-opus-5-5', 'claude-agent:claude-opus-5-5', calls=calls)
     compaction = (await load_prepared(CompactionPlugin, host)).plugin
@@ -2164,6 +2175,7 @@ async def test_a_summarization_model_the_resolver_leaves_as_a_string_stays_a_str
 
 
 async def test_an_unresolvable_claude_agent_summarization_model_drops_the_summarizer() -> None:
+    """Not a VCR test: resolution fails before any model request, which is the path under test."""
     output = io.StringIO()
     host = summarization_host(
         'claude-agent:claude-opus-5-5',
@@ -2183,7 +2195,11 @@ async def test_an_unresolvable_claude_agent_summarization_model_drops_the_summar
 async def test_a_claude_agent_summarization_model_resolves_through_the_real_resolver(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The production resolver builds the summarizer, and its provider carries the resolved `cli_path`."""
+    """The production resolver builds the summarizer, and its provider carries the resolved `cli_path`.
+
+    Not a VCR test: the Claude Agent SDK starts a local `claude` process, so there is no
+    provider exchange to record; the claim is the executable handed to that process.
+    """
     captured: dict[str, object] = {}
 
     class FakeProvider:
@@ -2219,8 +2235,19 @@ async def test_a_claude_agent_summarization_model_resolves_through_the_real_reso
     assert captured['cli_path'] == '/trusted/claude'
 
 
+async def test_the_summarization_models_client_closes_at_session_end() -> None:
+    """Not a VCR test: a cassette records requests, not whether the summarization model's client is closed."""
+    judge = http_judge()
+    host = summarization_host('claude-agent:claude-opus-5-5', judge, calls=[])
+    loaded = await load_prepared(CompactionPlugin, host)
+    assert not judge.client.is_closed
+    await loaded.dispatch(SessionEnd(reason='exit'))
+    assert judge.client.is_closed
+
+
 @pytest.mark.usefixtures('allow_model_requests')  # The sliding window calls no model.
 async def test_compact_after_a_failed_summarization_resolve_truncates_without_a_summary() -> None:
+    """Not a VCR test: with the summarizer dropped, `/compact` truncates locally and calls no model."""
     transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
     host = summarization_host(
         'claude-agent:claude-opus-5-5',
@@ -2235,6 +2262,7 @@ async def test_compact_after_a_failed_summarization_resolve_truncates_without_a_
 
 
 async def test_a_sliding_window_strategy_never_resolves_the_summarization_model() -> None:
+    """Not a VCR test: the claim is that no resolution (and so no model request) happens at all."""
     calls: list[str] = []
     output = io.StringIO()
     host = summarization_host(
