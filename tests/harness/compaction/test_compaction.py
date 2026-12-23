@@ -7575,6 +7575,32 @@ ends with &lt;/pyai:tool_result</summary_part>
         assert ('keep me' in prompts[0]) == with_user_turn
         assert _summary_text(result) == 'NEW'
 
+    @pytest.mark.parametrize('with_user_turn', [True, False])
+    async def test_a_lowered_strategy_still_supersedes_a_legacy_summary_in_the_kept_tail(self, with_user_turn: bool):
+        """Below `'operator'` the legacy summary isn't migrated first, so the new summary supersedes it where it is.
+
+        The rest of its request stays.
+        """
+        prompts: list[str] = []
+        comp = SummarizingCompaction(
+            model=_recording_summarizer(prompts, output='NEW'),
+            keep_messages=3,
+        ).with_authority('user')
+        user_turn = [UserPromptPart(content='keep me')] if with_user_turn else []
+        legacy = ModelRequest(parts=[SystemPromptPart(content=f'{SUMMARY_PREFIX}OLD'), *user_turn])
+        messages: list[ModelMessage] = [_user('a'), _assistant('b'), legacy, _assistant('c'), _user('d')]
+        result = await compacted(comp, messages)
+
+        assert '<previous-summary>\nOLD\n</previous-summary>' in prompts[0]
+        assert not any(
+            isinstance(part, SystemPromptPart) and part.content.startswith(SUMMARY_PREFIX)
+            for message in result
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
+        assert ('keep me' in _user_texts(result)) == with_user_turn
+        assert _summary_text(result) == 'NEW'
+
     async def test_a_summary_saved_by_an_earlier_release_is_extended_as_data(self):
         """A history with the old system-prompt summary keeps loading, and that summary becomes today's, as data.
 
