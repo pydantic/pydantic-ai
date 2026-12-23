@@ -1822,9 +1822,6 @@ async def test_steering_at_a_deferred_tool_pause_is_recorded_and_counted_deliver
     assert len(steering) == 1 and steering[0] > response_index
 
 
-@pytest.mark.parametrize('parallel', [False, True])
-
-
 async def test_interrupting_a_run_keeps_the_steering_it_never_read(tmp_path: Path) -> None:
     """An interrupt holds accepted steering the model never read for the next prompt; it never runs on its own."""
     started = anyio.Event()
