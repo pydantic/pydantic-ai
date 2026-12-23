@@ -12,7 +12,6 @@ MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
 authority. Stores don't record which entries a user edited."""
 
 
-# The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
 @dataclass(kw_only=True)
 class MemorySnapshotPart(
     DataCapabilityPart[str],
