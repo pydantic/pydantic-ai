@@ -16,6 +16,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 _KEY_PREFIX = 'project_instructions'
 """What every key `ProjectInstructions` states a `ProjectInstructionsState` under starts with."""
 
+
 class ProjectInstructionsState(
     StatePart,
     namespace='pax',
