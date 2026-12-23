@@ -14,7 +14,6 @@ from typing import NoReturn
 import pytest
 
 from pydantic_ai import (
-    AudioUrl,
     BinaryAudio,
     BinaryContent,
     SpeechGenerator,
@@ -22,7 +21,7 @@ from pydantic_ai import (
     SpeechResult,
     SpeechSettings,
 )
-from pydantic_ai.exceptions import ModelAPIError, ModelFeatureUnsupportedError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelFeatureUnsupportedError, UnexpectedModelBehavior, UserError
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.speech import (
     DEFAULT_SPEECH_PROFILE,
@@ -226,6 +225,12 @@ def test_infer_speech_model_validates_before_factory():
     with pytest.raises(UserError, match='does not support speech generation'):
         infer_speech_model('anthropic:claude-3', provider_factory=factory)
     with pytest.raises(UserError, match='does not support speech generation'):
+        infer_speech_model('google-cloud:gemini-2.5-flash-preview-tts', provider_factory=factory)
+    with pytest.raises(UserError, match='does not support speech generation'):
+        infer_speech_model('gateway/openai:tts-1', provider_factory=factory)
+    with pytest.raises(UserError, match='does not support speech generation'):
+        infer_speech_model('gateway/google:gemini-2.5-flash-preview-tts', provider_factory=factory)
+    with pytest.raises(UserError, match='does not support speech generation'):
         infer_speech_model('gateway/elevenlabs:eleven_v3', provider_factory=factory)
     with pytest.raises(UserError, match='does not support speech generation'):
         infer_speech_model('fish-audio:s3-pro', provider_factory=factory)
@@ -381,20 +386,6 @@ def test_repair_wav_header_and_helpers():
     assert parse_pcm_sample_rate('audio/l16; rate=16000; channels=1') == 16000
     assert parse_pcm_sample_rate('audio/wav') is None
     assert pcm_duration_seconds(48000, 24000) == pytest.approx(1.0)
-
-
-@pytest.mark.parametrize(
-    ('media_type', 'expected_format'),
-    [
-        ('audio/pcm', 'pcm'),
-        ('audio/opus', 'opus'),
-    ],
-)
-def test_speech_audio_media_types(media_type: str, expected_format: str):
-    """Not a VCR test: verifies canonical speech audio media type format lookup."""
-    assert BinaryAudio(data=b'bytes', media_type=media_type).format == expected_format
-    assert BinaryContent(data=b'bytes', media_type=media_type).format == expected_format
-    assert AudioUrl(url='https://example.com/a', media_type=media_type).format == expected_format
 
 
 def test_pcm_speech_result_to_speech_part_round_trip():
@@ -759,15 +750,7 @@ def test_sync_stream_properties_and_events():
     ('spec', 'expected_provider', 'expected_model_name', 'expected_system'),
     [
         ('openai:tts-1', 'openai', 'tts-1', 'openai'),
-        ('gateway/openai:tts-1', 'gateway/openai', 'tts-1', 'openai'),
         ('google:gemini-2.5-flash-preview-tts', 'google', 'gemini-2.5-flash-preview-tts', 'google'),
-        ('google-cloud:gemini-2.5-flash-preview-tts', 'google-cloud', 'gemini-2.5-flash-preview-tts', 'google'),
-        (
-            'gateway/google-cloud:gemini-2.5-flash-preview-tts',
-            'gateway/google-cloud',
-            'gemini-2.5-flash-preview-tts',
-            'google',
-        ),
     ],
 )
 def test_infer_speech_model_optional_providers(
@@ -873,7 +856,7 @@ async def test_instrumented_speech_model_edge_cases():
         _AudioDecodeErrorModel(),
         options=InstrumentationSettings(tracer_provider=redaction_provider, include_content=True),
     )
-    with pytest.raises(ModelAPIError, match='got list') as api_err:
+    with pytest.raises(UnexpectedModelBehavior, match='got list') as api_err:
         await decode_err_model.generate('Hi.')
     assert 'BASE64_AUDIO_SECRET' not in str(api_err.value)
     err_spans = redaction_exporter.get_finished_spans()

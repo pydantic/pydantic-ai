@@ -431,3 +431,47 @@ async def test_google_profile_overrides_and_multi_speaker_payload():
             ]
         }
     }
+
+
+async def test_google_stream_unwraps_subsequent_wav_chunks():
+    """Not a VCR test: verifies multi-chunk WAV-wrapped streams keep a single RIFF header and combined PCM."""
+    from pydantic_ai.speech._audio import pcm_to_wav
+
+    pcm1 = b'\x01\x00' * 120
+    pcm2 = b'\x02\x00' * 120
+    wav1_b64 = base64.b64encode(pcm_to_wav(pcm1, 24000)).decode()
+    wav2_b64 = base64.b64encode(pcm_to_wav(pcm2, 24000)).decode()
+
+    def sse_event(b64: str) -> str:
+        body: dict[str, object] = {
+            'candidates': [{'content': {'parts': [{'inlineData': {'mimeType': 'audio/l16; rate=24000', 'data': b64}}]}}]
+        }
+        return f'data: {json.dumps(body)}\n\n'
+
+    def stream_wav_chunks(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content=(sse_event(wav1_b64) + sse_event(wav2_b64)).encode(),
+            headers={'content-type': 'text/event-stream'},
+        )
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(stream_wav_chunks), timeout=30)
+    model = GoogleSpeechModel(
+        'gemini-3.1-flash-tts-preview',
+        provider=GoogleProvider(api_key='test-key', http_client=client),
+    )
+    generator = SpeechGenerator(model)
+    async with generator.generate_stream(
+        'Say: Hi.', settings={'voice': 'Kore', 'output_format': 'wav'}, retain_audio=True
+    ) as stream:
+        chunks = [chunk async for chunk in stream.stream_audio()]
+        result = await stream.get_result()
+
+    joined = b''.join(chunks)
+    assert joined.count(b'RIFF') == 1
+    assert result.output_format == 'wav'
+    assert result.audio.data.count(b'RIFF') == 1
+    with wave.open(io.BytesIO(result.audio.data), 'rb') as wav:
+        assert wav.getframerate() == 24000
+        assert wav.getnframes() == 240
+        assert wav.readframes(wav.getnframes()) == pcm1 + pcm2

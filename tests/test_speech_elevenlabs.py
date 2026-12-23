@@ -244,9 +244,9 @@ async def test_elevenlabs_edge_cases_and_errors():
     assert _media_type_for_spec('custom', 'custom_123') == 'audio/custom'
     assert _usage_from_headers({}, 'abc').input_characters == 3
 
-    with pytest.raises(ModelAPIError, match='Invalid JSON'):
+    with pytest.raises(UnexpectedModelBehavior, match='Invalid JSON'):
         parse_json_object('eleven_flash_v2_5', '{bad')
-    with pytest.raises(ModelAPIError, match='Expected a JSON object'):
+    with pytest.raises(UnexpectedModelBehavior, match='Expected a JSON object'):
         parse_json_object('eleven_flash_v2_5', '[]')
     with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`') as el_err:
         _decode_elevenlabs_response(

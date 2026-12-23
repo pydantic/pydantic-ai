@@ -100,16 +100,7 @@ if TYPE_CHECKING:
 INVALID_JSON_KEY = 'INVALID_JSON'
 
 
-AudioMediaType: TypeAlias = Literal[
-    'audio/wav',
-    'audio/mpeg',
-    'audio/ogg',
-    'audio/flac',
-    'audio/aiff',
-    'audio/aac',
-    'audio/pcm',
-    'audio/opus',
-]
+AudioMediaType: TypeAlias = Literal['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'audio/aiff', 'audio/aac']
 ImageMediaType: TypeAlias = Literal['image/jpeg', 'image/png', 'image/gif', 'image/webp']
 DocumentMediaType: TypeAlias = Literal[
     'application/pdf',
@@ -133,7 +124,7 @@ VideoMediaType: TypeAlias = Literal[
     'video/3gpp',
 ]
 
-AudioFormat: TypeAlias = Literal['wav', 'mp3', 'oga', 'flac', 'aiff', 'aac', 'pcm', 'opus']
+AudioFormat: TypeAlias = Literal['wav', 'mp3', 'oga', 'flac', 'aiff', 'aac']
 ImageFormat: TypeAlias = Literal['jpeg', 'png', 'gif', 'webp']
 DocumentFormat: TypeAlias = Literal['csv', 'doc', 'docx', 'html', 'md', 'pdf', 'txt', 'xls', 'xlsx']
 VideoFormat: TypeAlias = Literal['mkv', 'mov', 'mp4', 'webm', 'flv', 'mpeg', 'mpg', 'wmv', 'three_gp']
@@ -1686,8 +1677,6 @@ _audio_format_lookup: dict[str, AudioFormat] = {
     'audio/aac': 'aac',
     'audio/mp3': 'mp3',
     'audio/x-wav': 'wav',
-    'audio/pcm': 'pcm',
-    'audio/opus': 'opus',
 }
 _image_format_lookup: dict[str, ImageFormat] = {
     'image/jpeg': 'jpeg',

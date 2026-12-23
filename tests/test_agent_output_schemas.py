@@ -517,16 +517,7 @@ async def test_image_output_json_schema():
                 'media_type': {
                     'anyOf': [
                         {
-                            'enum': [
-                                'audio/wav',
-                                'audio/mpeg',
-                                'audio/ogg',
-                                'audio/flac',
-                                'audio/aiff',
-                                'audio/aac',
-                                'audio/pcm',
-                                'audio/opus',
-                            ],
+                            'enum': ['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'audio/aiff', 'audio/aac'],
                             'type': 'string',
                         },
                         {'enum': ['image/jpeg', 'image/png', 'image/gif', 'image/webp'], 'type': 'string'},
@@ -600,8 +591,6 @@ distinguish multiple files.\
                                         'audio/flac',
                                         'audio/aiff',
                                         'audio/aac',
-                                        'audio/pcm',
-                                        'audio/opus',
                                     ],
                                     'type': 'string',
                                 },
@@ -775,8 +764,6 @@ async def test_deferred_output_json_schema():
                                         'audio/flac',
                                         'audio/aiff',
                                         'audio/aac',
-                                        'audio/pcm',
-                                        'audio/opus',
                                     ],
                                     'type': 'string',
                                 },

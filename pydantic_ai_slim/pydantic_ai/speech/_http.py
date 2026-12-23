@@ -16,7 +16,7 @@ from pydantic_ai._http import (
     LegacyTimeoutException,
     LegacyTransportError,
 )
-from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.usage import RequestUsage
 
@@ -132,14 +132,14 @@ async def stream_speech(
 
 
 def parse_json_object(model_name: str, text: str) -> dict[str, object]:
-    """Decode `text` as a JSON object or raise `ModelAPIError`."""
+    """Decode `text` as a JSON object or raise `UnexpectedModelBehavior`."""
     try:
         payload = json.loads(text)
     except ValueError as e:
-        raise ModelAPIError(model_name=model_name, message=f'Invalid JSON response: {e}') from e
+        raise UnexpectedModelBehavior(f'Invalid JSON response from {model_name!r}: {e}') from e
     if not isinstance(payload, dict):
-        raise ModelAPIError(
-            model_name=model_name, message=f'Expected a JSON object response, got {type(payload).__name__}.'
+        raise UnexpectedModelBehavior(
+            f'Expected a JSON object response from {model_name!r}, got {type(payload).__name__}.'
         )
     return cast(dict[str, object], payload)
 

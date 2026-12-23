@@ -210,9 +210,9 @@ async def test_fishaudio_edge_cases_and_errors():
     with pytest.warns(UserWarning, match='timestamps'):
         await restricted_fish.generate('Hi.', settings={'timestamps': True})
 
-    with pytest.raises(ModelAPIError, match='Invalid JSON'):
+    with pytest.raises(UnexpectedModelBehavior, match='Invalid JSON'):
         parse_json_object('s3-pro', '{bad')
-    with pytest.raises(ModelAPIError, match='Expected a JSON object'):
+    with pytest.raises(UnexpectedModelBehavior, match='Expected a JSON object'):
         parse_json_object('s3-pro', '[]')
     with pytest.raises(UnexpectedModelBehavior, match='missing `audio_base64`') as fish_err:
         _decode_fish_response('s3-pro', b'', '{"audio_secret":"FISH_SECRET"}', wants_timestamps=True)

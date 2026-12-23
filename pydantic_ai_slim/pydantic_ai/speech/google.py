@@ -111,7 +111,7 @@ class GoogleSpeechModel(SpeechModel):
         self,
         model_name: GoogleSpeechModelName,
         *,
-        provider: Literal['google', 'google-cloud'] | Provider[Client] = 'google',
+        provider: Literal['google'] | Provider[Client] = 'google',
         settings: SpeechSettings | None = None,
         profile: GoogleSpeechModelProfile | SpeechModelProfileSpec | None = None,
     ) -> None:
@@ -433,13 +433,12 @@ def _convert_stream_chunk(
     emitted_wav_header: bool,
 ) -> tuple[bytes, bool]:
     is_wav = _is_wav_chunk(data, raw_mime)
-    if requested_format == 'pcm' and is_wav:
-        fallback_rate = parse_pcm_sample_rate(raw_mime) or _GOOGLE_SAMPLE_RATE
-        pcm, _ = _unwrap_google_wav_to_pcm(data, fallback_rate=fallback_rate)
-        return pcm, emitted_wav_header
-    if requested_format == 'wav' and not is_wav and not emitted_wav_header:
+    sample_rate = parse_pcm_sample_rate(raw_mime) or _GOOGLE_SAMPLE_RATE
+    if is_wav and (requested_format in {'pcm', 'wav'} or emitted_wav_header):
+        data, sample_rate = _unwrap_google_wav_to_pcm(data, fallback_rate=sample_rate)
+        is_wav = False
+    if requested_format == 'wav' and not emitted_wav_header:
         # Prefix raw PCM stream with a placeholder WAV header; `StreamedSpeechResult.get_result()` patches final length.
-        sample_rate = parse_pcm_sample_rate(raw_mime) or _GOOGLE_SAMPLE_RATE
         return placeholder_wav_header(sample_rate) + data, True
     return data, emitted_wav_header or is_wav
 

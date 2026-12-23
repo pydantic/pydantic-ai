@@ -29,10 +29,10 @@ Synchronous wrappers are also available via `generator.generate_sync(...)` and `
 |---|---|---|---|---|---|---|---|
 | OpenAI | `openai:` | `openai` | `OPENAI_API_KEY` | `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-12-15`, `tts-1`, `tts-1-hd` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`gpt-4o-mini-tts*`, `sse` default) or `input_characters` (`tts-1*`) |
 | ElevenLabs | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | `eleven_v3`, `eleven_flash_v2_5`, `eleven_turbo_v2_5`, `eleven_multilingual_v2` | Yes | Yes (word-level from character alignment) | `input_characters` (`character-cost` header, fallback `len(text)`) |
-| Google Gemini TTS | `google:`, `google-cloud:` | `google` | `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`input_tokens`, `output_tokens`, `output_audio_tokens`) |
+| Google Gemini TTS | `google:` | `google` | `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | Yes | No (`UnsupportedSettingWarning`) | Tokens (`input_tokens`, `output_tokens`, `output_audio_tokens`) |
 | Fish Audio | `fishaudio:` | _(core)_ | `FISH_API_KEY` | `s3-pro`, `s3-pro-free`, `drama-3`, `s2-pro`, `s1` | Yes | Yes (word-level alignment) | `usage.details['input_utf8_bytes']` (no `genai-prices` v2 byte unit yet) |
 
-Gateway routes `gateway/openai:<model>` and `gateway/google:<model>` are also supported. Unsupported provider prefixes raise `UserError` before credential lookup.
+Unsupported provider prefixes (including `google-cloud:` and `gateway/...` routes) raise `UserError` before credential lookup.
 
 ## Streaming Audio
 

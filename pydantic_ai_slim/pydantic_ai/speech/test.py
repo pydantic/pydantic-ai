@@ -40,6 +40,10 @@ class TestSpeechModel(SpeechModel):
 
     Records the text and settings of the most recent call on `last_text` and `last_settings`, and
     supports both `generate()` and `generate_stream()`.
+
+    When `audio` is not supplied, `'wav'` and `'pcm'` return valid silent audio bytes and `'mp3'`
+    returns minimal silent frame header bytes; `'opus'`, `'flac'`, and `'aac'` return placeholder
+    silent PCM bytes tagged with the requested media type rather than codec-encoded frames.
     """
 
     __test__ = False

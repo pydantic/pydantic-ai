@@ -103,19 +103,11 @@ def infer_speech_model(
     except ValueError as e:
         raise ValueError('You must provide a provider prefix when specifying a speech model name') from e
 
-    model_kind = provider_name
-    if model_kind.startswith('gateway/'):
-        from ..providers.gateway import normalize_gateway_provider
-
-        model_kind = normalize_gateway_provider(model_kind)
-        if model_kind not in {'openai', 'google-cloud'}:
-            raise UserError(f'Provider {provider_name!r} does not support speech generation.')
-
-    if model_kind == 'openai':
+    if provider_name == 'openai':
         from .openai import OpenAISpeechModel
 
         return OpenAISpeechModel(model_name, provider=provider_factory(provider_name))
-    if model_kind == 'elevenlabs':
+    if provider_name == 'elevenlabs':
         from ..providers.elevenlabs import ElevenLabsProvider
         from .elevenlabs import ElevenLabsSpeechModel
 
@@ -123,11 +115,11 @@ def infer_speech_model(
             provider_factory(provider_name), ElevenLabsProvider, 'ElevenLabsSpeechModel', 'elevenlabs'
         )
         return ElevenLabsSpeechModel(model_name, provider=provider)
-    if model_kind in {'google', 'google-cloud'}:
+    if provider_name == 'google':
         from .google import GoogleSpeechModel
 
         return GoogleSpeechModel(model_name, provider=provider_factory(provider_name))
-    if model_kind == 'fishaudio':
+    if provider_name == 'fishaudio':
         from ..providers.fishaudio import FishAudioProvider
         from .fishaudio import FishAudioSpeechModel
 
