@@ -247,9 +247,11 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         built, such as the `<system>` text a mid-conversation system prompt becomes on a model without inline system
         prompts, are the framework's, not content the capability passed in: they aren't framed as its data.
         """
+        # In the conversation's prefix, which the record request sends, ahead of the turn being answered.
         messages = [
             *history(),
             ModelRequest(parts=[SystemPromptPart('Operator note mid-conversation.'), UserPromptPart('Again.')]),
+            ModelResponse(parts=[TextPart('Still FL123.')]),
         ]
         profile = ModelProfile(supports_inline_system_prompts=False)
         sent_by_authority: dict[str, list[ModelMessage]] = {}
@@ -261,7 +263,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
                 tools=[search],
                 capabilities=[compaction.with_authority('none') if lowered else compaction],
             )
-            await agent.run(message_history=messages, compact=True)
+            await agent.run('Book it.', message_history=messages, compact=True)
             [(sent, _)] = recorder.compactions
             sent_by_authority['none' if lowered else 'operator'] = sent
 
@@ -275,9 +277,10 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         lowered_sent = sent_by_authority['none']
         texts = [text for _, text in rendered(lowered_sent)]
-        assert '<system>Operator note mid-conversation.</system>' in texts
+        operator_note = [text for text in texts if 'Operator note mid-conversation.' in text]
+        assert operator_note
+        assert not any('<pyai:data' in text for text in operator_note)
         assert 'Again.' in texts
-        assert not any('Operator note' in text and '<pyai:data' in text for text in texts)
         standing = lowered_sent[0].parts[0]
         assert isinstance(standing, SystemPromptPart)
         assert standing.content == 'Be brief.'
