@@ -1612,6 +1612,49 @@ agent = Agent('test', tools=[ctx_tool], deps_type=int)
     assert result.output == snapshot('{"ctx_tool":5}')
 
 
+def test_annotated_ctx_plain_validator_becomes_context(create_module: Callable[[str], Any]):
+    """Schema-replacing metadata on a `RunContext` parameter no longer makes it a model argument.
+
+    On `main`, `PlainValidator` replaced the schema `RunContext` could not build, so the parameter
+    registered as a model-supplied argument and the validator ran on its value. It is now recognized
+    as context, exactly like a bare `RunContext`.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic import PlainValidator
+
+from pydantic_ai import Agent, RunContext, Tool
+
+calls: list[object] = []
+
+
+def f(value: object) -> object:
+    calls.append(value)
+    return value
+
+
+class Deps:
+    value = 5
+
+
+def t(ctx: Annotated[RunContext[Deps], PlainValidator(f)], x: int) -> int:
+    return x + ctx.deps.value
+
+
+agent = Agent('test', tools=[t], deps_type=Deps)
+tool_schema = Tool(t).function_schema.json_schema
+""")
+    assert 'ctx' not in mod.tool_schema['properties']
+
+    result = mod.agent.run_sync('foobar', deps=mod.Deps())
+    assert result.output == snapshot('{"t":5}')
+    assert mod.calls == []
+
+    with pytest.raises(UserError, match='RunContext annotations can only be used with tools that take context'):
+        mod.agent.tool_plain(mod.t)
+
+
 def test_annotated_ctx_output_type(create_module: Callable[[str], Any]):
     mod = create_module("""
 from typing import Annotated
