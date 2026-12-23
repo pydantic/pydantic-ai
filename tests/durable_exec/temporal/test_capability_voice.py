@@ -246,7 +246,7 @@ async def test_a_lowered_capabilitys_tool_runs_as_its_code_in_the_activity(clien
         if event.HasField('activity_task_scheduled_event_attributes')
     }
     assert [name for name, data in inputs.items() if b'_capability_voice' in data] == [
-        name for name in inputs if 'lookup' in name
+        name for name in inputs if name.endswith('__call_tool')
     ], list(inputs)
     assert _tool_voice == in_process
 
