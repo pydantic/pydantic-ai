@@ -2917,9 +2917,10 @@ Use tabs.
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         notes = self._note_parts(result.all_messages())
         # The file is named after the link's target beside it.
-        assert [(_key(note), _voice(note), note.content) for note in notes] == [
-            ('repo_context/sub', 'operator', 'EDITED BODY')
-        ]
+        assert [
+            (_key(note), _voice(note), note.content, isinstance(note.source, WorkspaceSource) and note.source.path)
+            for note in notes
+        ] == [('repo_context/sub', 'operator', 'EDITED BODY', 'sub/CLAUDE.md')]
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_file_the_model_wrote_through_a_link_to_the_instruction_file_is_not_surfaced_again(
