@@ -2221,6 +2221,44 @@ async def test_openai_responses_auto_chain_continues_after_a_local_summary(
     assert second_request['input'] == [{'role': 'user', 'content': 'And order 5678?'}]
 
 
+@pytest.mark.parametrize('withdrawn', [True, False], ids=['withdrawal', 'control'])
+async def test_openai_responses_auto_chain_continues_after_a_tool_withdrawal(
+    allow_model_requests: None, withdrawn: bool
+):
+    """A tool withdrawal renders the same on every request, so both follow-ups continue the `'auto'` chain with one
+    new input item instead of resending the history; the first request still carries the withdrawal notice."""
+    mock_client = MockOpenAIResponses.create_mock(
+        [responses_completion('first'), responses_completion('second'), responses_completion('third')]
+    )
+    model = OpenAIResponsesModel('gpt-6.2-sol', provider=OpenAIProvider(openai_client=mock_client))
+    agent = Agent(
+        model,
+        instructions='Support policies.',
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+    )
+    first_request = ModelRequest(
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        parts=[UserPromptPart('First.'), *([ToolAvailabilityDeltaPart(tools_removed=['lookup'])] if withdrawn else [])],
+    )
+    history: list[ModelMessage] = [first_request, ModelResponse(parts=[TextPart('Hello.')])]
+
+    results: list[AgentRunResult[str]] = []
+    for question in ('Has it shipped?', 'When?', 'Which carrier?'):
+        result = await agent.run(question, message_history=history)
+        results.append(result)
+        history = result.all_messages()
+
+    requests = get_mock_responses_kwargs(mock_client)
+    follow_ups = requests[1:]
+    assert [
+        request.get('previous_response_id') == result.response.provider_response_id
+        for request, result in zip(follow_ups, results[:-1], strict=True)
+    ] == [True, True]
+    assert [len(request['input']) for request in follow_ups] == [1, 1]
+    if withdrawn:
+        assert any('no longer available: `lookup`' in str(item) for item in requests[0]['input'])
+
+
 async def test_openai_responses_auto_chain_with_cache_instructions(allow_model_requests: None):
     """With `openai_cache_instructions`, the request that starts an `'auto'` chain puts the breakpoint after the static
     instructions it sends as leading input, and a continuing request sends neither."""

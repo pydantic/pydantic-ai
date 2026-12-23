@@ -7417,7 +7417,9 @@ def _replace_tool_search_exchanges_with_deltas(
     return transformed
 
 
-def _tool_change_announcement(announcement: LiteralString, names: Sequence[str]) -> list[SystemPromptPart]:
+def _tool_change_announcement(
+    announcement: LiteralString, names: Sequence[str], *, timestamp: datetime
+) -> list[SystemPromptPart]:
     """`announcement` naming `names`, or nothing if there are none.
 
     A name can come from a remote MCP server or a history a client supplied, so only an identifier-shaped one is named
@@ -7428,10 +7430,16 @@ def _tool_change_announcement(announcement: LiteralString, names: Sequence[str])
     if not named:
         return []
     # Fixed wording around names the check above held to identifiers.
-    return [system_voice(OperatorText(announcement.format(names=', '.join(f'`{name}`' for name in named))))]
+    return [
+        system_voice(
+            OperatorText(announcement.format(names=', '.join(f'`{name}`' for name in named))), timestamp=timestamp
+        )
+    ]
 
 
-def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRequestPart] | None:
+def _tool_removal_announcements(
+    part: ToolAvailabilityDeltaPart, timestamp: datetime | None
+) -> list[ModelRequestPart] | None:
     """The note telling the model about `part`'s removals, followed by `part` with only its reveals, or `None` if it removes nothing.
 
     Removals aren't checked against the request's tools, as reveals are: a withdrawn tool is typically no longer
@@ -7441,11 +7449,18 @@ def _tool_removal_announcements(part: ToolAvailabilityDeltaPart) -> list[ModelRe
     if not part.tools_removed:
         return None
     reveal: list[ModelRequestPart] = [replace(part, tools_removed=[])] if part.tools_added else []
-    return [*_tool_change_announcement(TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed), *reveal]
+    # The notice's own time, so it renders the same on every request: a model that continues server-side state
+    # compares a digest of the history it was sent, timestamps included.
+    return [
+        *_tool_change_announcement(
+            TOOL_REMOVAL_ANNOUNCEMENT, part.tools_removed, timestamp=timestamp or _UNDATED_SUMMARY_TIME
+        ),
+        *reveal,
+    ]
 
 
 def _tool_reveal_announcements(
-    part: ToolAvailabilityDeltaPart, *, deferred_tool_names: set[str] | None
+    part: ToolAvailabilityDeltaPart, _timestamp: datetime | None = None, *, deferred_tool_names: set[str] | None
 ) -> list[ModelRequestPart]:
     """What `part` says to a model whose API can't express a reveal itself: the tools it reveals that are served deferred."""
     announcement = _tool_availability_announcement(part, deferred_tool_names)
@@ -7519,7 +7534,8 @@ def _announce_tool_availability_delta_messages(
 
 
 def _project_tool_availability_deltas(
-    messages: list[ModelMessage], project: Callable[[ToolAvailabilityDeltaPart], list[ModelRequestPart] | None]
+    messages: list[ModelMessage],
+    project: Callable[[ToolAvailabilityDeltaPart, datetime | None], list[ModelRequestPart] | None],
 ) -> list[ModelMessage]:
     """Replace each `ToolAvailabilityDeltaPart` with the parts `project` returns for it, after the request's tool results.
 
@@ -7558,11 +7574,13 @@ def _project_tool_availability_deltas(
 
 
 def _projected_request_parts(
-    request: ModelRequest, project: Callable[[ToolAvailabilityDeltaPart], list[ModelRequestPart] | None]
+    request: ModelRequest,
+    project: Callable[[ToolAvailabilityDeltaPart, datetime | None], list[ModelRequestPart] | None],
 ) -> list[ModelRequestPart] | None:
     """`request`'s parts with each `ToolAvailabilityDeltaPart` `project` replaces replaced, or `None` if it replaces none."""
     projected = [
-        (part, project(part) if isinstance(part, ToolAvailabilityDeltaPart) else None) for part in request.parts
+        (part, project(part, request.timestamp) if isinstance(part, ToolAvailabilityDeltaPart) else None)
+        for part in request.parts
     ]
     if all(replacement is None for _, replacement in projected):
         return None
