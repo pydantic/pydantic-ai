@@ -216,7 +216,6 @@ class _SqliteEndpoint:
         *,
         idempotency_key: str,
         reply_to: str | None = None,
-        expect_reply: bool = False,
     ) -> PeerDelivery:
         return await run_sync(
             self.network._send_sync,  # pyright: ignore[reportPrivateUsage]
@@ -225,13 +224,21 @@ class _SqliteEndpoint:
             text,
             idempotency_key,
             reply_to,
-            expect_reply,
+            False,
         )
 
     async def send_expecting_reply(
         self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
     ) -> PeerDelivery:
-        return await self.send(recipient, text, idempotency_key=idempotency_key, reply_to=reply_to, expect_reply=True)
+        return await run_sync(
+            self.network._send_sync,  # pyright: ignore[reportPrivateUsage]
+            self.address,
+            recipient,
+            text,
+            idempotency_key,
+            reply_to,
+            True,
+        )
 
     async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
         return await run_sync(self.network._take_sync, self.address, run_id, read_key, limit)  # pyright: ignore[reportPrivateUsage]

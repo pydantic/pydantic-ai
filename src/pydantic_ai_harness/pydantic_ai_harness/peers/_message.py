@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -25,7 +24,7 @@ class PeerMessagePart(
     namespace='peers',
     name='message',
     tag='peer_message',
-    attributes=('sender', 'sender_id', 'id', 'reply_to', 'expect_reply'),
+    attributes=('sender', 'sender_id', 'id', 'reply_to'),
 ):
     """A message from a peer agent, as `Peers` delivers it.
 
@@ -49,8 +48,11 @@ class PeerMessagePart(
     reply_to: str | None = None
     """Identifier of the earlier message this one replies to, if any."""
 
-    expect_reply: Literal['true'] | None = None
-    """`'true'` when the sender asked for an async reply, or `None` otherwise (omitted from the frame)."""
+    def _rendered_attributes(self) -> dict[str, str | None]:
+        attrs = super()._rendered_attributes()
+        if self.message.expect_reply:
+            attrs['expect_reply'] = 'true'
+        return attrs
 
     @classmethod
     def from_message(cls, message: PeerMessage) -> PeerMessagePart:
@@ -62,7 +64,6 @@ class PeerMessagePart(
             sender_id=message.sender.id if message.sender.id != message.sender.handle else None,
             id=message.id,
             reply_to=message.reply_to,
-            expect_reply='true' if message.expect_reply else None,
             message=message,
         )
 

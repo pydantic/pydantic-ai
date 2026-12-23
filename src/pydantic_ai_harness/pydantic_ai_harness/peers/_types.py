@@ -74,7 +74,7 @@ class PeerMessage:
     reply_to: str | None = None
     """Identifier of an earlier message this one answers, if any."""
     expect_reply: bool = False
-    """Whether the sender asked for an async reply via `send_message(..., reply_to=...)`."""
+    """Whether the sender asked the recipient to answer with a later message whose `reply_to` is this message's `id`."""
 
 
 @dataclass(frozen=True, kw_only=True)

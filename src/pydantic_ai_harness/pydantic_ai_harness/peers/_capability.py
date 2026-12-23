@@ -38,7 +38,6 @@ from pydantic_ai_harness.peers._types import (
     PeerInfo,
     PeerLookup,
     PeerMessageBatch,
-    PeerNetwork,
     PeerOutbox,
     PeerOutboxNetwork,
     PeerReplyOutbox,
@@ -90,6 +89,7 @@ class _SendState:
     address: str | None = None
     count: int = 0
     sent: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    sent_expecting_reply: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     uses_lookup: bool | None = None
 
 
@@ -142,8 +142,8 @@ class Peers(AbstractCapability[AgentDepsT]):
     starts an idle recipient's run is the host's policy, not this capability's.
     """
 
-    network: PeerNetwork | PeerOutboxNetwork
-    """Shared `PeerNetwork` (or send-only `PeerOutboxNetwork` with `receive=False`)."""
+    network: PeerOutboxNetwork
+    """Shared `PeerNetwork` (required when `receive=True`), or a send-only `PeerOutboxNetwork` with `receive=False`."""
     _: KW_ONLY
     address: str | Callable[[RunContext[AgentDepsT]], str] | None = None
     """Static address string, per-run `ctx -> str` resolver, or `None` to use the agent's `name`."""
@@ -152,7 +152,7 @@ class Peers(AbstractCapability[AgentDepsT]):
     receive: bool = True
     """Whether to claim and drain the peer inbox during runs. Pass `False` for send-only or deferred peer tools."""
     expect_reply: bool = False
-    """Expose `expect_reply: bool = False` on `send_message` and pass it to the endpoint's `send` method."""
+    """Expose `expect_reply: bool = False` on `send_message` and deliver via `PeerReplyOutbox.send_expecting_reply`."""
     deduplicate_in_run: bool = True
     """Prevent sending the exact same `(recipient, text)` twice in one run."""
     max_received_per_request: int | None = 10
@@ -243,13 +243,19 @@ class Peers(AbstractCapability[AgentDepsT]):
     ) -> None:
         memberships = _memberships.setdefault(network, {})
         if self._check_existing_membership(network, memberships, address, agent):
+            existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
+            if self.receive and existing is not None and not existing.inbox.accepting:
+                existing.inbox.accepting = True
+                existing.info = replace(existing.info, accepts_messages=True)
             return
         existing = network._members.get(address)  # pyright: ignore[reportPrivateUsage]
         if existing is None:
-            network._register_sync(address, handle=address)  # pyright: ignore[reportPrivateUsage]
+            network._register_sync(address, handle=address, accepting=self.receive)  # pyright: ignore[reportPrivateUsage]
         elif not existing.registered:
-            # An unregistered mailbox, such as one the host delivered to first, keeps its messages and `accepting` flag.
-            network._register_sync(address, handle=address, accepting=existing.inbox.accepting)  # pyright: ignore[reportPrivateUsage]
+            # An unregistered mailbox keeps its messages; if a lone send-only `Peers(receive=False)` binds it,
+            # disable incoming messages so peers get `refused` rather than queueing into an undrained mailbox.
+            accepting = existing.inbox.accepting if self.receive else False
+            network._register_sync(address, handle=address, accepting=accepting)  # pyright: ignore[reportPrivateUsage]
         memberships[address] = ref[object](agent)
 
     def _resolve_address(self, ctx: RunContext[AgentDepsT]) -> str:
@@ -616,11 +622,13 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
         address = capability._resolve_address(ctx)  # pyright: ignore[reportPrivateUsage]
         recipient = await self._resolve_target(ctx, address, to)
         identity = (recipient.id, text)
-        if capability.deduplicate_in_run and identity in send_state.sent:
+        sent_bucket = send_state.sent_expecting_reply if expect_reply else send_state.sent
+        if capability.deduplicate_in_run and identity in sent_bucket:
             return 'That message was already sent to this peer in this run.'
         if send_state.count >= capability.max_messages_per_run:
             return 'Peer message limit reached for this run.'
         key = f'{ctx.run_id}:{ctx.run_step}:{ctx.tool_call_id}'
+        # Keep the 6-argument call shape when `expect_reply=False` so pre-upgrade durable runs replay identically.
         if expect_reply:
             result = await capability._send_peer(  # pyright: ignore[reportPrivateUsage]
                 ctx, address, recipient.id, text, key, reply_to, True
@@ -633,17 +641,14 @@ class _PeerTools(FunctionToolset[AgentDepsT]):
             return f'{recipient.handle} refused the message: {result.reason}'
         send_state.count += 1
         if capability.deduplicate_in_run:
-            send_state.sent.append(identity)
+            sent_bucket.append(identity)
         note = f' ({result.reason})' if result.reason else ''
         if result.status == 'queued':
             return (
                 f'{recipient.handle} has no active run: message queued ({result.pending} pending){note}. '
                 f'It reads it at its next model request. id {result.message_id}'
             )
-        return (
-            f"Delivered to {recipient.handle}'s active run{note}. "
-            f'It reads it at its next model request, or in a later run if this one ends first. id {result.message_id}'
-        )
+        return f'Delivered to {recipient.handle}: its model reads it at its next request{note}. id {result.message_id}'
 
     async def send_message(self, ctx: RunContext[AgentDepsT], to: str, text: str, reply_to: str | None = None) -> str:
         """Send a message to a peer by handle or id; the peer reads it at its next model request.
