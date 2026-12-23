@@ -455,11 +455,17 @@ def record_state(
     withdraw it, and its tools and instructions are gone with it. A key whose latest statement in `persisted` isn't the
     one the window ends with, because a compaction left it out, is stated again: its value, or its withdrawal.
 
+    A statement that may not replace or withdraw the key's latest statement (`_may_supersede`) records nothing.
+
     Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
-    wanted = _wanted(statements, _take_enqueued(targets), stored=_statements_by_record(persisted))
     visible = StateFold.of(messages, window=True)
     history = StateFold.of(persisted, window=False)
+    wanted = {
+        key: part
+        for key, part in _wanted(statements, _take_enqueued(targets), stored=_statements_by_record(persisted)).items()
+        if _may_supersede(part, history.parts.get(key))
+    }
     live = history.values.live()
     for key, last in history.parts.items():
         if key in wanted:
@@ -496,6 +502,35 @@ def placed(parts: Sequence[ModelRequestPart], statements: Sequence[ModelRequestP
     return [*parts[:prompt_at], *before, *parts[prompt_at:], *after]
 
 
+def statement_may_replace(statement: StateStatement, earlier: StateStatement) -> bool:
+    """Whether `statement` may replace `earlier`, a statement of its key another capability made this request.
+
+    The same rule as `_may_supersede` for a statement in history: the later capability's statement is taken only when
+    it's from the same capability, has at least the earlier one's authority, or the earlier one withdraws the key.
+    """
+    return (
+        earlier.content is None
+        or statement.capability_id == earlier.capability_id
+        or _lower_authority(statement.authority, earlier.authority) == earlier.authority
+    )
+
+
+def _may_supersede(part: StatePart, latest: StatePart | None) -> bool:
+    """Whether `part` may replace or withdraw `latest`, the latest statement of its key in history.
+
+    Only a statement from the capability that made `latest`, or with at least its authority, may. A key is its kind and
+    name alone, so otherwise a capability lowered below `'operator'` that states an operator capability's key could
+    replace that capability's statement, or end it with `on_change='rewrite'` or a withdrawal. A withdrawn key holds
+    nothing to replace, so any statement may state it again.
+    """
+    if latest is None or latest.withdrawn:
+        return True
+    if part.capability_id is not None and part.capability_id == latest.capability_id:
+        return True
+    authority = effective_authority(latest)
+    return _lower_authority(effective_authority(part), authority) == authority
+
+
 def _owner_gone(capability_id: str | None, owners: Collection[str] | None) -> bool:
     """Whether the capability `capability_id` names isn't one of `owners`.
 
@@ -524,7 +559,8 @@ def record_enqueued_state(
     left them. Any other `StatePart` in `targets` was enqueued, by a tool through the queue the hooks drain or by a
     hook, and is judged against `messages`, the request the hooks left, alone: it's dropped when its capability states
     the key itself, or when the model is sent the same statement already. Nothing the hooks redacted or removed is
-    stated again, so a hook that does has the last word on what the model is sent.
+    stated again, so a hook that does has the last word on what the model is sent. A part that may not replace or
+    withdraw the key's latest statement (`_may_supersede`) is dropped too.
 
     Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
     move the position those changes are recorded from. `earlier` are the `record_id`s of the statements on the
@@ -536,12 +572,19 @@ def record_enqueued_state(
     """
     stated = {statement.state_key for statement in statements}
     moved, emptied = _take_delivered(messages, targets, delivered, keep=recorded)
-    taken = {state_key(part): part for part in [*moved, *_take_enqueued(targets, keep={*recorded, *earlier})]}
-    enqueued = [part for key, part in taken.items() if key not in stated]
+    taken: dict[StateKey, StatePart] = {}
+    for part in [*moved, *_take_enqueued(targets, keep={*recorded, *earlier})]:
+        if _may_supersede(part, taken.get(state_key(part))):
+            taken[state_key(part)] = part
+    candidates = [part for key, part in taken.items() if key not in stated]
+    if not candidates:
+        return emptied
+    history = StateFold.of(messages, window=False)
+    enqueued = [part for part in candidates if _may_supersede(part, history.parts.get(state_key(part)))]
     if not enqueued:
         return emptied
     visible = StateFold.of(messages, window=True)
-    live = StateFold.of(messages, window=False).values.live()
+    live = history.values.live()
     changes: list[ModelRequestPart] = [
         _statement(visible.values.statements.get(key), visible, part)
         for part in enqueued
@@ -840,7 +883,8 @@ def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = (
 
     Those whose `record_id` is in `keep` were recorded already, and stay. Per key, the last part the first target holds
     is taken, and the other targets' parts of that key with it: the first target is the request being sent, which may be
-    a hook's redacted copy of the next. A key only another target holds is one a hook left out of the request, so its
+    a hook's redacted copy of the next. A part that may not replace the one taken before it for its key
+    (`_may_supersede`) is dropped instead. A key only another target holds is one a hook left out of the request, so its
     parts stay there, kept in history and not sent.
     """
     taken: dict[StateKey, StatePart] = {}
@@ -850,7 +894,8 @@ def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = (
             if not isinstance(part, StatePart) or part.record_id in keep:
                 kept.append(part)
             elif index == 0:
-                taken[state_key(part)] = part
+                if _may_supersede(part, taken.get(state_key(part))):
+                    taken[state_key(part)] = part
             elif state_key(part) not in taken:
                 kept.append(part)
         target.parts = kept

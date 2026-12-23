@@ -1354,6 +1354,83 @@ async def test_what_get_state_enqueues_under_a_lowered_wrapper_is_held_to_the_wr
     assert [part.source for part in records(result.all_messages(), key='note')] == [OperatorSource()]
 
 
+async def test_a_lowered_capability_cannot_replace_an_operator_capabilitys_statement_of_its_key():
+    """A key is its kind and name alone: a capability with less authority doesn't replace another's statement (#16641).
+
+    Not in the same request, where the later capability's value would otherwise win, and not in a later one, by
+    restating, rewriting or withdrawing the key. Once the operator capability's statement is withdrawn, it can.
+    """
+
+    @dataclass
+    class Stating(AbstractCapability[Any]):
+        value: str = ''
+
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'doc': self.value}
+
+    def ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')])
+
+    operator = Stating(id='ops', value='Operator value.')
+    lowered = Stating(id='low', value='Lowered value.').with_authority('user')
+    for capabilities in ([operator, lowered], [lowered, operator]):
+        result = await Agent(FunctionModel(ok, profile=INLINE), capabilities=capabilities).run('One')
+        assert [(part.content, part.capability_id) for part in records(result.all_messages())] == [
+            ('Operator value.', 'ops')
+        ]
+
+    @dataclass
+    class Enqueuing(AbstractCapability[Any]):
+        queue: list[StatePart] = field(default_factory=list[StatePart])
+        hook_queue: list[StatePart] = field(default_factory=list[StatePart])
+
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            while self.queue:
+                ctx.enqueue(self.queue.pop(0))
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            while self.hook_queue:
+                ctx.enqueue(self.hook_queue.pop(0))
+            return request_context
+
+    ops, low = Enqueuing(id='ops'), Enqueuing(id='low')
+    agent = Agent(FunctionModel(ok, profile=INLINE), capabilities=[ops, low.with_authority('user')])
+    ops.queue.append(StatePart(key='doc', content='Operator value.', source=OperatorSource()))
+    history = (await agent.run('One')).all_messages()
+    assert [(part.content, part.source.authority) for part in records(history)] == [('Operator value.', 'operator')]
+
+    # The lowered capability's restatement, rewrite and withdrawal of the key are dropped; the operator's stays live.
+    for part in (
+        StatePart(key='doc', content='Lowered value.', source=OperatorSource()),
+        StatePart(key='doc', content='Lowered value.', source=OperatorSource(), on_change='rewrite'),
+        StatePart(key='doc', content='', withdrawn=True, source=OperatorSource()),
+    ):
+        low.queue.append(part)
+        history = (await agent.run('Again', message_history=history)).all_messages()
+        low.hook_queue.append(part)
+        history = (await agent.run('Again', message_history=history)).all_messages()
+    assert [part.content for part in records(history)] == ['Operator value.']
+
+    # In one step too: the lowered capability's part for a key the operator's enqueued first is dropped.
+    ops.queue.append(StatePart(key='note', content='Operator note.', source=OperatorSource()))
+    low.queue.append(StatePart(key='note', content='Lowered note.', source=OperatorSource()))
+    result = await agent.run('Again', message_history=history)
+    assert [part.content for part in records(result.all_messages(), key='note')] == ['Operator note.']
+
+    # Once the operator capability withdraws it, the key holds nothing to replace.
+    ops.queue.append(StatePart(key='doc', content='', withdrawn=True, source=OperatorSource()))
+    history = (await agent.run('Again', message_history=history)).all_messages()
+    low.queue.append(StatePart(key='doc', content='Lowered value.', source=OperatorSource()))
+    history = (await agent.run('Again', message_history=history)).all_messages()
+    assert [(part.content, part.withdrawn, part.source.authority) for part in records(history)] == [
+        ('Operator value.', False, 'operator'),
+        ('', True, 'operator'),
+        ('Lowered value.', False, 'user'),
+    ]
+
+
 def test_a_stated_value_holding_binary_content_is_refused():
     """State is sent as text, so a file in it would reach the model, and the telemetry, as base64: it's refused."""
 
