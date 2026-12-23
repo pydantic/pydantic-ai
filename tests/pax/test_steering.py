@@ -1781,14 +1781,13 @@ async def test_steering_at_a_deferred_tool_pause_is_recorded_and_counted_deliver
     def need_approval() -> str:
         return 'approved'  # pragma: no cover
 
-    session = Session(agent, deps=None)
     delivered_status: list[str] = []
 
     async def capture(event: AgentStreamEvent) -> None:
         if isinstance(event, EnqueuedMessagesEvent):
             delivered_status.append(session.steering_status())
 
-    session.on_stream_event = capture
+    session = Session(agent, deps=None, on_stream_event=capture)
 
     result: AgentRunResult[str | DeferredToolRequests] | None = None
 
