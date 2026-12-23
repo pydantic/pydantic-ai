@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "RepoContext.before_model_request: Public object was removed. Only the override goes: `RepoContext` now states autoloaded files below 'operator' from `get_state` instead of enqueueing them from this hook, so it inherits `AbstractCapability.before_model_request`, which every capability has with the same signature. Code calling or overriding it keeps working.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19841"
+}
