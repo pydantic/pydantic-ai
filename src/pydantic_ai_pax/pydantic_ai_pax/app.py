@@ -736,4 +736,5 @@ def _report_project_plugins(loader: SessionPlugins[DepsT], console: Console) -> 
         console.print(
             f'Project plugins not loaded; approve one with /plugins enable NAME: {", ".join(waiting)}',
             style=theme.color(theme.INFO),
+            markup=False,
         )

@@ -796,6 +796,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         _PREPARE,
     ),
+    'pydantic_ai._history_data.drop_replaced_context_prompts': (
+        'leaves the `context_id` system prompts no longer in effect out of the part of a history a compaction '
+        'renders for its summarizer or judge; its output goes to that model and never back into history'
+    ),
     'pydantic_ai._state_parts.drop_rewritten_state': (
         "leaves replaced `on_change='rewrite'` statements out of the history a realtime session is seeded with, and "
         'out of a history rendered as data for another model; its output goes to the session or the rendering and '
@@ -852,6 +856,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai.conversation_store.ConversationStore._sent_as_cleaned.<locals>.cleaned_from',
             'pydantic_ai_harness.conversation_search._fts._StoredRecords._decode',
+            'pydantic_ai_harness.conversation_search._toolset._ConversationStatements.history',
             'pydantic_ai_harness.conversation_search._source._without_held_parts',
             'pydantic_ai_harness.conversation_search._source.without_compaction_artifacts',
         ],
