@@ -1121,8 +1121,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
-    # lowers. A sampling request served outside any run, in a durable execution activity, or in a run that doesn't
-    # connect this toolset can't find the capability to hold its system prompt to, so with this set it's refused (see
+    # lowers. A sampling request that can't be attributed to the run that sent it — outside any run, in a durable
+    # execution activity, in a run that doesn't connect this toolset, or on a kept-alive connection amid several
+    # callers — can't find a capability to hold its system prompt to, so with this set it's refused (see
     # `_sampling_request`).
     _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
@@ -1961,31 +1962,33 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         return result
 
-    def _sampling_run_context(self) -> RunContext[object] | None:
-        """The run a sampling request on a kept-alive stdio session is served in.
+    def _sampling_run_context(self) -> tuple[RunContext[object] | None, bool]:
+        """The run a sampling request on a kept-alive stdio session is served in, and whether that pick was ambiguous.
 
         stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
         requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
-        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
-        first time it happens the toolset warns.
+        The second element is `True` whenever that pick may be the wrong run: no caller had a request in flight, the
+        only caller was outside a run, or several callers did. The first time several callers are in flight, the
+        toolset warns.
         """
         calling = self._calling_run_contexts or []
         # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
         calling_runs = {run_context.run_id for run_context in calling if run_context is not None}
         callers = len(calling_runs) + any(run_context is None for run_context in calling)
         if callers == 1 and calling_runs:
-            return calling[-1]
+            return calling[-1], False
         if callers > 1 and not self._warned_ambiguous_sampling_run:
             self._warned_ambiguous_sampling_run = True
             warnings.warn(
                 f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
                 "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
-                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
-                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
+                'request sent it, so it may be served in the run that opened the connection, or refused if it '
+                "carries a system prompt and a capability below `'operator'` connects to the server. Give each "
+                'concurrent run its own stdio `MCPToolset`, or connect over Streamable HTTP.',
                 UserWarning,
                 stacklevel=2,
             )
-        return self._session_run_context
+        return self._session_run_context, True
 
     def _note_lowered_owner(self, authority: messages.Authority) -> None:
         lowest = self._lowest_owner_authority
@@ -2002,7 +2005,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         capability or none: a run that doesn't, such as another agent's run whose tool calls it directly, has no
         capability to hold the system prompt to. Nor does a durable unit's run context, such as a Temporal activity's,
         which has no `tool_manager` to look in. `_sampling_request` refuses a request in either case once a capability
-        below `'operator'` has connected this toolset.
+        below `'operator'` has connected this toolset — as it does a request on a kept-alive connection that the
+        fallback couldn't attribute to the run that sent it.
         """
         if (tool_manager := run_context.tool_manager) is None:
             return False, None
@@ -2620,40 +2624,70 @@ def _sampling_request(
     holds. The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
     """
     run_context = get_current_run_context()
+    ambiguous = False
     if run_context is None and toolset is not None:
-        run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-    # Outside any run, in a durable execution activity, whose run context has no `tool_manager`, or in a run that
-    # doesn't connect this toolset, there's no capability to hold the server's system prompt to, so a request with one
-    # from a server that a capability below `'operator'` connects to isn't served at all. One without a system prompt
-    # has nothing to hold: its messages go out as the server wrote them, as they do in a run. FastMCP sends the error to
-    # the server.
+        run_context, ambiguous = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+    # Refused only where the request couldn't be attributed to the run that sent it and a capability below
+    # `'operator'` connects to the server, so no authority can be found to hold the server's system prompt to:
+    # outside any run, in a durable execution activity whose run context has no `tool_manager`, or in a run that
+    # doesn't connect this toolset, where there's no capability to hold it to, and on a kept-alive connection where
+    # the fallback above picked the run that opened the session amid several callers, where even that run's lowered
+    # owner may not be the sender's — unless that owner is already at the lowest authority any capability on this
+    # toolset has, in which case holding it there is safe whoever sent it. A request attributed to its own run, even
+    # one connecting only at `'operator'`, is served as before, and one without a system prompt has nothing to hold:
+    # its messages go out as the server wrote them either way. FastMCP sends the error to the server.
     connected = False
     owner: tuple[str, messages.Authority] | None = None
     if run_context is not None and toolset is not None:
         connected, owner = toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
-    if (
-        toolset is not None
-        and mcp_optional_field(params, 'system_prompt', str)
-        and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
-        and not connected
-    ):
-        where = (
-            "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
-            'attached to'
-            if run_context is None or run_context.tool_manager is None
-            else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
-        )
-        raise exceptions.UserError(
-            f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
-            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run that connects to it, without durable execution or under DBOS or "
-            "Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the capability at "
-            "`'operator'` if you trust the server."
-        )
+    if refusal := _sampling_refusal(toolset, params, run_context, ambiguous, connected, owner):
+        raise exceptions.UserError(refusal)
     pai_messages = _mcp.map_from_mcp_params(params)
     if owner is not None:
         pai_messages = _held_system_prompts(pai_messages, *owner)
     return run_context, pai_messages
+
+
+def _sampling_refusal(
+    toolset: MCPToolset[Any] | None,
+    params: mcp_types.CreateMessageRequestParams,
+    run_context: RunContext[object] | None,
+    ambiguous: bool,
+    connected: bool,
+    owner: tuple[str, messages.Authority] | None,
+) -> str | None:
+    """The refusal for a sampling request that can't be attributed to its run, with the remedy for its case, or `None` to serve it."""
+    if toolset is None or not mcp_optional_field(params, 'system_prompt', str):
+        return None
+    if (authority := toolset._lowest_owner_authority) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    # Attributed to its own run, or picked by the fallback from a run already held at the lowest authority any
+    # capability on this toolset has: holding it there is safe whoever sent it, so it's served.
+    if connected and (not ambiguous or (owner is not None and owner[1] == authority)):
+        return None
+    kept_alive = ambiguous and run_context is not None
+    where = (
+        "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
+        'that opened it'
+        if kept_alive
+        else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
+        'attached to'
+        if run_context is None or run_context.tool_manager is None
+        else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
+    )
+    remedy = (
+        'Give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over '
+        "Streamable HTTP, or keep the capability at `'operator'` if you trust the server."
+        if kept_alive
+        else "Call the server's tools from an agent run that connects to it, without durable execution or under "
+        "DBOS or Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the "
+        "capability at `'operator'` if you trust the server."
+    )
+    return (
+        f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
+        f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
+        f'{remedy}'
+    )
 
 
 def _held_system_prompts(
