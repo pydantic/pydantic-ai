@@ -163,6 +163,72 @@ For [immediate maintainer work](../file-followup-issue/SKILL.md#maintainer-routi
 Use `gh pr create --assignee <maintainer-login>` or `gh pr edit <number> --add-assignee <maintainer-login>`.
 Recover the owner from existing context or the linked issue's maintainer assignee and `pydanty:skip` label.
 
+### Bundle related small items
+
+Run this step once, before the first push of a new PR.
+Skip it for a flake fix, a dependency bump, a PR labelled `compatibility impact`, and a masked security fix.
+Skip it when the PR changes more than 3 files or scores past `size: M`.
+
+An item is an issue or an open PR whose fix changes at most 3 files.
+A runtime file is any file outside `tests/`, `docs/`, `.github/`, `.agents/`, `.claude/`, `agent_docs/` and `scripts/` that is not Markdown, `pyproject.toml`, `uv.lock`, `Makefile`, `.pre-commit-config.yaml` or `.gitignore`.
+
+Find candidates with a subagent on the light tier from [Model tiers](#model-tiers).
+Pass it the PR's branch, author login, closing issues, `cluster:` label, and the `area:` labels of its closing issues.
+Set `base` to the merge base of HEAD and the fetched target branch: `base=$(git merge-base <target> HEAD)`.
+Pass it the changed files from `git diff --name-only "$base"`.
+Pass it the `def` names in the hunk headers of `git diff -U0 "$base"`.
+Pass it the claims check command that your setup's instructions name (`driving-several-prs` → claims.md), when they name one.
+Tell it to make at most 8 `gh` calls, each with a timeout of at least 100 s, in this order:
+
+1. `gh pr list --state open --author <login> --limit 30 --json number,title,labels,files,isDraft,reviewDecision,closingIssuesReferences`
+2. `gh issue list --state open --assignee <login> --limit 50 --json number,title,labels,body,closedByPullRequestsReferences`
+3. `gh issue list --state open --label <area> --search no:assignee --limit 30 --json number,title,labels,body,closedByPullRequestsReferences`, for at most two `area:` labels.
+4. One GraphQL query for the `CROSS_REFERENCED_EVENT` timeline items of each closing issue.
+5. `gh pr diff <n>` for at most two candidate PRs, read for their hunk headers only.
+
+Tell it to keep a candidate only when all of these hold:
+
+- It is an open issue with no open PR, or the author's own open PR with no approving review and no merge-queue entry.
+- Nobody but the author is assigned to it.
+- No other owner holds an active claim on it, and the GitHub signals in claims.md → "Choose and claim" step 2 show no other owner.
+- It has no `flake` label, is not a dependency bump, and has no `compatibility impact` label.
+- It is related to the PR.
+
+Two items without runtime files are related when they share one topic: one test directory, one CI area, one docs section, or one skill or agent guide.
+Two items are related when either has a runtime file and both of these hold:
+
+- One item's issue or PR names the other's issue or PR, GitHub shows a cross-reference between them, or both close one issue.
+- Both change a runtime file in one directory, or both change one `def` in one file. For an issue with no PR, use the paths and names its body gives.
+
+Tell it to stop at 4 candidates.
+Tell it to write nothing: no claim, label, comment, assignment or push.
+Tell it to return one JSON object with `candidates` (ref, kind, title, linked_by, place, files, claim), `rejected` (ref, reason) and `gh_calls`.
+
+Add a candidate only when every condition below holds:
+
+- You can finish it before the first push.
+- For a runtime item, you can state the shared root cause in one sentence.
+- For a runtime item, it meets the fold conditions in `driving-several-prs` → decisions.md → "Scope: fold, split or stop".
+- The PR stays within `size: M`, 10 changed files and 5 items.
+
+Check the size with `git diff --no-renames --numstat "$base" | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {filename: .[2], additions: (.[0] | tonumber? // 0), deletions: (.[1] | tonumber? // 0)})' | bash .github/scripts/pr_size.sh "$base"`.
+Claim each added issue as your setup requires.
+Assign yourself to each added issue that has no assignee.
+Write a failing regression test for each runtime item before its fix.
+Move the commits of an added PR onto this branch.
+Close that PR with a link to this PR once this PR opens.
+Never hold a ready PR to wait for an item.
+Never add another author's open PR.
+
+Title the PR with one imperative sentence that names the shared topic or root cause.
+Write one `Closes #<issue>` line per issue.
+Give each item one short paragraph in the opening explanation.
+
+Split an item into its own PR when it holds the PR more than 24 hours past the other items.
+Split an item into its own PR when it needs its own decision, its own reviewer, or its own merge timing.
+Split an item into its own PR when a review finds a regression in it.
+Fix that regression in the split PR.
+
 ### Write the title and body
 
 Follow the title and template rules in the root `AGENTS.md`.
