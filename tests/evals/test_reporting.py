@@ -1,7 +1,7 @@
 from __future__ import annotations as _annotations
 
 from dataclasses import dataclass, replace
-from io import BytesIO, StringIO, TextIOWrapper
+from io import BytesIO, TextIOWrapper
 
 import pytest
 from pydantic import BaseModel
@@ -1591,35 +1591,69 @@ async def test_render_metadata_panel_shows_bracketed_report_name_verbatim():
 """)
 
 
-async def test_print_styles_plain_table_titles():
-    """Plain summary and `TableResult` titles keep Rich's italic `table.title` style on a terminal.
+async def test_render_emoji_shortcode_in_bracketed_text_verbatim():
+    """Bracketed text containing an emoji shortcode shows the brackets as written and the emoji as an emoji.
 
-    Rich applies that style only to string titles, so `Text` titles must carry `style='table.title'`
-    explicitly or plain titles lose their italics.
+    `list[int]` is shown as written while an emoji shortcode still becomes an emoji, in the report name,
+    the `TableResult` title, column and cell, and the `ConfusionMatrix` label.
     """
+    text = 'list[int] :warning:'
     report = EvaluationReport(
-        name='plain_report',
+        name=text,
         cases=[],
-        analyses=[TableResult(title='Summary', columns=['Metric'], rows=[['accuracy']])],
+        analyses=[
+            TableResult(title=text, columns=[text], rows=[[text]]),
+            ConfusionMatrix(title='Matrix', class_labels=[text], matrix=[[1]]),
+        ],
     )
-    stream = StringIO()
-    console = Console(file=stream, width=120, force_terminal=True, color_system='standard')
 
-    report.print(console=console)
+    output = report.render(width=120)
 
-    assert trim_trailing_whitespace(stream.getvalue()) == snapshot("""\
-\x1b[3m Evaluation Summary:  \x1b[0m
-\x1b[3m     plain_report     \x1b[0m
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+     list[int] ⚠
 ┏━━━━━━━━━┳━━━━━━━━━━┓
-┃\x1b[1m \x1b[0m\x1b[1mCase ID\x1b[0m\x1b[1m \x1b[0m┃\x1b[1m \x1b[0m\x1b[1mDuration\x1b[0m\x1b[1m \x1b[0m┃
+┃ Case ID ┃ Duration ┃
 ┡━━━━━━━━━╇━━━━━━━━━━┩
 └─────────┴──────────┘
-\x1b[3m  Summary   \x1b[0m
-┏━━━━━━━━━━┓
-┃\x1b[1m \x1b[0m\x1b[1mMetric  \x1b[0m\x1b[1m \x1b[0m┃
-┡━━━━━━━━━━┩
-│ accuracy │
-└──────────┘
+  list[int] ⚠
+┏━━━━━━━━━━━━━┓
+┃ list[int] ⚠ ┃
+┡━━━━━━━━━━━━━┩
+│ list[int] ⚠ │
+└─────────────┘
+                Matrix
+┏━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━┓
+┃ Expected \\ Predicted ┃ list[int] ⚠ ┃
+┡━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━┩
+│ list[int] ⚠          │           1 │
+└──────────────────────┴─────────────┘
+""")
+
+
+async def test_render_table_result_shows_backslash_brackets_verbatim():
+    """A trailing backslash after a bracketed tag and a hand-escaped bracket are shown as written."""
+    report = EvaluationReport(
+        name='backslash_report',
+        cases=[],
+        analyses=[TableResult(title='[b]x\\', columns=['\\[b]x'], rows=[['[b]x\\', '\\[b]x']])],
+    )
+
+    output = report.render(width=120)
+
+    assert trim_trailing_whitespace(output) == snapshot("""\
+ Evaluation Summary:
+   backslash_report
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+      [b]x\\
+┏━━━━━━━┳━━━━━━━┓
+┃ \\[b]x ┃       ┃
+┡━━━━━━━╇━━━━━━━┩
+│ [b]x\\ │ \\[b]x │
+└───────┴───────┘
 """)
 
 

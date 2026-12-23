@@ -713,7 +713,7 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
             # Single report - show metadata if present
             if not self.experiment_metadata:
                 return None
-            title = f'Evaluation Summary: {self.name}'
+            title = _escape_markup(f'Evaluation Summary: {self.name}')
             lines_styles = [(f'{key}: {value}', 'dim') for key, value in self.experiment_metadata.items()]
         else:
             # Diff report - show metadata diff if either has metadata
@@ -722,7 +722,7 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
             diff_name = (
                 baseline.name if baseline.name == self.name else f'{baseline.name} {_arrow(ascii_only)} {self.name}'
             )
-            title = f'Evaluation Diff: {diff_name}'
+            title = _escape_markup(f'Evaluation Diff: {diff_name}')
             lines_styles = self._metadata_diff_lines(baseline, ascii_only=ascii_only)
 
         metadata_text = Text()
@@ -733,7 +733,7 @@ class EvaluationReport(Generic[InputsT, OutputT, MetadataT]):
 
         return Panel(
             metadata_text,
-            title=Text(title),
+            title=title,
             title_align='left',
             border_style='dim',
             padding=(0, 1),
@@ -1113,7 +1113,7 @@ class ReportCaseRenderer:
 
     def build_base_table(self, title: str) -> Table:
         """Build and return a Rich Table for the diff output."""
-        table = Table(title=Text(title, style='table.title'), show_lines=True)
+        table = Table(title=title, show_lines=True)
         table.add_column('Case ID', style='bold')
         if self.include_input:
             table.add_column('Inputs', overflow='fold')
@@ -1651,7 +1651,7 @@ class EvaluationRenderer:
         """
         case_renderer = self._get_case_renderer(report)
 
-        title = f'Evaluation Summary: {report.name}' if with_title else ''
+        title = _escape_markup(f'Evaluation Summary: {report.name}') if with_title else ''
         table = case_renderer.build_base_table(title)
 
         for case in report.cases:
@@ -1688,7 +1688,7 @@ class EvaluationRenderer:
             else f'{baseline.name} {_arrow(self.ascii_only)} {report.name}'
         )
 
-        title = f'Evaluation Diff: {diff_name}' if with_title else ''
+        title = _escape_markup(f'Evaluation Diff: {diff_name}') if with_title else ''
         table = case_renderer.build_base_table(title)
 
         for baseline_case, new_case in diff_cases:
@@ -1822,12 +1822,12 @@ def _render_analysis(
 
 
 def _render_confusion_matrix(analysis: ConfusionMatrix) -> RenderableType:
-    table = Table(title=Text(analysis.title, style='table.title'), show_lines=True)
-    table.add_column(Text('Expected \\ Predicted'), style='bold')
+    table = Table(title=_escape_markup(analysis.title), show_lines=True)
+    table.add_column('Expected \\ Predicted', style='bold')
     for label in analysis.class_labels:
-        table.add_column(Text(label), justify='right')
+        table.add_column(_escape_markup(label), justify='right')
     for i, row_label in enumerate(analysis.class_labels):
-        row = [Text(row_label)] + [Text(str(v)) for v in analysis.matrix[i]]
+        row = [_escape_markup(row_label)] + [str(v) for v in analysis.matrix[i]]
         table.add_row(*row)
     return table
 
@@ -1855,11 +1855,11 @@ def _render_line_plot(analysis: LinePlot) -> RenderableType:
 
 
 def _render_table_result(analysis: TableResult) -> RenderableType:
-    table = Table(title=Text(analysis.title, style='table.title'), show_lines=True)
+    table = Table(title=_escape_markup(analysis.title), show_lines=True)
     for col in analysis.columns:
-        table.add_column(Text(col))
+        table.add_column(_escape_markup(col))
     for row in analysis.rows:
-        table.add_row(*[Text(str(v) if v is not None else '') for v in row])
+        table.add_row(*[_escape_markup(str(v)) if v is not None else '' for v in row])
     return table
 
 
