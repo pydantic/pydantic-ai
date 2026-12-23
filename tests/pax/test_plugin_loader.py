@@ -11,7 +11,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import anyio
 import pytest
@@ -23,7 +23,9 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CAPABILITY_EVENT_TYPES,
     CAPABILITY_PART_TYPES,
+    CUSTOM_EVENT_TYPES,
     Authority,
     InstructionDeltaPart,
     ModelRequest,
@@ -59,7 +61,7 @@ from pydantic_ai_pax.plugins import (
     load_plugin,
     loader as loader_module,
 )
-from pydantic_ai_pax.plugins.factories import ChangedKindError, forget_file, import_file
+from pydantic_ai_pax.plugins.factories import ChangedKindError, RedefinedKindError, forget_file, import_file
 from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
@@ -1618,6 +1620,124 @@ def test_a_reload_that_changes_a_kind_s_fields_waits_for_a_restart(tmp_path: Pat
         forget_file(first)
         CAPABILITY_PART_TYPES.pop('dropin_fields.changing', None)
         CAPABILITY_PART_TYPES.pop('dropin_fields.new', None)
+
+
+PACKAGE_KIND = """
+from dataclasses import dataclass
+
+from pydantic_ai.messages import DataCapabilityPart
+
+
+@dataclass(kw_only=True)
+class ReportPart(DataCapabilityPart[str], namespace='dropin_package', name='report', tag='report'):
+    pass
+"""
+
+
+def test_loading_a_drop_in_whose_kind_keeps_a_per_import_name_again_waits_for_a_restart(tmp_path: Path) -> None:
+    """Loading a drop-in again is refused, saying to restart Pax, when a part kind it defines keeps a per-import name.
+
+    A package drop-in's modules and a module a single-file drop-in imports keep their per-import names, so core takes
+    the class the second import defines as another class claiming the kind and says to pass another name, which would
+    change the kind saved histories hold (#19737). The earlier import keeps the kind. A kind two classes claim, even in
+    a folder that also holds such a package, still gets core's error.
+
+    Not a VCR test: importing a drop-in file makes no model request.
+    """
+    restart = (
+        r'^Restart Pax to load {} again: it defines part or event kinds in a package or a module it imports, '
+        r"which can't be redefined in a running process\.$"
+    )
+    package = tmp_path / 'packages' / 'reporting'
+    package.mkdir(parents=True)
+    (package / '__init__.py').write_text(PACKAGE_KIND)
+    files = tmp_path / 'files'
+    files.mkdir()
+    (files / 'kinds.py').write_text(PACKAGE_KIND.replace("'dropin_package'", "'dropin_sibling'"))
+    (files / 'main.py').write_text('from .kinds import ReportPart\n')
+    # Beside the package, so it shares the folder's private packages.
+    twice = tmp_path / 'packages' / 'twice.py'
+    twice.write_text(
+        PACKAGE_KIND.replace("'dropin_package'", "'dropin_twice'")
+        + '\n\n@dataclass(kw_only=True)\n'
+        + "class OtherPart(DataCapabilityPart[str], namespace='dropin_twice', name='report', tag='report'):\n"
+        + '    pass\n'
+    )
+    first = import_file('reporting', package / '__init__.py')
+    sibling = import_file('main', files / 'main.py')
+    try:
+        with pytest.raises(RedefinedKindError, match=restart.format('reporting')):
+            import_file('reporting', package / '__init__.py')
+        assert CAPABILITY_PART_TYPES['dropin_package.report'] is first.ReportPart
+        with pytest.raises(RedefinedKindError, match=restart.format('main')):
+            import_file('main', files / 'main.py')
+        assert CAPABILITY_PART_TYPES['dropin_sibling.report'] is sibling.ReportPart
+        with pytest.raises(UserError, match=r"^Duplicate capability part kind 'dropin_twice\.report'"):
+            import_file('twice', twice)
+        assert 'dropin_twice.report' not in CAPABILITY_PART_TYPES
+    finally:
+        forget_file(first)
+        forget_file(sibling)
+        for kind in ('dropin_package.report', 'dropin_sibling.report', 'dropin_twice.report'):
+            CAPABILITY_PART_TYPES.pop(kind, None)
+
+
+KIND_SOURCES = [
+    pytest.param(
+        'from pydantic_ai.messages import DataCapabilityPart\n\n\n@dataclass(kw_only=True)\n'
+        "class {cls}(DataCapabilityPart[str], namespace='{ns}', name='kind', tag='kind'):\n    pass\n",
+        CAPABILITY_PART_TYPES,
+        'Duplicate capability part kind',
+        id='part',
+    ),
+    pytest.param(
+        'from pydantic_ai.messages import CustomEvent\n\n\n@dataclass(kw_only=True)\n'
+        "class {cls}(CustomEvent, name='{ns}.kind'):\n    pass\n",
+        CUSTOM_EVENT_TYPES,
+        'Duplicate custom event name',
+        id='custom-event',
+    ),
+    pytest.param(
+        'from pydantic_ai.messages import CapabilityEvent\n\n\n@dataclass(kw_only=True)\n'
+        "class {cls}(CapabilityEvent, namespace='{ns}', name='kind'):\n    pass\n",
+        CAPABILITY_EVENT_TYPES,
+        'Duplicate capability event kind',
+        id='capability-event',
+    ),
+]
+
+
+@pytest.mark.parametrize(('source', 'registry', 'duplicate'), KIND_SOURCES)
+def test_each_kind_a_package_loaded_again_defines_waits_for_a_restart(
+    tmp_path: Path, source: str, registry: dict[str, type[Any]], duplicate: str
+) -> None:
+    """A part kind, a custom event and a capability event a package defines each get the restart notice (#19737).
+
+    Two classes claiming one kind within a single import of a package still get core's error: the earlier class is
+    from that same import, not an earlier one.
+
+    Not a VCR test: importing a drop-in file makes no model request.
+    """
+    header = 'from dataclasses import dataclass\n\n'
+    reloaded = tmp_path / 'reloaded'
+    reloaded.mkdir()
+    (reloaded / '__init__.py').write_text(header + source.format(cls='Kind', ns='dropin_reloaded'))
+    twice = tmp_path / 'twice'
+    twice.mkdir()
+    (twice / '__init__.py').write_text(
+        header + source.format(cls='Kind', ns='dropin_twice') + source.format(cls='Other', ns='dropin_twice')
+    )
+    first = import_file('reloaded', reloaded / '__init__.py')
+    try:
+        with pytest.raises(RedefinedKindError, match=r'^Restart Pax to load reloaded again: '):
+            import_file('reloaded', reloaded / '__init__.py')
+        assert registry['dropin_reloaded.kind'] is first.Kind
+        with pytest.raises(UserError, match=f"^{duplicate} 'dropin_twice.kind'"):
+            import_file('twice', twice / '__init__.py')
+    finally:
+        forget_file(first)
+        registry.pop('dropin_reloaded.kind', None)
+        registry.pop('dropin_twice.kind', None)
 
 
 async def test_a_change_that_fails_in_its_session_still_reaches_the_others(tmp_path: Path) -> None:

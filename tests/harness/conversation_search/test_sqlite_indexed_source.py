@@ -10,6 +10,7 @@ request for a cassette to cover.
 from __future__ import annotations
 
 import base64
+import importlib
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
@@ -35,15 +36,19 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
+    UserSource,
 )
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY
 from pydantic_ai_harness.conversation_search import (
     ConversationSearchToolset,
     SearchScope,
@@ -69,6 +74,10 @@ def _reply(content: str) -> ModelResponse:
     return ModelResponse(parts=[TextPart(content=content)])
 
 
+def _secret(value: str) -> StatePart:
+    return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource(), timestamp=_started(0))
+
+
 def _started(minute: int) -> datetime:
     """Distinct start times, so both stores list runs in the same order."""
     return datetime(2026, 1, 1, 0, minute, tzinfo=UTC)
@@ -87,7 +96,7 @@ async def _seed_run(
 
 
 async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
-    """Two conversations exercising dedup, merged requests, instruction changes, clipping, and an empty run."""
+    """Conversations exercising dedup, merged requests, instruction changes, clipping, an empty run, and state."""
     user = _user('the ZEBRA passphrase is 42, and snake_case names stay whole')
     call = ModelResponse(parts=[ToolCallPart(tool_name='finish', args={'task': 'zebra'}, tool_call_id='t1')])
     tool_return = ModelRequest(parts=[ToolReturnPart(tool_name='finish', content='ok', tool_call_id='t1')])
@@ -124,6 +133,11 @@ async def _seed(store: InMemoryStepStore | SqliteStepStore) -> None:
         conversation_id='c2',
         minute=5,
     )
+    # `stated` states a value that `restated` replaces, so it is neither found nor counted in the ranking.
+    stated = [ModelRequest(parts=[UserPromptPart('my zebra plan'), _secret('OLDSECRET zebra zebra')]), _reply('ok')]
+    await _seed_run(store, 'stated', stated, conversation_id='c3', minute=8)
+    restated = [*stated, ModelRequest(parts=[_secret('NEWSECRET zebra')]), _reply('noted')]
+    await _seed_run(store, 'restated', restated, conversation_id='c3', minute=9)
 
 
 def _toolset(
@@ -211,6 +225,9 @@ _QUERIES = (
     '',
     '   ',
     'nothing-matches',
+    'oldsecret',
+    'newsecret',
+    'secret',
 )
 
 
@@ -268,6 +285,9 @@ class TestSqliteIndexedHistorySource:
             ('conversation', 'c1', 'r3'),
             ('conversation', 'c1', 'other'),
             ('all', None, 'empty'),
+            ('conversation', 'c3', None),
+            ('conversation', 'c3', 'stated'),
+            ('all', None, 'stated'),
         ]
         for scope, conversation_id, run_id in cases:
             for context_lines in (0, 2):
@@ -279,7 +299,17 @@ class TestSqliteIndexedHistorySource:
                     assert _excerpts(actual) == _excerpts(expected), (scope, conversation_id, run_id, query)
 
         indexed_runs = _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id')
-        assert indexed_runs == [('decomposed',), ('empty',), ('merged',), ('other',), ('r1',), ('r2',), ('r3',)]
+        assert indexed_runs == [
+            ('decomposed',),
+            ('empty',),
+            ('merged',),
+            ('other',),
+            ('r1',),
+            ('r2',),
+            ('r3',),
+            ('restated',),
+            ('stated',),
+        ]
 
     async def test_a_match_holds_the_original_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'sessions.db')
@@ -666,6 +696,325 @@ class TestSqliteIndexedHistorySource:
             await _search(_toolset(store), 'hyena')
 
 
+async def _same_as_the_scan(
+    memory: InMemoryStepStore,
+    sqlite: SqliteStepStore,
+    query: str,
+    *,
+    conversation_id: str | None = None,
+    run_id: str | None = None,
+    context_lines: int = 0,
+) -> str:
+    """The indexed search's result, once checked against the scan's for the same search."""
+    scope: SearchScope = 'all' if conversation_id is None else 'conversation'
+    expected = await _search(
+        _toolset(memory, scope=scope, context_lines=context_lines),
+        query,
+        conversation_id=conversation_id,
+        run_id=run_id,
+    )
+    actual = await _search(
+        _toolset(sqlite, scope=scope, context_lines=context_lines),
+        query,
+        conversation_id=conversation_id,
+        run_id=run_id,
+    )
+    assert _excerpts(actual) == _excerpts(expected), (query, conversation_id, run_id)
+    return actual
+
+
+class TestRewrittenState:
+    """A value `on_change='rewrite'` replaced is left off the agent's requests, so the index doesn't bring it back."""
+
+    async def test_a_value_a_later_run_replaced_is_not_found(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token'), UserPromptPart('go')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        # Indexed before the value was replaced: the replacement needs no run indexed again.
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        # The rest of the request that held it is still found.
+        start = await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        assert any('start' in block for block in _excerpts(start))
+        # Narrowed to the run that holds it, the replacement in the later run still leaves it out.
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
+        # Both carry `token`: only the current value's message is found.
+        assert 'OLDSECRET' not in await _same_as_the_scan(memory, sqlite, 'token')
+        # A later run that inherits the current value unchanged repeats it, and the copy doesn't replace it.
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r3', [*later, _reply('z')], conversation_id='c1', minute=3)
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret', run_id='r2')
+
+    async def test_a_value_a_later_run_withdrew_is_not_found(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        withdrawal = StatePart(
+            key='secret', content='', withdrawn=True, on_change='rewrite', source=UserSource(), timestamp=_started(0)
+        )
+        later = [*first, ModelRequest(parts=[withdrawal, UserPromptPart('go')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        start = await _same_as_the_scan(memory, sqlite, 'start', run_id='r1')
+        assert any('start' in block for block in _excerpts(start))
+        # The withdrawal itself isn't shown either.
+        assert 'secret' not in await _same_as_the_scan(memory, sqlite, 'go', context_lines=1)
+
+    async def test_a_value_replaced_in_the_same_run_is_not_shown_around_another_match(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]),
+            _reply('the LOTUS reply'),
+            _user('more'),
+            ModelRequest(parts=[_secret('NEWSECRET token')]),
+            _reply('done'),
+        ]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', messages, conversation_id='c1', minute=1)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        # The window around the match holds the request that stated the old value, but not the one that replaced it.
+        rendered = await _same_as_the_scan(memory, sqlite, 'lotus', context_lines=1)
+        assert 'the LOTUS reply' in rendered
+        assert 'start' in rendered
+        assert 'SECRET' not in rendered
+        [match] = await SqliteIndexedHistorySource(sqlite).search(
+            'lotus', conversation_id=None, run_id=None, limit=1, context_lines=1
+        )
+        # One message for each in the run, so the positions still hold.
+        assert match.first_index == 0
+        assert match.messages == [replace(messages[0], parts=messages[0].parts[:1]), *messages[1:3]]
+
+    async def test_another_conversations_statement_does_not_replace_a_value(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        for store in (memory, sqlite):
+            await _seed_run(
+                store, 'r1', [_user('start'), ModelRequest(parts=[_secret('OLDSECRET token')])], conversation_id='c1'
+            )
+            await _seed_run(
+                store,
+                'r2',
+                [_user('other'), ModelRequest(parts=[_secret('NEWSECRET token')])],
+                conversation_id='c2',
+                minute=1,
+            )
+
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret', conversation_id='c1')
+
+    async def test_runs_without_a_conversation_count_as_one(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        other: list[ModelMessage] = [_user('other'), ModelRequest(parts=[_secret('NEWSECRET token')])]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, minute=1)
+            # Continues no run here, but has no conversation id either.
+            await _seed_run(store, 'r2', other, minute=2)
+            latest: list[ModelMessage] = [_user('third'), ModelRequest(parts=[_secret('LATEST token')])]
+            await _seed_run(store, 'r3', latest, conversation_id='c2', minute=3)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret', run_id='r2')
+        # Another conversation's statement replaces neither.
+        assert 'LATEST token' in await _same_as_the_scan(memory, sqlite, 'latest')
+
+    async def test_a_fork_keeps_the_value_its_source_replaced_later(self, tmp_path: Path) -> None:
+        """A fork shares the message stating the value, and its document, with its source, but not the replacement."""
+        database = tmp_path / 'sessions.db'
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=database)
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'source', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'fork', [*first, _user('a follow-up')], conversation_id='fork', minute=2)
+            await _seed_run(store, 'replaced', later, conversation_id='c1', minute=3)
+
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret', conversation_id='fork')
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', conversation_id='c1')).startswith('No matches')
+        # Across every conversation, the fork's copy is inherited history, and its source replaced it.
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        matches = await SqliteIndexedHistorySource(sqlite).search(
+            'oldsecret', conversation_id=None, run_id=None, limit=10, context_lines=0, conversation_ids=['fork']
+        )
+        assert [match.run_id for match in matches] == ['fork']
+        # One document, which every run holding the message points at.
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE 'user start%'") == [
+            (1,)
+        ]
+
+    # The index decodes the stored messages again, which warns each time.
+    @pytest.mark.filterwarnings("ignore:Unknown capability part kind 'elsewhere.secret':UserWarning")
+    async def test_a_value_stored_by_a_kind_this_process_has_not_imported_is_replaced(self, tmp_path: Path) -> None:
+        """A statement of a `StatePart` kind this process hasn't imported loads as an unknown part, and still counts."""
+
+        def unloaded(value: str) -> ModelRequest:
+            dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[_secret(value)])], mode='json')
+            dumped[0]['parts'][0]['kind'] = 'elsewhere.secret'
+            with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.secret'"):
+                [message] = ModelMessagesTypeAdapter.validate_python(dumped)
+            assert isinstance(message, ModelRequest) and isinstance(message.parts[0], UnknownCapabilityPart)
+            return message
+
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first: list[ModelMessage] = [_user('start'), unloaded('OLDSECRET token'), _reply('x')]
+        later = [*first, unloaded('NEWSECRET token'), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
+
+    @pytest.mark.parametrize('withdraw', [False, True], ids=['replaced', 'withdrawn'])
+    async def test_a_run_id_search_indexes_the_rest_of_the_conversation_first(
+        self, tmp_path: Path, withdraw: bool
+    ) -> None:
+        """The first search of a fresh index is narrowed to the run holding the value, not the run replacing it."""
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        replacement = (
+            StatePart(key='secret', content='', withdrawn=True, on_change='rewrite', source=UserSource())
+            if withdraw
+            else _secret('NEWSECRET token')
+        )
+        later = [*first, ModelRequest(parts=[replacement]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        assert _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id') == [
+            ('r1',),
+            ('r2',),
+        ]
+
+    async def test_a_redacted_copy_leaves_the_original_findable(self, tmp_path: Path) -> None:
+        """A copy that keeps the `record_id`, as the documented redaction does, is a statement of its own."""
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        original = _secret('OLDSECRET token')
+        redacted = replace(original, content='[redacted]', change=None, base_hash=None)
+        first = [ModelRequest(parts=[UserPromptPart('start'), original]), _reply('x')]
+        later = [*first, ModelRequest(parts=[redacted, UserPromptPart('go')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        assert any('[redacted]' in block for block in _excerpts(await _same_as_the_scan(memory, sqlite, 'redacted')))
+
+    async def test_another_conversations_statement_with_the_same_record_id_does_not_keep_a_value(
+        self, tmp_path: Path
+    ) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        original = _secret('OLDSECRET token')
+        first = [ModelRequest(parts=[UserPromptPart('start'), original]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token')]), _reply('y')]
+        # The same words under another key, indexed last, so its row would hold this key for both.
+        elsewhere = replace(original, key='other')
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+            other: list[ModelMessage] = [_user('other'), ModelRequest(parts=[elsewhere])]
+            await _seed_run(store, 'r3', other, conversation_id='c2', minute=3)
+
+        rendered = await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        assert 'run: r3' in rendered
+        assert 'run: r1' not in rendered
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', conversation_id='c1')).startswith('No matches')
+
+    async def test_a_rewrite_ends_the_earlier_appended_values_of_its_key(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        appended = StatePart(key='secret', content='OLDSECRET token', source=UserSource(), timestamp=_started(0))
+        first = [ModelRequest(parts=[UserPromptPart('start'), appended]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
+
+    async def test_a_statement_repeated_within_a_message_is_found_as_the_scan_finds_it(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        repeated = StatePart(key='note', content='NEWSECRET token', source=UserSource(), timestamp=_started(0))
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[repeated, repeated, UserPromptPart('one token')]),
+            _user('another token token token'),
+            _reply('x'),
+        ]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', messages, conversation_id='c1', minute=1)
+
+        # Both copies are in the message the scan scores and shows, so both count in the ranking too.
+        assert (await _same_as_the_scan(memory, sqlite, 'token')).count('NEWSECRET token') == 2
+
+    async def test_statement_words_are_kept_apart_from_documents(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        statement = _secret('OLDSECRET token')
+        await _seed_run(store, 'r1', [ModelRequest(parts=[UserPromptPart('start'), statement])], conversation_id='c1')
+        assert 'OLDSECRET token' in await _search(_toolset(store), 'oldsecret')
+
+        assert _rows(database, 'SELECT words FROM conversation_search_documents') == [('user start',)]
+        statements = (
+            'SELECT record_id, kind, key, on_change, withdrawn, length, words FROM conversation_search_statements'
+        )
+        assert _rows(database, statements) == [
+            (statement.record_id, 'pydantic_ai.state', 'secret', 'rewrite', 0, 4, 'pydantic_ai state oldsecret token')
+        ]
+        assert _rows(
+            database,
+            'SELECT COUNT(*) FROM conversation_search_statement_fts WHERE conversation_search_statement_fts MATCH ?',
+            ('oldsecret',),
+        ) == [(1,)]
+
+        # Deleting the run removes the statement with its document.
+        await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
+        await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_statements') == [(0,)]
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_document_statements') == [(0,)]
+        assert _rows(
+            database,
+            'SELECT COUNT(*) FROM conversation_search_statement_fts WHERE conversation_search_statement_fts MATCH ?',
+            ('oldsecret',),
+        ) == [(0,)]
+
+    async def test_an_index_of_an_earlier_format_is_rebuilt_without_replaced_values(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token')])]
+        await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+        assert (await _search(_toolset(store), 'oldsecret')).startswith('No matches')
+        # What an earlier format left behind: each statement's words in its message's document, and none apart.
+        await _write(database, "UPDATE conversation_search_documents SET words = words || ' oldsecret', length = 3")
+        await _write(database, 'DELETE FROM conversation_search_document_statements')
+        await _write(database, "UPDATE conversation_search_runs SET format_version = '4-old.1'")
+        await _write(database, "UPDATE conversation_search_meta SET value = '4-old' WHERE key = 'format'")
+
+        assert (await _search(_toolset(SqliteStepStore(database=database)), 'oldsecret')).startswith('No matches')
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_documents WHERE words LIKE '%oldsecret%'") == [
+            (0,)
+        ]
+        assert 'NEWSECRET token' in await _search(_toolset(store), 'newsecret')
+
+
 class TestUnsupportedSetups:
     def test_a_store_subclass(self, tmp_path: Path) -> None:
         class _Store(SqliteStepStore):
@@ -912,7 +1261,8 @@ class TestStoredMessages:
 
         assert 'the healthy EEL note' in rendered
         assert 'broken' not in rendered
-        assert 'Run r1 left stale' in caplog.text
+        # Its words are put together from its parts' words the index keeps, so it is only decoded to be shown.
+        assert 'Run r1 left stale' not in caplog.text
         assert 'Matches in run r1 left out' in caplog.text
 
     async def test_a_message_holding_the_same_part_twice_is_found_as_the_scan_finds_it(self, tmp_path: Path) -> None:
@@ -928,7 +1278,7 @@ class TestStoredMessages:
         assert expected
 
     async def test_a_part_too_large_to_keep_is_decoded_again(self, tmp_path: Path) -> None:
-        """A message whose compaction note is removed is put together again, and a large part comes from the store."""
+        """A message whose compaction note is removed is cut from its parts' keys, and a large part is decoded again."""
         memory = InMemoryStepStore()
         sqlite = SqliteStepStore(database=tmp_path / 'sessions.db')
         report = UserPromptPart(content='the big OKAPI report ' + 'filler ' * 10_000)
@@ -1142,14 +1492,16 @@ class TestStoredMessages:
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the CRANE original')], minute=1)
         assert 'the CRANE original' in await _search(_toolset(store), 'crane')
-        # Rendered again from the stored keys, so the words are read from the store, not kept from decoding the keys.
+        # Rendered again from the stored keys, so the words are read from the index, not kept from decoding the keys.
         await _write(database, "UPDATE conversation_search_runs SET format_version = 'other'")
 
         async def race() -> None:
             await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
             assert _rows(database, 'SELECT COUNT(*) FROM snapshot_messages') == [(0,)]
+            # Releasing the message took its parts' words along.
+            assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_parts') == [(0,)]
 
-        _interleave(monkeypatch, 'SELECT sha256, message FROM snapshot_messages', race)
+        _interleave(monkeypatch, 'FROM conversation_search_parts WHERE key IN', race)
 
         # The run is indexed as loaded; its window no longer matches the pruned run, so it is dropped.
         assert 'No matches' in await _search(_toolset(SqliteStepStore(database=database)), 'crane')
@@ -1355,6 +1707,216 @@ class TestStoredMessages:
         assert len(expected) == 2
 
 
+_PART_QUERIES = ('lark', 'robin', 'pipit', 'wren', 'finch', 'oldsecret', 'newsecret', 'event', 'status', 'answer')
+_PART_RUNS = ('grown', 'continued', 'restated', 'dynamic', 'regenerated')
+
+
+async def _seed_part_copies(store: InMemoryStepStore | SqliteStepStore) -> None:
+    """Copies compaction edited of a request growing a part at a time, with bookkeeping and a statement in it.
+
+    Also a request left with nothing but bookkeeping once its summary is taken out, one left with nothing at all, and
+    a dynamic system prompt generated again with a new timestamp.
+    """
+    delta = InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='state'), content='status ROBIN')
+    opening = ModelRequest(parts=[UserPromptPart(content='the opening LARK question'), _secret('OLDSECRET lark')])
+    ids = [f't{index}' for index in range(4)]
+    call = ModelResponse(
+        parts=[ToolCallPart(tool_name='watch', args={'bird': 'lark'}, tool_call_id=id_) for id_ in ids],
+        timestamp=_started(0),
+    )
+    events = [
+        ToolReturnPart(tool_name='watch', content=f'the LARK event {index}', tool_call_id=id_, timestamp=_started(0))
+        for index, id_ in enumerate(ids)
+    ]
+    growing = [[opening, call, ModelRequest(parts=[*events[:count], delta])] for count in range(1, len(events) + 1)]
+    grown, answer = growing[-1][-1], _response('the LARK answer')
+    summary = CompactionPart(content='a summary of the LARK talk', metadata={SUMMARY_METADATA_KEY: True})
+    # A summary merged with the opening and a new aside, ahead of the kept tail.
+    merged = ModelRequest(parts=[summary, *opening.parts, UserPromptPart(content='a new PIPIT aside')])
+    await _seed_run(
+        store, 'grown', *growing, [opening, call, grown, answer], [merged, call, grown, answer], conversation_id='c1'
+    )
+    note = CompactionPart(content='older turns were left out', kind='truncation')
+    noted = ModelRequest(parts=[note, UserPromptPart(content='the next WREN question')])
+    # One left with nothing, one with nothing but bookkeeping, once what compaction wrote is taken out.
+    head = [ModelRequest(parts=[note]), ModelRequest(parts=[summary, delta]), grown, answer, noted]
+    await _seed_run(store, 'continued', head, [*head, _reply('a WREN reply')], conversation_id='c1', minute=2)
+    restated = ModelRequest(parts=[_secret('NEWSECRET lark')])
+    await _seed_run(
+        store, 'restated', [opening, call, grown, answer, restated, _reply('noted')], conversation_id='c1', minute=3
+    )
+    rules = SystemPromptPart(content='the FINCH rules', dynamic_ref='rules', timestamp=_started(1))
+    first = ModelRequest(parts=[rules, UserPromptPart(content='go')])
+    await _seed_run(store, 'dynamic', [first, _reply('ok')], conversation_id='c2', minute=4)
+    again = ModelRequest(parts=[replace(rules, timestamp=_started(2)), UserPromptPart(content='go')])
+    await _seed_run(
+        store, 'regenerated', [again, _reply('ok'), _user('more FINCH please')], conversation_id='c2', minute=5
+    )
+
+
+async def _same_excerpts(memory: InMemoryStepStore, sqlite: SqliteStepStore, run_ids: Sequence[str | None]) -> None:
+    for run_id in run_ids:
+        for query in _PART_QUERIES:
+            expected = await _search(_toolset(memory, context_lines=1), query, run_id=run_id)
+            actual = await _search(_toolset(sqlite, context_lines=1), query, run_id=run_id)
+            assert _excerpts(actual) == _excerpts(expected), (run_id, query)
+
+
+class TestPartWords:
+    """Documents and edited copies are put together from each part's words, kept once per part."""
+
+    async def test_edited_copies_match_the_scan(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        await _seed_part_copies(memory)
+        await _seed_part_copies(sqlite)
+
+        await _same_excerpts(memory, sqlite, (None, *_PART_RUNS))
+
+        assert 'the LARK event 3' in await _search(_toolset(sqlite, context_lines=0), 'event')
+        assert 'No matches' in await _search(_toolset(sqlite), 'oldsecret')
+
+    async def test_a_copy_left_with_only_bookkeeping_is_the_stored_message_it_equals(self, tmp_path: Path) -> None:
+        """A copy cut down to an instruction change has the keys of a stored request holding just that change."""
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        delta = InstructionDeltaPart(id=InstructionId(AgentInstructionSource(), name='state'), content='status MAGPIE')
+        summary = CompactionPart(content='a summary', metadata={SUMMARY_METADATA_KEY: True})
+        question = _user('a question')
+        for store in (memory, sqlite):
+            await _seed_run(
+                store,
+                'r1',
+                [question, ModelRequest(parts=[delta])],
+                # The summary is taken out, leaving a copy equal to the request before.
+                [question, ModelRequest(parts=[summary, delta]), _reply('an answer')],
+                minute=1,
+            )
+
+        expected = await _search(_toolset(memory, context_lines=0), 'magpie')
+        actual = await _search(_toolset(sqlite, context_lines=0), 'magpie')
+
+        assert _excerpts(actual) == _excerpts(expected)
+        assert actual.count('MAGPIE') == 1
+
+    async def test_a_first_index_decodes_no_stored_message_after_reading_the_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        await _seed_part_copies(memory)
+        await _seed_part_copies(sqlite)
+        # Every run's messages are read front to back first, as for a first index of a large database.
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._PREPARE_FROM_RUNS', 1)
+        decoded: list[tuple[str, bool]] = []
+        # Patched by path, as the other internals here are, so the test doesn't import the private class.
+        messages = importlib.import_module('pydantic_ai_harness.conversation_search._fts')._StoredRecords.messages
+
+        def counted(
+            self: object, conn: sqlite3.Connection, shas: Sequence[str], *, full: bool = False
+        ) -> dict[str, ModelMessage]:
+            decoded.extend((sha, full) for sha in shas)
+            return messages(self, conn, shas, full=full)
+
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._StoredRecords.messages', counted)
+
+        await _same_excerpts(memory, sqlite, (None,))
+
+        # Showing a match decodes it, with its instructions (`full`); indexing must not.
+        assert [sha for sha, full in decoded if not full] == []
+        # Each part's words are kept once, though every version of the growing request holds the first event.
+        first_event = "SELECT COUNT(*) FROM conversation_search_parts WHERE words LIKE '%event 0%'"
+        assert _rows(tmp_path / 'sessions.db', first_event) == [(1,)]
+
+    async def test_a_part_two_messages_hold_outlives_one_of_them(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        shared = UserPromptPart(content='the shared EGRET note')
+        await _seed_run(store, 'r1', [ModelRequest(parts=[shared, UserPromptPart(content='only the first')])], minute=1)
+        await _seed_run(store, 'r2', [ModelRequest(parts=[shared, UserPromptPart(content='only the other')])], minute=2)
+        assert 'EGRET' in await _search(_toolset(store), 'egret')
+        egret = "SELECT refs FROM conversation_search_parts WHERE words LIKE '%egret%'"
+        assert _rows(database, egret) == [(2,)]
+
+        await _write(database, "DELETE FROM snapshots WHERE run_id = 'r1'")
+
+        assert _rows(database, egret) == [(1,)]
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_parts WHERE words LIKE '%first%'") == [(0,)]
+        await _write(database, "DELETE FROM snapshots WHERE run_id = 'r2'")
+        # Nothing of a deleted conversation's text stays behind.
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_parts') == [(0,)]
+
+    async def test_words_the_index_no_longer_holds_are_rendered_from_the_message(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=database)
+        await _seed_part_copies(memory)
+        await _seed_part_copies(sqlite)
+        assert 'the LARK answer' in await _search(_toolset(sqlite), 'answer')
+        # Every document is rendered again, and no part's words are left to put it together from.
+        await _write(database, 'DELETE FROM conversation_search_parts')
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'other'")
+
+        await _same_excerpts(memory, sqlite, (None,))
+
+    async def test_a_run_whose_words_need_a_message_that_no_longer_decodes_is_left_stale(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_run(store, 'r1', [_user('the broken HERON note')], minute=1)
+        assert 'the broken HERON note' in await _search(_toolset(store), 'heron')
+        await _write(
+            database,
+            'UPDATE snapshot_messages SET message = \'{"kind": "request", "parts": [{"part_kind": "bogus"}]}\'',
+        )
+        # Rendered again, with no part's words left to put it together from, so the message must be decoded.
+        await _write(database, 'DELETE FROM conversation_search_parts')
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'other'")
+
+        assert 'broken' not in await _search(_toolset(store), 'heron')
+        assert 'Run r1 left stale' in caplog.text
+        assert _rows(database, 'SELECT format_version FROM conversation_search_runs') == [('other',)]
+
+    async def test_an_index_with_the_stored_columns_of_an_earlier_format_is_rebuilt(self, tmp_path: Path) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_part_copies(store)
+        expected = await _search(_toolset(store), 'lark')
+        # What an earlier format left behind: its own columns, and no parts' words.
+        await _write(database, 'DROP TABLE conversation_search_parts')
+        await _write(database, 'DROP TABLE conversation_search_stored')
+        await _write(
+            database,
+            'CREATE TABLE conversation_search_stored (sha256 TEXT PRIMARY KEY, hash TEXT NOT NULL, '
+            'parts TEXT NOT NULL, deltas TEXT NOT NULL, consumed INTEGER NOT NULL, artifacts INTEGER NOT NULL) '
+            'WITHOUT ROWID',
+        )
+        await _write(database, "INSERT INTO conversation_search_stored VALUES ('old', 'old', 'old', '', 1, 0)")
+        await _write(database, "UPDATE conversation_search_meta SET value = 'old' WHERE key = 'format'")
+        await _write(database, "UPDATE conversation_search_runs SET format_version = 'old.1'")
+
+        assert await _search(_toolset(SqliteStepStore(database=database)), 'lark') == expected
+        assert 'rest' in {row[1] for row in _rows(database, 'PRAGMA table_info(conversation_search_stored)')}
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_stored WHERE sha256 = 'old'") == [(0,)]
+        assert _rows(database, "SELECT COUNT(*) FROM conversation_search_parts WHERE words LIKE '%lark%'") != [(0,)]
+
+    async def test_the_index_is_rebuilt_when_a_release_keys_bookkeeping_words_differently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        database = tmp_path / 'sessions.db'
+        store = SqliteStepStore(database=database)
+        await _seed_part_copies(store)
+        assert 'ROBIN' in await _search(_toolset(store), 'robin')
+        format_sql = "SELECT value FROM conversation_search_meta WHERE key = 'format'"
+        previous = _rows(database, format_sql)
+
+        def later_release(part: InstructionDeltaPart) -> str:
+            return 'b' * 16
+
+        monkeypatch.setattr('pydantic_ai_harness.conversation_search._fts._bookkeeping_key', later_release)
+
+        assert 'ROBIN' in await _search(_toolset(SqliteStepStore(database=database)), 'robin')
+        assert _rows(database, format_sql) != previous
+        assert _rows(database, 'SELECT key FROM conversation_search_parts WHERE key = ?', ('b' * 16,)) == [('b' * 16,)]
+
+
 def _delta(
     database: Path, run_id: str, step_index: int, base_step: int, prefix_len: int, *, whole: bool = False
 ) -> None:
@@ -1469,7 +2031,7 @@ class TestDeltaSnapshots:
         assert 'a HERON sighting' in rendered
 
     async def test_tiny_cache_limits_match_the_scan(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """With every cache limit crossed while loading, parts, layouts and keys let go are decoded again."""
+        """With every cache limit crossed while loading, parts and keys let go are decoded or read again."""
         database = tmp_path / 'sessions.db'
         memory = InMemoryStepStore()
         sqlite = SqliteStepStore(database=database)
@@ -1483,7 +2045,7 @@ class TestDeltaSnapshots:
             ]
             await _seed_run(store, 'events', *snapshots, conversation_id='c4', minute=8)
         _layout_deltas(database)
-        for name, limit in (('_MAX_PARTS_BYTES', 400), ('_MAX_LAYOUTS', 3), ('_MAX_REMEMBERED_KEYS', 5)):
+        for name, limit in (('_MAX_PARTS_BYTES', 400), ('_MAX_REMEMBERED_KEYS', 5)):
             monkeypatch.setattr(f'pydantic_ai_harness.conversation_search._fts.{name}', limit)
 
         for query in (*_QUERIES, *_DELTA_QUERIES, 'koala event'):

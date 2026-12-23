@@ -161,6 +161,7 @@ from pydantic_ai_harness.sub_agents._tasks import (
     DelegationSnapshot,
     DelegationTask,
     DelegationTasks,
+    Runner,
     dispatch_of,
     preview,
     reject_acceptance_receipt,
@@ -324,6 +325,40 @@ class _ParentLimits(AbstractCapability[Any]):
 def _check_spend(limits: UsageLimits, usage: RunUsage) -> None:
     limits.check_tokens(usage)
     limits.check_cost(usage, warn_if_cost_unavailable=False)
+
+
+_RUN_STOPPERS: tuple[type[Exception], ...] = (UsageLimitExceeded,)
+"""What a task under an owner raises to stop the delegating run, rather than failing as a report: a usage limit the
+child doesn't settle softly as its own budget, which leaves the whole tree out of budget.
+
+Not `UserError`: core also raises it for a condition of the child's run, such as a tool call that needs approval with
+nothing to handle it, which an owner reports as the task's failure."""
+
+
+def _watching_run_stoppers(run: Runner) -> tuple[Runner, list[Exception]]:
+    """`run`, keeping a `_RUN_STOPPERS` error it raises in the foreground, for the delegating call to raise.
+
+    The owner still records it as the task's failure. Not one raised once the task is released to the background:
+    the owner returns its receipt then, and may still be cleaning up when the task fails, so the error is the
+    task report's, not the delegating call's.
+    """
+    raised: list[Exception] = []
+
+    async def watched(record: DelegationTask) -> str:
+        try:
+            return await run(record)
+        except _RUN_STOPPERS as exc:
+            if not record.background:
+                raised.append(exc)
+            raise
+
+    return watched, raised
+
+
+def _raise_run_stopper(raised: list[Exception]) -> None:
+    """Raise what a foreground task kept, once its result has come back."""
+    if raised:
+        raise raised[0]
 
 
 class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
@@ -514,8 +549,10 @@ class SubAgent(Generic[AgentDepsT]):
     delegation whose budget it is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
-    isn't counted. Hitting this budget is a soft outcome (steering message), not a
-    run-stopping `UsageLimitExceeded`."""
+    isn't counted: each such unit can spend at most what was left of the parent's limits
+    when it started, and the parent's own checks stop the run at its next request.
+    Hitting this budget is a soft outcome (steering message), not a run-stopping
+    `UsageLimitExceeded`."""
 
     timeout: float | None = None
     """Wall-clock budget for one delegation, in seconds. When the child exceeds it, the run
@@ -1390,14 +1427,15 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 )
                 return ended.result()
 
-            return await owner._delegate(  # pyright: ignore[reportPrivateUsage]
+            watched, raised = _watching_run_stoppers(run)
+            output = await owner._delegate(  # pyright: ignore[reportPrivateUsage]
                 agent_name=agent_name,
                 prompt=task,
                 conversation_id=ctx.conversation_id or ctx.run_id or '',
                 model=key,
                 background=background,
                 resume=resume,
-                run=run,
+                run=watched,
                 backgroundable=_backgroundable(workspace),
                 resumable=sub_agent.resumable,
                 working_directory=directory,
@@ -1406,6 +1444,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 parent_id=parent_id,
                 dispatch=dispatch_of(ctx),
             )
+            _raise_run_stopper(raised)
+            return output
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is not None:
             # The unit's context may carry no tracer, so the outcome is recorded from here too, without the model,
@@ -1670,6 +1710,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             workspace=workspace,
         )
 
+        watched, raised = _watching_run_stoppers(run)
         after = self._auto_background_after
         async with task_group() as group:
             if after is not None and not background and backgroundable:
@@ -1682,7 +1723,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     model=key,
                     background=background,
                     resume=resume,
-                    run=run,
+                    run=watched,
                     backgroundable=backgroundable,
                     task_id=task_id,
                     resumable=resumable,
@@ -1692,6 +1733,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     parent_id=parent_id,
                     dispatch=dispatch_of(ctx),
                 )
+                # A foreground task's result is in: a task released to the background fails later, as a report.
+                _raise_run_stopper(raised)
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
                 backgrounded = background and owner.records[task_id].status == 'running'
