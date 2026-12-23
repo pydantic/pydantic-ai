@@ -192,7 +192,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   framed data (the instructions' listing points there), and its body goes in the child's user turn, after the
   delegated task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never
   reach `tool_resolver` (a warning when it names any), so the child has no tools of its own. One at `'none'` is
-  listed only by a `list_repository_agents` tool (tool output), and every `delegate_task` to it raises
+  skipped unread with a warning by default; with `untrusted_agents='ask'` (only for a run that surfaces approvals:
+  `DeferredToolRequests` in `output_type` or a deferred-call handler, else the first delegation raises `UserError`)
+  it is listed only by a `list_repository_agents` tool (tool output), and every `delegate_task` to it raises
   `ApprovalRequired` with `{'reason': ..., 'permissions': {'person_only': True}}`: it runs only on an approval
   recorded with `approval_metadata('person')` (an agent's approval re-holds it; one recording no one is refused;
   a `message_task` resuming a finished task of it asks the same way, steering a running one doesn't; decided from

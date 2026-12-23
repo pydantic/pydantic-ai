@@ -235,16 +235,22 @@ def _warn_oversized(path: str, size: int) -> None:
     )
 
 
-async def _read_definition_file(workspace: Workspace, path: str) -> tuple[str, WorkspaceSource | None] | None:
+async def _read_definition_file(
+    workspace: Workspace, path: str, skipped: list[str] | None
+) -> tuple[str, WorkspaceSource | None] | None:
     """The text of a definition file, with its source when it's below `'operator'` authority.
 
-    `None` for a file that isn't loaded. A file whose authority the workspace can't resolve, such as a link loop on a
-    sandbox shell, or that can't be read, is skipped with a warning.
+    `None` for a file that isn't loaded. With a `skipped` list, a file at `'none'` is added to it unread. A file whose
+    authority the workspace can't resolve, such as a link loop on a sandbox shell, or that can't be read, is skipped
+    with a warning.
     """
     try:
         source = await WorkspaceSource.from_workspace(workspace, path, label=_USER_DEFINITION_LABEL)
     except (WorkspaceError, OSError) as exc:
         _warn_unreadable(path, exc)
+        return None
+    if skipped is not None and source.authority == 'none':
+        skipped.append(path)
         return None
     lowered = source.authority != 'operator'
     if lowered:
@@ -270,10 +276,11 @@ async def _read_definition_file(workspace: Workspace, path: str) -> tuple[str, W
     return text, source if lowered else None
 
 
-async def _load_folder(workspace: Workspace, folder: str) -> list[DiskDefinition]:
+async def _load_folder(workspace: Workspace, folder: str, skipped: list[str] | None) -> list[DiskDefinition]:
     """Every `.md` or `.toml` definition directly in `folder`, sorted by name; a missing folder has none.
 
-    Sorted order keeps the roster, and so the prompt listing, the same for every run over the same files.
+    Sorted order keeps the roster, and so the prompt listing, the same for every run over the same files. With a
+    `skipped` list, a file at `'none'` authority isn't read: its path is added to `skipped` instead.
     """
     folder_entry = await stat_or_none(workspace, folder)
     if folder_entry is None or not folder_entry.is_dir:
@@ -283,7 +290,7 @@ async def _load_folder(workspace: Workspace, folder: str) -> list[DiskDefinition
     for entry in entries:
         if entry.is_dir or not entry.name.endswith(('.md', '.toml')):
             continue
-        read = await _read_definition_file(workspace, entry.path)
+        read = await _read_definition_file(workspace, entry.path, skipped)
         if read is None:
             continue
         text, source = read
@@ -300,8 +307,10 @@ async def _load_folder(workspace: Workspace, folder: str) -> list[DiskDefinition
     return result
 
 
-async def load_definitions(workspace: Workspace, agent_folders: str | Sequence[str]) -> list[DiskDefinition]:
-    """Load definitions through `workspace`, in precedence order.
+async def load_definitions(
+    workspace: Workspace, agent_folders: str | Sequence[str], *, skip_untrusted: bool
+) -> tuple[list[DiskDefinition], list[str]]:
+    """Load definitions through `workspace`, in precedence order, and list the files left out at `'none'` authority.
 
     - a `str`: `.agents/<str>/`, `.claude/<str>/`, then `.codex/<str>/` under the working directory.
       All are scanned; on a name collision the earlier folder wins, except that a definition at `'operator'`
@@ -309,13 +318,15 @@ async def load_definitions(workspace: Workspace, agent_folders: str | Sequence[s
       one at `'none'` (see `SubAgents`).
     - a sequence of workspace paths: those folders in order, each read once (by real path).
 
-    A definition below `'operator'` is loaded with its `source`.
+    A definition below `'operator'` is loaded with its `source`. With `skip_untrusted`, a definition file at `'none'`
+    is left out unread, before names are compared, so it can't shadow a definition of the same name.
     """
     if isinstance(agent_folders, str):
         folders = [posixpath.join(root, agent_folders) for root in ('.agents', '.claude', '.codex')]
     else:
         folders = agent_folders
     result: list[DiskDefinition] = []
+    skipped: list[str] = []
     seen: set[str] = set()
     for folder in folders:
         resolved = await workspace.resolve(folder)
@@ -323,5 +334,5 @@ async def load_definitions(workspace: Workspace, agent_folders: str | Sequence[s
         if real_path in seen:
             continue
         seen.add(real_path)
-        result.extend(await _load_folder(workspace, resolved))
-    return result
+        result.extend(await _load_folder(workspace, resolved, skipped if skip_untrusted else None))
+    return result, skipped

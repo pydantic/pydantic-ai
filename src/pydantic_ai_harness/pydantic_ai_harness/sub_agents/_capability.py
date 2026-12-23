@@ -108,6 +108,19 @@ _UNTRUSTED_LISTING = (
 """How the prompt listing points at the disk sub-agents at `'none'` authority, whose names it doesn't hold."""
 
 
+def _warn_untrusted_skipped(skipped: list[str]) -> None:
+    """Say which definition files were left out for being at `'none'` authority, if any, and how to offer them."""
+    if skipped:
+        warnings.warn(
+            f"`SubAgents` did not load the agent definitions {skipped!r}: they're at `'none'` authority in their "
+            'workspace, so neither the operator nor the user wrote them. Define the delegates in code, pass '
+            '`SubAgents(workspace=...)` to read the folders from a workspace the operator or the user controls, or set '
+            "`untrusted_agents='ask'` to offer them for a person's approval, in a run that surfaces approvals: "
+            '`DeferredToolRequests` in its `output_type`, or a capability that handles deferred tool calls.',
+            stacklevel=3,
+        )
+
+
 def _without_user_definitions(definitions: list[DiskDefinition]) -> list[DiskDefinition]:
     """The definitions a realtime session can offer, leaving out the user-level ones with a warning.
 
@@ -274,8 +287,9 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     - `'operator'`: listed in the parent's instructions, with its body as the sub-agent's instructions.
     - `'user'`: listed in the parent's conversation as framed data rather than in its instructions, with its body in
       the sub-agent's user turn as framed data rather than in the sub-agent's instructions.
-    - `'none'`: listed only by a `list_repository_agents` tool, as tool output, with its body framed in the sub-agent's
-      user turn like a `'user'` one. Each delegation to it waits for a person's approval: the delegate call raises
+    - `'none'`: skipped with a warning by default. With `untrusted_agents='ask'`, listed only by a
+      `list_repository_agents` tool, as tool output, with its body framed in the sub-agent's user turn like a
+      `'user'` one. Each delegation to it waits for a person's approval: the delegate call raises
       `ApprovalRequired` with `person_only` metadata (see `person_only_request`), and runs only on an approval
       of that call recorded with `approval_metadata('person')`, decided from the call alone, so in whichever
       process resumes the run. Any person's approval of the call counts, including one another approval gate on it
@@ -297,6 +311,17 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     - `None`: no disk loading (the default).
 
     Missing folders are skipped. Within a folder every `*.md` and `*.toml` file is a candidate."""
+
+    untrusted_agents: Literal['skip', 'ask'] = 'skip'
+    """What to do with a definition `agent_folders` finds at `'none'`
+    [authority][pydantic_ai.workspaces.Workspace.authority_of], such as one in a repository nobody on the
+    application's side controls.
+
+    - `'skip'` (the default): leave it out unread, with a warning.
+    - `'ask'`: offer it through a `list_repository_agents` tool, and hold each delegation to it for a person's
+      approval (see `agent_folders`). The run must surface that approval: include `DeferredToolRequests` in the
+      agent's `output_type`, or add a capability that handles deferred tool calls, such as `HandleDeferredToolCalls`
+      with `approval_ask`. Otherwise the first delegation to one ends the run with a `UserError`."""
 
     agent_overrides: Mapping[str, AgentOverride] = field(default_factory=dict[str, AgentOverride])
     """Per-disk-agent overrides keyed by the agent's name. An entry can set the
@@ -498,7 +523,11 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     _run_delegations: ClassVar[CapabilityState[RunDelegations]] = CapabilityState(RunDelegations)
 
     def __post_init__(self) -> None:
-        if self.agent_folders is not None and self.tool_name == LIST_REPOSITORY_AGENTS_TOOL_NAME:
+        if (
+            self.agent_folders is not None
+            and self.untrusted_agents == 'ask'
+            and self.tool_name == LIST_REPOSITORY_AGENTS_TOOL_NAME
+        ):
             raise ValueError(
                 f'`tool_name` {self.tool_name!r} is the name of the tool that lists the sub-agents `agent_folders` '
                 "loads at `'none'` authority."
@@ -695,9 +724,12 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 return
             require_workspace(ctx.workspace, 'SubAgents', ctx.messages)
             workspace = ctx.workspace
-        definitions = await load_definitions(
-            workspace, folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders]
+        definitions, skipped = await load_definitions(
+            workspace,
+            folders if isinstance(folders, str) else [_folder_path(folder) for folder in folders],
+            skip_untrusted=self.untrusted_agents == 'skip',
         )
+        _warn_untrusted_skipped(skipped)
         if ctx.realtime:
             definitions = _without_user_definitions(definitions)
         if not definitions:

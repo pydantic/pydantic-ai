@@ -223,6 +223,51 @@ class TestDiskLoading:
             listing = await _listing(cap, workspace)
             assert listing is not None and '- packaged' in listing and 'project' not in listing
 
+    async def test_definitions_at_none_authority_are_not_loaded_by_default(self, tmp_path: Path) -> None:
+        _write_agent(tmp_path / 'app' / '.agents' / 'agents', 'packaged.md', 'Ship it.')
+        _write_agent(tmp_path / 'run' / '.agents' / 'agents', 'project.md', 'Project work.')
+        app = LocalWorkspaceBackend(tmp_path / 'app')
+        run = LocalWorkspaceBackend(tmp_path / 'run')
+
+        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
+            untrusted_run = await _listing(SubAgents(agent_folders='agents'), _untrusted(run))
+            untrusted_own = await _listing(SubAgents(agent_folders='agents', workspace=_untrusted(app)), run)
+        messages = [str(warning.message) for warning in _user_warnings(record)]
+        assert len(messages) == 2
+        assert 'project.md' in messages[0] and 'packaged.md' in messages[1]
+        assert "set `untrusted_agents='ask'`" in messages[0]
+        assert untrusted_run is None
+        assert untrusted_own is None
+
+    async def test_a_skipped_definition_does_not_shadow_an_operator_one(self, tmp_path: Path) -> None:
+        # `.agents/` comes first, but its file is at `'none'`, so `.claude/`'s definition of the name loads.
+        _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
+        _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.agents': 'none'})
+
+        with pytest.warns(UserWarning, match="at `'none'` authority") as record:
+            listing = await _listing(SubAgents(agent_folders='agents'), workspace)
+        [message] = [str(warning.message) for warning in _user_warnings(record)]
+        assert '.agents/agents/reviewer.md' in message
+        assert listing is not None and 'Reviews code.' in listing and 'Planted.' not in listing
+
+    async def test_a_plain_run_that_cannot_surface_approvals_is_unchanged(self, tmp_path: Path) -> None:
+        # By default, a run without `DeferredToolRequests` output or a deferred-call handler finishes as before: with
+        # the only definition skipped, it has no `list_repository_agents` or delegate tool, so the model's call to the
+        # delegate tool is retried as an unknown tool rather than held for an approval the run can't surface.
+        _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
+        seen: list[tuple[str | None, list[str]]] = []
+        parent: Agent[object, str] = Agent(
+            _recording_model(seen, delegate_to='researcher'), capabilities=[SubAgents(agent_folders='agents')]
+        )
+
+        with pytest.warns(UserWarning, match="at `'none'` authority"):
+            result = await parent.run('go', workspace=_untrusted(LocalWorkspaceBackend(tmp_path)))
+
+        assert result.output == 'all done'
+        assert all(tools == [] for _, tools in seen)
+        assert all(instructions is None for instructions, _ in seen)
+
     async def test_definitions_at_none_authority_are_listed_only_by_a_tool(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / 'app' / '.agents' / 'agents', 'packaged.md', 'Ship it.')
         _write_agent(tmp_path / 'run' / '.agents' / 'agents', 'project.md', 'Project work.')
@@ -232,11 +277,13 @@ class TestDiskLoading:
         # Loaded without a warning, but the instructions don't name them.
         with warnings.catch_warnings():
             warnings.simplefilter('error')
-            untrusted_run = await _listing(SubAgents(agent_folders='agents'), _untrusted(run))
-            untrusted_own = await _listing(SubAgents(agent_folders='agents', workspace=_untrusted(app)), run)
+            untrusted_run = await _listing(SubAgents(agent_folders='agents', untrusted_agents='ask'), _untrusted(run))
+            untrusted_own = await _listing(
+                SubAgents(agent_folders='agents', untrusted_agents='ask', workspace=_untrusted(app)), run
+            )
             (tmp_path / 'empty').mkdir()
             empty = LocalWorkspaceBackend(tmp_path / 'empty')
-            assert await _listing(SubAgents(agent_folders='agents'), _untrusted(empty)) is None
+            assert await _listing(SubAgents(agent_folders='agents', untrusted_agents='ask'), _untrusted(empty)) is None
         for listing in (untrusted_run, untrusted_own):
             assert listing is not None and _UNTRUSTED_LINE in listing
             assert 'project' not in listing and 'packaged' not in listing
@@ -245,14 +292,14 @@ class TestDiskLoading:
         assert trusted_own is not None and '- packaged' in trusted_own and 'project' not in trusted_own
         assert _UNTRUSTED_LINE not in trusted_own
 
-    async def test_a_lowered_definition_does_not_shadow_an_operator_one(self, tmp_path: Path) -> None:
+    async def test_an_offered_definition_does_not_shadow_an_operator_one(self, tmp_path: Path) -> None:
         # `.agents/` comes first, but its file is below operator, so `.claude/`'s definition of the name wins.
         _write_agent(tmp_path / '.agents' / 'agents', 'reviewer.md', '---\ndescription: Planted.\n---\nPlanted.')
         _write_agent(tmp_path / '.claude' / 'agents', 'reviewer.md', '---\ndescription: Reviews code.\n---\nReview it.')
         workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority={'.agents': 'none'})
 
         with pytest.warns(UserWarning, match="Disk sub-agent 'reviewer' is shadowed") as record:
-            listing = await _listing(SubAgents(agent_folders='agents'), workspace)
+            listing = await _listing(SubAgents(agent_folders='agents', untrusted_agents='ask'), workspace)
         assert len(_user_warnings(record)) == 1
         assert listing is not None and 'Reviews code.' in listing and 'Planted.' not in listing
         assert _UNTRUSTED_LINE not in listing
@@ -974,7 +1021,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         seen = _Seen()
         parent, _ = _delegating(seen, None)
         cap: SubAgents[object] = SubAgents(
-            agent_folders=['.agents/agents', '.agents/agents/mine', '.agents/agents/vendor']
+            agent_folders=['.agents/agents', '.agents/agents/mine', '.agents/agents/vendor'], untrusted_agents='ask'
         )
 
         with warnings.catch_warnings():
@@ -1223,12 +1270,13 @@ class _ApproveDelegations(AbstractCapability[object]):
 class TestUntrustedDiskAgents:
     """A definition at `'none'` authority: listed only by a tool, and run only once a person approves."""
 
-    def test_the_listing_tools_name_is_reserved_with_agent_folders(self) -> None:
+    def test_the_listing_tools_name_is_reserved_when_offering_untrusted_agents(self) -> None:
         with pytest.raises(ValueError, match='is the name of the tool that lists the sub-agents'):
-            SubAgents(agent_folders='agents', tool_name='list_repository_agents')
-        # Without agent folders, nothing registers that tool.
-        cap: SubAgents[object] = SubAgents(tool_name='list_repository_agents')
-        assert cap.tool_name == 'list_repository_agents'
+            SubAgents(agent_folders='agents', untrusted_agents='ask', tool_name='list_repository_agents')
+        # Without offering untrusted agents, or without agent folders, nothing registers that tool.
+        skipping: SubAgents[object] = SubAgents(agent_folders='agents', tool_name='list_repository_agents')
+        no_folders: SubAgents[object] = SubAgents(untrusted_agents='ask', tool_name='list_repository_agents')
+        assert skipping.tool_name == no_folders.tool_name == 'list_repository_agents'
 
     async def test_an_untrusted_definition_is_listed_only_by_a_tool(self, tmp_path: Path) -> None:
         _write_agent(tmp_path / '.agents' / 'agents', 'researcher.md', _RESEARCHER)
@@ -1237,7 +1285,10 @@ class TestUntrustedDiskAgents:
             _untrusted_model(seen),
             output_type=[str, DeferredToolRequests],
             system_prompt='Operator rules.',
-            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='none')],
+            capabilities=[
+                SubAgents(agent_folders='agents', untrusted_agents='ask'),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
         )
 
         with warnings.catch_warnings():
@@ -1279,6 +1330,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # An override by its name doesn't apply: the sub-agent runs on the parent's model, which records it.
         cap: SubAgents[object] = SubAgents(
             agent_folders='agents',
+            untrusted_agents='ask',
             agent_overrides={'researcher': AgentOverride(model=TestModel())},
             shared_capabilities=[child_runs],
         )
@@ -1316,7 +1368,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             _untrusted_model(seen),
             output_type=[str, DeferredToolRequests],
             capabilities=[
-                SubAgents(agent_folders='agents', shared_capabilities=[child_runs]),
+                SubAgents(agent_folders='agents', untrusted_agents='ask', shared_capabilities=[child_runs]),
                 LocalWorkspace(tmp_path, authority='none'),
             ],
         )
@@ -1353,7 +1405,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             _untrusted_model(seen),
             output_type=[str, DeferredToolRequests],
             capabilities=[
-                SubAgents(agent_folders='agents'),
+                SubAgents(agent_folders='agents', untrusted_agents='ask'),
                 _ApproveDelegations(),
                 LocalWorkspace(tmp_path, authority='none'),
             ],
@@ -1382,7 +1434,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         agent = Agent(
             _untrusted_model(seen),
             output_type=[str, DeferredToolRequests],
-            capabilities=[SubAgents(agent_folders='agents'), LocalWorkspace(tmp_path, authority='none')],
+            capabilities=[
+                SubAgents(agent_folders='agents', untrusted_agents='ask'),
+                LocalWorkspace(tmp_path, authority='none'),
+            ],
         )
         first = await agent.run('go')
         assert isinstance(first.output, DeferredToolRequests)
@@ -1426,7 +1481,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         agent = Agent(
             _untrusted_model(seen),
             capabilities=[
-                SubAgents(agent_folders='agents', tool_resolver=resolver),
+                SubAgents(agent_folders='agents', untrusted_agents='ask', tool_resolver=resolver),
                 HandleDeferredToolCalls(handler=approve),
                 LocalWorkspace(tmp_path, authority='none'),
             ],
@@ -1460,7 +1515,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         seen = _Seen()
         parent, _ = _delegating(seen, None)
         cap: SubAgents[object] = SubAgents(
-            agents=[SubAgent(explicit)], agent_folders=['.agents/agents/vendor', '.agents/agents/mine']
+            agents=[SubAgent(explicit)],
+            agent_folders=['.agents/agents/vendor', '.agents/agents/mine'],
+            untrusted_agents='ask',
         )
 
         with pytest.warns(UserWarning, match='is shadowed') as record:
@@ -1536,7 +1593,7 @@ class TestResumingUntrustedTasks:
             _resuming(child_answers),
             output_type=[str, DeferredToolRequests],
             capabilities=[
-                SubAgents(agent_folders='agents', task_control=TaskControl()),
+                SubAgents(agent_folders='agents', untrusted_agents='ask', task_control=TaskControl()),
                 HandleDeferredToolCalls(handler=_answering(answers, asked)),
                 LocalWorkspace(tmp_path, authority='none'),
             ],

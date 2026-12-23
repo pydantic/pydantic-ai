@@ -49,7 +49,8 @@ _OPERATOR_SKILL_KEEPS_ITS_NAME = (
 _DEFINITION_FROM_WORKSPACE = (
     "UNVERIFIED: reads a disk sub-agent definition's level from the `WorkspaceSource` it just built with "
     "`WorkspaceSource.from_workspace`: below `'operator'` it keeps the source, so the definition stays out of the "
-    'instructions, and a file over the size limit is skipped; nothing is raised'
+    "instructions, and a file over the size limit is skipped; at `'none'`, unless `untrusted_agents='ask'`, "
+    'the file is skipped unread with a warning; nothing is raised'
 )
 _DEFINITION_TIER = (
     'UNVERIFIED: reads the level of the `WorkspaceSource` `load_definitions` built for a disk sub-agent definition '
@@ -142,6 +143,7 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'skills/_loader.py', 'settle_name_clash', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
     (HARNESS + 'skills/_loader.py', 'settle_name_clash#2', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
+    (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#2', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_capability.py', '_authority', AUTHORITY_READ): _DEFINITION_TIER,
     (HARNESS + 'sub_agents/_capability.py', 'SubAgents._list_lowered', AUTHORITY_READ): _DEFINITION_TIER,
     (HARNESS + 'sub_agents/_toolset.py', '_with_parent_authority', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
