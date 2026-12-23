@@ -6,8 +6,29 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
+
+
+def absolute_program(
+    name: str, *, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt'
+) -> str | None:
+    """The executable `name` in an absolute `PATH` directory, else `None`.
+
+    Relative and empty `PATH` entries are skipped, so a program in the working directory is not
+    picked up through an entry such as `.`. On Windows, each `PATHEXT` extension is tried in turn,
+    as `find_uv` does.
+    """
+    extensions = environ.get('PATHEXT', '.EXE').split(os.pathsep) if windows else ['']
+    for directory in environ.get('PATH', '').split(os.pathsep):
+        if not os.path.isabs(directory):
+            continue
+        for extension in extensions:
+            candidate = os.path.join(directory, f'{name}{extension}')
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
 
 
 def taskkill_path() -> str:

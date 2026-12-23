@@ -13,7 +13,6 @@ import importlib.metadata
 import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,7 +36,7 @@ from pydantic_ai_pax.models import SignInCancelled
 from pydantic_ai_pax.models.profiles import account, parse_model, split_profile
 from pydantic_ai_pax.paths import config_dir as pax_config_dir, state_dir as pax_state_dir
 from pydantic_ai_pax.plugins.menus import Dialogs
-from pydantic_ai_pax.runtime.processes import windows_program
+from pydantic_ai_pax.runtime.processes import absolute_program, windows_program
 from pydantic_ai_pax.ui.prompt import line_input
 from pydantic_ai_pax.ui.rendering import theme
 
@@ -293,7 +292,7 @@ def claude_command() -> list[str]:
         bundled = package / '_bundled' / ('claude.exe' if os.name == 'nt' else 'claude')
         if bundled.is_file():
             return [str(bundled)]
-    found = windows_program('claude') if os.name == 'nt' else shutil.which('claude')
+    found = windows_program('claude') if os.name == 'nt' else absolute_program('claude')
     if found is not None:
         return [found]
     locations = (
