@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
 
 from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -581,8 +582,10 @@ class _Picks(AbstractCapability[None]):
 
     in_container: bool = True
     seed: bool = True
+    own_tools: bool = False
     origin: _Picks | None = None
     reports: list[list[str]] = field(default_factory=list[list[str]])
+    seen: list[list[str]] = field(default_factory=list[list[str]])
 
     @dataclass
     class Names:
@@ -593,6 +596,25 @@ class _Picks(AbstractCapability[None]):
     async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
         run = replace(self, id=f'{self.id}_run', origin=self)
         return CombinedCapability([run]) if self.in_container else run
+
+    def get_toolset(self) -> FunctionToolset[None] | None:
+        if not self.own_tools:
+            return None
+        toolset = FunctionToolset[None](id=f'{self.id}_tools')
+
+        @toolset.tool
+        def add(ctx: RunContext[None]) -> str:
+            names = self.names(ctx)
+            self.seen.append(list(names.items))
+            names.items.append('added')
+            return 'added'
+
+        @toolset.tool
+        def read(ctx: RunContext[None]) -> str:
+            self.seen.append(list(self.names(ctx).items))
+            return 'read'
+
+        return toolset
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         # Only the run copy's hooks run, and it always has an `origin`.
@@ -665,6 +687,30 @@ async def test_copy_state_when_for_run_returns_another_id(durable: bool, in_cont
     await build(replayed).run('Go')
     assert seen == []
     assert replayed.reports == first.reports
+
+
+@pytest.mark.parametrize('durable', [False, True], ids=['plain', 'journal'])
+async def test_copy_state_of_a_tool_on_a_run_copy_of_another_id(durable: bool):
+    """A tool of the run copy's own toolset reads and changes the value the run copy's hooks see.
+
+    Under durable execution that toolset is added at run time, under another `id` than the one the agent was built
+    with, so its calls run in the run's own code rather than in a unit, and no unit records the copy's key.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    picks = _Picks(id='picks', in_container=False, own_tools=True)
+    capabilities: list[AbstractCapability[None]] = [picks]
+    if durable:
+        capabilities.append(JournalDurability(journal))
+    agent = Agent(
+        FunctionModel(_sequential_calls('add', 'read')),
+        name='picks',
+        deps_type=type(None),
+        capabilities=capabilities,
+    )
+    await agent.run('Go')
+    assert picks.seen == [['seeded'], ['seeded', 'added']]
+    assert picks.reports == [['seeded', 'added']]
+    assert not any('call_tool' in name for name, _ in journal)
 
 
 async def test_a_tool_call_made_inside_a_unit_records_its_changes_in_that_unit():
