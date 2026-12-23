@@ -1650,9 +1650,7 @@ def _emptied_from(
     """The one of the `received` statements, as the hook received it, that `part` is a new copy of with no text."""
     if part.content != '' or id(part) in snapshot.said:
         return None
-    return next(
-        (said for said in received if says_the_same(part, replace(said, content='', source=part.source))), None
-    )
+    return next((said for said in received if says_the_same(part, replace(said, content='', source=part.source))), None)
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
