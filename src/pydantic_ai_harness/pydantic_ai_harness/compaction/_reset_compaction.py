@@ -40,7 +40,7 @@ from pydantic_ai_harness.compaction._handler import (
     split_standing_prompt,
     traced_compaction,
 )
-from pydantic_ai_harness.compaction._pinning import reinject_pinned
+from pydantic_ai_harness.compaction._pinning import keeps_latest, reinject_pinned
 from pydantic_ai_harness.compaction._receipts import receipt_capability_id
 from pydantic_ai_harness.compaction._shared import (
     find_first_user_message,
@@ -435,7 +435,11 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
 
 
 def _first_user_content(first: ModelRequest, standing: list[SystemPromptPart]) -> list[ModelMessage]:
-    """The first user request as a reset keeps it: without the standing prompt, an earlier reset's parts, harness data."""
+    """The first user request as a reset keeps it: without the standing prompt, an earlier reset's parts, harness data.
+
+    Nor a capability part that survives compaction: `reinject_pinned` adds the latest of its key again ahead of this
+    request, so one kept here would be an older one the model reads after it.
+    """
     parts = [
         part
         for part in first.parts
@@ -443,6 +447,7 @@ def _first_user_content(first: ModelRequest, standing: list[SystemPromptPart]) -
         and not isinstance(part, CompactionPart)
         and not is_reset_part(part)
         and not is_harness_data(part)
+        and not keeps_latest(part)
     ]
     if len(parts) == len(first.parts):
         return [first]

@@ -104,7 +104,7 @@ def prompt_line(text: str) -> Text:
 
 def peer_message_row(part: PeerMessagePart) -> Group:
     """A delivered peer message as one muted row naming its sender; a `Group` keeps `print` from wrapping it."""
-    row = f'message from {one_line(part.sender)}: {one_line(part.content)}'
+    row = f'message from {one_line(part.sender)}: {one_line(part.message.text)}'
     return Group(Text(row, style=theme.color(theme.MUTED), no_wrap=True, overflow='ellipsis'))
 
 
@@ -519,7 +519,12 @@ class StreamRenderer:
         is_background_handoff: Callable[[str], bool] | None = None,
         background_completion: BackgroundCompletionLookup | None = None,
     ) -> None:
-        """`smooth=False` writes each part at once, for history that has already streamed."""
+        """`smooth=False` writes each part at once, for history that has already streamed.
+
+        `is_background_handoff` is called with a tool result's call id and consumes the handoff it reports: it
+        returns whether the result is the handoff of a call moved to the background, and removes that marker, so a
+        later call for the same id returns `False`. Pax passes `Tasks.consume_background_handoff`.
+        """
         self.console = console
         self.smooth = smooth
         self._renderers = tuple(renderers)
@@ -673,7 +678,7 @@ class StreamRenderer:
         """Show the next result for `tool_call_id` as a background handoff, for a restored conversation."""
         self._replayed_handoffs.add(tool_call_id)
 
-    def _is_background_handoff(self, tool_call_id: str) -> bool:
+    def _consume_background_handoff(self, tool_call_id: str) -> bool:
         """Consume a replayed or live handoff for `tool_call_id`, returning whether this result is one."""
         if tool_call_id in self._replayed_handoffs:
             self._replayed_handoffs.discard(tool_call_id)
@@ -755,7 +760,7 @@ class StreamRenderer:
         """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
-        if self._is_background_handoff(event.part.tool_call_id):
+        if self._consume_background_handoff(event.part.tool_call_id):
             self._explored.close()
             if self._group is not None:
                 self._group.close()
