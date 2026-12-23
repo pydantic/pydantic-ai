@@ -224,7 +224,13 @@ def _apply_write(
         return f'{content.rstrip()}\n', 'created'
     if existing is None:
         raise ModelRetry(f'There is no memory file named {name!r} to edit -- omit `old_text` to create it.')
-    occurrences = existing.count(old_text) if old_text else 0
+    occurrences = 0
+    if old_text:
+        # Overlapping matches count too: a later match inside the first would make the offset ambiguous.
+        offset = existing.find(old_text)
+        while offset != -1:
+            occurrences += 1
+            offset = existing.find(old_text, offset + 1)
     if occurrences == 1:
         return existing.replace(old_text, content, 1), 'updated'
     if occurrences == 0 and old_text:

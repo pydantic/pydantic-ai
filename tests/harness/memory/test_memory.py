@@ -718,6 +718,17 @@ class TestPublicAgentPath:
         }
 
 
+async def test_write_memory_overlapping_old_text() -> None:
+    capability = Memory[None]()
+    toolset = MemoryToolset(capability)
+    await toolset.write_memory(_ctx('seed'), 'aaa')
+    before = await capability.store.read('main/MEMORY.md', max_chars=1_000)
+
+    with pytest.raises(ModelRetry, match='appears 2 times'):
+        await toolset.write_memory(_ctx('overlap'), 'bbb', old_text='aa')
+    assert await capability.store.read('main/MEMORY.md', max_chars=1_000) == before
+
+
 class TestWriteMemory:
     async def test_append_edit_and_content_free_results(self) -> None:
         capability = Memory[None]()
