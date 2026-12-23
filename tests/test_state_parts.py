@@ -4786,3 +4786,30 @@ class _EnqueuesPartBeforeTheRequest(AbstractCapability[Any]):
     ) -> ModelRequestContext:
         ctx.enqueue(self.part)
         return request_context
+
+
+async def test_two_unnamed_instances_of_a_class_arent_the_same_capability():
+    """Instances without an `id` share their class's assigned id, so in one request they're two capabilities."""
+    operator = _StatesShared('operator value')
+    lowered = _StatesShared('plugin value').with_authority('none')
+    result = await _shared_agent(operator, lowered).run('One')
+    assert [(text, withdrawn) for _, text, withdrawn in _shared_statements(result.all_messages())] == [
+        ('operator value', False)
+    ]
+
+
+async def test_an_operator_withdrawal_isnt_lost_to_a_lowered_part_that_is_dropped():
+    """A lowered capability's part for the key, dropped against history, doesn't take the operator's withdrawal with it.
+
+    Neither when both enqueue in one step, the lowered one after, nor when the lowered capability states the key in
+    `get_state()`, which would otherwise count as the key's statement and leave the enqueued withdrawal out.
+    """
+    stored = await _stored_operator_statement()
+    withdrawal = StatePart(key='shared', content='', withdrawn=True)
+    for lowered in (
+        _EnqueuesPartBeforeTheRequest(StatePart(key='shared', content='plugin value'), id='plugin'),
+        _StatesShared('plugin value', id='plugin'),
+    ):
+        operator = _EnqueuesPartBeforeTheRequest(withdrawal, id='app')
+        result = await _shared_agent(operator, lowered.with_authority('none')).run('Two', message_history=stored)
+        assert _shared_statements(result.all_messages()) == [('app', 'operator value', False), ('app', '', True)]

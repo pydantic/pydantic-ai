@@ -499,34 +499,41 @@ def placed(parts: Sequence[ModelRequestPart], statements: Sequence[ModelRequestP
     return [*parts[:prompt_at], *before, *parts[prompt_at:], *after]
 
 
-def _may_supersede(part: StatePart, latest: StatePart | None) -> bool:
+def _may_supersede(part: StatePart, latest: StatePart | None, *, same_request: bool = False) -> bool:
     """Whether `part` may replace or withdraw `latest`, an earlier statement of its key, in history or this request.
 
     Only a statement from the capability that made `latest`, or with at least its authority, as each is sent, may. A key
     is its kind and name alone, so otherwise a capability lowered below `'operator'` that states an operator
     capability's key could replace that capability's statement, or end it with `on_change='rewrite'` or a withdrawal.
     A withdrawn key holds nothing to replace, so any statement may state it again. The capability is the one that made
-    each part (`_maker`).
+    each part (`_maker`). Two statements of a key in one request (`same_request`) are two capabilities' unless both
+    name one by an `id` it was given: an id Pydantic AI assigned a capability without one (`:<class_name>`, or a
+    run-local `<...>` key) is shared by every instance of its class, which a request can hold several of.
     """
     if latest is None or latest.withdrawn:
         return True
-    if (maker := _maker(part)) is not None and maker == _maker(latest):
+    maker = _maker(part)
+    assigned = maker is not None and maker.startswith((':', '<'))
+    if maker is not None and maker == _maker(latest) and not (same_request and assigned):
         return True
     authority = effective_authority(latest)
     return _lower_authority(effective_authority(part), authority) == authority
 
 
 def _maker(part: StatePart) -> str | None:
-    """The capability that made `part`, or `None` when the part doesn't say so consistently.
+    """The capability that made `part`, or `None` when the part doesn't say so for certain.
 
     That's its `capability_id`, as long as a source naming a capability names the same one. `ctx.enqueue` stamps the
     enqueuing capability on a lowered part's source, and recording a `get_state()` value sets `capability_id`, so a
     lowered capability that names another one in the field it sets itself names two capabilities, and is none.
     """
-    source = part.source
-    if isinstance(source, CapabilitySource) and source.capability_id != part.capability_id:
+    capability_id = part.capability_id
+    if capability_id is None:
         return None
-    return part.capability_id
+    source = part.source
+    if isinstance(source, CapabilitySource) and source.capability_id != capability_id:
+        return None
+    return capability_id
 
 
 def _owner_gone(capability_id: str | None, owners: Collection[str] | None) -> bool:
@@ -568,15 +575,14 @@ def record_enqueued_state(
     leaves the statement: the statements on those still in `messages`, other than `targets`, are taken out to be judged
     with the targets' own. No other request is touched. Returns the requests this left empty, for the caller to remove.
     """
-    stated = {statement.state_key for statement in statements}
     moved, emptied = _take_delivered(messages, targets, delivered, keep=recorded)
-    candidates = [
-        part for part in [*moved, *_take_enqueued(targets, keep={*recorded, *earlier})] if state_key(part) not in stated
-    ]
+    candidates = [*moved, *_take_enqueued(targets, keep={*recorded, *earlier})]
     if not candidates:
         return emptied
     history = StateFold.of(messages, window=False)
-    enqueued = list(_picked(candidates, history).values())
+    # Only a statement that could be recorded takes its key: one dropped against history leaves the enqueued parts.
+    stated = _picked([_statement_part(statement) for statement in statements], history).keys()
+    enqueued = [part for key, part in _picked(candidates, history).items() if key not in stated]
     if not enqueued:
         return emptied
     visible = StateFold.of(messages, window=True)
@@ -818,7 +824,7 @@ def _picked(parts: Sequence[StatePart], history: StateFold) -> dict[StateKey, St
     picked: dict[StateKey, StatePart] = {}
     for part in parts:
         key = state_key(part)
-        if _may_supersede(part, picked.get(key)) and _may_supersede(part, history.parts.get(key)):
+        if _may_supersede(part, picked.get(key), same_request=True) and _may_supersede(part, history.parts.get(key)):
             picked[key] = part
     return picked
 
