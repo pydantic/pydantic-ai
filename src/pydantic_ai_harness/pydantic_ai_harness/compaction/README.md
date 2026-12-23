@@ -209,6 +209,11 @@ Nothing is cached, and only a window the model or registry states counts as real
 The model consulted is the one the request goes to; if a capability ordered earlier replaces it,
 the budget follows.
 
+Under durable execution, a model request records the window of the model that served it on its
+response. `CompactionThreshold`, `TieredCompaction`, `RelevanceCompaction` and `WarnNearLimits` read
+the window the latest response from that model recorded ahead of the one it reports now, so a
+replay under another release or pricing data decides as the recorded run did.
+
 ### When the window does not resolve
 
 Local endpoints, bespoke deployments, registry models without a recorded window, and a
@@ -328,7 +333,7 @@ above](#what-counts-toward-the-fraction). It measures before the history is comp
 so a reading taken when compaction runs is the size that triggered it, until the next request. Pass
 `measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the
 compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an
-event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+event listener streams every model request, so leave it off for a model that can't stream.
 
 ## Compacting outside a run: `compact_now`
 
@@ -356,7 +361,7 @@ compacts, even when the history already fits its target. The strategy's `compact
 [span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
 `tracer=` when you pass one. That span records statistics only: the agent `compact_now` compacts
 on isn't instrumented, so no agent run span exports the history. A summarizer runs as its own
-agent, which is instrumented as in a run. `tokenizer=` is deprecated and ignored: the span
+agent, which is instrumented as in a run. The span
 measures with the strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
@@ -577,6 +582,20 @@ agent = Agent(
     capabilities=[CompactionThreshold(fraction=0.85), InContextCompaction(), NativeCompaction()],
 )
 ```
+
+Reach for it when the summary would come from the conversation's own model anyway, and the threshold
+leaves headroom below the context window, since the record request carries the whole history plus
+the instruction and the record. In our measurement on a synthetic conversation of about 100,000
+tokens, with GPT-6.3 Astra, GPT-6.2 Sol and Claude Opus 5.5, the compaction call cost about a
+thirteenth of a separate summarizer call with the same model while the cache was warm, and as much
+as that call with a cold cache. The saving follows the provider's discount on cached input, so it's
+smaller with a provider that discounts cache reads less, and there's none without prompt caching.
+The summaries recalled the same planted facts and corrections (one conversation per model, every
+summary at full recall: no sign of a quality loss, not proof of equivalence). A
+`SummarizingCompaction` is still the better fit when it uses a cheaper model than the
+conversation's, since a warm cache only helps a call on the conversation's own model, and as the
+handler after `InContextCompaction` for what it leaves to the next one, such as a
+`'context_overflow'`.
 
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
 follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
@@ -895,10 +914,14 @@ agent = Agent(
 `ClearToolResults` replaces the oldest tool *results* with a short placeholder, keeping the newest
 `keep_pairs` call/return pairs intact and every call paired. A retried return, which asks the model
 to call again, isn't a result: it is never cleared or counted toward `keep_pairs`, and
-`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. `clear_tool_inputs=True`
-also blanks the cleared calls' arguments, and those calls lose their item ID (`ToolCallPart.id`) as
-a clamped part does. A `load_capability` call keeps its argument, which Pydantic AI reads to know
-which capability is loaded.
+`DeduplicateFileReads` doesn't let a retried read supersede an earlier one. A read
+`DeduplicateFileReads` already blanked as superseded keeps its placeholder, and the other way round:
+the two strategies don't clear each other's results again, which would rewrite old messages and bust
+the prompt cache for nothing. A `PruneToolResults` summary or a `RelevanceCompaction` head is still
+cleared. `clear_tool_inputs=True` also blanks the cleared calls' arguments, those of reads
+`DeduplicateFileReads` blanked included, and those calls lose their item ID
+(`ToolCallPart.id`) as a clamped part does. A `load_capability` call keeps its argument, which
+Pydantic AI reads to know which capability is loaded.
 
 `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are,
 and `keep_pairs` then counts only their pairs, shared across the listed tools, so
@@ -951,8 +974,9 @@ Clearing a Code Mode `run_code` result also replaces the content of each nested 
 Each clear also leaves a `CompactionPart` right after the standing system prompt saying "N earlier
 tool results were cleared to save context. Call the tool again if you need its result.", so the
 model knows results are missing. A later clear takes the latest compaction part's place, keeping an
-earlier summary's text ahead of the note and adding up the counts. With nothing to clear, or less
-than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
+earlier summary's text ahead of the note and adding up the counts. The note isn't part of the
+summary: an incremental summary update is sent the summary without it. With nothing to clear, or
+less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
 A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
 the results that just fell outside `keep_pairs` are left to clear: clearing them rewrites the prompt
@@ -1191,8 +1215,7 @@ conversation:` keeps them in the standing system prompt, which every request sti
 reset drops them; the next summary is written fresh, not as an update of them.
 
 `summary_prompt` is the user-turn template and must contain a `{messages}` placeholder and no other
-replacement field (otherwise it emits a `HarnessDeprecationWarning`, and will raise `ValueError` in
-a future release). `instructions` sets the internal agent's static instructions, sent in the system
+replacement field (otherwise it raises `ValueError`). `instructions` sets the internal agent's static instructions, sent in the system
 prompt; override it when the summarizer endpoint requires a fixed leading instruction.
 
 The default `summary_prompt` asks for fixed section headings. Unless `keep_user_messages` or pinning

@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import signal
@@ -1183,7 +1184,8 @@ class TestRunCommand:
         assert isinstance(toolset, ShellToolset)
         schema = toolset.tools['run_command'].function_schema
         assert set(schema.json_schema['properties']) == {'command', 'timeout'}
-        assert schema.json_schema['properties']['timeout']['description'] == 'Maximum seconds to wait (default: 30).'
+        description = schema.json_schema['properties']['timeout']['description']
+        assert description == 'Maximum seconds to wait (default: the configured timeout).'
         assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
@@ -1775,7 +1777,6 @@ class TestEdgeCases:
 class TestShellCapability:
     def test_default_construction(self) -> None:
         shell = Shell()
-        assert shell.cwd is None
         assert shell.default_timeout == 30.0
         assert 'rm' in shell.denied_commands
 
@@ -2650,7 +2651,8 @@ class TestShellSecretEnv:
             {'command': f'printf "%s%s" "$TMP_TOKEN" "$(printf "%{16_003 - len(_SECRET) + 3}s")"'},
         )
         assert output.startswith('[... output truncated, ')
-        assert '123abc' not in output
+        # The job's log paths sit under a random hex directory, which can itself contain `123abc`.
+        assert '123abc' not in re.sub(r'shell/[0-9a-f]+/', 'shell/<job>/', output)
 
     async def test_persistent_tail_does_not_split_overlapping_secrets(self, tmp_path: Path) -> None:
         # The cut lands after `X`; moving it past `SHORT` lands inside `LONG`, which also starts before it.

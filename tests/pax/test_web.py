@@ -128,8 +128,6 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_session_browser import git, repository
 from tests.pax.test_tasks import task
 
-pytestmark = pytest.mark.filterwarnings(r'ignore:`\w+` overrides `Plugin\.configure\(\)`')
-
 TOKEN = 'secret-token'
 HOSTS = frozenset({'testserver'})
 
@@ -1571,15 +1569,12 @@ class SampleSettings(BaseModel):
 
 
 class Sample(Plugin[SampleSettings]):
-    \"\"\"A plugin with settings and a menu of its own.\"\"\"
+    \"\"\"A plugin with settings.\"\"\"
 
     def __init__(self, host, settings):
         if settings.label == 'boom':
             raise RuntimeError('boom refused')
         super().__init__(host, settings)
-
-    async def configure(self) -> str:
-        return 'Sample menu closed.'
 
 
 class Plain(Plugin):
@@ -1734,30 +1729,24 @@ def test_the_plugins_panel_lists_every_plugin_with_a_form_for_its_settings(make_
     assert sorted(rows) == ['ask_user', 'broken', 'declared', 'opaque', 'plain', 'sample', 'web']
     sample = rows['sample']
     assert (sample['description'], sample['status'], sample['origin'], sample['source']) == (
-        'A plugin with settings and a menu of its own.',
+        'A plugin with settings.',
         'on',
         'built-in',
         str(tmp_path / 'panel.py'),
     )
-    # A headless Pax has no terminal for the plugin's own menu to open in.
-    assert (sample['has_menu'], sample['terminal'], sample['serving'], sample['provides']) == (
-        True,
-        False,
-        False,
-        'nothing yet',
-    )
+    assert (sample['settings_menu'], sample['serving'], sample['provides']) == (False, False, 'nothing yet')
     assert sample['form'] == {
         'json_schema': SampleSettings_schema(),
         'values': {'mode': 'fast', 'limit': 3, 'label': 'hi'},
     }
     # No settings, settings JSON Schema cannot describe, and a plugin that is off: no form.
-    assert (rows['plain']['form'], rows['plain']['has_menu']) == (None, False)
+    assert (rows['plain']['form'], rows['plain']['settings_menu']) == (None, False)
     assert (rows['opaque']['status'], rows['opaque']['form']) == ('on', None)
     assert (rows['broken']['status'], rows['broken']['form']) == ('off', None)
     assert (rows['ask_user']['status'], rows['ask_user']['included_in']) == ('included', 'web')
-    # A declared menu replaces the schema form; an undeclared one does not count as declared.
+    # A declared menu replaces the schema form.
     declared = rows['declared']
-    assert (declared['has_menu'], declared['settings_menu'], declared['form']) == (True, True, None)
+    assert (declared['settings_menu'], declared['form']) == (True, None)
     assert (sample['settings_menu'], rows['plain']['settings_menu']) == (False, False)
     web_row = rows['web']
     assert web_row['serving'] is True
@@ -1876,20 +1865,6 @@ def test_plugins_turn_on_off_and_reload_from_the_browser(make_web: 'MakeWeb', tm
     broken = plugin_rows(web_)['broken']
     assert broken['status'] == 'failed' and 'cannot import' in str(broken['error'])
     assert web_.post('/api/plugins/sample/explode').status_code == 422
-
-
-def test_a_plugins_own_settings_menu_opens_in_the_terminal(make_web: 'MakeWeb', tmp_path: Path) -> None:
-    web_ = make_web(Agent(TestModel()), extra=panel_plugins(tmp_path))
-    with web_.client.websocket_connect(
-        f'/ws?token={TOKEN}&protocol={PROTOCOL}', headers={'origin': 'http://testserver'}
-    ) as socket:
-        socket.receive_text()
-        web_.run()
-        assert web_.post('/api/plugins/sample/menu').status_code == 204
-        notice = receive_until(socket, Notice)[1]
-        assert (notice.text, notice.command) == ('Sample menu closed.', '/plugins configure sample')
-        receive_until(socket, PluginsChanged)
-    assert web_.post('/api/plugins/missing/menu').status_code == 404
 
 
 def test_a_host_without_plugins(make_web: 'MakeWeb') -> None:

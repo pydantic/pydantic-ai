@@ -16,7 +16,7 @@ import anyio
 from pydantic_ai.capabilities import AbstractCapability, AgentNode, NodeResult, on_event
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.in_flight import InFlightWork
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
+from pydantic_ai.messages import EnqueuedMessagesEvent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
@@ -24,7 +24,6 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._report_delivery import enqueue_while_open
 from pydantic_ai_harness.timers._timers import (
     ScheduledTimer,
-    TimerFiredPart,
     TimerRegistry,
     TimerRunBinding,
     bind_timer_run,
@@ -161,7 +160,6 @@ class Timers(AbstractCapability[AgentDepsT]):
                     dequeue=ctx.dequeue,
                     track=partial(self._track, ctx),
                     start=start,
-                    held=_held_wakeups(ctx.messages),
                 )
             )
             stack.callback(self._unbind)
@@ -240,21 +238,6 @@ class Timers(AbstractCapability[AgentDepsT]):
         if self._binding is None:
             raise UserError('Timer tools require an active run with `Timers` loaded.')
         return self._binding.registry
-
-
-def _held_wakeups(messages: Sequence[ModelMessage]) -> set[str]:
-    """The `record_id` of each timer wake-up `messages` already hold.
-
-    A run that fails before its queued wake-up is acknowledged leaves it in the request it saved; queuing it again on
-    each retry would add another copy to that request every time.
-    """
-    return {
-        part.record_id
-        for message in messages
-        if isinstance(message, ModelRequest)
-        for part in message.parts
-        if isinstance(part, TimerFiredPart)
-    }
 
 
 class _TimersToolset(FunctionToolset[AgentDepsT]):

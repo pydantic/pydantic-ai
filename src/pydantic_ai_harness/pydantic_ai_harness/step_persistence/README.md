@@ -135,7 +135,10 @@ snapshots carry deterministic per-run idempotency keys that every built-in store
 applies once; records created with `idempotency_key=None` are always appended.
 Snapshot keys combine a per-run save sequence with `step_index` and `state`, so
 replay reproduces them while distinct snapshots at the same step and state keep
-their order.
+their order. A tool call's event is keyed on `step_index`, its kind and the
+call's ID, not on the order parallel calls start or finish in, so a recovery that
+runs them again in another order, such as a retried Prefect flow, records each
+one once.
 
 > [!WARNING]
 > **Compatibility impact: recorded tool-failure operations.** Recording a tool
@@ -776,8 +779,7 @@ async def move_heads(
 local session store behind Pax's resume browser: alongside the messages it
 keeps Pax's workspace, title, naming, and busy-process metadata. It was
 called `SqliteConversationStore` before the [conversation
-stores](../conversation_store/) took that name; the old name still imports from
-this module, with a `HarnessDeprecationWarning`. For conversations in an
+stores](../conversation_store/) took that name. For conversations in an
 application, use core's `ConversationStore`; to copy heads already saved here,
 see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
 A conversation head is separate from run checkpoints: it includes accepted
@@ -837,13 +839,6 @@ it. `listing(forked_from=...)` filters by it.
 
 The database is created owner-only where supported and is not encrypted. There
 is no automatic conversation TTL or media garbage collection.
-
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import; Pax now has its own copy, and the
-conversation store is unaffected. Copy what you use before the module is removed
-in a future release. Until then, `SessionNamer` users must join the worker
-before closing its model clients or storage; failed or timed-out naming requests
-may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 

@@ -217,9 +217,9 @@ async def test_the_tool_says_when_older_messages_were_not_searched() -> None:
     assert await _tool_answer(source, 'giraffe') == snapshot("""\
 Found 1 match(es) for 'giraffe' in the newest 2 of 4 persisted messages; older messages were not searched:
 
-[conversation: chat]
-[2] User: the giraffe
-[3] Assistant: ok\
+[conversation: chat | messages 2-3]
+<recalled_entry role="user" step="0" authority="user">the giraffe</recalled_entry>
+<recalled_entry role="assistant" step="1">ok</recalled_entry>\
 """)
 
 

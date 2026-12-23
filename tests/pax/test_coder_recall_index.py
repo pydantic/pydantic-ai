@@ -17,7 +17,15 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    StatePart,
+    TextPart,
+    UserPromptPart,
+    UserSource,
+)
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.conversation_search import HistoryMatches, SnapshotHistorySource
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
@@ -496,3 +504,88 @@ async def test_a_scan_out_of_time_ranks_the_newest_runs_it_loaded(
     assert [match.run_id for match in matches] == ['new']
     assert isinstance(matches, HistoryMatches)
     assert (matches.searched_messages, matches.total_messages) == (2, None)
+
+
+async def test_a_scan_past_its_deadline_still_reads_the_run_that_replaced_a_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline bounds what the scan ranks, not the runs that tell which values were replaced (#19490).
+
+    The search is narrowed to the older run, so the run whose statement replaced its value is read only to decide
+    replacements, after the deadline has passed.
+    """
+    monkeypatch.setattr(coder_recall, '_SCAN_SECONDS', 0)
+    started = datetime.now(UTC)
+
+    def secret(value: str) -> StatePart:
+        return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+    older: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+    ]
+    newer: list[ModelMessage] = [*older, ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')])]
+
+    class SlowNewRun:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id='old', conversation_id='chat', started_at=started),
+                RunRecord(run_id='new', conversation_id='chat', started_at=started + timedelta(minutes=1)),
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            if run_id == 'new':
+                # Waits, so a read bounded by the deadline, which has passed, would be cut here.
+                await anyio.sleep(0)
+                return newer
+            return older
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    source = IndexedHistorySource(index, SlowNewRun())
+    [match] = await source.search('start', conversation_id=None, run_id='old', limit=10, context_lines=0)
+
+    assert match.run_id == 'old'
+    assert 'OLDSECRET' not in repr(match.messages)
+
+
+async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) -> None:
+    """Until the index is built, a scan doesn't recall a `rewrite` statement a later run replaced (#19490).
+
+    The agent's requests leave that value off, so it holds even for a search narrowed to the run that stated it. A
+    later run that inherits the current value unchanged repeats it, and that copy doesn't replace it.
+    """
+
+    def secret(value: str) -> StatePart:
+        return StatePart(key='secret', content=value, on_change='rewrite', source=UserSource())
+
+    first: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('start'), secret('OLDSECRET token')]),
+        ModelResponse(parts=[TextPart('x')]),
+    ]
+    later: list[ModelMessage] = [
+        *first,
+        ModelRequest(parts=[secret('NEWSECRET token'), UserPromptPart('go')]),
+        ModelResponse(parts=[TextPart('y')]),
+    ]
+    histories = {'r1': first, 'r2': later, 'r3': [*later, ModelResponse(parts=[TextPart('z')])]}
+    started = datetime.now(UTC)
+
+    class ThreeRuns:
+        async def list_runs(self) -> list[RunRecord]:
+            return [
+                RunRecord(run_id=run_id, conversation_id='chat', started_at=started + timedelta(minutes=minute))
+                for minute, run_id in enumerate(histories)
+            ]
+
+        async def run_history(self, *, run_id: str) -> list[ModelMessage]:
+            return histories[run_id]
+
+    index = open_search_index(SqliteSessionStore(database=tmp_path / 'sessions.db').database)
+    assert index is not None and not index.ready
+    source = IndexedHistorySource(index, ThreeRuns())
+    for run_id in (None, 'r1'):
+        assert not await source.search('OLDSECRET', conversation_id=None, run_id=run_id, limit=10, context_lines=0)
+    [found] = await source.search('NEWSECRET', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert found.run_id == 'r2'
+    assert await source.search('NEWSECRET', conversation_id=None, run_id='r2', limit=10, context_lines=0)
