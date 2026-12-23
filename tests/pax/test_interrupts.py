@@ -37,6 +37,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, TurnEnd
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import (
+    CancelStage,
     Interrupts,
     InterruptStage,
     _drain,  # pyright: ignore[reportPrivateUsage]
@@ -884,6 +885,91 @@ async def test_empty_enter_delivers_held_peer_message_through_failure_hold(tmp_p
             shell.bind(None)
     await shell.close('eof')
     assert calls == 3
+    peers = [
+        (part.sender, part.content)
+        for message in shell.session.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, PeerMessagePart)
+    ]
+    assert peers == [('bob', 'peer hello')]
+
+
+@pytest.mark.parametrize('hold', [False, True])
+async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_turn(tmp_path: Path, hold: bool) -> None:
+    """A peer message that arrives once a cancelled turn's run reads no more input starts the next turn, as when idle.
+
+    It used to wait for a prompt as the cancelled turn's unread input, its sender told it was queued (#19610). It
+    arrives here after the session's prompt returned, before the turn marks its run ended. A cancel that holds the
+    session's wake-ups, as Esc does, holds it too, and its sender is told it is queued.
+    """
+    streaming = anyio.Event()
+    handled = anyio.Event()
+    calls = 0
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield 'working '
+            streaming.set()
+            await anyio.sleep_forever()
+        yield 'handled peer'
+        handled.set()
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    await shell.loader.load_all()
+    deliveries: list[str] = []
+    set_stage = shell.session.on_cancel_stage
+    assert set_stage is not None
+
+    def stage(name: CancelStage) -> None:
+        set_stage(name)
+        if name == 'closing model':
+            deliveries.append(shell.send_message('peer hello', sender='bob'))
+
+    shell.session.on_cancel_stage = stage
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await streaming.wait()
+                shell.interrupts.cancel(exit_on_repeat=False, hold=hold)
+                if hold:
+                    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                        while 'peer message' not in live.notice:
+                            await anyio.lowlevel.checkpoint()
+                    assert calls == 1, 'held until the user continues'
+                    live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await handled.wait()
+                    await _wait_until_idle(shell)
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+    assert deliveries == ['queued' if hold else 'started']
+    assert calls == 2
     peers = [
         (part.sender, part.content)
         for message in shell.session.messages
