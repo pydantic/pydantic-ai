@@ -817,6 +817,7 @@ class _AttemptBaseline:
         # definitions, the native tools and the output object, unless a `prepare_model_request` hook could edit them
         # in place.
         request_context.messages = list(self.messages)
+        request_context._attempt_messages = self.messages  # pyright: ignore[reportPrivateUsage]
         request_context.model_settings = _copy_settings(self.settings_for(request_context.model))
         parameters = self.model_request_parameters
         copy_tools = _copy_tool_definition if self.copy_tool_definitions else _same_tool_definition

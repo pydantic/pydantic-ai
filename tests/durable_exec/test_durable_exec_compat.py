@@ -1070,6 +1070,9 @@ def test_model_request_context_projection_is_exhaustive() -> None:
         # The request's messages as the hooks left them, set caller-side after every hook has run, for readers of
         # the request (such as `TrajectoryJudge`) in `after_model_request`; a durable hook never sees it.
         '_hooked_messages',
+        # The messages every attempt starts from, set caller-side for each attempt, where a lowered
+        # `on_model_request_error`'s edits to their shared parts are held; a durable hook never sees it.
+        '_attempt_messages',
         # Whether the consumer read a streamed response to its end, set caller-side just before `after_model_request`
         # judges it, for `ModelFallback` and the agent's own re-attempt check; a durable hook never sees it.
         '_stream_reattemptable',
