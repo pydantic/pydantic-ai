@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import html
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
@@ -371,7 +372,9 @@ class InContextCompaction(AbstractCapability[AgentDepsT]):
         model = conversation.model
         parameters = _current_instructions(_text_parameters(conversation.parameters, model), messages[-1])
         # Prepared like the conversation's own request, so the prefix goes out as the bytes the provider cached.
-        sent = model.prepare_messages(_with_instruction(prefix, instruction, ctx.conversation_id), parameters)
+        sent = model.prepare_messages(
+            _with_instruction(_without_record_lookalikes(prefix), instruction, ctx.conversation_id), parameters
+        )
         settings = _text_settings(conversation.settings, parameters)
         # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
         # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
@@ -509,6 +512,45 @@ def _turn_start(messages: Sequence[ModelMessage]) -> int:
     if start > 0 and isinstance(previous := messages[start - 1], ModelResponse) and previous.tool_calls:
         start -= 1
     return start
+
+
+_RECORD_TAG_OPENERS = re.compile(r'<(?=\s*/?\s*(?:quote|summary|compaction)\b)', re.IGNORECASE)
+"""The `<` opening or closing a tag the record is written in, `<quote>`, `<summary>` or `<compaction>`, in any case."""
+
+
+def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """*messages* with the `<` of each tag the record is written in escaped in a tool's text output.
+
+    The record's `<summary>` and `<quote>` elements are parsed from the model's reply, so a tool that returned text
+    spelling them could get the model to copy a forged quote into it. Only a message holding such text changes: the
+    rest keeps the conversation's bytes, so the record request still reads the prompt cache up to it.
+    """
+    if not any(
+        isinstance(message, ModelRequest) and any(map(_spells_record_tags, message.parts)) for message in messages
+    ):
+        return messages
+    return [
+        replace(
+            message,
+            parts=[
+                replace(part, content=_RECORD_TAG_OPENERS.sub('&lt;', part.content))
+                if _spells_record_tags(part)
+                else part
+                for part in message.parts
+            ],
+        )
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
+def _spells_record_tags(part: object) -> TypeGuard[ToolReturnPart]:
+    return (
+        isinstance(part, ToolReturnPart)
+        and isinstance(part.content, str)
+        and _RECORD_TAG_OPENERS.search(part.content) is not None
+    )
 
 
 def _with_instruction(prefix: list[ModelMessage], instruction: str, conversation_id: str | None) -> list[ModelMessage]:
