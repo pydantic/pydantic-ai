@@ -4812,8 +4812,8 @@ async def test_two_unnamed_instances_of_a_class_arent_the_same_capability_across
     """Instances without an `id` share their class's assigned id, so across runs too the authority decides.
 
     The operator instance states the key in one run and nothing in the next, where a lowered instance of its class
-    states it: that doesn't replace the operator's statement, and the key is withdrawn, as the operator instance no
-    longer states it. With one instance, a capability whose authority dropped between runs still updates its own key.
+    states it, also one a `DynamicCapability` returns: that doesn't replace the operator's statement, and the key is
+    withdrawn, as the operator instance no longer states it. With one instance, a capability whose authority dropped between runs still updates its own key.
     Each run continues from history stored as JSON.
     """
 
@@ -4821,12 +4821,16 @@ async def test_two_unnamed_instances_of_a_class_arent_the_same_capability_across
         return ModelMessagesTypeAdapter.validate_json(result.all_messages_json())
 
     stored = _stored(await _shared_agent(_MayStateShared('operator value')).run('One'))
-    lowered = _MayStateShared('plugin value').with_authority('none')
-    result = await _shared_agent(_MayStateShared(None), lowered).run('Two', message_history=stored)
-    assert [(text, withdrawn) for _, text, withdrawn in _shared_statements(_stored(result))] == [
-        ('operator value', False),
-        ('', True),
-    ]
+    # The lowered instance as itself, and as a `DynamicCapability`'s, which the run counts as the one it returns.
+    for lowered in (
+        _MayStateShared('plugin value').with_authority('none'),
+        DynamicCapability(lambda ctx: _MayStateShared('plugin value').with_authority('none')),
+    ):
+        result = await _shared_agent(_MayStateShared(None), lowered).run('Two', message_history=stored)
+        assert [(text, withdrawn) for _, text, withdrawn in _shared_statements(_stored(result))] == [
+            ('operator value', False),
+            ('', True),
+        ]
 
     result = await _shared_agent(_MayStateShared('lowered value').with_authority('none')).run(
         'Two', message_history=stored
