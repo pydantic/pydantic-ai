@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import anyio
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, WrapRunHandler
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityState,
+    CombinedCapability,
+    DurableTraits,
+    WrapRunHandler,
+)
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -24,6 +29,13 @@ from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, ShellTools
 _CLEAR_CWD_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
 """The durable replay patch for removing a copy loaded mid-run's saved directory in `on_deactivate`, a new durable
 step at its deactivation: a run a durable engine recorded before it replays without the removal, as it ran then."""
+
+
+@dataclass
+class _RunWrap:
+    """A `Shell`'s state for one run: whether its `wrap_run` runs."""
+
+    wrapped: bool = False
 
 _DEFAULT_DENIED_COMMANDS: tuple[str, ...] = (
     'rm',
@@ -165,16 +177,17 @@ class Shell(AbstractCapability[AgentDepsT]):
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _wrapped: bool = field(default=False, init=False, repr=False, compare=False)
-    """Whether `wrap_run` runs for this capability, which then removes the saved directory itself.
+    # Whether `wrap_run` runs for this capability in the run, which then removes the saved directory itself. A copy
+    # loaded mid-run gets no `wrap_run`, so `on_deactivate` removes it instead. Only those two hooks read and change
+    # it, in the run's own code, so the default `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _run_wrap: ClassVar[CapabilityState[_RunWrap]] = CapabilityState(_RunWrap)
 
-    A copy loaded mid-run gets no `wrap_run`, so `on_deactivate` removes it instead.
-    """
-
-    _loaded_working_directory: LoadedWorkingDirectory = field(
-        default_factory=LoadedWorkingDirectory, init=False, repr=False, compare=False
+    # A deferred one's working-directory line, worked out once per run. Only its instructions read and change it, in
+    # the run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload.
+    _loaded_working_directory: ClassVar[CapabilityState[LoadedWorkingDirectory]] = CapabilityState(
+        LoadedWorkingDirectory
     )
-    """A deferred one's working-directory line, worked out once per run."""
 
     def __post_init__(self) -> None:
         """Resolve the built-in denylist according to the selected policy."""
@@ -189,7 +202,7 @@ class Shell(AbstractCapability[AgentDepsT]):
         return DurableTraits(deferred_replay_patches=(_CLEAR_CWD_ON_DEACTIVATE_PATCH,))
 
     async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        self._wrapped = True
+        self._run_wrap(ctx).wrapped = True
         result = await handler()
         if self.persist_cwd and ctx.run_id is not None:
             # A cancelled worker may be replaced while the workflow is still active;
@@ -205,7 +218,7 @@ class Shell(AbstractCapability[AgentDepsT]):
         still need. It also removes it when the copy is unloaded mid-run. A run a durable engine recorded before this
         removes nothing here (see `_CLEAR_CWD_ON_DEACTIVATE_PATCH`), as it didn't then.
         """
-        if not self.persist_cwd or self._wrapped or ctx.run_id is None or ctx.run_error is not None:
+        if not self.persist_cwd or ctx.run_id is None or ctx.run_error is not None or self._run_wrap(ctx).wrapped:
             return
         if not await replay_patched(ctx, _CLEAR_CWD_ON_DEACTIVATE_PATCH):
             return
@@ -227,12 +240,8 @@ class Shell(AbstractCapability[AgentDepsT]):
         It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
-            # A shallow copy, not `replace`, which would run `__post_init__` again: the copy keeps the toolset durable
-            # execution registered, and only its working-directory line is the run's own.
-            run = copy.copy(self)
-            run._loaded_working_directory = LoadedWorkingDirectory()
-            run._wrapped = False
-            return run
+            # Its working-directory line is per-run capability state, so the run needs no copy of its own.
+            return self
         return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
@@ -240,7 +249,10 @@ class Shell(AbstractCapability[AgentDepsT]):
 
         Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
         """
-        return self._loaded_working_directory if self.defer_loading else None
+        return self._loaded_working_directory_line if self.defer_loading else None
+
+    async def _loaded_working_directory_line(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        return await self._loaded_working_directory(ctx)(ctx)
 
     def get_toolset(self) -> ShellToolset[AgentDepsT]:
         """The shell toolset, built once; its `for_run` gives each run a fresh copy."""

@@ -22,11 +22,19 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, new_class
 from typing import Any, ClassVar, Generic, Literal, LiteralString, TypeVar, cast, get_args, get_origin
 
 import pytest
-from pydantic import BaseModel, ConfigDict, PydanticUserError, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    PydanticUserError,
+    SerializationInfo,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+)
 
 from pydantic_ai import Agent, AgentRunResultEvent, RunContext, Tool, _enqueue, _framing, capture_run_messages
 from pydantic_ai._capability_parts import (
@@ -379,6 +387,147 @@ def test_a_redefinition_during_replay_keeps_the_registered_kind() -> None:
     finally:
         set_replay_isolation_guard(lambda: False)
         CAPABILITY_PART_TYPES.pop('test_replay.replayed', None)
+
+
+def _define_report_part(fields: dict[str, type], namespace: dict[str, object]) -> type[DataCapabilityPart[Any]]:
+    """Define `ReportPart` in this module with `fields`, as an edited class defined again would be.
+
+    `namespace` holds the rest of the class body: field defaults and serializers.
+    """
+
+    def body(class_namespace: dict[str, Any]) -> None:
+        class_namespace.update({'__module__': __name__, '__annotations__': dict(fields), **namespace})
+
+    cls: type[DataCapabilityPart[Any]] = new_class(
+        'ReportPart', (DataCapabilityPart,), {'namespace': 'test_redefined', 'tag': 'report'}, body
+    )
+    return dataclass(kw_only=True)(cls)
+
+
+def _report_part(cls: type[DataCapabilityPart[Any]], **fields: Any) -> DataCapabilityPart[Any]:
+    """An instance of a `ReportPart` defined by `_define_report_part`, whose fields no type checker can see."""
+    arguments: dict[str, Any] = {'content': 'x', 'source': OperatorSource(), **fields}
+    return cls(**arguments)
+
+
+def _note_serializer(transform: Callable[[str, SerializationInfo], str]) -> dict[str, object]:
+    """The class body entry giving a `ReportPart` a serializer for its `note` field."""
+
+    def serialize_note(self: object, value: str, info: SerializationInfo) -> str:
+        return transform(value, info)
+
+    return {'serialize_note': field_serializer('note')(serialize_note)}
+
+
+def _schema_built_now(late: bool) -> TypeAdapter[list[ModelMessage]] | None:
+    """With `late`, `ModelMessagesTypeAdapter` with its schema built now, before `ReportPart` is registered.
+
+    Its schema is built on first use, so without this it would be built with `ReportPart` already in the registry.
+    """
+    if not late:
+        return None
+    ModelMessagesTypeAdapter.json_schema()
+    return ModelMessagesTypeAdapter
+
+
+@pytest.mark.parametrize(
+    ('old_fields', 'new_fields', 'new_defaults', 'saved', 'loaded'),
+    [
+        pytest.param(
+            {'note': str},
+            {'note': str, 'count': int},
+            {'count': 0},
+            {'note': 'kept'},
+            {'note': 'kept', 'count': 0},
+            id='field-added',
+        ),
+        pytest.param(
+            {'note': str, 'gone': str},
+            {'note': str},
+            {},
+            {'note': 'kept', 'gone': 'also kept'},
+            {'note': 'kept'},
+            id='field-removed',
+        ),
+        pytest.param(
+            {'note': str, 'old_name': str},
+            {'note': str, 'new_name': str},
+            {'new_name': ''},
+            {'note': 'kept', 'old_name': 'renamed'},
+            {'note': 'kept', 'new_name': ''},
+            id='field-renamed',
+        ),
+    ],
+)
+@pytest.mark.parametrize('late', [True, False], ids=['registered-after-the-schema', 'registered-before-the-schema'])
+def test_a_part_made_before_its_class_was_redefined_with_other_fields_is_saved_as_it_is(
+    late: bool,
+    old_fields: dict[str, type],
+    new_fields: dict[str, type],
+    new_defaults: dict[str, object],
+    saved: dict[str, object],
+    loaded: dict[str, object],
+) -> None:
+    """A part whose class was defined again with other fields is saved with its own fields, and loads as the new class.
+
+    Before #19736, saving it rebuilt it as the new class by reading the new class's fields off it: a field the new
+    class added raised `AttributeError`, and one it removed was dropped from the saved history.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    built = _schema_built_now(late)
+    # A serializer that redacts the note when the caller asks, as for a client that mustn't see it.
+    redacting = _note_serializer(lambda value, info: '[redacted]' if info.context == {'redact': True} else value)
+    old_cls = _define_report_part(old_fields, redacting)
+    old = _report_part(old_cls, **{name: saved[name] for name in old_fields})
+    new_cls = _define_report_part(new_fields, new_defaults)
+    try:
+        assert CAPABILITY_PART_TYPES['test_redefined.report'] is new_cls
+        adapter = built or TypeAdapter(list[ModelMessage])
+        dumped = adapter.dump_python([ModelRequest(parts=[old])], mode='json')
+        part = dumped[0]['parts'][0]
+        assert part['kind'] == 'test_redefined.report'
+        assert {name: part[name] for name in part if name in {*old_fields, *new_fields}} == saved
+        redacted = adapter.dump_python([ModelRequest(parts=[old])], mode='json', context={'redact': True})
+        assert redacted[0]['parts'][0]['note'] == '[redacted]'
+
+        [request] = adapter.validate_python(dumped)
+        [reloaded] = request.parts
+        assert type(reloaded) is new_cls
+        assert {name: getattr(reloaded, name) for name in new_fields} == loaded
+    finally:
+        CAPABILITY_PART_TYPES.pop('test_redefined.report', None)
+
+
+@pytest.mark.parametrize('isolated', [False, True], ids=['redefined', 'replay-isolated'])
+@pytest.mark.parametrize('late', [True, False], ids=['registered-after-the-schema', 'registered-before-the-schema'])
+def test_a_part_whose_class_was_defined_again_with_the_same_fields_is_saved_as_the_registered_class(
+    late: bool, isolated: bool
+) -> None:
+    """A copy of the class with the same fields is saved as the registered class, as before #19736.
+
+    Redefined, as a re-run notebook cell does, the registered class is the newer one. In a durable engine's isolated
+    replay, such as Temporal's workflow sandbox, it stays the host's, and the replay's copy is saved as the host's.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    built = _schema_built_now(late)
+    # The copy marks its note, so the saved note shows which class serialized it: the registered one leaves it as is.
+    marking = _note_serializer(lambda value, info: f'copy: {value}')
+    first = _define_report_part({'note': str}, {} if isolated else marking)
+    if isolated:
+        set_replay_isolation_guard(lambda: True)
+    try:
+        second = _define_report_part({'note': str}, marking if isolated else {})
+        registered, copy = (first, second) if isolated else (second, first)
+        assert CAPABILITY_PART_TYPES['test_redefined.report'] is registered
+        adapter = built or TypeAdapter(list[ModelMessage])
+        dumped = adapter.dump_python([ModelRequest(parts=[_report_part(copy, note='kept')])], mode='json')
+        assert dumped[0]['parts'][0]['note'] == 'kept'
+        [request] = adapter.validate_python(dumped)
+        [reloaded] = request.parts
+        assert type(reloaded) is registered
+    finally:
+        set_replay_isolation_guard(lambda: False)
+        CAPABILITY_PART_TYPES.pop('test_redefined.report', None)
 
 
 def test_a_part_class_that_cant_be_built_fails_the_message_schema() -> None:
