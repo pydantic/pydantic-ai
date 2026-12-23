@@ -15,7 +15,7 @@ or with a focus, it declines to the chain.
 
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import AsyncExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -627,23 +627,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
             judge = await decision_model(self.host, self._models)
         except UserError as exc:  # Compaction keeps working without relevance compaction.
             self.host.warn(f'Relevance compaction is off: {exc}')
-        # Only a plain `claude-agent:NAME` reaches the Claude Agent SDK through the raw string today;
-        # profiles, pools and chains stay on it, exactly as core rejects them now.
-        if (name := self.settings.summarization_model) is not None:
-            with suppress(ValueError):
-                ref = parse_model(name)
-                if ref.provider == CLAUDE_AGENT_ACCOUNT and ref.profile is None:
-                    try:
-                        resolved = await self.host.resolve_model(name)
-                    except UserError as exc:  # Compaction keeps working without a summary.
-                        self.host.warn(f'Summarization is off: {exc}')
-                        self._summarization_off = True
-                    else:
-                        self._summarization_model = (
-                            await self._models.enter_async_context(resolved)
-                            if isinstance(resolved, Model)
-                            else resolved
-                        )
+        await self._resolve_summarizer()
         if judge is not None or self._summarization_model is not None or self._summarization_off:
             self.chain = build_chain(
                 self.settings,
@@ -653,6 +637,31 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 summarization_capabilities=self._recorder,
                 judge_capabilities=self._recorder,
             )
+
+    async def _resolve_summarizer(self) -> None:
+        """Resolve a plain `claude-agent:` summarization model through the host's resolver.
+
+        Only that name reaches the Claude Agent SDK through the raw string: `infer_model` rejects
+        profile (`provider@profile:model`), pool (`provider@*:model`) and `chain:` names with
+        `Unknown model`, so those stay raw strings.
+        """
+        if self.settings.strategy != 'summarization' or (name := self.settings.summarization_model) is None:
+            return
+        try:
+            ref = parse_model(name)
+        except ValueError:
+            return
+        if ref.provider != CLAUDE_AGENT_ACCOUNT or ref.profile is not None:
+            return
+        try:
+            resolved = await self.host.resolve_model(name)
+        except UserError as exc:  # Compaction keeps working without a summary.
+            self.host.warn(f'Summarization is off: {exc}')
+            self._summarization_off = True
+            return
+        self._summarization_model = (
+            await self._models.enter_async_context(resolved) if isinstance(resolved, Model) else resolved
+        )
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         reset = self.settings.strategy == 'reset'
