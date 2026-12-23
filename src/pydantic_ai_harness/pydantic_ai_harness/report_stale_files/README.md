@@ -90,6 +90,10 @@ remote workspace each is a round trip, and on a backend without native `realpath
 with the defaults a remote sandbox can pay up to 300 sequential round trips per request. `max_checked_bytes` bounds
 the bytes read; lower `max_tracked_files` if requests slow down.
 
+Two `ReportStaleFiles` on one agent share the default `id` `'report_stale_files'` and combine into one, so each notice is
+sent once; an option both set takes the later value. A `ReportStaleFiles` passed to a run replaces the agent's. To keep
+two apart, give one its own `id`.
+
 ## Scope
 
 - Records are kept in process memory, per conversation. They are held on the instance the agent was built

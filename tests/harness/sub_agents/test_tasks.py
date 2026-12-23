@@ -1331,6 +1331,41 @@ async def test_the_task_index_is_created_owner_only(tmp_path: Path) -> None:
     assert S_IMODE((tmp_path / '.index').stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
+async def test_task_files_and_their_directory_are_created_owner_only(tmp_path: Path) -> None:
+    """A task file holds the child's whole history, so only its owner can read it, like the index."""
+    directory = tmp_path / 'tasks'
+    record = settled_task('a' * 32)
+    async with DelegationTasks(directory=directory).opened() as owner:
+        assert await owner.restore(record)
+    assert S_IMODE(directory.stat().st_mode) == 0o700
+    assert S_IMODE((directory / f'{record.id}.json').stat().st_mode) == 0o600
+
+
+async def test_a_task_saves_through_a_temporary_file_of_its_own(tmp_path: Path) -> None:
+    """Another writer's temporary file, here one left at the old fixed name, doesn't block or collide with a save."""
+    record = settled_task('a' * 32)
+    (tmp_path / f'{record.id}.tmp').mkdir()
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        assert await owner.restore(record)
+    assert TASK.validate_json((tmp_path / f'{record.id}.json').read_bytes()).output == record.output
+    assert sorted(path.name for path in tmp_path.iterdir() if path.suffix == '.tmp') == [f'{record.id}.tmp']
+
+
+async def test_a_failed_save_removes_its_temporary_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(self: Path, target: Path) -> Path:
+        raise OSError('disk full')
+
+    record = settled_task('a' * 32)
+    async with DelegationTasks(directory=tmp_path).opened() as owner:
+        monkeypatch.setattr(Path, 'replace', refuse)
+        with pytest.raises(OSError, match='disk full'):
+            await owner.restore(record)
+        monkeypatch.undo()
+        assert [path.name for path in tmp_path.iterdir() if path.suffix == '.tmp'] == []
+        assert not (tmp_path / f'{record.id}.json').exists()
+
+
 async def test_a_task_an_owner_saves_is_indexed(tmp_path: Path) -> None:
     record = settled_task('a' * 32)
     owner = DelegationTasks(directory=tmp_path)
