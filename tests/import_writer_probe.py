@@ -64,21 +64,28 @@ class _LoadFinder:
             phase = os.environ.get('PYTEST_CURRENT_TEST', 'outside a test')
             if ident == _main_ident:
                 # A GC finalizer importing inline during `SysModulesSnapshot.restore`'s scan lands mid-scan on
-                # this thread, so note main-thread loads only under that scan: the first `pytester` frame on the
-                # stack must be a `restore` frame. Other `pytester` frames (every import inside an inner
-                # `runpytest_inprocess` session) would fill the buffer and push out the off-main-thread loads.
+                # this thread, so note main-thread loads only under that scan. The scan iterates in a generator
+                # expression under `restore`, so the first `pytester` frame on the stack is rarely `restore`
+                # itself: walk the contiguous `pytester` run and buffer if any frame in it is a `restore` frame.
+                # Loads under other `pytester` frames (every import inside an inner `runpytest_inprocess`
+                # session) would fill the buffer and push out the off-main-thread loads.
                 calling: list[tuple[str, int, str]] = []
                 frame = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]
+                in_pytester_run = False
+                under_restore = False
                 while frame is not None:
                     filename = frame.f_code.co_filename.replace('\\', '/')
                     if filename.endswith('_pytest/pytester.py'):
-                        if frame.f_code.co_name == 'restore':
-                            calling.reverse()
-                            _loads.append((time.monotonic(), phase, fullname, 'main thread', tuple(calling)))
+                        in_pytester_run = True
+                        under_restore = under_restore or frame.f_code.co_name == 'restore'
+                    elif in_pytester_run:
                         break
-                    if not _is_bootstrap(frame):
+                    elif not _is_bootstrap(frame):
                         calling.append((filename, frame.f_lineno, frame.f_code.co_name))
                     frame = frame.f_back
+                if under_restore:
+                    calling.reverse()
+                    _loads.append((time.monotonic(), phase, fullname, 'main thread', tuple(calling)))
             else:
                 names = {thread.ident: thread.name for thread in threading.enumerate()}
                 calling = []

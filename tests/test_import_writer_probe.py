@@ -21,6 +21,7 @@ from pathlib import Path
 from types import FrameType, ModuleType
 
 import pytest
+from _pytest.pytester import SysModulesSnapshot
 
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -72,8 +73,6 @@ def _scan_raiser(tmp_path: Path) -> ModuleType:
         "    raise RuntimeError('a different runtime error')\n"
         'def raise_value():\n'
         "    raise ValueError('dictionary keys changed during iteration')\n"
-        'def restore(importer):\n'
-        '    return importer()\n'
         'def runpytest_inprocess(importer):\n'
         '    return importer()\n',
         encoding='utf-8',
@@ -116,28 +115,34 @@ def test_the_finder_notes_only_off_main_thread_loads(tmp_path: Path, monkeypatch
 def test_the_finder_notes_main_thread_loads_under_pytester(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, pytester: pytest.Pytester
 ) -> None:
-    """A main-thread load under a `pytester.restore` frame (a GC finalizer importing mid-scan) is buffered and recorded.
+    """The real `SysModulesSnapshot.restore` scan, with a preserve callback that imports mid-scan, records the load.
 
-    The main-thread load outside any `pytester` frame is covered by `test_the_finder_notes_only_off_main_thread_loads`.
+    The callback's import inserts into `sys.modules` while `restore` iterates it, so `restore` raises the
+    flake's own error before it clears anything. The main-thread load outside any `pytester` frame is covered
+    by `test_the_finder_notes_only_off_main_thread_loads`.
     """
     config = pytester.parseconfig()
     probe.pytest_configure(config)
     monkeypatch.setattr(sys, 'path', [str(tmp_path), *sys.path])
     _generated_module(tmp_path, 'probe_main_guarded_module')
 
-    def import_as_finalizer() -> None:
+    def preserve_importing(key: str) -> bool:
         importlib.import_module('probe_main_guarded_module')
+        return True
 
     try:
-        _scan_raiser(tmp_path).restore(import_as_finalizer)
+        snapshot = SysModulesSnapshot(preserve_importing)
+        with pytest.raises(RuntimeError, match='dictionary changed size during iteration'):
+            snapshot.restore()
         [entry] = [item for item in probe._loads if item[2] == 'probe_main_guarded_module']  # pyright: ignore[reportPrivateUsage]
         assert entry[3] == 'main thread'
-        assert [frame[2] for frame in entry[4]] == ['import_as_finalizer', 'import_module']
+        assert [frame[2] for frame in entry[4]] == ['preserve_importing', 'import_module']
         _report(request.node, _scan_raiser(tmp_path).raise_keys_changed)
         [record] = probe._records_directory.records(config)  # pyright: ignore[reportPrivateUsage]
         assert '`main thread` started loading `probe_main_guarded_module`' in record
-        assert 'in import_as_finalizer' in record
+        assert 'in preserve_importing' in record
     finally:
+        sys.modules.pop('probe_main_guarded_module', None)
         probe.pytest_unconfigure(config)
 
 
