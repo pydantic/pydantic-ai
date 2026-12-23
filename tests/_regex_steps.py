@@ -430,7 +430,7 @@ class StepCounter:
             return possessive
         return lambda position, then: iterate(position, then, 0)
 
-    def _ambiguous_repeat(self, nodes: list[Node], flags: int) -> str | None:
+    def ambiguous_repeat(self, nodes: list[Node], flags: int) -> str | None:
         """A generated string an unbounded repeat's body matches in more than one way, or `None` if there is none."""
         literals: set[str] = set()
         _literal_characters(nodes, flags, literals)
@@ -676,7 +676,7 @@ def linearity_failure(pattern: str, flags: int, method: Method = 'scan') -> str 
     reading, so its body's other readings are never tried -- whose body matches one generated string in more than
     one way is refused outright, naming that string. Pumping cannot bound such a body, because each wrong split
     branches again at the next repeat. The search is capped, at `_AMBIGUOUS_SAMPLES` strings per body and
-    `_AMBIGUOUS_STEPS` steps per count, so a body ambiguous only across iterations, or only on a string the
+    `_AMBIGUOUS_STEPS` steps per generated string, so a body ambiguous only across iterations, or only on a string the
     generator does not produce, is not refused; the pumping below is the only check on those.
 
     Each pump unit is repeated into an input long enough to read past every bounded part of a match attempt, then
@@ -690,7 +690,7 @@ def linearity_failure(pattern: str, flags: int, method: Method = 'scan') -> str 
     """
     counter = StepCounter(pattern, flags)
     nodes, pattern_flags = parse(pattern, flags)
-    if (ambiguous := counter._ambiguous_repeat(nodes, pattern_flags)) is not None:  # pyright: ignore[reportPrivateUsage]
+    if (ambiguous := counter.ambiguous_repeat(nodes, pattern_flags)) is not None:
         return f'repeat body matches {ambiguous!r} in more than one way'
     compiled = re.compile(pattern, flags)
     calls: dict[Method, tuple[Callable[[str, int], Scan], Callable[[str], list[tuple[int, int]]]]] = {
