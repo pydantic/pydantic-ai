@@ -265,7 +265,7 @@ def test_released_panel_bounds_repaints_for_a_growing_line() -> None:
     assert screen.terminal.tell() - start < 3 * first_half
     screen.write('\n')
     screen.surface.restore()
-    assert screen.terminal.getvalue().split(LEAVE)[-1].count(''.join(chunks)) == 1
+    assert [*screen.terminal.history, *screen.lines()] == [*chunks, '']
 
 
 def test_released_panel_shows_command_output_without_editor_rows() -> None:
