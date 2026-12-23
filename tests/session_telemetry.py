@@ -36,6 +36,7 @@ PROC_SELF = '/proc/self'
 _WORKER_OUTPUT_KEY = 'session_telemetry'
 _FIXTURES_SHOWN = 15
 _MODULES_SHOWN = 10
+_SHOWN_GAP_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -226,7 +227,8 @@ class SessionTelemetry:
 
     def pytest_fixture_post_finalizer(self, fixturedef: pytest.FixtureDef[object]) -> None:
         """Fixtures are torn down one after another, so each took the time since the one before it was done."""
-        # A parametrized shared fixture is torn down in the setup of the test that needs its next value.
+        # A parametrized shared fixture is torn down in the setup of the test that needs its next value. No hook marks the
+        # start of that teardown, so it only counts towards the setup phase.
         if self._teardown_mark is None:
             return
         now = perf_counter()
@@ -264,7 +266,10 @@ class SessionTelemetry:
         if info['generation'] != 2:
             return
         if phase == 'start':
-            self._previous = _snapshot()
+            now = _snapshot()
+            if now.wall - self._previous.wall >= _SHOWN_GAP_SECONDS:
+                self._announce(self._add_phase('other work before a collection', self._previous, now))
+            self._previous = now
         else:
             name = f'full collection of {info["collected"]} objects'
             self._announce(self._add_phase(name, self._previous, _snapshot()))
