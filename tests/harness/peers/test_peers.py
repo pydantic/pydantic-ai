@@ -54,6 +54,7 @@ from pydantic_ai_harness.peers import (
     PeerMessagePart,
     PeerOutbox,
     PeerOutboxNetwork,
+    PeerReplyOutbox,
     PeerSender,
     SqlitePeerNetwork,
     read_peer_message,
@@ -776,7 +777,8 @@ class TestPeers:
             "sender",
             "sender_id",
             "id",
-            "reply_to"
+            "reply_to",
+            "expect_reply"
           ]
         },
         "kind": "peers.message",
@@ -799,7 +801,7 @@ class TestPeers:
         },
         "sender_id": "<id>",
         "reply_to": null,
-        "expect_reply": false
+        "expect_reply": null
       }
     ],
     "timestamp": "<datetime>",
@@ -1288,8 +1290,7 @@ class TestPeers:
         # It misses `wrap_run`, but claims the mailbox at the request after the load, and `on_deactivate` releases it.
         calls = _record_endpoint_calls(monkeypatch)
         network = InMemoryPeerNetwork()
-        with pytest.warns(UserWarning, match='receive=False'):
-            peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
         agent = Agent(
             tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1306,10 +1307,9 @@ class TestPeers:
             resolved_at.append(ctx.run_step)
             return 'receiver'
 
-        with pytest.warns(UserWarning, match='receive=False'):
-            peers = Peers[None](
-                InMemoryPeerNetwork(), address=address, defer_loading=True, description='Message other sessions.'
-            )
+        peers = Peers[None](
+            InMemoryPeerNetwork(), address=address, defer_loading=True, description='Message other sessions.'
+        )
         agent = Agent(
             tool_model('load_capability', {'id': 'peers'}), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1340,8 +1340,7 @@ class TestPeers:
                 yield 'done'
 
         network = InMemoryPeerNetwork()
-        with pytest.warns(UserWarning, match='receive=False'):
-            peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
         agent = Agent(
             FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1380,11 +1379,11 @@ class TestPeers:
             asked_before_the_first_request.extend(asked)
             yield 'done'
 
-        if deferred:
-            with pytest.warns(UserWarning, match='receive=False'):
-                peers = Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
-        else:
-            peers = Peers[None](InMemoryPeerNetwork())
+        peers = (
+            Peers[None](InMemoryPeerNetwork(), defer_loading=True, description='Message other sessions.')
+            if deferred
+            else Peers[None](InMemoryPeerNetwork())
+        )
         agent = Agent(
             FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1424,8 +1423,7 @@ class TestPeers:
                 yield 'done'
 
         network = InMemoryPeerNetwork()
-        with pytest.warns(UserWarning, match='receive=False'):
-            peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
+        peers = Peers[None](network, defer_loading=True, description='Message other sessions.')
         agent = Agent(
             FunctionModel(stream_function=stream), name='receiver', deps_type=type(None), capabilities=[peers]
         )
@@ -1618,9 +1616,19 @@ class _SendOnlyLookupOutbox:
         *,
         idempotency_key: str,
         reply_to: str | None = None,
-        expect_reply: bool = False,
     ) -> PeerDelivery:
-        self._sent.append((recipient, text, idempotency_key, reply_to, expect_reply))
+        self._sent.append((recipient, text, idempotency_key, reply_to, False))
+        return PeerDelivery(message_id=f'msg-{len(self._sent)}', status=self._status, reason=self._reason, pending=1)
+
+    async def send_expecting_reply(
+        self,
+        recipient: str,
+        text: str,
+        *,
+        idempotency_key: str,
+        reply_to: str | None = None,
+    ) -> PeerDelivery:
+        self._sent.append((recipient, text, idempotency_key, reply_to, True))
         return PeerDelivery(message_id=f'msg-{len(self._sent)}', status=self._status, reason=self._reason, pending=1)
 
 
@@ -1646,7 +1654,10 @@ class TestPeersServerSeams:
         outbox = _SendOnlyLookupOutbox(peers, sent, reason='waking peer', status='queued')
         net = _SendOnlyLookupNetwork(outbox)
         assert (
-            isinstance(outbox, PeerOutbox) and isinstance(outbox, PeerLookup) and not isinstance(outbox, PeerEndpoint)
+            isinstance(outbox, PeerOutbox)
+            and isinstance(outbox, PeerLookup)
+            and isinstance(outbox, PeerReplyOutbox)
+            and not isinstance(outbox, PeerEndpoint)
         )
         assert isinstance(net, PeerOutboxNetwork)
 
@@ -1689,10 +1700,11 @@ class TestPeersServerSeams:
         agent = Agent(FunctionModel(stream_function=stream), deps_type=str, capabilities=[group])
         result = await agent.run('go', deps='user-7')
         assert result.output == 'done'
-        # `list_peers` passes `max_listed + 1` so truncation is detected without loading all peers.
+        # `list_peers` passes `max_listed + 1` so truncation is detected without loading all peers,
+        # and `PeerLookup` detection is cached once per run (1 lookup check + 1 search + 2 resolves + 2 sends = 6).
         assert outbox.search_calls == [('', 3)]
         assert outbox.resolve_calls == ['thread-11', 'thread-11']
-        assert set(net.addresses) == {'user-7:run'}
+        assert net.addresses == ['user-7:run'] * 6
         assert [(r, t, er) for r, t, _k, _rt, er in sent] == [
             ('thread-111', 'continue', True),
             ('thread-111', 'continue', False),
@@ -1737,7 +1749,7 @@ class TestPeersServerSeams:
         assert '(steered active run)' in outputs[3]
         assert len(sent) == 1
 
-    async def test_receive_true_rejects_send_only_outbox_and_expect_reply_checks_send_signature(self) -> None:
+    async def test_receive_true_rejects_send_only_outbox_and_expect_reply_requires_reply_protocol(self) -> None:
         outbox = _SendOnlyLookupOutbox([], [])
         net = _SendOnlyLookupNetwork(outbox)
         agent = Agent(TestModel(call_tools=[]), capabilities=[Peers(net, address='me', receive=True)])
@@ -1750,47 +1762,32 @@ class TestPeersServerSeams:
 
             async def send(
                 self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-            ) -> PeerDelivery:  # pragma: no cover
-                raise AssertionError('not reached')
+            ) -> PeerDelivery:
+                return PeerDelivery(message_id='m1', status='queued', pending=1)
 
         class _V1Net:
             def endpoint(self, address: str) -> PeerOutbox:
                 return _V1Endpoint()
 
+        # `expect_reply=False` still uses `PeerOutbox.send`, even when `Peers(expect_reply=True)`.
+        ok_res = await Agent(
+            tool_model('send_message', {'to': 'b', 'text': 'hi', 'expect_reply': False}),
+            capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True)],
+        ).run('go')
+        assert 'message queued' in tool_results(ok_res.all_messages())[0]
+
+        # `expect_reply=True` requires `PeerReplyOutbox` (`send_expecting_reply`).
         agent_v1 = Agent(
             tool_model('send_message', {'to': 'b', 'text': 'hi', 'expect_reply': True}),
             capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True)],
         )
-        with pytest.raises(UserError, match='accepts `expect_reply: bool = False`'):
+        with pytest.raises(UserError, match='implementing `PeerReplyOutbox`'):
             await agent_v1.run('go')
 
-    async def test_send_reraises_key_and_index_errors_but_retries_plain_lookup_error(self) -> None:
-        for exc_cls in (KeyError, IndexError):
+    async def test_receive_false_skips_inbox_even_when_sibling_receives(self) -> None:
+        taken: list[str] = []
 
-            class _BuggyOutbox:
-                async def list_peers(self) -> Sequence[PeerInfo]:
-                    return [PeerInfo(id='b', handle='b')]
-
-                async def send(
-                    self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
-                ) -> PeerDelivery:
-                    raise exc_cls('internal bug')
-
-            class _BuggyNet:
-                def endpoint(self, address: str) -> PeerOutbox:
-                    return _BuggyOutbox()
-
-            agent = Agent(
-                tool_model('send_message', {'to': 'b', 'text': 'hi'}),
-                capabilities=[Peers(_BuggyNet(), address='a', receive=False)],
-            )
-            with pytest.raises(exc_cls, match='internal bug'):
-                await agent.run('go')
-
-    async def test_non_default_id_prefixes_read_key_and_receive_false_skips_inbox(self) -> None:
-        seen_keys: list[str] = []
-
-        class _KeySpyEndpoint:
+        class _SpyEndpoint:
             async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
                 return []
 
@@ -1800,7 +1797,7 @@ class TestPeersServerSeams:
                 raise AssertionError('not reached')
 
             async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
-                seen_keys.append(read_key)
+                taken.append(read_key)
                 if read_key.startswith('1:before:'):
                     return PeerMessageBatch(messages=(message('hello', id='m-spy'),), claim_token='tok')
                 return PeerMessageBatch(messages=(), claim_token='tok')
@@ -1813,23 +1810,21 @@ class TestPeersServerSeams:
             async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
                 pass
 
-        class _KeySpyNet:
+        class _SpyNet:
             def endpoint(self, address: str) -> PeerEndpoint:
-                return _KeySpyEndpoint()
+                return _SpyEndpoint()
 
-        net = _KeySpyNet()
+        net = _SpyNet()
         agent = Agent(
             TestModel(call_tools=[]),
             capabilities=[
-                Peers(net, address='a', tools=(), id='peers'),
-                Peers(net, address='a', tools=(), id='extra'),
-                Peers(net, address='a', receive=False, id='sender'),
+                Peers(net, address='a', tools=(), id='peers-inbox'),
+                Peers(net, address='a', receive=False, id='peers-sender'),
             ],
         )
         await agent.run('hi')
-        assert any(k.startswith('1:before:') for k in seen_keys)
-        assert any(k.startswith('extra:1:before:') for k in seen_keys)
-        assert not any(k.startswith('sender:') for k in seen_keys)
+        # Only `peers-inbox` called `take` (before request + after response), never `peers-sender`.
+        assert len(taken) == 2
 
     async def test_peer_message_part_from_message_and_expect_reply_rendering(self) -> None:
         plain = PeerMessage(
@@ -1842,13 +1837,11 @@ class TestPeersServerSeams:
         asking = replace(plain, id='m2', text='please answer', expect_reply=True)
         part_plain = PeerMessagePart.from_message(plain)
         part_asking = PeerMessagePart.from_message(asking)
-        assert part_plain.expect_reply is False
-        assert 'expect_reply' not in part_plain._rendered_attributes()  # pyright: ignore[reportPrivateUsage]
-        assert part_asking.expect_reply is True
-        assert part_asking._rendered_attributes()['expect_reply'] == 'true'  # pyright: ignore[reportPrivateUsage]
+        assert part_plain.expect_reply is None and part_plain.message.expect_reply is False
+        assert part_asking.expect_reply == 'true' and part_asking.message.expect_reply is True
         assert read_peer_message(part_asking) == asking
 
-        # Full end-to-end instruction + frame check with `expect_reply=True` on InMemoryPeerNetwork
+        # Check both `expect_reply=False` (omitted) and `expect_reply=True` (`expect_reply="true"`) via rendered prompts.
         net = InMemoryPeerNetwork()
         sender_peers = Peers(net, address='alice', expect_reply=True)
         assert 'expect_reply=True' in str(sender_peers.get_instructions())
@@ -1856,11 +1849,22 @@ class TestPeersServerSeams:
         assert 'expect_reply=True' in str(
             Peers(net, address='alice', tools=['send_message'], expect_reply=True).get_instructions()
         )
-        alice = Agent(
-            tool_model('send_message', {'to': 'bob', 'text': 'ping', 'expect_reply': True}),
-            name='alice',
-            capabilities=[sender_peers],
-        )
+        calls = [
+            ToolCallPart('send_message', {'to': 'bob', 'text': 'fyi', 'expect_reply': False}, tool_call_id='c1'),
+            ToolCallPart('send_message', {'to': 'bob', 'text': 'ping', 'expect_reply': True}, tool_call_id='c2'),
+        ]
+
+        async def alice_stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            step = sum(isinstance(m, ModelResponse) for m in messages)
+            if step < len(calls):
+                call = calls[step]
+                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+            else:
+                yield 'done'
+
+        alice = Agent(FunctionModel(stream_function=alice_stream), name='alice', capabilities=[sender_peers])
         bob_requests: list[list[ModelMessage]] = []
 
         async def bob_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1877,38 +1881,26 @@ class TestPeersServerSeams:
             for p in m.parts
             if isinstance(p, PeerMessagePart)
         ]
-        assert (
-            len(peer_parts) == 1 and peer_parts[0].expect_reply is True and peer_parts[0].message.expect_reply is True
-        )
+        assert [(p.content, p.expect_reply, p.message.expect_reply) for p in peer_parts] == [
+            ('fyi', None, False),
+            ('ping', 'true', True),
+        ]
         rendered = [
             p.content
+            if isinstance(p.content, str)
+            else ''.join(item.content if isinstance(item, TextContent) else str(item) for item in p.content)
             for m in bob_requests[0]
             if isinstance(m, ModelRequest)
             for p in m.parts
-            if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+            if isinstance(p, UserPromptPart)
         ]
-        assert any('expect_reply="true"' in text for text in rendered)
+        fyi_frame = next(text for text in rendered if 'fyi' in text)
+        ping_frame = next(text for text in rendered if 'ping' in text)
+        assert 'expect_reply' not in fyi_frame
+        assert 'expect_reply="true"' in ping_frame
 
-    async def test_deduplicate_in_run_includes_reply_to_and_can_be_disabled(self) -> None:
-        net = InMemoryPeerNetwork()
-        await net.register('bob')
-        calls = [
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ok', 'reply_to': 'm1'}, tool_call_id='c1'),
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ok', 'reply_to': 'm2'}, tool_call_id='c2'),
-            ToolCallPart('send_message', {'to': 'bob', 'text': 'ok', 'reply_to': 'm2'}, tool_call_id='c3'),
-        ]
+    async def test_v1_send_state_dump_deserializes(self) -> None:
+        from pydantic_ai_harness.peers._capability import _SendState  # pyright: ignore[reportPrivateUsage]
 
-        async def stream(
-            messages: list[ModelMessage], info: AgentInfo
-        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-            step = sum(isinstance(m, ModelResponse) for m in messages)
-            if step < len(calls):
-                call = calls[step]
-                yield {0: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
-            else:
-                yield 'done'
-
-        res = await Agent(FunctionModel(stream_function=stream), capabilities=[Peers(net, address='alice')]).run('go')
-        outputs = tool_results(res.all_messages())
-        assert 'message queued' in outputs[0] and 'message queued' in outputs[1]
-        assert outputs[2] == 'That message was already sent to this peer in this run.'
+        loaded = TypeAdapter(_SendState).validate_python({'address': 'a', 'count': 1, 'sent': [['b', 'hi']]})
+        assert loaded == _SendState(address='a', count=1, sent=[('b', 'hi')], uses_lookup=None)

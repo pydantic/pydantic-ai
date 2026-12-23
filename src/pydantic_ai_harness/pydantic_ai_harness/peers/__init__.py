@@ -17,6 +17,7 @@ from pydantic_ai_harness.peers._types import (
     PeerNetwork,
     PeerOutbox,
     PeerOutboxNetwork,
+    PeerReplyOutbox,
     PeerSender,
     PeerStatus,
 )
@@ -37,6 +38,7 @@ __all__ = [
     'PeerNetwork',
     'PeerOutbox',
     'PeerOutboxNetwork',
+    'PeerReplyOutbox',
     'PeerSender',
     'PeerStatus',
     'Peers',

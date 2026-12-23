@@ -88,6 +88,11 @@ class _InMemoryEndpoint:
             expect_reply=expect_reply,
         )
 
+    async def send_expecting_reply(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        return await self.send(recipient, text, idempotency_key=idempotency_key, reply_to=reply_to, expect_reply=True)
+
     async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
         return await self.network._take(self.address, run_id, read_key=read_key, limit=limit)  # pyright: ignore[reportPrivateUsage]
 

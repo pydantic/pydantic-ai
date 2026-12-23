@@ -195,8 +195,7 @@ async def test_a_copy_loaded_mid_run_keeps_its_claim_through_an_eviction() -> No
         yield 'unreachable'  # pragma: no cover
 
     # Receive-only, as the eviction test below: the claim is what's under test.
-    with pytest.warns(UserWarning, match='receive=False'):
-        peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
+    peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
     agent = Agent(
         FunctionModel(stream_function=stream), name='bob', capabilities=[peers, _HatchetLikeEvictingDurability()]
     )

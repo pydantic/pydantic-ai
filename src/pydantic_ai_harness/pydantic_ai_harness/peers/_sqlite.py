@@ -228,6 +228,11 @@ class _SqliteEndpoint:
             expect_reply,
         )
 
+    async def send_expecting_reply(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        return await self.send(recipient, text, idempotency_key=idempotency_key, reply_to=reply_to, expect_reply=True)
+
     async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
         return await run_sync(self.network._take_sync, self.address, run_id, read_key, limit)  # pyright: ignore[reportPrivateUsage]
 
@@ -301,7 +306,9 @@ class SqlitePeerNetwork:
                     try:
                         conn.execute('ALTER TABLE peer_messages ADD COLUMN expect_reply INTEGER NOT NULL DEFAULT 0')
                     except sqlite3.OperationalError:  # pragma: no cover
-                        pass
+                        cols = {str(r['name']) for r in conn.execute('PRAGMA table_info(peer_messages)').fetchall()}
+                        if 'expect_reply' not in cols:
+                            raise
                 if version == 0:
                     conn.execute('PRAGMA user_version=1')
                 _chmod_sidecars(self._path)

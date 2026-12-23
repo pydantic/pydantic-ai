@@ -39,6 +39,7 @@ from pydantic_ai_harness.peers import (
     PeerInfo,
     PeerMessagePart,
     PeerNetwork,
+    PeerReplyOutbox,
     Peers,
     PeerSender,
     SqlitePeerNetwork,
@@ -1002,8 +1003,7 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
         Peers(sqlite_net, tools=['unknown_tool'])
     with pytest.raises(UserError, match='requires at least one tool'):
         Peers(sqlite_net, tools=(), receive=False)
-    with pytest.warns(UserWarning, match='receive=False'):
-        assert Peers(sqlite_net, defer_loading=True).defer_loading is True
+    assert Peers(sqlite_net, defer_loading=True).defer_loading is True
     assert Peers(sqlite_net, receive=False, defer_loading=True).defer_loading is True
     with pytest.raises(UserError, match='resolver returned an empty address'):
         agent = Agent(
@@ -1325,7 +1325,9 @@ async def test_sqlite_migrates_v1_schema_for_expect_reply(tmp_path: Path) -> Non
         expect_reply=True,
     )
     await net.register('alice')
-    await net.endpoint('alice').send('bob', 'from send', idempotency_key='k3', expect_reply=True)  # pyright: ignore[reportCallIssue]
+    ep = net.endpoint('alice')
+    assert isinstance(ep, PeerReplyOutbox)
+    await ep.send_expecting_reply('bob', 'from send', idempotency_key='k3')
     pending = await net.list_pending('bob')
     assert [(m.text, m.expect_reply) for m in pending] == [
         ('legacy', False),

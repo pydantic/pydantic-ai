@@ -124,10 +124,25 @@ class PeerOutbox(Protocol):
         second message. `Peers` passes `run_id:run_step:tool_call_id` of the tool call that sends it.
         Return the recipient's result. Raise `LookupError` if the recipient has disappeared.
 
-        Hosts that enable `Peers(..., expect_reply=True)` also accept `expect_reply: bool = False`
-        as a keyword argument on `send`. Hosts that wake idle recipients should commit any wake
-        signal atomically with the message write so crashes cannot drop a wakeup.
+        Hosts that enable `Peers(..., expect_reply=True)` also implement `PeerReplyOutbox`. Hosts
+        that wake idle recipients should commit any wake signal atomically with the message write
+        so crashes cannot drop a wakeup.
         """
+        ...
+
+
+@runtime_checkable
+class PeerReplyOutbox(Protocol):
+    """Optional send protocol implemented alongside `PeerOutbox` or `PeerEndpoint` for `Peers(expect_reply=True)`.
+
+    Defined as its own method so `isinstance` checks work accurately at runtime and `PeerOutbox.send`
+    keeps its v1.0.0 signature unchanged.
+    """
+
+    async def send_expecting_reply(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        """Deliver a message with `expect_reply=True` so the recipient knows an async reply is requested."""
         ...
 
 
