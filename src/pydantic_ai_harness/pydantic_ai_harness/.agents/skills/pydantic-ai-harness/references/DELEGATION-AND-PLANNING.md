@@ -310,6 +310,10 @@ orchestrator = Agent(
   it before ending (a `DeferredToolRequests` pause too), and an output tool call made while they run doesn't end
   the run: it's refused with a free retry until their reports arrive. A top-level run of an app-bound owner only
   lists it as `'detach'` work. A task waiting for an answer is only listed, so an unanswered question doesn't hold the run.
+- Under an owner (task control, or a bound `DelegationTasks`), a failed task comes back as `Task <id> (failed): ...`,
+  so the error rules above don't apply: `contain_errors`, `max_retries` and `on_model_error='retry'` don't come
+  into play, and a `UserError` fails the task. A foreground task's shared `UsageLimitExceeded` still stops the
+  delegating run.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
   are opt-in.
 - Every step is a `SubAgentMessageEvent` capability event (`TaskAssignedEvent`, `TaskQuestionAskedEvent`,
