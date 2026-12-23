@@ -587,7 +587,10 @@ CASES: dict[str, CapabilityCase] = {
         calls=CALLS['Memory'],
         durable_steps=DurableSteps(
             requests=('memory.write',),
+            # `Memory` asks its snapshot load's replay patch as the run starts, which engines that record a patch
+            # answer as a step list first.
             dbos=(
+                'DBOS.patch-pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'capability__memory.write_memory',
                 'capability__memory.read_memory',
@@ -603,6 +606,7 @@ CASES: dict[str, CapabilityCase] = {
                 'Call Tool: delete_memory',
             ),
             aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -610,6 +614,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__memory.call_tool:delete_memory',
             ),
             absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
@@ -617,6 +622,7 @@ CASES: dict[str, CapabilityCase] = {
                 'function_toolset__memory.call_tool:delete_memory',
             ),
             pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness:memory_state_load',
                 'capability__memory.load_snapshot',
                 'function_toolset__memory.call_tool:write_memory',
                 'function_toolset__memory.call_tool:read_memory',
