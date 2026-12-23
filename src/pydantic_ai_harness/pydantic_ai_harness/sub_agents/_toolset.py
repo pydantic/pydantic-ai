@@ -30,6 +30,7 @@ from pydantic_ai.capabilities import (
     AbstractCapability,
     AgentCapability,
     AgentNode,
+    CapabilityOrdering,
     DurableTraits,
     HookTimeoutError,
     NodeResult,
@@ -50,7 +51,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
-from pydantic_ai.framing import close_tag, open_tag, register_tag
+from pydantic_ai.framing import close_tag, open_tag
 from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
@@ -82,6 +83,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
+from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._standalone_toolset import recording_ctx
@@ -91,6 +93,7 @@ from pydantic_ai_harness._sub_agent_output import (
     resumable_output_reason,
     unresumable_output_message,
 )
+from pydantic_ai_harness._task_report import PARTIAL_OUTPUT_TAG
 from pydantic_ai_harness._tool_names import tool_name_exposes
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import run_with_count_tokens_fallback
@@ -176,8 +179,6 @@ DEFAULT_MAX_DEPTH = 3
 PLAIN_DELEGATION_PATCH = 'pydantic_ai_harness.sub_agents.plain_delegation_in_unit'
 """The replay patch that runs a plain delegation in a durable unit of its own on an engine that runs function tools
 in workflow code, so recovering the run reuses its result instead of sending the delegate's requests again."""
-
-_PARTIAL_OUTPUT_TAG = register_tag('partial_output')
 
 _depth: ContextVar[int] = ContextVar('pydantic_ai_harness.sub_agents.depth', default=1)
 """How deep in a delegation tree the current run is, counting the top-level run as 1.
@@ -323,6 +324,55 @@ class _ParentLimits(AbstractCapability[Any]):
 def _check_spend(limits: UsageLimits, usage: RunUsage) -> None:
     limits.check_tokens(usage)
     limits.check_cost(usage, warn_if_cost_unavailable=False)
+
+
+class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
+    """Makes a `SubAgent(read_only=True)` delegate's own workspace read-only.
+
+    Added when the parent has no workspace to hand the delegate: an unattached workspace passed to a run leaves it to
+    the agent's own workspace capability, which this wraps once it's selected.
+
+    Under durable execution, a durable unit rebuilds the workspace from the capabilities the agent is built with,
+    which don't include this one, so the wrapper wouldn't reach a tool running in one. Ordered inside the durability
+    capability, it wraps the workspace before the durability checks it against those capabilities, which refuses the
+    run unless the delegate's own workspace capability is read-only already.
+
+    A workspace capability can decline to supply one, and then no workspace is selected for this to wrap: the run is
+    refused rather than left with a writable one.
+    """
+
+    _telemetry_internal = True
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost', wrapped_by=(BaseDurabilityCapability,))
+
+    def _prepare_workspace(self, ctx: RunContext[Any], workspace: Workspace, *, explicit: bool) -> Workspace:
+        return workspace if workspace.read_only else ReadOnlyWorkspace(workspace)
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        if not ctx.workspace.read_only:
+            raise UserError(
+                'A `SubAgent(read_only=True)` delegate whose parent has no workspace runs in its own, read-only, but '
+                'its workspace capability supplied none for this run. Give the delegate a workspace it always supplies, '
+                'or run the parent with one.'
+            )
+
+
+def _read_only(
+    workspace: Workspace, capabilities: list[AgentCapability[AgentDepsT]], agent: AbstractAgent[AgentDepsT, Any]
+) -> tuple[Workspace, list[AgentCapability[AgentDepsT]]]:
+    """The workspace and capabilities a `SubAgent(read_only=True)` delegate runs with.
+
+    The parent's workspace, read-only. With none of the parent's to hand it, a delegate whose agent supplies a
+    workspace keeps its own, read-only. One that supplies none runs in the read-only wrapper around no workspace,
+    which a capability that would act on this machine instead, like `IPythonCodeMode`, refuses.
+    """
+    # The parent's own "no workspace", as core tells it apart from an explicit one like an `UnavailableWorkspace`,
+    # which is handed on, read-only, like any other.
+    has_none = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
+    if not has_none or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        return ReadOnlyWorkspace(workspace), capabilities
+    return workspace, [*capabilities, _ReadOnlyOwnWorkspace()]
 
 
 def delegation_depth() -> int:
@@ -506,7 +556,11 @@ class SubAgent(Generic[AgentDepsT]):
     message alone when `on_failure` is set, `'retry'` otherwise."""
 
     read_only: bool = dataclass_field(default=False, kw_only=True)
-    """Run in a `ReadOnlyWorkspace`; supply only trusted read-only tools as well."""
+    """Run in a `ReadOnlyWorkspace`: the parent's workspace, or the delegate's own when the parent has none. Supply only
+    trusted read-only tools as well.
+
+    The delegate's own workspace is kept only when a workspace capability the agent is built with supplies it: one a
+    capability function returns is not, and the delegate runs without a workspace."""
 
     resumable: bool = dataclass_field(default=True, kw_only=True)
     """Whether a finished task can be resumed, within a `DelegationTasks` owner or with `SubAgents.task_control` set.
@@ -2328,6 +2382,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         delegated = DelegatedTask(prompt, task_authority=sub_agent.task_authority, instructions=instructions)
         # First, so the capabilities after it see the task as the sub-agent reads it.
         capabilities = [delegated, *capabilities]
+        if sub_agent.read_only:
+            workspace, capabilities = _read_only(workspace, capabilities, sub_agent.agent)
         attempted = False
 
         async def start(limits: UsageLimits | None) -> AgentRunResult[Any]:
@@ -2348,7 +2404,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                         usage=usage,
                         usage_limits=limits,
                         capabilities=capabilities,
-                        workspace=ReadOnlyWorkspace(workspace) if sub_agent.read_only else workspace,
+                        workspace=workspace,
                         event_stream_handler=partial(self._stream_child, owner=owner, record=record)
                         if record is not None
                         else self._event_stream_handler,
@@ -2526,7 +2582,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if sub_agent.keep_partial_output and (text := _last_text(messages, output_tools)):
             # The child's text as it wrote it: a frame-like tag in it isn't escaped, and core notes text in a tool
             # return that looks like one of its frames.
-            output = f'{output}\n\n{open_tag(_PARTIAL_OUTPUT_TAG)}{text}{close_tag(_PARTIAL_OUTPUT_TAG)}'
+            output = f'{output}\n\n{open_tag(PARTIAL_OUTPUT_TAG)}{text}{close_tag(PARTIAL_OUTPUT_TAG)}'
         return _Ended(outcome=outcome, output=output)
 
     @staticmethod
