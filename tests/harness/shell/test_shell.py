@@ -897,6 +897,7 @@ class TestCompletedRunCwd:
                 [
                     ('load_capability', {'id': 'shell'}),
                     ('run_command', {'command': 'cd subdir'}),
+                    ('count_saved', {}),
                     ('stop_using_the_shell', {}),
                     ('count_saved', {}),
                 ]
@@ -916,7 +917,7 @@ class TestCompletedRunCwd:
             return 'counted'
 
         await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
-        assert saved == [0]
+        assert saved == [1, 0]
 
 
 class TestSameRunConcurrentCwd:
