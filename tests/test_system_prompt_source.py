@@ -436,7 +436,9 @@ def test_a_stored_system_prompt_below_operator_reaches_the_model_as_data() -> No
 
 
 def _text(content: str | Sequence[UserContent]) -> str:
-    return content if isinstance(content, str) else ''.join(map(str, content))
+    if isinstance(content, str):
+        return content
+    return ''.join(item.content if isinstance(item, TextContent) else str(item) for item in content)
 
 
 @pytest.mark.parametrize(
