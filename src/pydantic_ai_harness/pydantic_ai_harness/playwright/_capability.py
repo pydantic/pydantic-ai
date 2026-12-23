@@ -394,7 +394,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         )
 
     def _require_run_ctx(self) -> RunContext[AgentDepsT]:
-        if self._run_ctx is None:
+        if self._run_ctx is None:  # pragma: no cover
             raise RuntimeError(
                 'PlaywrightBrowser is not running: browser tools need a run with PlaywrightBrowser active, '
                 'or an entered PlaywrightBrowserSession.'
