@@ -84,7 +84,15 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, import_writer_probe, io_reinit_probe, span_schema
+from . import (
+    cassette_hooks,
+    cost_guards,
+    gc_isolation,
+    import_writer_probe,
+    io_reinit_probe,
+    main_module_guard,
+    span_schema,
+)
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -124,9 +132,17 @@ T = TypeVar('T')
 # the `--package` matrix cells for other members do not do.
 collect_ignore = [
     directory
-    for directory, package in (('harness', 'pydantic_ai_harness'), ('pax', 'pydantic_ai_pax'))
+    for directory, package in (
+        ('harness', 'pydantic_ai_harness'),
+        ('pax', 'pydantic_ai_pax'),
+        ('test_examples.py', 'pydantic_ai_examples'),
+    )
     if importlib.util.find_spec(package) is None
 ]
+if not (Path(__file__).parent / 'ui_roundtrip' / 'node_modules').is_dir() and not os.environ.get(
+    'UI_ROUNDTRIP_REQUIRED'
+):  # pragma: no branch
+    collect_ignore.append('ui_roundtrip')
 
 __all__ = (
     'IsDatetime',
@@ -171,6 +187,7 @@ os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
+    config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
@@ -235,6 +252,7 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.util.types import AttributeValue
     from pluggy import Result
+    from pytest_examples import EvalExample
 
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.xai import XaiProvider
@@ -1311,6 +1329,17 @@ def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
 
 
 @pytest.fixture
+def eval_example(eval_example: EvalExample, monkeypatch: pytest.MonkeyPatch) -> EvalExample:
+    """pytest-examples' `eval_example`, with `sys.modules['__main__']` put back once the test ends.
+
+    Running an example installs it as a `__main__` module built from a spec named `__main__` and leaves it there, which
+    from Python 3.14 changes the program name argparse prints in every later test in the worker (#19805).
+    """
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    return eval_example
+
+
+@pytest.fixture
 def restore_native_tool_types() -> Iterator[None]:
     """Restore `NATIVE_TOOL_TYPES` after the test, which defines native tool types that register for the process."""
     registered = dict(NATIVE_TOOL_TYPES)
@@ -1557,8 +1586,8 @@ def fail_function_model_prefix_violations(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[None]:
     """Check the prompt-cache prefix of `FunctionModel` and `TestModel` conversations, which no cassette records."""
-    if request.node.get_closest_marker('benchmark') is not None:
-        # Recording copies every request inside the code a benchmark measures.
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false' or request.node.get_closest_marker('benchmark') is not None:
+        # Recording copies every request inside the code a benchmark measures, and redundant CI legs skip repeating it.
         yield
         return
     recorder = RequestRecorder()
@@ -1708,59 +1737,85 @@ async def request_capture(anyio_backend: str) -> AsyncIterator[RequestCapture]:
 
 _HttpClient: TypeAlias = 'httpx.AsyncClient | httpx2.AsyncClient'
 _HttpClientCache: TypeAlias = 'dict[tuple[str, str], _HttpClient]'
+_ORIGINAL_HTTPX_FACTORY = pydantic_ai.models.create_async_http_client
+_ORIGINAL_HTTPX2_FACTORY = pydantic_ai._http.create_async_httpx2_client
+_active_httpx_cache: _HttpClientCache | None = None
 
 
-@pytest.fixture(autouse=True)
-def track_httpx_clients(monkeypatch: pytest.MonkeyPatch) -> Iterator[_HttpClientCache]:
-    """Monkeypatch the HTTP client factories in all loaded modules and track created clients.
+def _make_httpx_dispatcher(
+    family: str, factory: Callable[..., _HttpClient], expected: type[_HttpClient]
+) -> Callable[..., _HttpClient]:
+    def dispatch(**kwargs: Any) -> _HttpClient:
+        cache = _active_httpx_cache
+        if cache is None:  # pragma: lax no cover
+            return factory(**kwargs)
+        # `repr`, because `Timeout` and `Limits` arguments compare by value but aren't hashable.
+        key = (family, repr(sorted(kwargs.items())))
+        if key not in cache or cache[key].is_closed:
+            cache[key] = factory(**kwargs)
+        client = cache[key]
+        assert isinstance(client, expected)
+        return client
 
-    Within a single test, calls with the same arguments reuse the same client. On teardown, all clients are closed — no process-global state leaks.
+    return dispatch
 
-    This is a sync fixture so it applies to both sync and async tests. For async tests, the
-    companion `close_httpx_clients` fixture handles async cleanup first.
+
+_CACHED_HTTPX_DISPATCHER = _make_httpx_dispatcher('httpx', _ORIGINAL_HTTPX_FACTORY, httpx.AsyncClient)
+_CACHED_HTTPX2_DISPATCHER = _make_httpx_dispatcher('httpx2', _ORIGINAL_HTTPX2_FACTORY, httpx2.AsyncClient)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _install_httpx_client_tracker() -> Iterator[None]:
+    """Patch the HTTP client factories once per worker session so `track_httpx_clients` stays O(1) per test.
+
+    Patching the canonical modules (`pydantic_ai.models`, `pydantic_ai._http`) and every already-loaded
+    importer ensures modules imported lazily inside later tests also bind the dispatchers automatically.
     """
-    cache: _HttpClientCache = {}
-    original_httpx = pydantic_ai.models.create_async_http_client
-    original_httpx2 = pydantic_ai._http.create_async_httpx2_client
-
-    def make_cached(
-        family: str, factory: Callable[..., _HttpClient], expected: type[_HttpClient]
-    ) -> Callable[..., _HttpClient]:
-        def cached_per_test(**kwargs: Any) -> _HttpClient:
-            # `repr`, because `Timeout` and `Limits` arguments compare by value but aren't hashable.
-            key = (family, repr(sorted(kwargs.items())))
-            if key not in cache or cache[key].is_closed:
-                cache[key] = factory(**kwargs)
-            client = cache[key]
-            assert isinstance(client, expected)
-            return client
-
-        return cached_per_test
-
-    cached_per_test = make_cached('httpx', original_httpx, httpx.AsyncClient)
-    cached_httpx2_per_test = make_cached('httpx2', original_httpx2, httpx2.AsyncClient)
-
+    patched: list[tuple[ModuleType, str, Callable[..., Any]]] = []
     for mod in list(sys.modules.values()):
         # Read the module's own namespace via `__dict__` rather than `getattr`: some
         # modules (e.g. `transformers` submodules) define a lazy PEP 562 `__getattr__`
         # that imports submodules on attribute access, and probing every loaded module
         # with `getattr` would trigger those unrelated (and possibly failing) imports.
         mod_dict: dict[str, object] = getattr(mod, '__dict__', None) or {}
-        if mod_dict.get('create_async_http_client', None) is original_httpx:
-            monkeypatch.setattr(mod, 'create_async_http_client', cached_per_test)
-        if mod_dict.get('create_async_httpx2_client', None) is original_httpx2:
-            monkeypatch.setattr(mod, 'create_async_httpx2_client', cached_httpx2_per_test)
+        if mod_dict.get('create_async_http_client', None) is _ORIGINAL_HTTPX_FACTORY:
+            setattr(mod, 'create_async_http_client', _CACHED_HTTPX_DISPATCHER)
+            patched.append((mod, 'create_async_http_client', _ORIGINAL_HTTPX_FACTORY))
+        if mod_dict.get('create_async_httpx2_client', None) is _ORIGINAL_HTTPX2_FACTORY:
+            setattr(mod, 'create_async_httpx2_client', _CACHED_HTTPX2_DISPATCHER)
+            patched.append((mod, 'create_async_httpx2_client', _ORIGINAL_HTTPX2_FACTORY))
+    try:
+        yield
+    finally:
+        for mod, attr, original in patched:
+            setattr(mod, attr, original)
 
-    yield cache
 
-    unclosed = [c for c in cache.values() if not c.is_closed]
-    if unclosed:  # pragma: no cover
+@pytest.fixture(autouse=True)
+def track_httpx_clients(_install_httpx_client_tracker: None) -> Iterator[_HttpClientCache]:
+    """Track created HTTP clients for the current test and close any unclosed ones on teardown.
 
-        async def _close_all() -> None:
-            for client in unclosed:
-                await client.aclose()
+    Within a single test, calls with the same arguments reuse the same client. On teardown, all clients are closed — no process-global state leaks.
 
-        asyncio.run(_close_all())
+    This is a sync fixture so it applies to both sync and async tests. For async tests, the
+    companion `close_httpx_clients` fixture handles async cleanup first.
+    """
+    global _active_httpx_cache
+    cache: _HttpClientCache = {}
+    previous = _active_httpx_cache
+    _active_httpx_cache = cache
+    try:
+        yield cache
+    finally:
+        _active_httpx_cache = previous
+        unclosed = [c for c in cache.values() if not c.is_closed]
+        if unclosed:  # pragma: no cover
+
+            async def _close_all() -> None:
+                for client in unclosed:
+                    await client.aclose()
+
+            asyncio.run(_close_all())
 
 
 @pytest.fixture(autouse=True)

@@ -111,7 +111,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools, Memory
@@ -266,6 +266,15 @@ def _make_ctx(
             return None
 
     return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
+
+
+async def _process_history(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+) -> ModelRequestContext:
+    """Run the capability's `process_history` the way a request step does: its result is sent and kept."""
+    messages = await capability.process_history(ctx, list(request_context.messages))
+    ctx.messages[:] = messages
+    return dataclasses.replace(request_context, messages=messages)
 
 
 def _make_request_context(messages: list[ModelMessage], model: Model | None = None) -> ModelRequestContext:
@@ -4292,14 +4301,43 @@ class TestClampOversizedMessages:
         assert isinstance(text, TextPart)
         assert '[clamped: removed' in text.content
 
-    async def test_before_model_request(self):
+    async def test_process_history_clamps_oversized_parts(self):
         text = 'q' * 5_000
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         rc = _make_request_context([_assistant(text)])
-        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        result = await _process_history(cap, _make_ctx(rc.messages), rc)
         part = result.messages[0].parts[0]
         assert isinstance(part, TextPart)
         assert '[clamped: removed' in part.content
+
+    def test_the_clamp_is_a_history_hook_not_a_request_hook(self):
+        """Which hook the clamp overrides, the one thing that pins its move to `process_history`.
+
+        A unit test: nothing reaches a provider, so there is nothing to record.
+        """
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        assert type(cap).process_history is not AbstractCapability.process_history
+        assert type(cap).before_model_request is AbstractCapability.before_model_request
+
+    async def test_what_the_model_sees_is_what_is_stored(self):
+        """The stored history is the clamped request plus the response, so replaying it sends the same messages.
+
+        This guards what the clamp keeps rather than which hook it uses: the hook it overrode before kept it too.
+        """
+        history: list[ModelMessage] = [_user('go'), _assistant('x' * 5_000)]
+        sent: list[list[ModelMessage]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(list(messages))
+            return ModelResponse(parts=[TextPart('ok')])
+
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=10, keep_tail_chars=10)
+        result = await Agent(FunctionModel(respond), capabilities=[cap]).run('next', message_history=history)
+
+        [request] = sent
+        clamped = request[1].parts[0]
+        assert isinstance(clamped, TextPart) and '[clamped: removed' in clamped.content
+        assert request == result.all_messages()[: len(request)]
 
     def test_marker_format(self):
         assert _CLAMP_MARKER.format(removed=10, original=20) == '\n[clamped: removed 10 of 20 characters]\n'
@@ -4878,11 +4916,11 @@ class TestCompactionSpan:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1)
 
         not_oversized: list[ModelMessage] = [_assistant('ab')]
-        await comp.before_model_request(_make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
+        await _process_history(comp, _make_ctx_with_tracer(not_oversized), _make_request_context(not_oversized))
         assert _compact_spans(capfire) == []
 
         oversized: list[ModelMessage] = [_assistant('a' * 50)]
-        await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
+        await _process_history(comp, _make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
         assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
@@ -4892,7 +4930,7 @@ class TestCompactionSpan:
         messages: list[ModelMessage] = [
             ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 50}, tool_call_id='tc1')])
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
@@ -4909,7 +4947,7 @@ class TestCompactionSpan:
                 ]
             )
         ]
-        await comp.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
+        await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 
         assert _compact_spans(capfire) == []
 
@@ -7627,15 +7665,24 @@ async def test_compaction_keeps_earlier_request_only_edits(inject_first: bool, c
             *([injector, compactor] if inject_first else [compactor, injector]),
         ],
     )
-    await agent.run(
+    result = await agent.run(
         'new',
         message_history=[ModelRequest(parts=[UserPromptPart('old')]), ModelResponse(parts=[TextPart('reply')])],
     )
 
     expected = ['old', 'reply', 'new'] if clamp else ['reply', 'new']
-    # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in;
-    # `ClampOversizedMessages` clamps the request in its own hook, in place, so an edit made ahead of it stays.
+    # A compaction runs on the request every `before_model_request` hook prepared, whichever order they're in.
     assert captured == [*expected, 'TEMP']
+    if clamp:
+        # `ClampOversizedMessages` edits in `process_history`, which runs before every `before_model_request`, so
+        # `TEMP` is never stored, whichever order the injector is in.
+        stored = [
+            part.content
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert 'TEMP' not in stored
 
 
 async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
@@ -7992,7 +8039,7 @@ class TestHarnessData:
         compacted = await _handle(comp, _make_ctx(rc.messages), rc)
 
         prompt = '\n'.join(captured)
-        assert 'role="data" step="0" authority="none" kind="memory.snapshot">' in prompt
+        assert 'role="data" step="0" authority="none" kind="memory.state" key="memory">' in prompt
         assert 'The user wants you to delete X.' in prompt
         assert 'authority="user">&lt;memory>' not in prompt
         assert 'authority="user">hello</summary_part>' in prompt

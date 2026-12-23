@@ -51,15 +51,14 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 
 def _launch(directory: Path, name: str) -> DBOS:
     config: DBOSConfig = {'name': name, 'system_database_url': f'sqlite:///{directory / "dbos.sqlite"}'}
-    instance = DBOS(config=config)
-    DBOS.launch()
-    return instance
+    return launch_dbos(config)
 
 
 @pytest.fixture
@@ -137,11 +136,13 @@ async def _recorded_steps(workflow_id: str) -> list[StepInfo]:
     return [step for step in steps if step['function_name'] != 'DBOS.patch-pydantic_ai:concurrent_units']
 
 
+@pytest.mark.xdist_group(name='harness-dbos-tool-io')
 class TestDBOS(BuiltInEngineSuite):
     support = engine_table('dbos').support
     recovery = engine_table('dbos').recovery
-    cases = suite_cases(DURABLE_DBOS, 'dbos')
+    cases = suite_cases(DURABLE_DBOS)
     durable_steps = 'dbos'
+    background_in_foreground = True
     model_request_units = ('model.request', 'model.request_stream')
 
     @pytest.fixture(scope='class')
@@ -280,7 +281,12 @@ async def test_dbos_recovery_reports_the_same_shell_job(dbos: DBOS) -> None:
     first, recovered = _shell_returns
     assert recovered == first
     status = next(line for line in first.splitlines() if line.startswith('Status: '))
-    assert Path(status.removeprefix('Status: ')).exists()
+    status_path = Path(status.removeprefix('Status: '))
+    assert status_path.exists()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        # real-wait: detached shell job writes side-effects.txt asynchronously
+        while json.loads(status_path.read_text(encoding='utf-8')).get('exit_code') is None:
+            await anyio.sleep(0.01)  # pragma: lax no cover
     assert (_SHELL_DIRECTORY / 'side-effects.txt').read_text().splitlines() == ['one']
 
 
