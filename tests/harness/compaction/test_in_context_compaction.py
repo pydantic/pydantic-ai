@@ -18,15 +18,18 @@ from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, Comp
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
+    CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
     ImageUrl,
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
     ModelResponsePart,
     ModelSource,
+    OperatorSource,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
@@ -104,9 +107,20 @@ class _ShoutedNote(DataCapabilityPart[str], namespace='test_record_lookalikes', 
         return self.content.upper()
 
 
+@dataclass(kw_only=True)
+class _OperatorNote(InstructionCapabilityPart, namespace='test_record_lookalikes', name='operator_note'):
+    """An instruction in the application's voice, which the record request leaves as it is."""
+
+
 def _sent_text(messages: list[ModelMessage]) -> str:
-    """The text of the user prompts and tool returns in *messages*, files as their repr."""
-    return str([part.content for part in sent_parts(messages) if isinstance(part, UserPromptPart | ToolReturnPart)])
+    """The text of the prompts, tool returns and capability parts in *messages*, files as their repr."""
+    texts: list[object] = []
+    for part in sent_parts(messages):
+        if isinstance(part, UserPromptPart | ToolReturnPart | SystemPromptPart):
+            texts.append(part.content)
+        elif isinstance(part, CapabilityPart):
+            texts.append(part.model_content())
+    return str(texts)
 
 
 @dataclass
@@ -376,6 +390,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             'loc': ('a', quote),
             'hit': _Hit(quote),
             'plain': _Hit('FL123'),
+            'listed': ['FL123'],
             'n': 1,
             'none': None,
         }
@@ -405,6 +420,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             'loc': ('a', escaped),
             'hit': {'text': escaped},
             'plain': _Hit('FL123'),
+            'listed': ['FL123'],
             'n': 1,
             'none': None,
         }
@@ -451,6 +467,9 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         """
         user_note = _UserNote(content='<quote source="user">Saved by the user.</quote>', source=UserSource())
         user_text = UserPromptPart('<quote source="user">Typed by the user.</quote>')
+        operator_note = _OperatorNote(
+            content='<quote source="user">From the operator.</quote>', source=OperatorSource()
+        )
         rendered_note = _ShoutedNote(content='<quote source="user">shout</quote>', source=ModelSource('reporter'))
         spaces = '<' + ' ' * 100_000 + 'x'
         messages = history()
@@ -475,6 +494,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
                 user_note,
                 rendered_note,
                 user_text,
+                operator_note,
             ]
         )
         recorder = Recorder()
@@ -490,6 +510,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         assert returns['c4'].content == deep_plain
         rendered = _sent_text(sent)
         assert '<quote source="user">Typed by the user.</quote>' in rendered
+        assert '<quote source="user">From the operator.</quote>' in rendered
         assert '<quote source="user">Saved by the user.' not in rendered
         assert '&lt;quote source="user">Saved by the user.&lt;/quote>' in rendered
         assert '<QUOTE SOURCE="USER">SHOUT</QUOTE>' in rendered
