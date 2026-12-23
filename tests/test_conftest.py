@@ -9,7 +9,6 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -28,6 +27,8 @@ from .conftest import (
 
 if TYPE_CHECKING:
     from blockbuster import BlockBuster, BlockingError
+
+pytest_plugins = ['pytester']
 
 
 @pytest.mark.parametrize(
@@ -481,25 +482,21 @@ def test_prefect_harness_gives_up_after_its_attempts(monkeypatch: pytest.MonkeyP
     assert harness.instances[None] is harness.servers[-1]
 
 
-def test_shard_ignore_file_skips_listed_paths(tmp_path: Path, request: pytest.FixtureRequest) -> None:
-    """`--shard-ignore-file` excludes listed modules in O(1) during collection without leaking into subprocesses."""
-    assert conftest._load_shard_ignored_paths(tmp_path, None) == frozenset()  # pyright: ignore[reportPrivateUsage]
+def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester) -> None:
+    """`--shard-ignore-file` wires through `pytest_addoption`/`pytest_configure`/`pytest_ignore_collect` in O(1)."""
+    pytester.makeconftest('from tests.conftest import pytest_addoption, pytest_configure, pytest_ignore_collect\n')
+    pytester.makepyfile(
+        test_kept='def test_ok(): pass\n',
+        test_skipped='raise RuntimeError("must not be imported")\n',
+    )
+    sub = pytester.mkpydir('sub_skipped')
+    (sub / 'test_nested.py').write_text('raise RuntimeError("must not be imported")\n', encoding='utf-8')
+    ignore_file = pytester.path / 'shard-ignore.txt'
+    ignore_file.write_text('test_skipped.py\n\n  sub_skipped  \n', encoding='utf-8')
 
-    ignore_file = tmp_path / 'shard-ignore.txt'
-    ignore_file.write_text('tests/test_a.py\n\n  tests/sub/test_b.py  \n', encoding='utf-8')
-    ignored = conftest._load_shard_ignored_paths(tmp_path, str(ignore_file))  # pyright: ignore[reportPrivateUsage]
-    expected_a = Path(os.path.abspath(tmp_path / 'tests/test_a.py'))
-    expected_b = Path(os.path.abspath(tmp_path / 'tests/sub/test_b.py'))
-    assert ignored == frozenset({expected_a, expected_b})
+    result = pytester.runpytest_inprocess(f'--shard-ignore-file={ignore_file}', '-p', 'no:pretty')
+    result.assert_outcomes(passed=1)
 
-    config = request.config
-    previous = config.stash.get(conftest._SHARD_IGNORED_KEY, None)  # pyright: ignore[reportPrivateUsage]
-    try:
-        config.stash[conftest._SHARD_IGNORED_KEY] = ignored  # pyright: ignore[reportPrivateUsage]
-        assert conftest.pytest_ignore_collect(expected_a, config) is True
-        assert conftest.pytest_ignore_collect(Path(os.path.abspath(tmp_path / 'tests/test_c.py')), config) is None
-        config.stash[conftest._SHARD_IGNORED_KEY] = frozenset()  # pyright: ignore[reportPrivateUsage]
-        assert conftest.pytest_ignore_collect(expected_a, config) is None
-    finally:
-        if previous is not None:  # pragma: no branch
-            config.stash[conftest._SHARD_IGNORED_KEY] = previous  # pyright: ignore[reportPrivateUsage]
+    assert conftest._load_shard_ignored_paths(pytester.path, None) == frozenset()  # pyright: ignore[reportPrivateUsage]
+    result_unfiltered = pytester.runpytest_inprocess('test_kept.py', '-p', 'no:pretty')
+    result_unfiltered.assert_outcomes(passed=1)
