@@ -899,8 +899,9 @@ to call again, isn't a result: it is never cleared or counted toward `keep_pairs
 already cleared, such as a read `DeduplicateFileReads` blanked as superseded, keeps its placeholder:
 the two strategies don't clear each other's results again, which would rewrite old messages and bust
 the prompt cache for nothing. `clear_tool_inputs=True` also blanks the cleared calls' arguments,
-and those calls lose their item ID (`ToolCallPart.id`) as a clamped part does. A `load_capability` call keeps its argument, which Pydantic AI reads to know
-which capability is loaded.
+those of results another strategy cleared included, and those calls lose their item ID
+(`ToolCallPart.id`) as a clamped part does. A `load_capability` call keeps its argument, which
+Pydantic AI reads to know which capability is loaded.
 
 `exclude_tools` names tools whose results are never cleared; `tools` names the only ones that are,
 and `keep_pairs` then counts only their pairs, shared across the listed tools, so

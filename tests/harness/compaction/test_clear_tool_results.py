@@ -13,6 +13,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -521,28 +522,56 @@ class TestClearToolResultsTargeting:
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
 
 
+def _file_key(call: ToolCallPart) -> str | None:
+    return call.args_as_dict().get('path') if call.tool_name == 'read_file' else None
+
+
+def _read(tool_call_id: str, path: str) -> list[ModelMessage]:
+    return [_call('read_file', tool_call_id, f'{{"path": "{path}"}}'), _return('read_file', tool_call_id, path)]
+
+
 async def test_leaves_results_deduplicate_file_reads_cleared_and_the_other_way_round():
     """Neither strategy clears a result the other cleared again, so a pass with nothing new to clear declines."""
-
-    def file_key(call: ToolCallPart) -> str | None:
-        return call.args_as_dict().get('path') if call.tool_name == 'read_file' else None
-
-    def read(tool_call_id: str, path: str) -> list[ModelMessage]:
-        return [_call('read_file', tool_call_id, f'{{"path": "{path}"}}'), _return('read_file', tool_call_id, path)]
-
     clear = ClearToolResults[None](keep_pairs=2)
-    dedupe = DeduplicateFileReads[None](file_key=file_key)
-    messages: list[ModelMessage] = [_user('go'), *read('r1', 'a.py'), *read('r2', 'b.py'), *read('r3', 'a.py')]
+    dedupe = DeduplicateFileReads[None](file_key=_file_key)
+    messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'b.py'), *_read('r3', 'a.py')]
 
     cleared = await compacted(clear, messages)
     assert _contents(cleared) == {'r1': CLEARED, 'r2': 'b.py', 'r3': 'a.py'}
     # `r1` is superseded by `r3`, but `ClearToolResults` already cleared it.
     assert await compacted(dedupe, cleared) is cleared
 
-    deduped = await compacted(dedupe, [*cleared, *read('r4', 'b.py')])
+    deduped = await compacted(dedupe, [*cleared, *_read('r4', 'b.py')])
     assert _contents(deduped) == {'r1': CLEARED, 'r2': SUPERSEDED, 'r3': 'a.py', 'r4': 'b.py'}
     # `r1` and `r2` fall outside the two kept pairs, and both are already cleared.
     assert await compacted(clear, deduped) is deduped
+
+
+async def test_clear_tool_inputs_blanks_the_call_of_a_result_deduplicate_file_reads_cleared():
+    """The result keeps its placeholder and isn't counted again, but its call's arguments are still blanked."""
+    messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'a.py')]
+    deduped = await compacted(DeduplicateFileReads[None](file_key=_file_key), messages)
+    assert _contents(deduped) == {'r1': SUPERSEDED, 'r2': 'a.py'}
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1, clear_tool_inputs=True), deduped)
+
+    assert _contents(cleared) == {'r1': SUPERSEDED, 'r2': 'a.py'}
+    calls = {
+        part.tool_call_id: part.args
+        for message in cleared
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    }
+    assert calls == {'r1': '{}', 'r2': '{"path": "a.py"}'}
+    [note] = [
+        part.content
+        for message in cleared
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CompactionPart)
+    ]
+    assert note == '1 earlier tool result was cleared to save context. Call the tool again if you need its result.'
 
 
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])
