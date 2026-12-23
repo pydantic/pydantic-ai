@@ -1365,6 +1365,47 @@ async def test_an_existing_task_directory_and_its_files_are_made_owner_only(tmp_
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
+async def test_a_symlinked_task_file_and_one_another_user_owns_keep_their_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: only files the current user owns are changed, and a symlink's target never is."""
+    directory = tmp_path / 'tasks'
+    directory.mkdir(mode=0o700)
+    target = write_task(tmp_path, settled_task('a' * 32))
+    target.chmod(0o644)
+    (directory / target.name).symlink_to(target)
+    foreign = write_task(directory, settled_task('b' * 32))
+    foreign.chmod(0o644)
+    lstat = Path.lstat
+
+    def owned_by_another_user(self: Path) -> os.stat_result:
+        status = lstat(self)
+        if self != foreign:
+            return status
+        fields_ = list(status)
+        fields_[4] = os.geteuid() + 1
+        return os.stat_result(fields_)
+
+    monkeypatch.setattr(Path, 'lstat', owned_by_another_user)
+    async with DelegationTasks(directory=directory).opened() as owner:
+        assert sorted(owner.records) == ['a' * 32, 'b' * 32]
+    assert S_IMODE(target.stat().st_mode) == 0o644
+    assert S_IMODE(foreign.stat().st_mode) == 0o644
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
+async def test_a_symlinked_task_directory_is_made_owner_only(tmp_path: Path) -> None:
+    """Not a VCR test: the directory the owner was given is tightened through its symlink, as the docs say."""
+    real = tmp_path / 'real'
+    real.mkdir(mode=0o755)
+    link = tmp_path / 'tasks'
+    link.symlink_to(real, target_is_directory=True)
+    async with DelegationTasks(directory=link).opened():
+        pass
+    assert S_IMODE(real.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX mode bits')
 async def test_a_task_directory_whose_modes_cannot_be_changed_still_loads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

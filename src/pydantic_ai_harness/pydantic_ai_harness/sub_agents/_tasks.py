@@ -539,7 +539,8 @@ def _tidy_directory(directory: Path) -> None:
     mode until it is written again, which a settled task seldom is, while it holds the child's whole history.
     """
     if sys.platform != 'win32':  # pragma: no branch
-        _make_owner_only(directory, 0o700)
+        # The directory the owner was given is made owner-only even through a symlink, unlike an entry in it.
+        _make_owner_only(directory.resolve(), 0o700)
         for path in [*directory.glob('*.json'), directory / _INDEX]:
             _make_owner_only(path, 0o600)
     _remove_stale_temporaries(directory)
