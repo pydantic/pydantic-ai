@@ -1982,12 +1982,7 @@ async def test_stuck_child_does_not_mask_the_closing_error(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, closing_error: bool
 ) -> None:
     """A child that ignores cancellation past the drain bound raises on a clean close, and is only logged on error."""
-    original = anyio.move_on_after
-
-    def short(delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
-        return original(0.01, shield=shield)
-
-    monkeypatch.setattr(anyio, 'move_on_after', short)
+    monkeypatch.setattr('pydantic_ai_harness.sub_agents._tasks._DRAIN_SECONDS', 0.01)
     started, release = anyio.Event(), anyio.Event()
 
     async def stuck(record: DelegationTask) -> str:
