@@ -579,7 +579,7 @@ class _Picks(AbstractCapability[None]):
     The run copy's hooks read and change the value of the instance it was made from, which the tools hold.
     """
 
-    combine: bool = True
+    in_container: bool = True
     seed: bool = True
     origin: _Picks | None = None
     reports: list[list[str]] = field(default_factory=list[list[str]])
@@ -592,7 +592,7 @@ class _Picks(AbstractCapability[None]):
 
     async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
         run = replace(self, id=f'{self.id}_run', origin=self)
-        return CombinedCapability([run]) if self.combine else run
+        return CombinedCapability([run]) if self.in_container else run
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         if self.origin is not None and self.seed:
@@ -605,9 +605,9 @@ class _Picks(AbstractCapability[None]):
 
 
 @pytest.mark.parametrize('durable', [False, True], ids=['plain', 'journal'])
-@pytest.mark.parametrize('combine', [True, False], ids=['combined', 'renamed'])
+@pytest.mark.parametrize('in_container', [True, False], ids=['combined', 'renamed'])
 @pytest.mark.parametrize('seed', [True, False], ids=['seeded', 'unseeded'])
-async def test_copy_state_of_a_capability_whose_for_run_returns_another_id(durable: bool, combine: bool, seed: bool):
+async def test_copy_state_when_for_run_returns_another_id(durable: bool, in_container: bool, seed: bool):
     """A `for_run` that returns a capability of another `id`, or a `CombinedCapability`, which has none and doesn't
     declare the state, doesn't change the name the value crosses a durable unit under.
 
@@ -643,7 +643,7 @@ async def test_copy_state_of_a_capability_whose_for_run_returns_another_id(durab
         return agent
 
     seeded = ['seeded'] if seed else []
-    first = _Picks(id='picks', combine=combine, seed=seed)
+    first = _Picks(id='picks', in_container=in_container, seed=seed)
     await build(first).run('Go')
     assert seen == [seeded, [*seeded, 'added']]
     assert first.reports == [[*seeded, 'added']]
@@ -659,7 +659,7 @@ async def test_copy_state_of_a_capability_whose_for_run_returns_another_id(durab
 
     # A replay runs no tool, and writes back the recorded change.
     seen.clear()
-    replayed = _Picks(id='picks', combine=combine, seed=seed)
+    replayed = _Picks(id='picks', in_container=in_container, seed=seed)
     await build(replayed).run('Go')
     assert seen == []
     assert replayed.reports == first.reports
