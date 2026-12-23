@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass
+from difflib import SequenceMatcher
 from io import BytesIO
 
 from pydantic_ai.exceptions import ModelRetry
@@ -280,6 +281,41 @@ def normalize_replacements(
     return list(replacements)
 
 
+_HINT_MIN_MATCH = 4
+"""Fewest characters `old_text` must share with the file for the closest-lines hint to name a target."""
+
+_HINT_MAX_FILE_CHARS = 2_000_000
+"""Above this file size the closest-lines probe is skipped; the hint is best-effort, the edit is not."""
+
+_HINT_MAX_LINES = 8
+"""Most lines the closest-lines hint echoes, counted from the line before the match starts."""
+
+_HINT_MAX_LINE_CHARS = 160
+"""Longest echoed line in the closest-lines hint; longer lines are cut with an ellipsis."""
+
+
+def _closest_lines(text: str, old_text: str) -> str:
+    """The file lines nearest the longest stretch `old_text` shares with it, numbered like `read_file` shows them.
+
+    Empty when the shared stretch is too short to be the model's target, or the file is too big to probe.
+    """
+    if len(text) > _HINT_MAX_FILE_CHARS:
+        return ''
+    match = SequenceMatcher(a=text, b=old_text, autojunk=False).find_longest_match(0, len(text), 0, len(old_text))
+    if match.size < _HINT_MIN_MATCH:
+        return ''
+    lines = text.splitlines()
+    first = max(text.count('\n', 0, match.a) - 1, 0)
+    last = min(first + _HINT_MAX_LINES, len(lines))
+    shown: list[str] = []
+    for number in range(first + 1, last + 1):
+        line = lines[number - 1]
+        if len(line) > _HINT_MAX_LINE_CHARS:
+            line = line[: _HINT_MAX_LINE_CHARS - 1] + '…'
+        shown.append(f'{number:>6}\t{line}')
+    return f'\nThe closest lines in the file are {first + 1}-{last}:\n' + '\n'.join(shown)
+
+
 def apply_replacements(text: str, replacements: Sequence[Replacement], path: str) -> str:
     """Apply `replacements` in order, each matching exactly once; nothing is written on failure."""
     for index, replacement in enumerate(replacements, start=1):
@@ -288,7 +324,8 @@ def apply_replacements(text: str, replacements: Sequence[Replacement], path: str
             raise ValueError(f'{label} is empty; old_text must be the exact text to replace.')
         count = text.count(replacement.old_text)
         if count == 0:
-            raise ValueError(f'{label} not found in {path}. No changes were written.')
+            hint = _closest_lines(text, replacement.old_text)
+            raise ValueError(f'{label} not found in {path}. No changes were written.{hint}')
         if count > 1:
             raise ValueError(
                 f'{label} found {count} times in {path}. Include more surrounding context to make the match '

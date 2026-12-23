@@ -81,6 +81,27 @@ class TestReplacements:
         assert result.startswith('Edited f.txt. [hash:')
         assert path.read_bytes() == b'four\r\ntwo\r\n'
 
+    async def test_not_found_points_at_the_closest_lines(self, tmp_path: Path) -> None:
+        """A failed match echoes the closest file lines, numbered, so correcting it needs no re-read."""
+        path = tmp_path / 'f.txt'
+        path.write_bytes(b'def greet(name):\r\n    return f"hello {name}"\r\n')
+        result = await call(
+            tmp_path,
+            'edit_file',
+            {'old_text': 'def greet(name):\n    return f"hello {names}"\n', 'new_text': 'x'},
+        )
+        assert 'old_text not found in f.txt. No changes were written.' in result
+        assert 'The closest lines in the file are 1-2:' in result
+        assert '     1\tdef greet(name):' in result
+        assert '     2\t    return f"hello {name}"' in result
+
+    async def test_not_found_without_a_close_match_has_no_hint(self, tmp_path: Path) -> None:
+        """Unrelated `old_text` gets the plain message; a hint needs a shared stretch worth pointing at."""
+        (tmp_path / 'f.txt').write_bytes(b'one x x')
+        result = await call(tmp_path, 'edit_file', {'old_text': 'missing', 'new_text': '3'})
+        assert 'old_text not found in f.txt. No changes were written.' in result
+        assert 'closest' not in result
+
     @pytest.mark.parametrize(
         'arguments,message',
         [
