@@ -84,10 +84,6 @@ class StateStatement:
     template: StatePart | None = None
     """The part the capability returned for the key, if it returned one: its class and its source, which `authority` caps."""
 
-    @property
-    def state_key(self) -> StateKey:
-        return (self.template.kind, self.key) if self.template is not None else (_BASE_KIND, self.key)
-
 
 _registered_base_kind = StatePart._registered_kind  # pyright: ignore[reportPrivateUsage]
 assert _registered_base_kind is not None
