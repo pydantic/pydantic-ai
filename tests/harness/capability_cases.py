@@ -1770,9 +1770,15 @@ CASES: dict[str, CapabilityCase] = {
     'PlanModeGuard': CapabilityCase(
         Combines(
             'one plan-mode guard and `exit_plan_mode` tool per agent; the later configuration wins',
-            lambda: (PlanModeGuard[None](instructions='first'), PlanModeGuard[None](instructions='second')),
+            # Bound without `PlanMode`, so `active=False`: the application loads a bare guard, and one left active
+            # warns that nothing will load it.
+            lambda: (
+                PlanModeGuard[None](active=False, instructions='first'),
+                PlanModeGuard[None](active=False, instructions='second'),
+            ),
             _check_plan_mode_guard,
         ),
+        build=lambda _: PlanModeGuard[None](active=False),
         calls=CALLS['PlanModeGuard'],
         durable_steps=DurableSteps(
             dbos=(),
