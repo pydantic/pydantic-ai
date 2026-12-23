@@ -10,6 +10,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from itertools import islice
 from typing import Any, Literal, TypeGuard, cast
 
+from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -521,8 +522,11 @@ def _turn_start(messages: Sequence[ModelMessage]) -> int:
     return start
 
 
-_RECORD_TAG_OPENERS = re.compile(r'<(?=\s*/?\s*(?:quote|summary|compaction)\b)', re.IGNORECASE)
-"""The `<` opening or closing a tag the record is written in, `<quote>`, `<summary>` or `<compaction>`, in any case."""
+_RECORD_TAG_OPENERS = re.compile(r'<(?=\s*(?:/\s*)?(?:quote|summary|compaction)\b)', re.IGNORECASE)
+"""The `<` opening or closing a tag the record is written in, `<quote>`, `<summary>` or `<compaction>`, in any case.
+
+Only one whitespace run can take the spaces before a name, so a scan stays linear in the length of the text.
+"""
 
 
 def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -568,7 +572,7 @@ def _spells_record_tags(part: ModelRequestPart) -> bool:
     if isinstance(part, CapabilityPart):
         content: object = getattr(part, 'content', None)
         # Only where `content` is what the model reads, as it is unless a kind renders something else.
-        return part.source.authority == 'none' and part.model_content() is content and _spells(content)
+        return effective_authority(part) == 'none' and part.model_content() is content and _spells(content)
     return isinstance(part, ToolReturnPart | RetryFeedbackPart) and _spells(part.content)
 
 
@@ -610,13 +614,21 @@ def _escaped(value: Any) -> Any:
                 vendor_metadata=value.vendor_metadata,
             )
         case dict():
-            return {_escaped(key): _escaped(item) for key, item in cast('dict[object, object]', value).items()}
+            return _escaped_mapping(cast('dict[object, object]', value))
         case list():
             return [_escaped(item) for item in cast('list[object]', value)]
         case tuple():
             return tuple(_escaped(item) for item in cast('tuple[object, ...]', value))
         case _:
             return _escaped(tool_return_ta.dump_python(value, mode='json', by_alias=True))
+
+
+def _escaped_mapping(value: dict[object, object]) -> object:
+    """*value* with its keys and values escaped, or its JSON text escaped when two keys would become one."""
+    escaped = {_escaped(key): _escaped(item) for key, item in value.items()}
+    if len(escaped) == len(value):
+        return escaped
+    return _RECORD_TAG_OPENERS.sub('&lt;', tool_return_ta.dump_json(value, by_alias=True).decode())
 
 
 def _file_text(file: BinaryContent) -> str | None:
