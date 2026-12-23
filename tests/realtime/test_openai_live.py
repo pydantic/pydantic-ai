@@ -2683,23 +2683,31 @@ The caller is on a key menu: stay quiet.\
 """)
 
 
+async def _enqueued_frames(content: str | SystemPromptPart) -> tuple[list[dict[str, Any]], list[ModelMessage]]:
+    """The frames a Live session sends for `content` enqueued on its own, and the history it records."""
+    started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
+    ws = _FakeWebSocket([started])
+    with _patched_connect(ws):
+        async with Agent().realtime(OpenAILiveModel('gpt-live-1', provider='openai')).session() as session:
+            session.enqueue(content)
+            with anyio.fail_after(5):
+                while not any(json.loads(frame)['type'] == 'response.create' for frame in ws.sent):
+                    await anyio.sleep(0.01)
+            messages = session.all_messages()
+    return [json.loads(frame) for frame in ws.sent[1:-1]], messages
+
+
 async def test_enqueued_system_prompt_is_the_operators_not_the_users() -> None:
     """`enqueue(SystemPromptPart(...))` still runs the backend, but isn't framed as something the user typed.
 
     Framed that way, Live later told the caller they had said it (checked live). Live hears it as context as it
     is, `<system>`-tagged, and the backend as a developer message.
     """
-    started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
-    ws = _FakeWebSocket([started])
-    with _patched_connect(ws):
-        async with Agent().realtime(OpenAILiveModel('gpt-live-1', provider='openai')).session() as session:
-            session.enqueue(SystemPromptPart(content='The caller was verified as Jamie. Greet them by name.'))
-            with anyio.fail_after(5):
-                while not any(json.loads(frame)['type'] == 'response.create' for frame in ws.sent):
-                    await anyio.sleep(0.01)
-            messages = session.all_messages()
+    frames, messages = await _enqueued_frames(
+        SystemPromptPart(content='The caller was verified as Jamie. Greet them by name.')
+    )
 
-    assert [json.loads(frame) for frame in ws.sent[1:-1]] == snapshot(
+    assert frames == snapshot(
         [
             {
                 'type': 'session.thinking.append',
@@ -2735,16 +2743,8 @@ async def test_enqueued_text_is_heard_as_the_applications_not_as_typed() -> None
     mouth. The backend still gets it as the user turn it's recorded as. Not a VCR test: it pins the `thinking` text
     the connection writes, which a recording only replays.
     """
-    started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
-    ws = _FakeWebSocket([started])
-    with _patched_connect(ws):
-        async with Agent().realtime(OpenAILiveModel('gpt-live-1', provider='openai')).session() as session:
-            session.enqueue('The order shipped this morning.')
-            with anyio.fail_after(5):
-                while not any(json.loads(frame)['type'] == 'response.create' for frame in ws.sent):
-                    await anyio.sleep(0.01)
+    frames, _ = await _enqueued_frames('The order shipped this morning.')
 
-    frames = [json.loads(frame) for frame in ws.sent[1:-1]]
     assert [frame['content'] for frame in frames if frame['type'] == 'session.thinking.append'] == [
         'The application added: The order shipped this morning.'
     ]
