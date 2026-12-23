@@ -431,7 +431,7 @@ class StepCounter:
         return lambda position, then: iterate(position, then, 0)
 
     def ambiguous_repeat(self, nodes: list[Node], flags: int) -> str | None:
-        """A generated string an unbounded repeat's body matches in more than one way, or `None` if there is none."""
+        """A generated string a non-possessive unbounded repeat's body matches in more than one way, or `None`."""
         literals: set[str] = set()
         _literal_characters(nodes, flags, literals)
         for body, body_flags in _repeat_bodies(nodes, flags):
@@ -448,10 +448,11 @@ class StepCounter:
                         return len(readings) >= 2
                     return False
 
-                try:
-                    matcher(0, counted)
-                except (StepBudgetExceeded, RecursionError):
-                    return sample
+                with _recursion_limit(50 * len(sample) + 1_000):
+                    try:
+                        matcher(0, counted)
+                    except (StepBudgetExceeded, RecursionError):
+                        return sample
                 if len(readings) >= 2:
                     return sample
         return None
@@ -586,6 +587,8 @@ def _literal_characters(nodes: list[Node], flags: int, characters: set[str]) -> 
             _literal_characters(body, body_flags, characters)
         elif node.name == 'ATOMIC_GROUP':
             _literal_characters(_nodes(node.argument), flags, characters)
+        elif node.name in ('ASSERT', 'ASSERT_NOT'):
+            _literal_characters(_nodes(_pair(node.argument)[1]), flags, characters)
 
 
 def _body_representatives(node: Node, flags: int, literals: set[str]) -> list[str]:
@@ -665,6 +668,8 @@ def _repeat_bodies(nodes: list[Node], flags: int) -> list[tuple[list[Node], int]
             bodies += _repeat_bodies(body, body_flags)
         elif node.name == 'ATOMIC_GROUP':
             bodies += _repeat_bodies(_nodes(node.argument), flags)
+        elif node.name in ('ASSERT', 'ASSERT_NOT'):
+            bodies += _repeat_bodies(_nodes(_pair(node.argument)[1]), flags)
     return bodies
 
 

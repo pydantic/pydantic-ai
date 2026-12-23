@@ -287,6 +287,13 @@ def test_the_hidden_use_scan():
             ),
             id='an-ambiguous-arguments-repeat-reset',
         ),
+        pytest.param(
+            r'x(?=(?:a|a)+b)y',
+            snapshot(
+                "repeat body matches 'a' in more than one way; make the repeat possessive or its alternatives disjoint"
+            ),
+            id='an-ambiguous-repeat-inside-a-lookahead',
+        ),
     ],
 )
 def test_a_super_linear_pattern_fails(pattern: str, failure: str):
@@ -306,6 +313,7 @@ def test_a_super_linear_pattern_fails(pattern: str, failure: str):
             id='one-attempt-backtracks-through-nested-repeats',
         ),
         pytest.param(r'(?:a|aa)*', 'scan', None, id='a-scan-takes-the-first-match'),
+        pytest.param(r'(?:(?:ab){400}c)+', 'scan', None, id='a-long-body-counted-within-the-raised-limit'),
         # The git controls above with the options repeat made possessive: its body still matches one text two ways,
         # but a possessive repeat commits to its first reading, so it is exempt from the refusal and scans linear.
         pytest.param(
