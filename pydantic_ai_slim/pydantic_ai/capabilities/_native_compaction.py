@@ -81,13 +81,14 @@ def _rendered_before(
     """`messages[:kept_from]` as `prepare_messages` renders them within the whole history.
 
     When the turn being answered starts with the response whose tool calls it answers, that response answers the last
-    request before it. Rendered without it, that request would count as unanswered, so a request-scoped system prompt in
-    it would be sent at its end, where the conversation's own request leaves it out. So it's rendered with that
-    response, which is then cut off again with whatever rendering put after it.
+    request before it. Rendered without the turn, that request would count as unanswered, so a request-scoped system
+    prompt in it would be sent at its end, where the conversation's own request leaves it out. (A trailing response
+    alone doesn't answer it either: rendering takes it for a suspended response that continues the request.) So the
+    whole history is rendered, and cut again at that response, the last one in it.
     """
     if not isinstance(messages[kept_from], ModelResponse):
         return model.prepare_messages(list(messages[:kept_from]), parameters)
-    rendered = model.prepare_messages(list(messages[: kept_from + 1]), parameters)
+    rendered = model.prepare_messages(list(messages), parameters)
     last_response = max(index for index, message in enumerate(rendered) if isinstance(message, ModelResponse))
     return rendered[:last_response]
 

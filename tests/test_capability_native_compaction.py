@@ -310,7 +310,7 @@ async def test_native_compaction_keeps_the_system_prompt_when_a_tool_compacts_th
 
 
 async def test_native_compaction_leaves_out_a_request_scoped_prompt_the_tool_call_answered():
-    """Compacting after a tool call, the request that call answered is answered, so its request-scoped prompt is left out.
+    """Compacting after a tool call, the request the call answered leaves out its request-scoped prompt.
 
     On a model that can't clear a request-scoped system prompt itself, the conversation's own request leaves it out,
     and the history the model compacts did too, rather than sending it as a reminder at its end.
@@ -337,7 +337,9 @@ async def test_native_compaction_leaves_out_a_request_scoped_prompt_the_tool_cal
         conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
     )
 
-    result = await NativeCompaction().compact_history(RunContext[None](deps=None, model=model, usage=RunUsage()), request)
+    ctx = RunContext[None](deps=None, model=model, usage=RunUsage())
+
+    result = await NativeCompaction().compact_history(ctx, request)
 
     [(compacted, _)] = model.compacted
     assert compacted[:2] == history()
