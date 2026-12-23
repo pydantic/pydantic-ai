@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Self, cast
 
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models._transport_errors import redact_echoed_header_value
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, DynamicToolset, ToolsetTool, WrapperToolset
@@ -29,15 +30,19 @@ class ServerFailures:
         self._failing = False
 
     def report(self, error: Exception | None) -> None:
-        """Warn that the server failed with `error`, unless it already did; `None` means a run connected."""
+        """Warn that connecting to the server failed with `error`, unless it already did; `None` means a run connected.
+
+        The wording doesn't blame the server: the failure may be Pax's own, as when a sign-in expired. A `UserError`
+        says what the user must do, so the warning doesn't promise that the next prompt connects.
+        """
         if error is None:
             self._failing = False
         elif not self._failing:
             self._failing = True
+            retry = '' if isinstance(error, UserError) else ' Pax connects again on your next prompt.'
             self._warn(
-                f"{self.server} tools are off for this prompt: {self.server}'s MCP server failed "
-                f'({type(error).__name__}: {redact_echoed_header_value(str(error))}). '
-                'Pax connects again on your next prompt.'
+                f"{self.server} tools are off for this prompt: couldn't connect to {self.server}'s MCP server "
+                f'({type(error).__name__}: {redact_echoed_header_value(str(error))}).{retry}'
             )
 
     def tolerate(self, capability: AgentCapability[AgentDepsT]) -> AgentCapability[AgentDepsT]:

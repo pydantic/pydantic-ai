@@ -9,7 +9,7 @@ from typing import ClassVar, Self
 import pytest
 from rich.console import Console
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, UserError
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.mcp import MCPError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -25,7 +25,7 @@ from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.server_failures import ServerFailures, ToleratedServer
 
 WARNING = (
-    "Flaky tools are off for this prompt: Flaky's MCP server failed "
+    "Flaky tools are off for this prompt: couldn't connect to Flaky's MCP server "
     '(MCPError: Server returned an error response (code: -32603)). Pax connects again on your next prompt.'
 )
 
@@ -177,6 +177,20 @@ async def test_a_failing_server_costs_later_prompts_its_tools_with_one_warning(
     monkeypatch.setattr(Flaky, 'down', True)
     assert await prompt() == 'none'
     assert output.getvalue().splitlines() == [WARNING, WARNING], 'it warns again once it connected in between'
+
+
+def test_a_failure_the_user_must_fix_promises_no_reconnect() -> None:
+    """A `UserError`, as an expired sign-in raises while the toolset connects, says what to do; retrying won't help.
+
+    Not a VCR test: no model request is made; what's pinned is the warning's wording.
+    """
+    warnings: list[str] = []
+    failures = ServerFailures('Flaky', warn=warnings.append)
+    failures.report(UserError('Sign in to Flaky again with `/login flaky`.'))
+    assert warnings == [
+        "Flaky tools are off for this prompt: couldn't connect to Flaky's MCP server "
+        '(UserError: Sign in to Flaky again with `/login flaky`.).'
+    ]
 
 
 def test_a_capability_without_a_toolset_has_none_to_tolerate() -> None:
