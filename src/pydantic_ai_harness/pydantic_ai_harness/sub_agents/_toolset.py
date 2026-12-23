@@ -530,14 +530,20 @@ _UNRECORDED_APPROVAL = (
 """Why a delegation to an `UntrustedSubAgent` approved without `approval_metadata('person')` is refused."""
 
 
-_approved_resume: ContextVar[str | None] = ContextVar('pydantic_ai_harness.sub_agents.approved_resume', default=None)
-"""The ID of the delegate call an approved `message_task` makes to resume a finished task, while it makes it."""
+_approved_resume: ContextVar[tuple[str, str] | None] = ContextVar(
+    'pydantic_ai_harness.sub_agents.approved_resume', default=None
+)
+"""The run ID and call ID of the delegate call a person-approved `message_task` makes to resume a finished task of an
+`UntrustedSubAgent`, while it makes it."""
 
 
 @contextmanager
-def _resuming_approved(tool_call_id: str) -> Generator[None]:
-    """Let delegate call `tool_call_id`, made in this block for an approved `message_task`, run unasked."""
-    token = _approved_resume.set(tool_call_id)
+def _resume_exemption(exemption: tuple[str, str] | None) -> Generator[None]:
+    """Let the delegate call `exemption` names, as its run ID and call ID, run unasked in this block; `None` lets none.
+
+    `None` also clears an exemption the block inherited, as a sub-agent's run does.
+    """
+    token = _approved_resume.set(exemption)
     try:
         yield
     finally:
@@ -554,7 +560,8 @@ def _check_untrusted_run(ctx: RunContext[Any], agent_name: str) -> str | None:
     Raises:
         ApprovalRequired: The run waits for a person.
     """
-    if ctx.tool_call_id is not None and _approved_resume.get() == ctx.tool_call_id:
+    # Only the call itself, in the run that made it: a sub-agent's run reusing the call ID doesn't match.
+    if _approved_resume.get() == (ctx.run_id, ctx.tool_call_id):
         return None
     if ctx.tool_call_approved:
         by = approved_by(ctx.tool_call_metadata)
@@ -1543,10 +1550,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         Raises:
             ApprovalRequired: The call waits for a person.
         """
+        agent_name = self._untrusted_name(ctx, args)
+        return None if agent_name is None else _check_untrusted_run(ctx, agent_name)
+
+    def _untrusted_name(self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]) -> str | None:
+        """The name of the `UntrustedSubAgent` `args` names as `agent_name`; `None` for any other delegate."""
         called = self._called_delegate(ctx, args)
-        if called is None or not isinstance(called[1], UntrustedSubAgent):
-            return None
-        return _check_untrusted_run(ctx, called[0])
+        return called[0] if called is not None and isinstance(called[1], UntrustedSubAgent) else None
 
     def _resolve_agent(self, ctx: RunContext[AgentDepsT], agent_name: str) -> SubAgent[AgentDepsT]:
         """The delegate `agent_name` names, with the running agent resolved at call time for `include_self`.
@@ -1894,9 +1904,10 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if record.status != 'running':
             # Resuming starts a new run, which a person approves for a sub-agent at `'none'` authority, as for a
             # delegate call. A running task's run was approved already, so a message only steers it.
-            if (refusal := self._check_untrusted(ctx, {'agent_name': record.agent_name})) is not None:
+            untrusted = self._untrusted_name(ctx, {'agent_name': record.agent_name})
+            if untrusted is not None and (refusal := _check_untrusted_run(ctx, untrusted)) is not None:
                 return refusal
-            return await self._resume_by_message(ctx, record, message)
+            return await self._resume_by_message(ctx, record, message, approved=untrusted is not None)
         # The delegate's own setting when the task started, never the start event's: a listener may have raised
         # that for its prompt alone. Read from the record, as a later run may not know a created delegate.
         steered = TaskSteeredEvent(
@@ -1912,8 +1923,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return f'Task {task_id} finished before the message reached it.'
         return f'Message sent to task {task_id}.'
 
-    async def _resume_by_message(self, ctx: RunContext[AgentDepsT], record: DelegationTask, message: str) -> object:
-        """Resume a finished task through the delegate tool, so the hooks, guards and approvals on it apply."""
+    async def _resume_by_message(
+        self, ctx: RunContext[AgentDepsT], record: DelegationTask, message: str, *, approved: bool
+    ) -> object:
+        """Resume a finished task through the delegate tool, so the hooks, guards and approvals on it apply.
+
+        `approved` says a person approved this `message_task` call resuming an `UntrustedSubAgent`.
+        """
         tool_manager = ctx.tool_manager
         assert tool_manager is not None, 'Tools run with the run step tool manager set'
         # A wrapper such as `PrefixedToolset` may expose the delegate tool under another name: the one whose
@@ -1933,8 +1949,9 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         reserved = reserve_nested_call(ctx)
         try:
             # `message_task` already had a person approve resuming a sub-agent at `'none'` authority, so this call
-            # doesn't ask again.
-            with _resuming_approved(call.tool_call_id):
+            # doesn't ask again. Bound to this run, so no other run's call with the same ID is let through.
+            exemption = (ctx.run_id, call.tool_call_id) if approved and ctx.run_id is not None else None
+            with _resume_exemption(exemption):
                 result = await tool_manager.handle_call(call, wrap_validation_errors=False)
         except (ApprovalRequired, CallDeferred):
             raise ModelRetry(f'Resuming task {record.id} needs approval. Call `{names[0]}` {resume}') from None
@@ -2363,7 +2380,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if attempted and record is not None:
                 record.run_id = uuid4().hex
             attempted = True
-            with capture_run_messages() as captured:
+            # The child's run doesn't inherit the exemption of the call that resumed it.
+            with capture_run_messages() as captured, _resume_exemption(None):
                 try:
                     return await sub_agent.agent.run(
                         prompt,
