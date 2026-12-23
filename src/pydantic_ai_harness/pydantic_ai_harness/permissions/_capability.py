@@ -385,9 +385,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
     Each is searched for as written and ignoring case, as macOS and Windows find programs by default, so `GIT push`
     asks like `git push`.
 
-    Each is also searched for in the command with the options `git` takes before its subcommand read out, so
-    `git -C repo push` asks like `git push`. A value in a form that reading does not follow, such as an unquoted
-    `$(git rev-parse --show-toplevel)`, can still hide the subcommand.
+    Each is also searched for in the command with the options `git` takes before its subcommand removed, so
+    `git -C repo push` asks like `git push`. A command in a form that removal does not follow, such as an unquoted
+    `$(git rev-parse --show-toplevel)` value, can still hide the subcommand.
     """
 
     review: Callable[[RunContext[AgentDepsT], ToolCallPart], Awaitable[bool]] | None = field(
