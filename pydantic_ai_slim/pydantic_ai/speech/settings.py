@@ -43,7 +43,8 @@ class SpeechSettings(TypedDict, total=False):
     language: str
     """Target spoken language as an ISO-639-1 or BCP-47 tag (e.g. `'en'`, `'pt-BR'`).
 
-    Silently ignored by auto-detecting providers such as OpenAI and Google Gemini TTS.
+    Providers that do not accept a language hint (such as OpenAI and Google Gemini TTS) emit an
+    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning].
     """
 
     timestamps: bool

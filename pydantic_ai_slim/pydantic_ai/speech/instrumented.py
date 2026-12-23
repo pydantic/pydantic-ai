@@ -22,6 +22,7 @@ from pydantic_ai._instrumentation import (
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.usage import RequestUsage
 
+from ._audio import pcm_duration_seconds
 from .base import SpeechModel
 from .result import SpeechAudioChunk, SpeechResult, SpeechStreamEvent, StreamedSpeechResponse
 from .settings import SpeechSettings
@@ -114,6 +115,11 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
                     if finalized:
                         return
                     finalized = True
+                    duration_seconds = (
+                        pcm_duration_seconds(audio_bytes, response.sample_rate)
+                        if response.output_format == 'pcm' and response.sample_rate is not None
+                        else None
+                    )
                     finish_result(
                         _StreamSummary(
                             model_name=response.model_name,
@@ -126,7 +132,7 @@ class InstrumentedSpeechModel(WrapperSpeechModel):
                             output_format=response.output_format,
                             media_type=response.media_type,
                             sample_rate=response.sample_rate,
-                            duration_seconds=None,
+                            duration_seconds=duration_seconds,
                             audio_bytes=audio_bytes,
                             timestamp_count=len(response.timestamps),
                             time_to_first_chunk=response.time_to_first_chunk(request_start),

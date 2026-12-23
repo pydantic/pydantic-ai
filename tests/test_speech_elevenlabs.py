@@ -60,7 +60,8 @@ async def test_elevenlabs_generate_with_timestamps(elevenlabs_api_key: str):
     assert result.timestamps[0].start_ms == 0
     assert result.timestamps[0].duration_ms > 0
     assert result.provider_details is not None
-    assert 'alignment' in result.provider_details
+    assert 'alignment' not in result.provider_details
+    assert 'normalized_alignment' not in result.provider_details
 
 
 @pytest.mark.vcr

@@ -348,7 +348,7 @@ class StreamedSpeechResult:
 
 
 class SyncStreamedSpeechResult:
-    """Synchronous wrapper over [`StreamedSpeechResult`][pydantic_ai.speech.StreamedSpeechResult], backed by `SyncStreamBridge`."""
+    """Synchronous wrapper over [`StreamedSpeechResult`][pydantic_ai.speech.StreamedSpeechResult]."""
 
     def __init__(self, bridge: SyncStreamBridge[StreamedSpeechResult]) -> None:
         self._bridge = bridge

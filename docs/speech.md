@@ -1,6 +1,6 @@
 # Speech Synthesis
 
-Pydantic AI provides a provider-agnostic text-to-speech (TTS) interface through [`SpeechGenerator`][pydantic_ai.speech.SpeechGenerator] and [`SpeechModel`][pydantic_ai.speech.SpeechModel], mirroring [`Transcriber`][pydantic_ai.transcription.Transcriber], [`ImageGenerator`][pydantic_ai.images.ImageGenerator], and [`Embedder`][pydantic_ai.embeddings.Embedder].
+Pydantic AI provides a provider-agnostic text-to-speech (TTS) interface through [`SpeechGenerator`][pydantic_ai.speech.SpeechGenerator] and [`SpeechModel`][pydantic_ai.speech.SpeechModel], turning text into audio with shared settings, streaming, usage and cost tracking, and OpenTelemetry instrumentation.
 
 For live bidirectional voice conversations with tools and turn-taking, use [Realtime](realtime/overview.md) instead.
 
@@ -36,7 +36,7 @@ Gateway routes `gateway/openai:<model>` and `gateway/google:<model>` are also su
 
 ## Streaming Audio
 
-Use `generate_stream()` (or `generate_stream_sync()`, backed by `SyncStreamBridge`) to iterate raw audio chunks or structured stream events (`SpeechAudioChunk`, `SpeechTimestampEvent`, `SpeechFinishEvent`):
+Use `generate_stream()` (or `generate_stream_sync()`) to iterate raw audio chunks or structured stream events (`SpeechAudioChunk`, `SpeechTimestampEvent`, `SpeechFinishEvent`):
 
 ```python
 from pydantic_ai import SpeechGenerator
@@ -67,7 +67,7 @@ Audio chunks are dropped after iteration unless `retain_audio=True`. Calling `ge
 - `output_format`: `'mp3'`, `'wav'`, `'pcm'`, `'opus'`, `'flac'`, or `'aac'`
 - `sample_rate`: output sample rate in Hz (OpenAI and Google Gemini TTS are fixed at 24,000 Hz)
 - `speed`: playback speed multiplier (`> 0`)
-- `language`: target ISO-639-1 or BCP-47 language tag (ignored by auto-detecting providers)
+- `language`: target ISO-639-1 or BCP-47 language tag (emits `UnsupportedSettingWarning` on providers such as OpenAI and Google Gemini TTS)
 - `timestamps`: request word-level [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] alignment
 - `timeout`, `extra_headers`, `extra_body`
 

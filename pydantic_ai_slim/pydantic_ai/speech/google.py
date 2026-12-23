@@ -78,6 +78,13 @@ _SUPPORTED_FORMATS: frozenset[SpeechOutputFormat] = frozenset({'pcm', 'wav'})
 _GOOGLE_SAMPLE_RATE = 24000
 
 
+class GoogleSpeechModelProfile(SpeechModelProfile, total=False):
+    """Profile fields specific to [`GoogleSpeechModel`][pydantic_ai.speech.google.GoogleSpeechModel]."""
+
+    google_default_stream_output_format: SpeechOutputFormat
+    """Default output format used by `generate_stream()` when `output_format` is omitted."""
+
+
 class GoogleSpeechSettings(SpeechSettings, total=False):
     """Settings used for a Google Gemini text-to-speech request."""
 
@@ -106,13 +113,13 @@ class GoogleSpeechModel(SpeechModel):
         *,
         provider: Literal['google', 'google-cloud'] | Provider[Client] = 'google',
         settings: SpeechSettings | None = None,
-        profile: SpeechModelProfileSpec | None = None,
+        profile: GoogleSpeechModelProfile | SpeechModelProfileSpec | None = None,
     ) -> None:
         self._model_name = model_name
         self._provider = infer_provider(provider) if isinstance(provider, str) else provider
         super().__init__(settings=settings, profile=profile)
 
-    def _default_profile(self) -> SpeechModelProfile:
+    def _default_profile(self) -> GoogleSpeechModelProfile:
         # Recorded cassettes (`test_google_gemini_38_flash_tts_stream`) show `gemini-3.8-*` streaming
         # `audio/l16; rate=24000` PCM chunks; default to `'wav'` to match its non-streaming WAV output.
         default_stream_format: SpeechOutputFormat = 'wav' if self._model_name.startswith('gemini-3.8') else 'pcm'
@@ -122,6 +129,11 @@ class GoogleSpeechModel(SpeechModel):
             'supported_output_formats': _SUPPORTED_FORMATS,
             'google_default_stream_output_format': default_stream_format,
         }
+
+    @property
+    def profile(self) -> GoogleSpeechModelProfile:
+        """The resolved capability profile for this Google speech model."""
+        return cast(GoogleSpeechModelProfile, super().profile)
 
     @property
     def _client(self) -> Client:
@@ -158,6 +170,9 @@ class GoogleSpeechModel(SpeechModel):
 
         if settings.get('speed') is not None:
             warn_unsupported_setting(self.model_name, 'speed', stacklevel=4)
+        # `google.genai.types.SpeechConfig.language_code` exists in the SDK, but is not yet live-verified on Gemini TTS.
+        if settings.get('language') is not None:
+            warn_unsupported_setting(self.model_name, 'language', stacklevel=4)
         if settings.get('timestamps') and not self.profile.get('supports_timestamps'):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 

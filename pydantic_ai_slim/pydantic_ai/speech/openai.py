@@ -49,6 +49,16 @@ _SUPPORTED_FORMATS: frozenset[SpeechOutputFormat] = frozenset({'mp3', 'wav', 'pc
 _OPENAI_SAMPLE_RATE = 24000
 
 
+class OpenAISpeechModelProfile(SpeechModelProfile, total=False):
+    """Profile fields specific to [`OpenAISpeechModel`][pydantic_ai.speech.openai.OpenAISpeechModel]."""
+
+    openai_supports_instructions: bool
+    """Whether the model accepts `openai_instructions` (e.g. `gpt-4o-mini-tts*`)."""
+
+    openai_supports_sse_stream_format: bool
+    """Whether the model supports `openai_stream_format='sse'` with usage reporting."""
+
+
 class OpenAISpeechSettings(SpeechSettings, total=False):
     """Settings used for an OpenAI speech synthesis request.
 
@@ -102,13 +112,13 @@ class OpenAISpeechModel(SpeechModel):
         *,
         provider: Literal['openai'] | Provider[AsyncOpenAI] = 'openai',
         settings: SpeechSettings | None = None,
-        profile: SpeechModelProfileSpec | None = None,
+        profile: OpenAISpeechModelProfile | SpeechModelProfileSpec | None = None,
     ) -> None:
         self._model_name = model_name
         self._provider = infer_provider(provider) if isinstance(provider, str) else provider
         super().__init__(settings=settings, profile=profile)
 
-    def _default_profile(self) -> SpeechModelProfile:
+    def _default_profile(self) -> OpenAISpeechModelProfile:
         # Per installed `openai.types.audio.speech_create_params.SpeechCreateParams`:
         # `instructions` ("Does not work with `tts-1` or `tts-1-hd`.") and
         # `stream_format` ("`sse` is not supported for `tts-1` or `tts-1-hd`.")
@@ -121,6 +131,11 @@ class OpenAISpeechModel(SpeechModel):
             'openai_supports_instructions': supports_mini_tts,
             'openai_supports_sse_stream_format': supports_mini_tts,
         }
+
+    @property
+    def profile(self) -> OpenAISpeechModelProfile:
+        """The resolved capability profile for this OpenAI speech model."""
+        return cast(OpenAISpeechModelProfile, super().profile)
 
     @property
     def _client(self) -> AsyncOpenAI:
@@ -160,6 +175,8 @@ class OpenAISpeechModel(SpeechModel):
                 f'got `sample_rate={sample_rate}`.'
             )
 
+        if settings.get('language') is not None:
+            warn_unsupported_setting(self.model_name, 'language', stacklevel=4)
         if settings.get('timestamps') and not self.profile.get('supports_timestamps'):
             warn_unsupported_setting(self.model_name, 'timestamps', stacklevel=4)
 

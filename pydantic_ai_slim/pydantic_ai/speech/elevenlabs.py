@@ -376,9 +376,6 @@ def _decode_elevenlabs_response(
     alignment = payload.get('alignment')
     if isinstance(alignment, dict):
         timestamps = _alignment_to_words(cast(dict[str, object], alignment))
-        provider_details['alignment'] = alignment
-    if (normalized := payload.get('normalized_alignment')) is not None:
-        provider_details['normalized_alignment'] = normalized
     return b64decode(audio_b64), timestamps, provider_details
 
 

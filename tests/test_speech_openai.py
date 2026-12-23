@@ -114,6 +114,8 @@ async def test_openai_validation_errors_and_warnings():
     with pytest.warns(UnsupportedSettingWarning, match='openai_instructions'):
         instructions_settings: OpenAISpeechSettings = {'voice': 'alloy', 'openai_instructions': 'calm'}
         await model.generate('Hi.', settings=instructions_settings)
+    with pytest.warns(UnsupportedSettingWarning, match='language'):
+        await model.generate('Hi.', settings={'voice': 'alloy', 'language': 'pt-BR'})
     with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
         await model.generate('Hi.', settings={'voice': 'alloy', 'timestamps': True})
 

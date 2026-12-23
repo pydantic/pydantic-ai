@@ -527,7 +527,18 @@ async def test_instrumented_speech_model_spans_and_metrics():
     assert 'pydantic_ai.speech.settings' not in sattrs
     assert sattrs['pydantic_ai.request.voice'] == 'alloy'
     assert 'pydantic_ai.speech.audio_bytes' in sattrs
+    assert 'pydantic_ai.speech.duration_seconds' not in sattrs
     assert 'gen_ai.client.operation.time_to_first_chunk' in sattrs
+
+    exporter.clear()
+    async with model_no_content.generate_stream('PCM', settings={'voice': 'alloy', 'output_format': 'pcm'}) as resp:
+        pcm_stream = StreamedSpeechResult(resp)
+        async for _ in pcm_stream.stream_audio():
+            pass
+    pcm_span = exporter.get_finished_spans()[0]
+    pcm_attrs = dict(pcm_span.attributes or {})
+    assert isinstance(pcm_attrs['pydantic_ai.speech.duration_seconds'], float)
+    assert pcm_attrs['pydantic_ai.speech.duration_seconds'] > 0
 
     metrics_data = metric_reader.get_metrics_data()
     assert metrics_data is not None
