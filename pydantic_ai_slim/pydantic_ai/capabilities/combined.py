@@ -73,6 +73,7 @@ from .abstract import (
     WrapOutputValidateHandler,
     _CapabilityHook,  # pyright: ignore[reportPrivateUsage]
     _combination_roots,  # pyright: ignore[reportPrivateUsage]
+    _compact_history_held,  # pyright: ignore[reportPrivateUsage]
     _held_to_ceiling,  # pyright: ignore[reportPrivateUsage]
     _HeldHook,  # pyright: ignore[reportPrivateUsage]
     _LoweredInstructionSource,  # pyright: ignore[reportPrivateUsage]
@@ -1173,11 +1174,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         # In dispatch order: the first capability that compacts wins, and the ones after it are its fallbacks.
         for capability in self._dispatch:
-            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
-                continue
-            with running_capability_code(cap_ctx, 'compact_history'):
-                result = await capability.compact_history(cap_ctx, request)
-            if result is not None:
+            if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None and (
+                result := await _compact_history_as_its_code(capability, cap_ctx, request)
+            ) is not None:
                 return result
         return None
 
@@ -1198,13 +1197,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 continue
             if not _serves_compaction_for(capability, scope):
                 others.append((capability, cap_ctx))
-            elif (result := await capability._compact_history_for(cap_ctx, request)) is not None:
+            elif (result := await _compact_history_held(capability._compact_history_for, cap_ctx, request)) is not None:
                 return result
         if request.fallback:
             for capability, cap_ctx in others:
-                with running_capability_code(cap_ctx, 'compact_history'):
-                    result = await capability.compact_history(cap_ctx, request)
-                if result is not None:
+                if (result := await _compact_history_as_its_code(capability, cap_ctx, request)) is not None:
                     return result
         return None
 
@@ -1769,6 +1766,22 @@ def _make_tool_execute_wrap(
             )
 
     return wrapped
+
+
+async def _compact_history_as_its_code(
+    capability: AbstractCapability[AgentDepsT], ctx: RunContext[AgentDepsT], request: CompactionRequest
+) -> CompactionResult | None:
+    """`capability`'s `compact_history`, run as its own code, with what it adds held to its authority.
+
+    `_compact_history_held` checks what it returns as the framework's code; only the hook itself runs as the
+    capability's (`running_capability_code`).
+    """
+
+    async def compact(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        with running_capability_code(ctx, 'compact_history'):
+            return await capability.compact_history(ctx, request)
+
+    return await _compact_history_held(compact, ctx, request)
 
 
 def _make_output_validate_wrap(

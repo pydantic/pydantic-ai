@@ -13,7 +13,7 @@ from typing import Any, Literal
 from pydantic_ai._framing import resembles_frame
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability, on_event
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, WrapperCapability, on_event
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -109,6 +109,9 @@ _GITMODULES_PATCH = 'pydantic_ai_harness:repo_context_gitmodules_submodules'
 """The durable replay patch for reading the working directory's `.gitmodules`, a workspace call each run makes as it
 starts: a run a durable engine recorded before it replays without it, telling submodules apart by their `.git` entry
 alone."""
+_PREPARE_ON_ACTIVATE_PATCH = 'pydantic_ai_harness:repo_context_prepare_on_activate'
+"""The durable replay patch for preparing a copy loaded mid-run in `on_activate`, which added workspace calls at the
+load: a run a durable engine recorded before it replays without them, so the copy loads no files, as it did then."""
 _DEFAULT_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages', 'vendor', 'third_party')
 _UNPATCHED_NESTED_EXCLUDE = ('node_modules', '.venv', 'venv', 'site-packages')
 """The `nested_exclude` default before `_NESTED_AUTHORITY_PATCH`, which a run recorded before it replays with."""
@@ -395,8 +398,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     _toolset: RepoContextToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one inventory toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
+    _run_prepared: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether `_prepare_run` ran for this run, from `before_run` or, for a copy loaded mid-run, `on_activate`."""
+
     _loaded_file_labels: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
-    """Labels of files autoloaded during `before_run` (excluding the unloaded working-dir file), for inventory."""
+    """Labels of files autoloaded during `_prepare_run` (excluding the unloaded working-dir file), for inventory."""
 
     _by_authority: bool = field(default=True, init=False, repr=False, compare=False)
     """Whether nested traversal classifies a file by its authority this run.
@@ -442,6 +448,19 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         )
         self.expose_inventory_tool = None
 
+    def durable_traits(self) -> DurableTraits:
+        # A copy loaded mid-run asks these at the load, so the run asks them as it starts whenever the copy is deferred,
+        # also through a wrapper or a group: on pgtask, a load after the run suspended then finds the answers the first
+        # attempt recorded, rather than asking them first in a later attempt, which takes the old path. A copy that's
+        # always on asks them in `before_run`.
+        return DurableTraits(
+            deferred_replay_patches=(_PREPARE_ON_ACTIVATE_PATCH, _NESTED_AUTHORITY_PATCH, _GITMODULES_PATCH)
+        )
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # The nested-traversal patches are only asked with nested traversal on.
+        return patch_id == _PREPARE_ON_ACTIVATE_PATCH or self.nested_traversal
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RepoContext[AgentDepsT]:
         """Return a fresh per-run instance with isolated traversal/cache state."""
         run = replace_no_init(self)
@@ -458,6 +477,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         run._latest_compaction = None
         run._cached_working_dir = None
         run._loaded_file_labels = None
+        run._run_prepared = False
         run._by_authority = True
         run._recorded_submodules = frozenset()
         # Known before `get_instructions`, which runs before `before_run`, without I/O: `for_run` mustn't reach the
@@ -477,6 +497,27 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail without a workspace, and load autoload instruction files so `get_instructions` is sync."""
+        await self._prepare_run(ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Do what `before_run` does for a copy loaded mid-run with `defer_loading=True`, which misses it.
+
+        A copy that's always on keeps doing it in `before_run`, so nested traversal asks its replay patches at the
+        same point of every run as before. A run a durable engine recorded before this replays without it (see
+        `_PREPARE_ON_ACTIVATE_PATCH`, which a deferred copy declares, so the run asks it as it starts).
+        """
+        if not self._run_prepared and await replay_patched(ctx, _PREPARE_ON_ACTIVATE_PATCH):
+            await self._prepare_run(ctx)
+
+    async def _prepare_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self._load_run_context(ctx)
+        # Only once it succeeded: a failed load by the model is retried, and must prepare again.
+        self._run_prepared = True
+
+    async def _load_run_context(self, ctx: RunContext[AgentDepsT]) -> None:
+        # A load by the model that failed partway is retried on the same copy: start again from what `for_run` left.
+        self._data_parts = []
+        self._unloaded_file = None
         require_workspace(ctx.workspace, 'RepoContext', ctx.messages)
         if self.nested_traversal:
             await self._start_nested_traversal(ctx)

@@ -1191,6 +1191,8 @@ async def test_a_session_that_takes_no_messages_says_why(
 
         await tools.session_start(made.ctx, workspace, 'say hi')
         await tools.session_wait(made.ctx, workspace, timeout=10)
+        # The refused sends below track nothing, so the turn this prompt started must settle first (#19800).
+        await made.settled(workspace)
         [session] = made.sessions_in((await tools.workspaces().get(workspace)).path)
         runtime = made.shell.process.live.runtime(session.session_id or '')
         assert runtime is not None

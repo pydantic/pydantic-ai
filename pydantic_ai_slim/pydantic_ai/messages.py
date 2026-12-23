@@ -6524,6 +6524,20 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
     _voice: ClassVar[CapabilityPartVoice | None] = 'data'
 
+    _delivers_tool_return: ClassVar[bool] = False
+    """Whether the body is a tool's return as the tool returned it, which can hold the tool's own registered frames.
+
+    Private: Pydantic AI Harness's background tool results set it, so their bodies aren't checked for tags registered
+    with `register_tag`, as a `ToolReturnPart` isn't (`_capability_parts._body_lookalikes`)."""
+
+    _writes_tags: ClassVar[frozenset[str]] = frozenset()
+    """Tags registered with `register_tag` that this kind writes in its own body, which the body isn't noted for.
+
+    Private: Pydantic AI Harness's background task reports set it for the `<partial_output>` frame a stopped sub-agent's
+    last text goes in, so the report doesn't disown the harness's own frame. Every other registered tag in the body, and
+    every built-in frame, is still noted; text that copies one of these tags is the same author's words as the rest of
+    the body (`_capability_parts._body_lookalikes`)."""
+
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return self.content
 

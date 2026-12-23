@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from stat import S_IMODE, S_ISDIR, S_ISREG
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from uuid import uuid4
 
@@ -86,6 +87,9 @@ ASK_PARENT_TOOL_NAME = 'ask_parent'
 
 PREVIEW_CHARS = 80
 RECENT_TOOL_CALLS = 5
+
+_DRAIN_SECONDS = 10
+"""How long closing an owner waits for its tasks to stop before giving up on the ones still running."""
 
 
 TaskStatus = Literal['running', 'finished']
@@ -485,10 +489,72 @@ def _update_index(directory: Path, entry: _IndexEntry) -> None:
 
 
 def _unlink_saved(directory: Path, task_ids: Collection[str], entries: dict[str, _IndexEntry]) -> None:
-    """Delete the saved files of `task_ids`, then save `entries` as the index."""
+    """Delete the saved files of `task_ids`, and the temporary files a killed save of one left, then save `entries`."""
     for task_id in task_ids:
         (directory / f'{task_id}.json').unlink(missing_ok=True)
+        _remove_stale_temporaries(directory, prefix=f'{task_id}.')
     _write_index(directory, entries)
+
+
+_STALE_TEMPORARY_SECONDS = 60 * 60
+"""How old a temporary file must be before it is taken for one a killed save left, rather than one a save is writing."""
+
+
+_SAVE_TEMPORARY = re.compile(rf'(?:[0-9a-f]{{32}}\.[a-z0-9_]+|{re.escape(_INDEX)}\.[0-9a-f]{{32}})\.tmp')
+"""The names saves give their temporary files: `<id>.<random>.tmp` from `mkstemp`, and `.index.<hex>.tmp`."""
+
+
+def _remove_stale_temporaries(directory: Path, *, prefix: str = '') -> None:
+    """Remove the temporary files starting with `prefix` that a save killed mid-write left in `directory`.
+
+    Only names a save gives its temporary file count, so a file of the user's own in the same directory stays. A save
+    writes its temporary file and renames it into place within moments, so one older than `_STALE_TEMPORARY_SECONDS`
+    belongs to no live writer, in this process or another sharing the directory.
+    """
+    cutoff = time.time() - _STALE_TEMPORARY_SECONDS
+    for path in directory.glob(f'{prefix}*.tmp'):
+        if not _SAVE_TEMPORARY.fullmatch(path.name):
+            continue
+        with suppress(OSError):
+            status = path.lstat()
+            if S_ISREG(status.st_mode) and status.st_mtime < cutoff:
+                path.unlink()
+
+
+def _make_owner_only(path: Path, mode: int, *, directory: bool = False) -> None:
+    """Remove group and other access from `path` when the current user owns it, logging rather than raising.
+
+    `path` must be a regular file, or a directory with `directory`: a symlink, a directory among the files, or a file
+    another user owns is left as it is, so a shared or read-only directory still loads.
+    """
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        logging.getLogger(__name__).warning('Could not check the permissions of %r', str(path))
+        return
+    is_expected_kind = S_ISDIR(status.st_mode) if directory else S_ISREG(status.st_mode)
+    if not is_expected_kind or status.st_uid != os.geteuid() or not status.st_mode & 0o077:
+        return
+    try:
+        path.chmod(S_IMODE(status.st_mode) & mode)
+    except OSError:
+        logging.getLogger(__name__).warning('Could not make %r readable by its owner only', str(path))
+
+
+def _tidy_directory(directory: Path) -> None:
+    """Make an opened task directory and its saved files owner-only, and remove what killed saves left.
+
+    Saves write `0o600` files in a `0o700` directory, but a directory or file saved by an earlier version keeps its
+    mode until it is written again, which a settled task seldom is, while it holds the child's whole history.
+    """
+    if sys.platform != 'win32':  # pragma: no branch
+        # The directory the owner was given is made owner-only even through a symlink, unlike an entry in it.
+        _make_owner_only(directory.resolve(), 0o700, directory=True)
+        for path in [*directory.glob('*.json'), directory / _INDEX]:
+            _make_owner_only(path, 0o600)
+    _remove_stale_temporaries(directory)
 
 
 @dataclass(kw_only=True)
@@ -770,7 +836,7 @@ class DelegationTasks:
         """
         # Closed first, so a delegation still persisting its acceptance schedules no worker after this drain.
         self._open = False
-        with anyio.move_on_after(10, shield=True) as cleanup:
+        with anyio.move_on_after(_DRAIN_SECONDS, shield=True) as cleanup:
             await self._drain()
         if cleanup.cancel_called:
             stuck = [task_id for task_id, worker in self._workers.items() if not worker.done()]
@@ -803,6 +869,7 @@ class DelegationTasks:
     async def _load_saved(self, directory: Path) -> None:
         """Load the tasks saved under `directory`, leaving each settled one's history in its file."""
         await anyio.Path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+        await to_thread.run_sync(_tidy_directory, directory)
         reader = _IndexedReader(index=await to_thread.run_sync(_read_index, directory))
         saved = await _discover(directory, read=reader)
         if reader.entries != reader.index:
@@ -1725,6 +1792,9 @@ class DelegationTasks:
         A run that fails before acknowledging a report or question it took into a request leaves it in the request it
         saved, while this owner still holds it undelivered. A run that continues from those messages would otherwise
         get it a second time. A question stays counted as queued, as one a run acknowledged does, until it's answered.
+
+        `DelegationReports` no longer calls this: core skips enqueued content that the history a run starts from
+        already holds, and acknowledges it, which settles it as a delivery does.
         """
         for part in [
             part
@@ -2010,7 +2080,6 @@ class DelegationReports(AbstractCapability[object]):
         self.id = 'delegation_reports'
 
     async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        await self.owner.held_in_history(ctx.messages)
         with self.owner.receiving(
             conversation_id=self.conversation_id,
             parent_id=self.task_id,

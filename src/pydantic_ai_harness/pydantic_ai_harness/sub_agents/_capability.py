@@ -716,8 +716,14 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         """Undo what `on_activate` set up, stopping any task still running, at the run's end or the copy's unload."""
         scope = self._run_delegations(ctx)
         stack, scope.stack = scope.stack, None
-        if stack is not None:
+        if stack is None:
+            return
+        if (error := ctx.run_error) is None:
             await stack.aclose()
+        else:
+            # Closed with the error the run is ending with, as `wrap_run` closes its stack, so a task that won't stop
+            # is logged rather than replacing that error.
+            await stack.__aexit__(type(error), error, error.__traceback__)
 
     async def _set_up_run(
         self,

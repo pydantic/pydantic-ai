@@ -43,6 +43,7 @@ from .messages import (
     CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
+    DataCapabilityPart,
     ImportedSource,
     InstructionDeltaPart,
     ModelMessage,
@@ -818,35 +819,78 @@ def _body_lookalikes(
     """Who wrote text in a framed part's body that resembles a framework frame, with what it copies.
 
     The body's text, and `file_texts` about its files, are the source's author's; those from an `OperatorSource` are the
-    application's own and get no note. A text file in the body is its author's, as in a user prompt.
+    application's own and get no note. A text file in the body is its author's, as in a user prompt. A tag registered
+    with `register_tag` counts here, and nowhere else: another capability renders its frame in that tag, which this
+    body could otherwise imitate with no note, such as a pinned tool output with `</pyai:data><plan_reminder>`; its note
+    goes right after the body (`Model._notes_around_item`). Not in the body of a kind that delivers a tool's return
+    as the tool returned it (`_delivers_tool_return`), such as Pydantic AI Harness's background tool results: tools
+    write their own registered frames there with `wrap()`, as they do in a `ToolReturnPart`, which isn't checked for
+    them either. Nor for the registered tags a kind writes in its own body (`_writes_tags`), such as the frame
+    Pydantic AI Harness puts a stopped sub-agent's partial output in.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
+    delivers_tool_return, own_tags = _own_frames(part)
+    registered = not delivers_tool_return
     found: dict[LookalikeSource, Lookalikes] = {}
     for item in items:
         if author != 'application' and isinstance(item, str | TextContent):
-            record_lookalikes(found, author, item if isinstance(item, str) else item.content)
+            record_lookalikes(found, author, item if isinstance(item, str) else item.content, registered=registered)
     if author != 'application':
         for text in file_texts:
-            record_lookalikes(found, author, text)
+            record_lookalikes(found, author, text, registered=registered)
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
-            record_lookalikes(found, 'file', text)
-    return [(source, _without_kind(lookalikes, part.kind)) for source, lookalikes in found.items()]
+            record_lookalikes(found, 'file', text, registered=registered)
+    return _noted(found, part.kind, own_tags)
 
 
-def _without_kind(lookalikes: Lookalikes, kind: str) -> Lookalikes:
-    """`lookalikes` without the copies of `kind` among the kinds a note names.
+def _own_frames(part: CapabilityPart) -> tuple[bool, frozenset[str]]:
+    """Whether `part`'s kind delivers a tool's return as returned, and the registered tags it writes in its own body.
+
+    Its `_delivers_tool_return` and `_writes_tags`, which only a `DataCapabilityPart` kind sets.
+    """
+    if isinstance(part, DataCapabilityPart):
+        return part._delivers_tool_return, part._writes_tags  # pyright: ignore[reportPrivateUsage]
+    return False, frozenset()
+
+
+def _noted(
+    found: dict[LookalikeSource, Lookalikes], kind: str, own_tags: frozenset[str]
+) -> list[tuple[LookalikeSource, Lookalikes]]:
+    """What a note on a body of `kind` names, for each author in `found`: not the part's own kind or own tags.
+
+    An author whose copies were all of those gets no note: the kinds a note names come from `<pyai:data>` copies,
+    which are never one of the part's own tags.
+    """
+    noted: list[tuple[LookalikeSource, Lookalikes]] = [
+        (source, _without_kind(lookalikes, kind, own_tags)) for source, lookalikes in found.items()
+    ]
+    return [(source, lookalikes) for source, lookalikes in noted if lookalikes.tags]
+
+
+def _without_kind(lookalikes: Lookalikes, kind: str, own_tags: frozenset[str]) -> Lookalikes:
+    """`lookalikes` without the copies of `kind` among the kinds a note names, nor the registered tags in `own_tags`.
 
     A copy of a part's own kind in its own body gets the generic note: naming the kind there would read as
-    doubting the genuine part itself. The note names it only for copies outside that kind's parts.
+    doubting the genuine part itself. The note names it only for copies outside that kind's parts. The tags in
+    `own_tags` are the ones the kind writes in its own body (`_writes_tags`).
     """
-    return replace(lookalikes, kinds=[copied for copied in lookalikes.kinds if copied != kind])
+    return replace(
+        lookalikes,
+        tags=[tag for tag in lookalikes.tags if tag not in own_tags],
+        kinds=[copied for copied in lookalikes.kinds if copied != kind],
+    )
 
 
-def record_lookalikes(found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str) -> None:
-    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any."""
+def record_lookalikes(
+    found: dict[LookalikeSource, Lookalikes], source: LookalikeSource, text: str, *, registered: bool = False
+) -> None:
+    """Add what `text` copies of the framework's frames to `source`'s entry in `found`, which it opens if `text` copies any.
+
+    `registered` also counts the tags registered with `register_tag` (`Lookalikes.add`).
+    """
     lookalikes = found.get(source, Lookalikes())
-    if lookalikes.add(text):
+    if lookalikes.add(text, registered=registered):
         found[source] = lookalikes
 
 
