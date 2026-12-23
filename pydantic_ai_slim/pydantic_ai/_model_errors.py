@@ -114,6 +114,31 @@ _CONTEXT_WINDOW_MESSAGES = (
 """How OpenAI-compatible APIs that send no `context_length_exceeded` code word an overflow
 (OpenRouter, vLLM, Groq, Ollama Cloud)."""
 
+_CONTEXT_WINDOW_REJECTING_STATUSES = frozenset({400, 413, 422})
+"""Statuses that reject a request for its size. A structural overflow wording on any other status is a
+throttling or server error that merely mentions the context; waiting or retrying is the fix, not compacting."""
+
+_CONTEXT_WINDOW_PATTERNS = (
+    # An engine describing the overflow in its own words, e.g. Basalt's
+    # "request exceeds the context window: prompt (864058 tokens) leaves no room to answer in the context (212144)".
+    re.compile(r'\bexceed\w*\b[^.]{0,60}\bcontext\b|\bcontext\b[^.]{0,60}\bexceed\w*', re.IGNORECASE),
+    # Anthropic's wording, as a gateway may forward it: "prompt is too long: 250000 tokens > 200000 maximum".
+    re.compile(r'\b(?:prompt|input)\b[^.]{0,40}\btoo long\b', re.IGNORECASE),
+)
+"""Structural overflow wordings: an overflow verb paired with the context it overflowed, in either order and
+within one clause (`[^.]` keeps the pair inside a sentence). Unlike the verbatim phrases above, these are only
+trusted when the status rejects the request's size or is unknown, as an error inside a stream is; add a pattern
+here, with a test, once a new wording is seen."""
+
+
+def _overflows_context_window(status_code: int | None, message: str) -> bool:
+    """Whether an error message says the request overflowed the context window, in any engine's wording."""
+    if any(phrase in message.lower() for phrase in _CONTEXT_WINDOW_MESSAGES):
+        return True
+    if isinstance(status_code, int) and status_code not in _CONTEXT_WINDOW_REJECTING_STATUSES:
+        return False
+    return any(pattern.search(message) is not None for pattern in _CONTEXT_WINDOW_PATTERNS)
+
 
 def openai_compatible_status(code: str | None, error_type: str | None) -> int | None:
     """The HTTP status an OpenAI-compatible API uses for an error it reported without one, e.g. inside a stream."""
@@ -158,7 +183,7 @@ def openai_compatible_category(
         # Exhausted quota is also a 429, but waiting won't help.
         return ModelQuotaExceededError
     if code == 'context_length_exceeded' or (
-        isinstance(message, str) and any(m in message.lower() for m in _CONTEXT_WINDOW_MESSAGES)
+        isinstance(message, str) and _overflows_context_window(status_code, message)
     ):
         return ModelContextWindowExceededError
     if says_overloaded(code, error_type):

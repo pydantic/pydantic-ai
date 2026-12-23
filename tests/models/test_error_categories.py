@@ -1200,6 +1200,57 @@ CASES = [
         attrs={'status_code': 400, 'provider_error_code': 'context_length_exceeded'},
     ),
     Case(
+        id='basalt-context-window-wording',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'request exceeds the context window: prompt (864058 tokens) leaves no room to '
+                    'answer in the context (212144); requests are never truncated',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        id='gateway-forwarded-prompt-too-long',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'prompt is too long: 250000 tokens > 200000 maximum',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        id='openai-rate-limit-mentions-context-window',
+        model=_openai,
+        handler=_json(
+            429,
+            {
+                'error': {
+                    'message': 'Rate limit reached: the context window was exceeded for this minute',
+                    'type': 'rate_limit_error',
+                    'code': 'rate_limit_exceeded',
+                }
+            },
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={
+            'status_code': 429,
+            'provider_error_code': 'rate_limit_exceeded',
+            'provider_error_type': 'rate_limit_error',
+        },
+    ),
+    Case(
         id='groq-rate-limit',
         model=_groq,
         handler=_json(
