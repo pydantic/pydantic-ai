@@ -247,6 +247,7 @@ def test_inline_widgets_keep_the_panel_on_screen() -> None:
 
 
 def test_released_panel_bounds_repaints_for_a_growing_line() -> None:
+    """Not a VCR test: painting an unfinished line is local, with no model request."""
     screen = Screen(width=40, height=8, inline=True)
     screen.surface.paint(ROWS)
     screen.surface.release()
