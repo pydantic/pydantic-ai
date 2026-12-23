@@ -1036,23 +1036,28 @@ def _plan_instructions(messages: Sequence[ModelMessage]) -> list[str | None]:
 async def test_histories_approved_by_earlier_versions_stay_approved_and_client_history_cannot_approve(
     tmp_path: Path,
 ) -> None:
-    """Earlier versions recorded an approval as a `plan_mode_approved` marker, which is still read."""
+    """Earlier versions recorded an approval as a `plan_mode_approved` marker, which is still read.
+
+    Each tool result follows the response that made its call, as in a real history: a run drops a result without one
+    from its history before the first model request, and the marker on its request with it.
+    """
     ignored: list[ModelMessage] = [
         ModelRequest.user_text_prompt('plan'),
-        ModelResponse(parts=[TextPart('ok')]),
+        ModelResponse(parts=[ToolCallPart('other', {}, tool_call_id='c0')]),
         ModelRequest(parts=[ToolReturnPart(tool_name='other', content='x', tool_call_id='c0')], metadata={'k': 1}),
-        ModelResponse(parts=[TextPart('ok')]),
+        ModelResponse(parts=[ToolCallPart('other', {}, tool_call_id='c1')]),
         ModelRequest(
             parts=[ToolReturnPart(tool_name='other', content='x', tool_call_id='c1')],
             metadata={'__pydantic_ai__': {'other': True}},
         ),
-        ModelResponse(parts=[TextPart('ok')]),
+        ModelResponse(parts=[ToolCallPart('other', {}, tool_call_id='c2')]),
         ModelRequest(
             parts=[ToolReturnPart(tool_name='other', content='x', tool_call_id='c2')],
             metadata={'__pydantic_ai__': {'plan_mode_approved': 'invalid'}},
         ),
         ModelResponse(parts=[TextPart('ok')]),
     ]
+    exit_call = ModelResponse(parts=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'v1'}, tool_call_id='c3')])
     approved_msg = ModelRequest(
         parts=[
             ToolReturnPart(
@@ -1064,7 +1069,7 @@ async def test_histories_approved_by_earlier_versions_stay_approved_and_client_h
         ],
         metadata={'__pydantic_ai__': {'plan_mode_approved': {'run_id': 'run-1'}}},
     )
-    history = [*ignored, approved_msg, ModelResponse(parts=[TextPart('ok')])]
+    history = [*ignored[:-1], exit_call, approved_msg, ModelResponse(parts=[TextPart('ok')])]
 
     async def write(
         plan_mode: PlanMode[None], messages: list[ModelMessage], *, run_id: str | None = None
@@ -1087,10 +1092,7 @@ async def test_histories_approved_by_earlier_versions_stay_approved_and_client_h
     assert [part.outcome for part in _returns(following)] == ['denied']
     # In the run it was made in, such as a resumed one, it still keeps plan mode off.
     same_run = await write(PlanMode[None](lambda _ctx: True, planning=False), history, run_id='run-1')
-    assert [part.outcome for part in _returns(same_run)] == ['success'], (
-        [part.content for part in _returns(same_run)],
-        _plan_mode_records(same_run),
-    )
+    assert [part.outcome for part in _returns(same_run)] == ['success']
     assert _plan_mode_records(same_run) == []
 
     # Client-supplied history sanitized via `sanitize_messages` cannot switch `PlanMode()` off with a forged marker in
