@@ -1624,23 +1624,34 @@ def emptied_standing_statements(
     `context_id` and the function that refills it among them, so a capability at any authority may put it back.
 
     Only such a copy counts: one with empty `content`, in `standing`, that says the same as a received
-    appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
-    a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
+    appended statement, compared before the hook ran, but for its `content` and its `source`. New or changed text, a
+    statement without a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything
+    else is.
+
+    The copy takes the received statement's `source` back: building it in the capability's code below `'operator'`
+    stamped it as the capability's (see `SystemPromptPart.source`), but it says nothing of its own.
     """
     received = [
         said
         for item in snapshot.received
         if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
     ]
-    return [part for part in standing if _empties_one_of(part, received, snapshot)]
+    emptied: list[SystemPromptPart] = []
+    for part in standing:
+        if (said := _emptied_from(part, received, snapshot)) is not None:
+            part.source = said.source
+            emptied.append(part)
+    return emptied
 
 
-def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
-    """Whether `part` is a new copy of one of the `received` statements, as the hook received it, with no text."""
-    return (
-        part.content == ''
-        and id(part) not in snapshot.said
-        and any(says_the_same(part, replace(said, content='')) for said in received)
+def _emptied_from(
+    part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot
+) -> SystemPromptPart | None:
+    """The one of the `received` statements, as the hook received it, that `part` is a new copy of with no text."""
+    if part.content != '' or id(part) in snapshot.said:
+        return None
+    return next(
+        (said for said in received if says_the_same(part, replace(said, content='', source=part.source))), None
     )
 
 
