@@ -547,6 +547,15 @@ async def test_leaves_results_deduplicate_file_reads_cleared_and_the_other_way_r
     assert await compacted(clear, deduped) is deduped
 
 
+async def test_deduplicate_file_reads_leaves_a_result_cleared_with_a_placeholder_function():
+    messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'a.py')]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1, placeholder=_call_id_placeholder), messages)
+    assert _contents(cleared) == {'r1': '[r1]', 'r2': 'a.py'}
+    # `r1` is superseded by `r2`, but `ClearToolResults` already cleared it with its function.
+    assert await compacted(DeduplicateFileReads[None](file_key=_file_key), cleared) is cleared
+
+
 async def test_clear_tool_inputs_blanks_the_call_of_a_result_deduplicate_file_reads_cleared():
     """The result keeps its placeholder and isn't counted again, but its call's arguments are still blanked."""
     messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'a.py')]
