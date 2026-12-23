@@ -1168,8 +1168,8 @@ class _IndexReader:
     def statement_length(self, spans: Mapping[str, int], replaced: Mapping[str, frozenset[str]]) -> float:
         """Summed token count of the statements the messages in `spans` keep, given each run's `replaced` ones.
 
-        Summed per run and `record_id` in SQL, then the replaced ones are left out with one set lookup per sum, so the
-        cost doesn't grow with how many statements a conversation replaced.
+        Summed per run and `record_id` in SQL, then each sum is checked against its run's replaced set with one set
+        lookup, so the work is linear in the statements in scope rather than re-reading the replaced set per row.
         """
         rows = self._conn.execute(
             'SELECT m.run_id, st.record_id, TOTAL(st.length) FROM conversation_search_messages m '
