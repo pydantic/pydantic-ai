@@ -1392,7 +1392,12 @@ Interest-rate risk scales with duration, and duration rises with maturity, so th
                     'role': 'assistant',
                     'content': [
                         {'text': 'Checking.', 'type': 'text'},
-                        {'id': 'srvtoolu_09', 'type': 'tool_use', 'name': 'code_execution', 'input': {'command': 'date'}},
+                        {
+                            'id': 'srvtoolu_09',
+                            'type': 'tool_use',
+                            'name': 'code_execution',
+                            'input': {'command': 'date'},
+                        },
                     ],
                 },
                 {
