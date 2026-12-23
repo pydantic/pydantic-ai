@@ -133,18 +133,24 @@ def migrate_legacy_summaries(messages: list[ModelMessage]) -> list[ModelMessage]
         if not (isinstance(message, ModelRequest) and any(map(_migrates, message.parts))):
             migrated.append(message)
             continue
-        parts = [part for part in message.parts if not _migrates(part)]
-        if not newest_found:
-            newest_found = True
-            newest = next(part for part in message.parts if _migrates(part))
-            [summary] = summary_request(newest.content[len(SUMMARY_PREFIX) :], newest.timestamp).parts
-            leading = next(
-                (index for index, part in enumerate(parts) if not isinstance(part, SystemPromptPart)), len(parts)
-            )
-            parts.insert(leading, summary)
+        parts = _migrated_parts(message, keep_newest=not newest_found)
+        newest_found = True
         if parts:
             migrated.append(replace(message, parts=parts))
     return migrated
+
+
+def _migrated_parts(message: ModelRequest, *, keep_newest: bool) -> list[ModelRequestPart]:
+    """*message*'s parts without its legacy summaries, plus, when *keep_newest*, the first as today's summary."""
+    parts = [part for part in message.parts if not _migrates(part)]
+    if keep_newest:
+        newest = next(part for part in message.parts if _migrates(part))
+        [summary] = summary_request(newest.content[len(SUMMARY_PREFIX) :], newest.timestamp).parts
+        leading = next(
+            (index for index, part in enumerate(parts) if not isinstance(part, SystemPromptPart)), len(parts)
+        )
+        parts.insert(leading, summary)
+    return parts
 
 
 def _migrates(part: ModelRequestPart) -> TypeGuard[SystemPromptPart]:
