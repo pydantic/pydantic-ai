@@ -34,7 +34,7 @@ from pydantic_ai_harness.peers import PeerMessagePart
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import Plugin, TurnEnd
+from pydantic_ai_pax.plugins import Plugin, TurnEnd, TurnStart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.interrupts import (
     CancelStage,
@@ -58,6 +58,16 @@ class _SlowTurnEndPlugin(Plugin):
         assert shell.editor is not None
         frames.extend(Text.from_ansi(row).plain for row in shell.editor.frame())
         await release.wait()
+
+
+_TURN_START_SENDS: list[tuple[SessionRuntime[None, str], list[str]]] = []
+
+
+class _SendOnTurnStartPlugin(Plugin):
+    async def on_turn_start(self, event: TurnStart) -> None:
+        shell, deliveries = _TURN_START_SENDS[0]
+        if not deliveries:
+            deliveries.append(shell.send_message('peer hello', sender='bob'))
 
 
 def wakeup_fd() -> int:
@@ -982,6 +992,68 @@ async def test_a_peer_message_arriving_as_a_cancelled_turn_ends_starts_the_next_
         if isinstance(part, PeerMessagePart)
     ]
     assert peers == [('bob', 'peer hello')]
+
+
+async def test_a_peer_message_sent_as_a_turn_starts_is_its_run_s_to_read(tmp_path: Path) -> None:
+    """A peer message that arrives as a turn starts, before its run does, is queued for that run and starts no turn.
+
+    The run reads it in its first request (#19610 treats only a run that began and is over as reading no more).
+    """
+    seen: list[list[tuple[str, object]]] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(
+            [
+                (part.sender, part.content)
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, PeerMessagePart)
+            ]
+        )
+        yield 'done'
+
+    shell = create_shell(
+        Agent(FunctionModel(stream_function=stream), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=StringIO(), force_terminal=True, width=200),
+        settings=Settings(model=None),
+        store=SettingsStore(tmp_path / 'settings.db'),
+        builtin_plugins=(
+            PluginSettings(id='send-on-turn-start', factory=f'{__name__}:{_SendOnTurnStartPlugin.__name__}'),
+        ),
+        project=ProjectSettings(),
+        workspace=tmp_path,
+        signals=False,
+    )
+    deliveries: list[str] = []
+    _TURN_START_SENDS[:] = [(shell, deliveries)]
+    await shell.loader.load_all()
+
+    async with editor(key_wait_limit=READINESS_WAIT_TIMEOUT) as (live, _, _):
+        live.interrupts = shell.interrupts
+        live.images = shell.images
+        live.commands = shell.commands
+        shell.bind(live)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(shell.loop)
+                live.buffer.replace('start')
+                live.feed('enter')
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    while not seen:
+                        await anyio.lowlevel.checkpoint()
+                    await _wait_until_idle(shell)
+                for _ in range(100):
+                    await anyio.lowlevel.checkpoint()
+                live.submit(EOFError())
+        finally:
+            shell.bind(None)
+    await shell.close('eof')
+    assert deliveries == ['queued']
+    assert seen == [[('bob', 'peer hello')]], 'read by the starting run, with no turn of its own'
 
 
 async def test_held_wake_stays_with_its_conversation_after_new(tmp_path: Path) -> None:
