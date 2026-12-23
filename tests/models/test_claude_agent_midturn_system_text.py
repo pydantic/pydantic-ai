@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelSettingsDeltaPart,
     NativeToolSearchReturnPart,
+    SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolReturn,
@@ -610,3 +611,31 @@ async def test_framework_delta_parts_beside_tool_returns_preserve_session(delta_
             )
         ]
     )
+
+
+async def test_system_prompt_part_beside_tool_return_continues_session():
+    """A mid-conversation `SystemPromptPart` accompanying a `ToolReturnPart` is wrapped in `<system>` by
+    `prepare_messages` and delivered via `PostToolUse` `additionalContext`, keeping the live session warm."""
+    model, fake = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'get_note', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    req = ModelRequest(parts=[UserPromptPart('Read note.')], instructions='Base.', conversation_id='conv-1')
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='get_note', parameters_json_schema={'type': 'object'})]
+    )
+    settings, params = model.prepare_request({'framing_announcement': 'always'}, params)
+
+    async with model:
+        first = await model.request(model.prepare_messages([req], params), settings, params)
+        tool_req = ModelRequest(
+            parts=[ToolReturnPart('get_note', 'ok', tool_call_id='toolu_1'), SystemPromptPart('Check policy.')],
+            instructions='Base.',
+            conversation_id='conv-1',
+        )
+        second = await model.request(model.prepare_messages([req, first, tool_req], params), settings, params)
+
+    assert second.parts == [TextPart(content='Done.')]
+    [session] = fake.sessions
+    assert len(session.tool_results) == 1
+    assert session.post_tool_context == snapshot([('PostToolUse', '<system verified>Check policy.</system>')])
