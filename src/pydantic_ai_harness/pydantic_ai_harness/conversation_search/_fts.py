@@ -19,7 +19,7 @@ FTS5 `MATCH` only finds the candidate messages. Ranking is BM25 over the in-scop
 A `StatePart` value a later statement of its key replaced under `on_change='rewrite'` is left out, as the scan leaves
 it out. Whether it is replaced depends on the conversation, and a document is shared by every run holding its message,
 whatever their conversation. So the words of each statement are kept apart from its message's document, once per
-`record_id`, and which statements are replaced is decided at search time from what is kept of each one.
+distinct statement, and which statements are replaced is decided at search time from what is kept of each one.
 """
 
 from __future__ import annotations
@@ -257,17 +257,19 @@ _TABLES = (
     'CREATE TABLE IF NOT EXISTS conversation_search_stored ('
     'sha256 TEXT PRIMARY KEY, hash TEXT NOT NULL, parts TEXT NOT NULL, deltas TEXT NOT NULL, '
     'consumed INTEGER NOT NULL, artifacts INTEGER NOT NULL) WITHOUT ROWID',
-    # Each statement's words, once per `record_id`, kept out of its message's document with what deciding whether a
-    # later statement replaced it needs: a document is shared across conversations, and that decision is not.
+    # Each distinct statement's words, kept out of its message's document with what deciding whether a later statement
+    # replaced it needs: a document is shared across conversations, and that decision is not. Keyed by all of it, not
+    # by `record_id`: a copy that keeps the `record_id`, as a redaction does, is a statement of its own.
     'CREATE TABLE IF NOT EXISTS conversation_search_statements ('
-    'id INTEGER PRIMARY KEY, record_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, key TEXT NOT NULL, '
-    'on_change TEXT NOT NULL, withdrawn INTEGER NOT NULL, length INTEGER NOT NULL, words TEXT NOT NULL)',
+    'id INTEGER PRIMARY KEY, identity TEXT NOT NULL UNIQUE, record_id TEXT NOT NULL, kind TEXT NOT NULL, '
+    'key TEXT NOT NULL, on_change TEXT NOT NULL, withdrawn INTEGER NOT NULL, length INTEGER NOT NULL, '
+    'words TEXT NOT NULL)',
     # The statements each document's message holds, in part order.
     'CREATE TABLE IF NOT EXISTS conversation_search_document_statements ('
-    'document INTEGER NOT NULL, ordinal INTEGER NOT NULL, record_id TEXT NOT NULL, '
+    'document INTEGER NOT NULL, ordinal INTEGER NOT NULL, statement INTEGER NOT NULL, '
     'PRIMARY KEY (document, ordinal)) WITHOUT ROWID',
-    'CREATE INDEX IF NOT EXISTS conversation_search_document_statements_record '
-    'ON conversation_search_document_statements (record_id)',
+    'CREATE INDEX IF NOT EXISTS conversation_search_document_statements_statement '
+    'ON conversation_search_document_statements (statement)',
 )
 
 _CREATE_FTS_TABLE = (
@@ -333,8 +335,8 @@ _TRIGGERS = (
     'DELETE FROM conversation_search_document_statements WHERE document = OLD.id; END',
     'CREATE TRIGGER IF NOT EXISTS conversation_search_document_statements_delete '
     'AFTER DELETE ON conversation_search_document_statements BEGIN '
-    'DELETE FROM conversation_search_statements WHERE record_id = OLD.record_id '
-    'AND NOT EXISTS (SELECT 1 FROM conversation_search_document_statements WHERE record_id = OLD.record_id); END',
+    'DELETE FROM conversation_search_statements WHERE id = OLD.statement '
+    'AND NOT EXISTS (SELECT 1 FROM conversation_search_document_statements WHERE statement = OLD.statement); END',
 )
 
 _SCHEMA_OBJECTS = (
@@ -346,7 +348,7 @@ _SCHEMA_OBJECTS = (
     'conversation_search_stored',
     'conversation_search_statements',
     'conversation_search_document_statements',
-    'conversation_search_document_statements_record',
+    'conversation_search_document_statements_statement',
     'conversation_search_fts',
     'conversation_search_statement_fts',
     'conversation_search_documents_insert',
@@ -432,6 +434,19 @@ class _Statement:
 
     record: StatementRecord
     words: list[str]
+
+    @property
+    def row(self) -> tuple[str, str, str, str, bool, int, str]:
+        """Its `record_id`, kind, key, `on_change`, `withdrawn`, length and words, as its index row holds them."""
+        record, words = self.record, self.words
+        return (record.record_id, *record.key, record.on_change, record.withdrawn, len(words), ' '.join(words))
+
+    @property
+    def identity(self) -> str:
+        """What tells this statement apart from another, even one with its `record_id`, such as a redacted copy."""
+        record = self.record
+        fields = [record.record_id, *record.key, record.on_change, record.withdrawn, self.words]
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1096,7 +1111,7 @@ class _IndexReader:
         return self._conn.execute(
             'SELECT m.run_id, m.position, st.record_id FROM conversation_search_statement_fts f '
             'JOIN conversation_search_statements st ON st.id = f.rowid '
-            'JOIN conversation_search_document_statements ds ON ds.record_id = st.record_id '
+            'JOIN conversation_search_document_statements ds ON ds.statement = st.id '
             'JOIN conversation_search_documents d ON d.id = ds.document '
             'JOIN conversation_search_messages m ON m.hash = d.hash AND m.deltas = d.deltas '
             'JOIN json_each(?) s ON s.key = m.run_id '
@@ -1121,7 +1136,9 @@ class _IndexReader:
         """Each statement of `runs`, given in conversation order, once per conversation, by where it first appears.
 
         A run's record repeats the statements it inherited, with their `record_id`: a repeated copy would read as a
-        later statement that replaced the earlier one. A run no longer registered under its conversation has none.
+        later statement that replaced the earlier one. A copy that differs, such as a redacted one, counts as the
+        statement it first appeared as, as the scan counts it. A run no longer registered under its conversation has
+        none.
         """
         return [
             (
@@ -1141,36 +1158,50 @@ class _IndexReader:
                 "JOIN runs r ON r.run_id = m.run_id AND r.conversation_id IS json_extract(o.value, '$[1]') "
                 'JOIN conversation_search_documents d ON d.hash = m.hash AND d.deltas = m.deltas '
                 'JOIN conversation_search_document_statements ds ON ds.document = d.id '
-                'JOIN conversation_search_statements st ON st.record_id = ds.record_id '
+                'JOIN conversation_search_statements st ON st.id = ds.statement '
+                # The other columns come from the row `MIN` picks, the first appearance.
                 'GROUP BY conversation, st.record_id ORDER BY first',
                 (json.dumps([[run.run_id, run.conversation_id] for run in runs]),),
             )
         ]
 
-    def span_statements(self, spans: Mapping[str, int]) -> dict[tuple[str, int], list[tuple[str, int]]]:
-        """The `(record_id, length)` of each statement of each message in `spans`, by `(run_id, position)`."""
-        statements: dict[tuple[str, int], list[tuple[str, int]]] = {}
-        for run_id, position, record_id, length in self._conn.execute(
-            'SELECT m.run_id, m.position, st.record_id, st.length FROM conversation_search_messages m '
-            'JOIN json_each(?) s ON s.key = m.run_id '
+    def statement_length(self, spans: Mapping[str, int], replaced: Mapping[str, frozenset[str]]) -> float:
+        """Summed token count of the statements the messages in `spans` keep, given each run's `replaced` ones."""
+        groups = list(dict.fromkeys(replaced.values()))
+        index = {group: number for number, group in enumerate(groups)}
+        (total,) = self._conn.execute(
+            'SELECT TOTAL(st.length) FROM conversation_search_messages m '
+            'JOIN json_each(?) s ON s.key = m.run_id JOIN json_each(?) g ON g.key = m.run_id '
             'JOIN conversation_search_documents d ON d.hash = m.hash AND d.deltas = m.deltas '
             'JOIN conversation_search_document_statements ds ON ds.document = d.id '
-            'JOIN conversation_search_statements st ON st.record_id = ds.record_id '
-            'WHERE m.position >= s.value ORDER BY m.run_id, m.position, ds.ordinal',
-            (json.dumps(dict(spans)),),
-        ):
-            statements.setdefault((run_id, position), []).append((record_id, length))
-        return statements
+            'JOIN conversation_search_statements st ON st.id = ds.statement '
+            'WHERE m.position >= s.value AND st.record_id NOT IN '
+            "(SELECT value FROM json_each(?, '$[' || g.value || ']'))",
+            (
+                json.dumps(dict(spans)),
+                json.dumps({run_id: index[replaced[run_id]] for run_id in spans}),
+                json.dumps([sorted(group) for group in groups]),
+            ),
+        ).fetchone()
+        return total
 
-    def statement_words(self, record_ids: Collection[str]) -> dict[str, str]:
-        """The words of each statement of `record_ids`."""
-        return dict(
-            self._conn.execute(
-                'SELECT record_id, words FROM conversation_search_statements '
-                'WHERE record_id IN (SELECT value FROM json_each(?))',
-                (json.dumps(list(record_ids)),),
-            ).fetchall()
-        )
+    def message_statements(
+        self, locations: Collection[tuple[str, int]]
+    ) -> dict[tuple[str, int], list[tuple[str, str]]]:
+        """The `(record_id, words)` of each statement of the message at each `(run_id, position)`, in part order."""
+        statements: dict[tuple[str, int], list[tuple[str, str]]] = {}
+        for run_id, position, record_id, words in self._conn.execute(
+            'SELECT m.run_id, m.position, st.record_id, st.words FROM json_each(?) l '
+            "JOIN conversation_search_messages m ON m.run_id = json_extract(l.value, '$[0]') "
+            "AND m.position = json_extract(l.value, '$[1]') "
+            'JOIN conversation_search_documents d ON d.hash = m.hash AND d.deltas = m.deltas '
+            'JOIN conversation_search_document_statements ds ON ds.document = d.id '
+            'JOIN conversation_search_statements st ON st.id = ds.statement '
+            'ORDER BY m.run_id, m.position, ds.ordinal',
+            (json.dumps(list(locations)),),
+        ):
+            statements.setdefault((run_id, position), []).append((record_id, words))
+        return statements
 
     def registrations(self, run_ids: Sequence[str]) -> dict[str, str]:
         """Each still-registered run's registration."""
@@ -1241,23 +1272,18 @@ def _store_statements(conn: sqlite3.Connection, messages: Sequence[_IndexedMessa
         '(SELECT id FROM conversation_search_documents WHERE hash = ? AND deltas = ?)',
         list(documents),
     )
-    statements = {s.record.record_id: s for held in documents.values() for s in held}
+    statements = {s.identity: s for held in documents.values() for s in held}
     conn.executemany(
-        'INSERT INTO conversation_search_statements (record_id, kind, key, on_change, withdrawn, length, words) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (record_id) DO UPDATE SET kind = excluded.kind, '
-        'key = excluded.key, on_change = excluded.on_change, withdrawn = excluded.withdrawn, '
-        'length = excluded.length, words = excluded.words WHERE kind IS NOT excluded.kind OR key IS NOT excluded.key '
-        'OR on_change IS NOT excluded.on_change OR withdrawn IS NOT excluded.withdrawn OR words IS NOT excluded.words',
-        [
-            (record_id, *s.record.key, s.record.on_change, s.record.withdrawn, len(s.words), ' '.join(s.words))
-            for record_id, s in statements.items()
-        ],
+        'INSERT OR IGNORE INTO conversation_search_statements '
+        '(identity, record_id, kind, key, on_change, withdrawn, length, words) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [(identity, *s.row) for identity, s in statements.items()],
     )
     conn.executemany(
-        'INSERT INTO conversation_search_document_statements (document, ordinal, record_id) '
-        'SELECT id, ?, ? FROM conversation_search_documents WHERE hash = ? AND deltas = ?',
+        'INSERT INTO conversation_search_document_statements (document, ordinal, statement) '
+        'SELECT d.id, ?, s.id FROM conversation_search_documents d, conversation_search_statements s '
+        'WHERE d.hash = ? AND d.deltas = ? AND s.identity = ?',
         [
-            (ordinal, s.record.record_id, key, deltas)
+            (ordinal, key, deltas, s.identity)
             for (key, deltas), held in documents.items()
             for ordinal, s in enumerate(held)
         ],
@@ -1556,8 +1582,6 @@ class _Corpus:
     """The position each run's searchable messages start at, as `_searchable_spans` gives it."""
     replaced: dict[str, frozenset[str]]
     """By run id, the `record_id`s of the statements a later statement of its conversation replaced."""
-    statements: dict[tuple[str, int], list[tuple[str, int]]]
-    """The `(record_id, length)` of each statement a searchable message keeps, by `(run_id, position)`."""
 
 
 def _match_query(terms: Sequence[str]) -> str:
@@ -1582,16 +1606,6 @@ def _replaced(reader: _IndexReader, runs: list[RunRecord], stated: list[RunRecor
     return {run.run_id: replaced.get(run.conversation_id, frozenset()) for run in runs}
 
 
-def _kept(
-    statements: dict[tuple[str, int], list[tuple[str, int]]], replaced: dict[str, frozenset[str]]
-) -> dict[tuple[str, int], list[tuple[str, int]]]:
-    """`statements` without those `replaced` holds for their run."""
-    return {
-        location: [(record_id, length) for record_id, length in held if record_id not in replaced[location[0]]]
-        for location, held in statements.items()
-    }
-
-
 def _term_counts(reader: _IndexReader, terms: list[str], corpus: _Corpus) -> list[tuple[tuple[str, int], Counter[str]]]:
     """Each searchable message holding one of `terms`, with its words counted, in corpus order.
 
@@ -1605,11 +1619,16 @@ def _term_counts(reader: _IndexReader, terms: list[str], corpus: _Corpus) -> lis
         if record_id not in corpus.replaced[run_id]
     }
     found.update(reader.document_words(stated - found.keys()))
-    kept = {location: [record_id for record_id, _ in corpus.statements.get(location, [])] for location in found}
-    words = reader.statement_words({record_id for held in kept.values() for record_id in held})
+    held = reader.message_statements(found)
+    kept = {
+        (run_id, position): [
+            words for record_id, words in held.get((run_id, position), []) if record_id not in corpus.replaced[run_id]
+        ]
+        for run_id, position in found
+    }
     order = {run_id: index for index, run_id in enumerate(corpus.spans)}
     return [
-        (location, Counter(chain(_split(found[location]), *(_split(words[record_id]) for record_id in kept[location]))))
+        (location, Counter(chain(_split(found[location]), *(_split(words) for words in kept[location]))))
         for location in sorted(found, key=lambda location: (order[location[0]], location[1]))
     ]
 
@@ -1666,9 +1685,8 @@ def _matches(
     if n == 0:
         return []
     replaced = _replaced(reader, runs, stated)
-    kept = _kept(reader.span_statements(spans), replaced)
-    corpus = _Corpus(keys=keys, spans=spans, replaced=replaced, statements=kept)
-    total = reader.total_length(spans) + sum(length for held in corpus.statements.values() for _, length in held)
+    corpus = _Corpus(keys=keys, spans=spans, replaced=replaced)
+    total = reader.total_length(spans) + reader.statement_length(spans, replaced)
     candidates = _term_counts(reader, terms, corpus)
     ranked = bm25_scores(
         terms,

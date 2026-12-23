@@ -875,6 +875,89 @@ class TestRewrittenState:
         assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
         assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
 
+    @pytest.mark.parametrize('withdraw', [False, True], ids=['replaced', 'withdrawn'])
+    async def test_a_run_id_search_indexes_the_rest_of_the_conversation_first(
+        self, tmp_path: Path, withdraw: bool
+    ) -> None:
+        """The first search of a fresh index is narrowed to the run holding the value, not the run replacing it."""
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        first = [ModelRequest(parts=[UserPromptPart('start'), _secret('OLDSECRET token')]), _reply('x')]
+        replacement = (
+            StatePart(key='secret', content='', withdrawn=True, on_change='rewrite', source=UserSource())
+            if withdraw
+            else _secret('NEWSECRET token')
+        )
+        later = [*first, ModelRequest(parts=[replacement]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', run_id='r1')).startswith('No matches')
+        assert _rows(tmp_path / 'sessions.db', 'SELECT run_id FROM conversation_search_runs ORDER BY run_id') == [
+            ('r1',),
+            ('r2',),
+        ]
+
+    async def test_a_redacted_copy_leaves_the_original_findable(self, tmp_path: Path) -> None:
+        """A copy that keeps the `record_id`, as the documented redaction does, is a statement of its own."""
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        original = _secret('OLDSECRET token')
+        redacted = replace(original, content='[redacted]', change=None, base_hash=None)
+        first = [ModelRequest(parts=[UserPromptPart('start'), original]), _reply('x')]
+        later = [*first, ModelRequest(parts=[redacted, UserPromptPart('go')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert 'OLDSECRET token' in await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        assert 'redacted' in await _same_as_the_scan(memory, sqlite, 'redacted')
+
+    async def test_another_conversations_statement_with_the_same_record_id_does_not_keep_a_value(
+        self, tmp_path: Path
+    ) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        original = _secret('OLDSECRET token')
+        first = [ModelRequest(parts=[UserPromptPart('start'), original]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token')]), _reply('y')]
+        # The same words under another key, indexed last, so its row would hold this key for both.
+        elsewhere = replace(original, key='other')
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+            other: list[ModelMessage] = [_user('other'), ModelRequest(parts=[elsewhere])]
+            await _seed_run(store, 'r3', other, conversation_id='c2', minute=3)
+
+        rendered = await _same_as_the_scan(memory, sqlite, 'oldsecret')
+        assert 'run: r3' in rendered
+        assert 'run: r1' not in rendered
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret', conversation_id='c1')).startswith('No matches')
+
+    async def test_a_rewrite_ends_the_earlier_appended_values_of_its_key(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        appended = StatePart(key='secret', content='OLDSECRET token', source=UserSource(), timestamp=_started(0))
+        first = [ModelRequest(parts=[UserPromptPart('start'), appended]), _reply('x')]
+        later = [*first, ModelRequest(parts=[_secret('NEWSECRET token')]), _reply('y')]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', first, conversation_id='c1', minute=1)
+            await _seed_run(store, 'r2', later, conversation_id='c1', minute=2)
+
+        assert (await _same_as_the_scan(memory, sqlite, 'oldsecret')).startswith('No matches')
+        assert 'NEWSECRET token' in await _same_as_the_scan(memory, sqlite, 'newsecret')
+
+    async def test_a_statement_repeated_within_a_message_is_found_as_the_scan_finds_it(self, tmp_path: Path) -> None:
+        memory, sqlite = InMemoryStepStore(), SqliteStepStore(database=tmp_path / 'sessions.db')
+        repeated = StatePart(key='note', content='NEWSECRET token', source=UserSource(), timestamp=_started(0))
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[repeated, repeated, UserPromptPart('one token')]),
+            _user('another token token token'),
+            _reply('x'),
+        ]
+        for store in (memory, sqlite):
+            await _seed_run(store, 'r1', messages, conversation_id='c1', minute=1)
+
+        # Both copies are in the message the scan scores and shows, so both count in the ranking too.
+        assert (await _same_as_the_scan(memory, sqlite, 'token')).count('NEWSECRET token') == 2
+
     async def test_statement_words_are_kept_apart_from_documents(self, tmp_path: Path) -> None:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
