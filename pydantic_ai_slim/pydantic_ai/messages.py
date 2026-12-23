@@ -4779,8 +4779,9 @@ class CompactionPart:
     A summary the application or a capability wrote, such as Pydantic AI Harness's
     `SummarizingCompaction`, lives in a [`ModelRequest`][pydantic_ai.messages.ModelRequest] instead,
     with no `provider_name`, `id` or `provider_details`. The assistant continuing the conversation
-    didn't write it, so every provider model sends its `content` as data from the summarization
-    model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
+    didn't write it (or wrote it earlier, as with `InContextCompaction`, which
+    [`own_model`][pydantic_ai.messages.CompactionPart.own_model] records), so every provider model sends its
+    `content` as data from the summarization model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
     followed by a note in the application's voice saying the earlier conversation was compacted and
     the summary stands in for it. A `FunctionModel` receives the part itself, a `DecisionModel`
     passes it on as a summary entry, and realtime sessions send it as user text.
@@ -5740,7 +5741,7 @@ class UserSource:
 
 @dataclass(frozen=True)
 class ModelSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, or the conversation's own model earlier ([`own_model`][pydantic_ai.messages.ModelSource.own_model]), such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
 
     author: str
     """The model's role, as the notes about its text name it, such as `'trajectory judge'`: "the trajectory judge"."""
