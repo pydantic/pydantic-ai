@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from anyio import CancelScope
+from typing_extensions import TypeVar
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
 from pydantic_ai._agent_graph import AgentNode, SetFinalResult
@@ -54,6 +55,8 @@ PEER_TOOL_NAMES: tuple[str, ...] = ('list_peers', 'send_message')
 """Tool names registered by `Peers` by default."""
 
 _ALL_TOOLS: frozenset[str] = frozenset(PEER_TOOL_NAMES)
+
+_SendDepsT = TypeVar('_SendDepsT', default=object)
 
 _RELEASE_ON_DEACTIVATE_PATCH = 'pydantic_ai_harness:peers_release_on_deactivate'
 """The durable replay patch for releasing a copy loaded mid-run's mailbox in `on_deactivate`, a new durable step at its
@@ -349,12 +352,11 @@ class Peers(AbstractCapability[AgentDepsT]):
     _send_state: ClassVar[CapabilityState[_SendState]] = CapabilityState(_SendState, tool_access='copy')
     _read_state: ClassVar[CapabilityState[_ReadState]] = CapabilityState(_ReadState)
 
-    @classmethod
+    @staticmethod
     def send_only(
-        cls,
         network: PeerOutboxNetwork,
         *,
-        address: str | Callable[[RunContext[AgentDepsT]], str] | None = None,
+        address: str | Callable[[RunContext[_SendDepsT]], str] | None = None,
         tools: Sequence[str] = PEER_TOOL_NAMES,
         deduplicate_in_run: bool = True,
         max_messages_per_run: int = 10,
@@ -363,15 +365,16 @@ class Peers(AbstractCapability[AgentDepsT]):
         id: str | None = 'peers',
         description: str | None = None,
         defer_loading: bool = False,
-    ) -> AbstractCapability[AgentDepsT]:
+    ) -> AbstractCapability[_SendDepsT]:
         """Build a send-only peer capability backed by a scalable `PeerOutboxNetwork`.
 
         Uses bounded `PeerOutbox.search` and `PeerOutbox.resolve` lookups and request-based
         `PeerOutbox.send(PeerSendRequest)` without claiming or reading any inbox. Ideal for
         multi-tenant servers with a unified inbox (delivering peer messages via
-        `PeerMessagePart.from_message`) or paired with a receive-only `Peers(network, tools=())`.
+        `PeerMessagePart.from_message`) or paired with a receive-only
+        `Peers(network, tools=(), id='peers-inbox')`.
         """
-        return _SendOnlyPeers[AgentDepsT](
+        return _SendOnlyPeers[_SendDepsT](
             network,
             address=address,
             tools=tools,
@@ -463,9 +466,10 @@ class Peers(AbstractCapability[AgentDepsT]):
         elif not existing.registered:
             # An unregistered mailbox keeps its messages; if a lone send-only `Peers(receive=False)` binds it,
             # disable incoming messages so peers get `refused` rather than queueing into an undrained mailbox.
-            accepting = existing.inbox.accepting if self.receive else False
+            was_accepting = existing.inbox.accepting
+            accepting = was_accepting if self.receive else False
             network._register_sync(  # pyright: ignore[reportPrivateUsage]
-                address, handle=address, accepting=accepting, auto_send_only=not self.receive
+                address, handle=address, accepting=accepting, auto_send_only=not self.receive and was_accepting
             )
         memberships[address] = ref[object](agent)
 

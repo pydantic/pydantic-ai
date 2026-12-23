@@ -1686,11 +1686,15 @@ class TestPeersServerSeams:
         outbox = _FakeOutbox(peers, sent, status='queued')
         net = _FakeOutboxNetwork(outbox)
 
+        def resolve_addr(ctx: RunContext[str]) -> str:
+            return f'{ctx.deps}:run'
+
+        # Dependency type is inferred from the `address` resolver without needing `Peers[str].send_only(...)`.
         group = CombinedCapability[str](
             [
-                Peers[str].send_only(
+                Peers.send_only(
                     net,
-                    address=lambda ctx: f'{ctx.deps}:run',
+                    address=resolve_addr,
                     deduplicate_in_run=False,
                     max_listed=5,
                 )
@@ -1881,6 +1885,23 @@ class TestPeersServerSeams:
         await net.register('send-unreg', accepts_messages=False)
         await unreg.run('rebind', capabilities=[Peers(net, tools=(), id='r2')])
         assert (await net.endpoint('alice').send('send-unreg', 'blocked', idempotency_key='k6')).status == 'refused'
+
+        # Retained unregistered mailbox already disabled by the host must stay refused in BOTH binding orders.
+        for addr, sender_first in (('retained-sr', True), ('retained-rs', False)):
+            await net.register(addr)
+            await net.deliver(
+                sender=PeerSender(id='alice', handle='alice'),
+                recipient=addr,
+                text='pending',
+                idempotency_key=f'p-{addr}',
+            )
+            await net.update(addr, accepts_messages=False)
+            await net.unregister(addr)
+            caps = [Peers(net, receive=False, id='s'), Peers(net, tools=(), id='r')]
+            if not sender_first:
+                caps.reverse()
+            Agent(TestModel(call_tools=[]), name=addr, capabilities=caps)
+            assert (await net.endpoint('alice').send(addr, 'new', idempotency_key=f'k-{addr}')).status == 'refused'
 
     async def test_peer_message_part_from_message_and_round_trip(self) -> None:
         msg = PeerMessage(
