@@ -1420,7 +1420,8 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
-            # and `RepoContext` asks its own two after the first three workspace calls, then reads `.gitmodules`.
+            # and `RepoContext` asks its own three (nested-file authority, `.gitmodules` and keyed state) after the
+            # first three workspace calls, then reads `.gitmodules`.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
             dbos=(
