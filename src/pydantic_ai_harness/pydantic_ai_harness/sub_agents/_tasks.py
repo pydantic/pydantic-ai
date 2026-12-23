@@ -87,6 +87,9 @@ ASK_PARENT_TOOL_NAME = 'ask_parent'
 PREVIEW_CHARS = 80
 RECENT_TOOL_CALLS = 5
 
+_DRAIN_SECONDS = 10
+"""How long closing an owner waits for its tasks to stop before giving up on the ones still running."""
+
 
 TaskStatus = Literal['running', 'finished']
 
@@ -770,7 +773,7 @@ class DelegationTasks:
         """
         # Closed first, so a delegation still persisting its acceptance schedules no worker after this drain.
         self._open = False
-        with anyio.move_on_after(10, shield=True) as cleanup:
+        with anyio.move_on_after(_DRAIN_SECONDS, shield=True) as cleanup:
             await self._drain()
         if cleanup.cancel_called:
             stuck = [task_id for task_id, worker in self._workers.items() if not worker.done()]

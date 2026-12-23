@@ -26,7 +26,13 @@ from pydantic_ai._run_context import permission_layers  # Private core waiver, #
 from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DurableTraits, HookTimeoutError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    CapabilityOrdering,
+    DurableTraits,
+    HookTimeoutError,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -74,6 +80,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
+from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 from pydantic_ai_harness._code_tools import reserve_nested_call
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._standalone_toolset import recording_ctx
@@ -320,6 +327,55 @@ def _raise_run_stopper(raised: list[Exception]) -> None:
         raise raised[0]
 
 
+class _ReadOnlyOwnWorkspace(AbstractCapability[Any]):
+    """Makes a `SubAgent(read_only=True)` delegate's own workspace read-only.
+
+    Added when the parent has no workspace to hand the delegate: an unattached workspace passed to a run leaves it to
+    the agent's own workspace capability, which this wraps once it's selected.
+
+    Under durable execution, a durable unit rebuilds the workspace from the capabilities the agent is built with,
+    which don't include this one, so the wrapper wouldn't reach a tool running in one. Ordered inside the durability
+    capability, it wraps the workspace before the durability checks it against those capabilities, which refuses the
+    run unless the delegate's own workspace capability is read-only already.
+
+    A workspace capability can decline to supply one, and then no workspace is selected for this to wrap: the run is
+    refused rather than left with a writable one.
+    """
+
+    _telemetry_internal = True
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='innermost', wrapped_by=(BaseDurabilityCapability,))
+
+    def _prepare_workspace(self, ctx: RunContext[Any], workspace: Workspace, *, explicit: bool) -> Workspace:
+        return workspace if workspace.read_only else ReadOnlyWorkspace(workspace)
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        if not ctx.workspace.read_only:
+            raise UserError(
+                'A `SubAgent(read_only=True)` delegate whose parent has no workspace runs in its own, read-only, but '
+                'its workspace capability supplied none for this run. Give the delegate a workspace it always supplies, '
+                'or run the parent with one.'
+            )
+
+
+def _read_only(
+    workspace: Workspace, capabilities: list[AgentCapability[AgentDepsT]], agent: AbstractAgent[AgentDepsT, Any]
+) -> tuple[Workspace, list[AgentCapability[AgentDepsT]]]:
+    """The workspace and capabilities a `SubAgent(read_only=True)` delegate runs with.
+
+    The parent's workspace, read-only. With none of the parent's to hand it, a delegate whose agent supplies a
+    workspace keeps its own, read-only. One that supplies none runs in the read-only wrapper around no workspace,
+    which a capability that would act on this machine instead, like `IPythonCodeMode`, refuses.
+    """
+    # The parent's own "no workspace", as core tells it apart from an explicit one like an `UnavailableWorkspace`,
+    # which is handed on, read-only, like any other.
+    has_none = type(workspace) is Workspace and workspace.backend is NO_WORKSPACE
+    if not has_none or not agent.root_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
+        return ReadOnlyWorkspace(workspace), capabilities
+    return workspace, [*capabilities, _ReadOnlyOwnWorkspace()]
+
+
 def delegation_depth() -> int:
     """How deep in a delegation tree the current run is, counting the top-level run as 1."""
     return _depth.get()
@@ -500,7 +556,11 @@ class SubAgent(Generic[AgentDepsT]):
     message alone when `on_failure` is set, `'retry'` otherwise."""
 
     read_only: bool = dataclass_field(default=False, kw_only=True)
-    """Run in a `ReadOnlyWorkspace`; supply only trusted read-only tools as well."""
+    """Run in a `ReadOnlyWorkspace`: the parent's workspace, or the delegate's own when the parent has none. Supply only
+    trusted read-only tools as well.
+
+    The delegate's own workspace is kept only when a workspace capability the agent is built with supplies it: one a
+    capability function returns is not, and the delegate runs without a workspace."""
 
     resumable: bool = dataclass_field(default=True, kw_only=True)
     """Whether a finished task can be resumed, within a `DelegationTasks` owner or with `SubAgents.task_control` set.
@@ -2328,6 +2388,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         delegated = DelegatedTask(prompt, task_authority=sub_agent.task_authority, instructions=instructions)
         # First, so the capabilities after it see the task as the sub-agent reads it.
         capabilities = [delegated, *capabilities]
+        if sub_agent.read_only:
+            workspace, capabilities = _read_only(workspace, capabilities, sub_agent.agent)
         attempted = False
 
         async def start(limits: UsageLimits | None) -> AgentRunResult[Any]:
@@ -2348,7 +2410,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                         usage=usage,
                         usage_limits=limits,
                         capabilities=capabilities,
-                        workspace=ReadOnlyWorkspace(workspace) if sub_agent.read_only else workspace,
+                        workspace=workspace,
                         event_stream_handler=partial(self._stream_child, owner=owner, record=record)
                         if record is not None
                         else self._event_stream_handler,

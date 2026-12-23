@@ -24,6 +24,7 @@ from pydantic_ai.capabilities import (
     WrapperCapability,
     on_event,
 )
+from pydantic_ai.durable_exec import durable_unit_scope
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -56,6 +57,7 @@ from pydantic_ai.workspaces import (
     Workspace,
     WorkspaceBackend,
     WorkspaceReadOnlyError,
+    WorkspaceRef,
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness import DenyUnanswered
@@ -75,6 +77,7 @@ from tests.harness.sub_agents._sent import sent_texts
 from ...batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from ...durable_exec.test_durable_unit_side_effects import JournalDurability
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
+from .._recording_durability import RecordingDurability
 from ..conftest import CountingModel, openai_imports_successful, openai_without_token_counting
 
 
@@ -485,6 +488,113 @@ class TestDelegation:
         )
         result = await parent.run('go')
         assert str(tmp_path) in _delegate_returns(result)[0]
+
+    async def test_read_only_delegate_keeps_own_workspace_read_only_without_parent_workspace(
+        self, tmp_path: Path
+    ) -> None:
+        # With no parent workspace to hand it, a read-only delegate keeps its own, read-only, rather than a read-only
+        # wrapper around nothing.
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_working_dir']), name='worker', capabilities=[LocalWorkspace(tmp_path)]
+        )
+
+        @worker.tool
+        async def workspace_working_dir(ctx: RunContext[object]) -> str:
+            assert ctx.workspace.read_only
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return await ctx.workspace.working_dir()
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert str(tmp_path) in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_durable_read_only_delegate_needs_its_own_workspace_read_only(self, tmp_path: Path) -> None:
+        # A durable unit rebuilds the workspace from the delegate's own capabilities, which a run-level read-only
+        # wrapper isn't one of, so the run is refused rather than leaving a tool in a unit with a writable workspace.
+        worker: Agent[object, str] = Agent(
+            TestModel(), name='worker', capabilities=[LocalWorkspace(tmp_path), RecordingDurability()]
+        )
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with pytest.raises(UserError, match='the workspace comes from the capabilities the agent is built with'):
+            await parent.run('go')
+
+    async def test_durable_read_only_delegate_with_a_read_only_workspace_runs(self, tmp_path: Path) -> None:
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_write']),
+            name='worker',
+            capabilities=[LocalWorkspace(tmp_path, read_only=True), RecordingDurability()],
+        )
+
+        @worker.tool
+        async def workspace_write(ctx: RunContext[object]) -> str:
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return 'refused'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert 'refused' in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_durable_read_only_delegate_in_a_durable_unit_stays_read_only(self, tmp_path: Path) -> None:
+        # Delegating from inside a durable unit, such as the parent's tool unit, skips the check against the
+        # delegate's own capabilities, but its calls then run inline in that unit with the read-only workspace.
+        worker: Agent[object, str] = Agent(
+            TestModel(call_tools=['workspace_write']),
+            name='worker',
+            capabilities=[LocalWorkspace(tmp_path), RecordingDurability()],
+        )
+
+        @worker.tool
+        async def workspace_write(ctx: RunContext[object]) -> str:
+            assert ctx.workspace.read_only
+            with pytest.raises(WorkspaceReadOnlyError):
+                await ctx.workspace.write_bytes('note.txt', b'blocked')
+            return 'refused'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with durable_unit_scope():
+            result = await parent.run('go')
+        assert 'refused' in _delegate_returns(result)[0]
+        assert not (tmp_path / 'note.txt').exists()
+
+    async def test_read_only_delegate_whose_workspace_capability_declines_is_refused(self) -> None:
+        # With nothing selected, the read-only wrapper has no workspace to wrap, so the run is refused rather than left
+        # with a writable one.
+        @dataclass
+        class Declining(AbstractCapability[object]):
+            def get_workspace(self, ctx: RunContext[object], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
+                return None
+
+        worker: Agent[object, str] = Agent(TestModel(), name='worker', capabilities=[Declining()])
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        with pytest.raises(UserError, match='its workspace capability supplied none for this run'):
+            await parent.run('go')
+
+    async def test_read_only_delegate_without_any_workspace_stays_unattached(self) -> None:
+        worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_attached']), name='worker')
+
+        @worker.tool
+        async def workspace_attached(ctx: RunContext[object]) -> str:
+            return f'attached={ctx.workspace.attached}'
+
+        parent: Agent[object, str] = Agent(
+            _delegate_then_finish('worker'), capabilities=[SubAgents(agents=[SubAgent(worker, read_only=True)])]
+        )
+        result = await parent.run('go')
+        assert 'attached=False' in _delegate_returns(result)[0]
 
     async def test_unavailable_parent_workspace_is_forwarded(self) -> None:
         worker: Agent[object, str] = Agent(TestModel(call_tools=['workspace_working_dir']), name='worker')
