@@ -346,8 +346,8 @@ window. An exemption lets a release that is hours old into the lock, and from th
     diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
     `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
     needs the approval, unread. An added or removed file whose diff GitHub sent is not compared and uses none of
-    that budget: its diff holds every line, so it decides alone. A renamed file that holds a matching line counts as
-    changed.
+    that budget: its diff holds every line, so it decides alone. A symbolic link is the exception: its diff holds only
+    its target, so it is compared. A renamed file that holds a matching line counts as changed.
   - **Pushes and renames.** The pusher walk reads each file at the path it had at that push, from the renames that git
     reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git
     does not detect (a heavily edited file) is not followed. A commit that git cannot compare with the head (a force

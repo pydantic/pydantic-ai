@@ -1015,6 +1015,18 @@ def _mentions(github: _CooldownReads, path: str, ref: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _patch_holds_every_line(github: _CooldownReads, pull: ReviewPullRequest, file: ChangedFile) -> bool:
+    """Whether the patch GitHub sent holds every line of the file at both ends, none as context.
+
+    It does for an added or removed file, except a symbolic link: its patch holds only its target, while the runner
+    reads the file it points to.
+    """
+    if file.patch is None or file.status not in {'added', 'removed'}:
+        return False
+    end = pull.head.sha if file.status == 'added' else github.merge_base(pull.base.sha, pull.head.sha)
+    return not github.is_symlink(file.filename, end)
+
+
 def _mentioning_paths(
     github: _CooldownReads, pull: ReviewPullRequest, files: list[ChangedFile]
 ) -> tuple[dict[str, str], list[str]]:
@@ -1025,7 +1037,7 @@ def _mentioning_paths(
     the head: a diff can leave a moved line as context, or move the lines around it, and GitHub sends none for a
     binary file, a pure rename or a very large diff. A renamed file holding such a line counts as changed: the line
     moves between paths. An added or removed file whose patch GitHub sent needs no comparison: its patch holds every
-    line, so it decides alone.
+    line, so it decides alone. A symbolic link does: its patch holds only its target.
 
     Reading both ends costs two reads a file, so only `MAX_TEXT_COMPARES` files are compared. The rest, returned
     second, are not judged: the caller counts them as a change instead of failing the gate.
@@ -1042,9 +1054,8 @@ def _mentioning_paths(
         hit = file.patch is not None and any(
             line[:1] in '+-' and COOLDOWN_TEXT.search(line) is not None for line in file.patch.split('\n')
         )
-        if not hit and file.patch is not None and file.status in {'added', 'removed'}:
-            # The patch of an added or removed file holds every line of it, none as context, so a patch without a
-            # matching line already shows the file mentions no setting at either end.
+        if not hit and _patch_holds_every_line(github, pull, file):
+            # A patch without a matching line already shows the file mentions no setting at either end.
             continue
         if not hit and compared >= MAX_TEXT_COMPARES:
             skipped.append(file.filename)

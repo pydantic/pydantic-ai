@@ -4378,6 +4378,25 @@ def test_added_and_removed_files_past_the_compare_budget_are_judged_by_their_pat
     assert bool(verdict.failures) is triggers
 
 
+@pytest.mark.parametrize(
+    ('status', 'patch', 'commit'),
+    [
+        pytest.param('added', '@@ -0,0 +1 @@\n+../../../scripts/setup.yml', HEAD, id='added'),
+        pytest.param('removed', '@@ -1 +0,0 @@\n-../../../scripts/setup.yml', OLD_HEAD, id='removed'),
+    ],
+)
+def test_an_added_or_removed_symlink_is_compared_instead_of_judged_by_its_patch(
+    status: str, patch: str, commit: str
+) -> None:
+    """A symbolic link's patch holds only its target, while the runner reads the file the link points to."""
+    path = '.github/actions/setup/action.yml'
+    github = cooldown_github(None, None, reviews=[])
+    github.files = [ChangedFile(filename=path, status=status, patch=patch)]
+    github.symlinks.add((path, commit))
+    github.texts[path, commit] = 'runs:\n  env:\n    UV_EXCLUDE_NEWER: 2026-01-01\n'
+    assert verdicts(github)['cooldown'].failures
+
+
 def test_a_branch_with_too_many_files_to_read_is_refused() -> None:
     pushes: list[review_gates.Push] = []
     after = HEAD
