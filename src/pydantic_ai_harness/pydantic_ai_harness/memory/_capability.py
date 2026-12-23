@@ -6,7 +6,7 @@ import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import Final, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 from opentelemetry.trace import Span
 
@@ -15,13 +15,10 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
-    CompactionSurvival,
-    DataCapabilityPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
     ModelResponse,
-    ModelSource,
     TextContent,
     ToolReturnPart,
     UserPromptPart,
@@ -38,6 +35,7 @@ from pydantic_ai_harness.artifact_scanning import ArtifactScanner
 from pydantic_ai_harness.memory._file import FileMemoryStore
 from pydantic_ai_harness.memory._in_memory import InMemoryMemoryStore
 from pydantic_ai_harness.memory._render import injection_listing_limit, list_subfiles, render_memory_prompt
+from pydantic_ai_harness.memory._snapshot import MEMORY_SOURCE, MemorySnapshotPart
 from pydantic_ai_harness.memory._sqlite import SqliteMemoryStore
 from pydantic_ai_harness.memory._store import MemoryFile, MemoryStore, encode_metadata, validate_store_path
 from pydantic_ai_harness.memory._toolset import (
@@ -79,40 +77,6 @@ type, and who wrote the snapshot."""
 
 _LoadedSnapshotWithoutSource: TypeAlias = tuple[MemoryFile | None, list[str], bool, str | None]
 """What `Memory._load_snapshot` journaled up to v2.74.0, without the source, so a run journaled then still replays."""
-
-_MEMORY_SOURCE: Final = ModelSource('agent in an earlier run')
-"""Who wrote a memory snapshot: the agent, through its memory tools, in earlier runs: another model's text, with no
-authority. Stores don't record which entries a user edited."""
-
-
-# The slash is inside the optional group so the two `\s*` never compete for one run of spaces.
-@dataclass(kw_only=True)
-class MemorySnapshotPart(
-    DataCapabilityPart[str],
-    namespace='memory',
-    name='snapshot',
-    tag='memory',
-    compaction_survival=CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id')),
-):
-    """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
-
-    Memory is data the agent wrote in earlier runs, so it goes on the user channel in a
-    `<pyai:data kind="memory.snapshot">` frame, never in the application's voice, with a note saying who wrote it: the
-    agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below `'operator'`
-    [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored: text in it
-    that looks like a framework frame, or opens or closes `<pyai:data>`, gets a note naming that author, not the
-    application. Find snapshots in history by this type.
-
-    The latest snapshot of each scope and capability survives any compaction, a provider's included: Pydantic AI adds
-    it again after a compaction that dropped it.
-    """
-
-    scope_hash: str
-    """A hash of the memory scope the snapshot shows. Never sent to the model."""
-
-    memory_id: str
-    """The `id` of the `Memory` capability that recorded it, or `''`. Never sent to the model."""
-
 
 WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, str] | None]
 """Resolves the metadata recorded with one `write_memory` write, or `None` to record none."""
@@ -208,7 +172,7 @@ class Memory(AbstractCapability[AgentDepsT]):
     _run_snapshot: str | None = field(default=None, init=False, repr=False, compare=False)
     """The snapshot the model reads as current during this run, kept so compaction can't take it away."""
 
-    _run_source: CapabilityPartSource = field(default=_MEMORY_SOURCE, init=False, repr=False, compare=False)
+    _run_source: CapabilityPartSource = field(default=MEMORY_SOURCE, init=False, repr=False, compare=False)
     """Who wrote the snapshot this run records, worked out by `_load_snapshot` with the read: see `_store_source`."""
 
     _run_started: bool = field(default=False, init=False, repr=False, compare=False)
@@ -242,7 +206,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         clone = copy(self)
         clone._resolved_scope = None
         clone._run_snapshot = None
-        clone._run_source = _MEMORY_SOURCE
+        clone._run_source = MEMORY_SOURCE
         clone._run_started = False
         clone._run_continues = False
         clone._run_noted = False
@@ -278,7 +242,7 @@ class Memory(AbstractCapability[AgentDepsT]):
         metadata = snapshot_metadata(scope, self.id)
         # Put back with the source it was recorded with, read from history rather than the store, without I/O.
         latest = _latest_snapshot(ctx.messages, metadata)
-        self._run_snapshot, self._run_source = latest if latest is not None else (None, _MEMORY_SOURCE)
+        self._run_snapshot, self._run_source = latest if latest is not None else (None, MEMORY_SOURCE)
         if isinstance(store, FileMemoryStore) and store.workspace is None and not ctx.workspace.attached:
             raise UserError(
                 "`Memory(store=FileMemoryStore(...))` keeps memory files in the run's workspace, but none is attached "
@@ -426,7 +390,7 @@ class Memory(AbstractCapability[AgentDepsT]):
             if len(loaded) == 4:
                 # Journaled before the read recorded its source, which was always the agent's then.
                 main, subfiles, files_truncated, error_type = loaded
-                source = _MEMORY_SOURCE
+                source = MEMORY_SOURCE
             else:
                 main, subfiles, files_truncated, error_type, source = loaded
 
@@ -546,7 +510,7 @@ class Memory(AbstractCapability[AgentDepsT]):
                 raise
             # Best-effort injection must not inherit an engine's retry policy and stall a
             # workflow. Return content-safe failure metadata as the durable result instead.
-            return None, [], False, type(exc).__name__, _MEMORY_SOURCE
+            return None, [], False, type(exc).__name__, MEMORY_SOURCE
         # Injection uses only the content, so write metadata, which can name a user, stays out of the journal.
         return None if main is None else replace(main, metadata=None), subfiles, files_truncated, None, source
 
@@ -624,7 +588,7 @@ async def _store_source(ctx: RunContext[AgentDepsT], store: MemoryStore, scope: 
     is attributed to that file's author instead. Either way it's data with no authority.
     """
     if not isinstance(store, FileMemoryStore):
-        return _MEMORY_SOURCE
+        return MEMORY_SOURCE
     # The store's own `workspace=`, or else the run's, as `FileMemoryStore` reads its files.
     own = secondary_workspace(store.workspace, 'FileMemoryStore')
     # The model never sees where a store of its own keeps its files, nor the scope, which can hold a tenant's
@@ -634,12 +598,7 @@ async def _store_source(ctx: RunContext[AgentDepsT], store: MemoryStore, scope: 
         posixpath.join(store.directory, scope, MAIN_FILENAME),
         label=None if own is None else MAIN_FILENAME,
     )
-    return _MEMORY_SOURCE if source.authority == 'operator' else source
-
-
-def snapshot_frame_overhead() -> int:
-    """The characters a snapshot's frame adds around its multi-line body, as core renders it."""
-    return MemorySnapshotPart(content='\n', source=_MEMORY_SOURCE, scope_hash='', memory_id='').frame_overhead()
+    return MEMORY_SOURCE if source.authority == 'operator' else source
 
 
 def _snapshot_part(content: str, metadata: dict[str, str], source: CapabilityPartSource) -> MemorySnapshotPart:
@@ -711,7 +670,7 @@ def _part_snapshot(
     for item in reversed(part.content):
         if isinstance(item, TextContent) and (item.metadata == metadata or item.metadata in legacy):
             # A legacy snapshot's body sits on lines of its own, between the tags.
-            return item.content.removeprefix('<memory>\n').removesuffix('\n</memory>'), _MEMORY_SOURCE
+            return item.content.removeprefix('<memory>\n').removesuffix('\n</memory>'), MEMORY_SOURCE
     return None
 
 

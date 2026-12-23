@@ -33,6 +33,7 @@ from pydantic_ai_harness.artifact_scanning._scanner import ArtifactScanResult, r
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
 from pydantic_ai_harness.memory._file import FileMemoryStore
+from pydantic_ai_harness.memory._snapshot import SNAPSHOT_FRAME_OVERHEAD
 from pydantic_ai_harness.memory._store import (
     MemoryConflictError,
     MemoryMutation,
@@ -113,9 +114,7 @@ def snapshot_content_budget(max_tokens: int, guidance: str | None) -> int:
     The frame is measured by core on a multi-line placeholder snapshot, as a snapshot's body has a heading and its
     entries on lines of their own, so the count follows the frame the snapshot renders in.
     """
-    from pydantic_ai_harness.memory._capability import snapshot_frame_overhead
-
-    return max_tokens * 4 - len(guidance or '') - snapshot_frame_overhead()
+    return max_tokens * 4 - len(guidance or '') - SNAPSHOT_FRAME_OVERHEAD
 
 
 def run_workspace_directory(store: MemoryStore, scope: str) -> str | None:
