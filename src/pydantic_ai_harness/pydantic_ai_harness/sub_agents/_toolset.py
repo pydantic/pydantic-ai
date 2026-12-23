@@ -18,15 +18,23 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
 
-from pydantic_ai import AgentStreamEvent, CapabilityEvent, capture_run_messages
+from pydantic_ai import AgentStreamEvent, CapabilityEvent, ModelRequestNode, capture_run_messages
 from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 
 # Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
 # reserved against a shared usage.
-from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_requests
+from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, DurableTraits, HookTimeoutError
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    AgentNode,
+    DurableTraits,
+    HookTimeoutError,
+    NodeResult,
+    ValidatedToolArgs,
+)
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
@@ -188,7 +196,7 @@ _limits_above: ContextVar[tuple[_ParentLimit, ...]] = ContextVar(
 """The limits of the runs above the current one that its own run doesn't check, set around each child run.
 
 A delegate with its own `usage_limits` counts its usage separately and adds it to the parent's only when it ends, so
-it runs under its own budget alone. `_ParentLimits` checks these limits before each of its requests instead.
+it runs under its own budget alone. `_ParentLimits` checks these limits as it runs instead.
 """
 
 _separate_usage: dict[int, list[RunUsage]] = {}
@@ -198,10 +206,10 @@ _separate_usage: dict[int, list[RunUsage]] = {}
 def _live_usage(usage: RunUsage) -> RunUsage:
     """`usage` with what's in flight against it, at any depth.
 
-    That's the requests runs sharing it have reserved but not yet counted, and what the delegations still running
-    under it have counted separately so far, with the requests reserved against those.
+    That's the requests and tool calls runs sharing it have reserved but not yet counted, and what the delegations
+    still running under it have counted separately so far, with what's reserved against those.
     """
-    total = usage + RunUsage(requests=reserved_requests(usage))
+    total = usage + RunUsage(requests=reserved_requests(usage), tool_calls=reserved_tool_calls(usage))
     for separate in _separate_usage.get(id(usage), ()):
         total = total + _live_usage(separate)
     return total
@@ -223,14 +231,14 @@ def _apply_limits_above(
 
     `separate` is `None` for a child that counts into the delegating run's usage. With no limits above it, nothing
     reads its usage, so it isn't registered, and the delegating run's usage isn't read: a durable unit like a Temporal
-    activity has none. Under limits above it, the child reserves each request, as a run with a `request_limit` of its
-    own does, so its siblings count its request in flight against those limits. Returns what undoes all of this, which
+    activity has none. Under limits above it, the child reserves each request and tool call, as a run whose own
+    limits cap them does, so its siblings count what it has in flight against those limits. Returns what undoes all of this, which
     the caller calls once the child has ended.
     """
     token = _limits_above.set(limits_above)
     reserving = ExitStack()
     if limits_above:
-        reserving.enter_context(reserving_requests())
+        reserving.enter_context(reserving_all())
     registered: tuple[int, list[RunUsage]] | None = None
     if separate is not None and limits_above:
         key = id(ctx.usage)
@@ -262,10 +270,12 @@ class _ParentUsageLimitExceeded(UsageLimitExceeded):
 class _ParentLimits(AbstractCapability[Any]):
     """Stops a delegate that counts its usage separately once a run above it is out of budget.
 
-    Before each of the delegate's requests, each limit is checked against the usage of the run it belongs to with
-    what every delegation still running under that run has spent so far, concurrent siblings included, and the
-    requests they have in flight. A run reserves its request before this hook runs, so siblings checking at once
-    each see the others' requests, and none of them gets past a limit the others have reached.
+    Each limit is checked against the usage of the run it belongs to with what every delegation still running under
+    that run has spent so far, concurrent siblings included, and the requests and tool calls they have in flight: the
+    request limit and the token and cost limits before each of the delegate's requests, the token and cost limits again
+    once each response is committed, and the tool call limit before each tool call. A run reserves its request and its batch of
+    tool calls before these hooks run, so siblings checking at once each see the others', and none of them gets past
+    a limit the others have reached.
     """
 
     _telemetry_internal = True
@@ -283,12 +293,35 @@ class _ParentLimits(AbstractCapability[Any]):
         # This delegate's own request is reserved already, as every request under limits above it is (see
         # `_apply_limits_above`): it's the one being checked, so it doesn't count as in flight.
         own = RunUsage(requests=1)
+        self._check(lambda limits, live: limits.check_before_request(live - own))
+        return request_context
+
+    async def after_node_run(
+        self, ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]
+    ) -> NodeResult[Any]:
+        if isinstance(node, ModelRequestNode):
+            # Once the response is committed, as core checks the run's own token and cost limits.
+            self._check(_check_spend)
+        return result
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        # The delegate's batch, this call included, is reserved already, as core reserves it before running any.
+        self._check(lambda limits, live: limits.check_before_tool_call(live))
+        return args
+
+    def _check(self, check: Callable[[UsageLimits, RunUsage], None]) -> None:
         for usage, limits in self.limits:
             try:
-                limits.check_before_request(_live_usage(usage) - own)
+                check(limits, _live_usage(usage))
             except UsageLimitExceeded as exc:
                 raise _ParentUsageLimitExceeded(str(exc), usage=usage) from None
-        return request_context
+
+
+def _check_spend(limits: UsageLimits, usage: RunUsage) -> None:
+    limits.check_tokens(usage)
+    limits.check_cost(usage, warn_if_cost_unavailable=False)
 
 
 def delegation_depth() -> int:
@@ -423,9 +456,10 @@ class SubAgent(Generic[AgentDepsT]):
     its own usage accounting so the budget counts only the child's own requests
     and tokens (not the parent's or siblings'). When `forward_usage=True`, that
     usage is added to the parent's usage after the delegation, and the parent run's
-    usage limits still apply while the child runs: before each of its requests they're
-    checked against the parent's usage plus what every delegation still running has
-    spent. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
+    usage limits still apply while the child runs: they're checked against the parent's
+    usage plus what every delegation still running has spent, before each of the child's
+    requests, once each of its responses is committed, and, for `tool_calls_limit`,
+    before each of its tool calls. Reaching one raises `UsageLimitExceeded` up to the delegation whose budget it
     is, so a top-level limit stops the whole run. A delegation
     that runs in a durable unit of its own, such as a Temporal activity, checks them
     against the usage the unit was handed, so what the rest of the run spends meanwhile
