@@ -2843,7 +2843,9 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         try:
             reason = await self._session.decide(EgressRequest(url=url, kind='navigation'))
         except PlaywrightTimeoutError as exc:
-            reported = self._deadlines(timeout_ms).navigation_ms
+            # `decide()` bounds the policy resolver with the session's `launch_timeout_ms`,
+            # not the per-call `timeout_ms` or toolset `navigation_timeout_ms`.
+            reported = self._session._launch_timeout_ms  # pyright: ignore[reportPrivateUsage]
             return await self._refuse('navigate', timeout_ms, self._playwright_error('navigate', exc, reported))
         except BaseException:
             with self._session.tracer.start_as_current_span(

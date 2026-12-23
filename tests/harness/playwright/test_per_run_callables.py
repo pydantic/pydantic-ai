@@ -759,9 +759,9 @@ class TestMultiTenantCallables:
             return EgressPolicy(allowed_domains=['example.com'])
 
         async with PlaywrightBrowserSession(policy=flaky_policy, launch_timeout_ms=1) as session:
-            toolset = PlaywrightBrowserToolset[None](session=session, navigation_timeout_ms=1)
-            first = await toolset.navigate('https://example.com/')
-            assert isinstance(first, str) and 'timed out' in first
+            toolset = PlaywrightBrowserToolset[None](session=session, navigation_timeout_ms=5000)
+            first = await toolset.navigate('https://example.com/', timeout_ms=2000)
+            assert isinstance(first, str) and 'timed out after 1ms' in first
             assert cm.entries == 0
             second = await toolset.navigate('https://example.com/')
             assert isinstance(second, str) and 'URL: https://example.com/' in second

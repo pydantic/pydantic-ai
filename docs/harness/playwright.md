@@ -436,7 +436,7 @@ instead of `allowed_domains`. Each function is resolved lazily on the first
 browser tool call of a run under the session's launch lock and frozen for that
 run (`navigation_timeout_ms` bounds async functions only; make a function async
 if it performs I/O). A `storage_state` function may return `None` for an
-unauthenticated context and fails closed with `UserError` on any non-mapping
+unauthenticated context and fails closed with `UserError` on any non-`dict`
 non-`None` value. `cdp_url`, `allowed_domains`, and `policy` functions all fail
 closed with `UserError` if they return `None` or an invalid value (a blank
 string for `cdp_url`; return `[]` from `allowed_domains` to deny all domains).

@@ -271,8 +271,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     lazily on the first browser tool call of a run and frozen for that run
     (`navigation_timeout_ms` bounds an async call; make the function async if it
     performs I/O). Returning `None` launches the context with no saved cookies or
-    storage; returning anything other than a `StorageState` mapping or `None`
-    fails closed with `UserError`.
+    storage; returning anything other than a `dict` or `None` fails closed with
+    `UserError`.
 
     An object rather than a path so the capability never assumes a filesystem it
     can read: agents often run where the local disk is neither durable nor
