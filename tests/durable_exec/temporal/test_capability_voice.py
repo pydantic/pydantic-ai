@@ -321,9 +321,7 @@ class StatusWorkflow:
 
 
 def _request_contents(messages: list[ModelMessage]) -> list[str]:
-    return [
-        str(part.content) for message in messages if isinstance(message, ModelRequest) for part in message.parts
-    ]
+    return [str(part.content) for message in messages if isinstance(message, ModelRequest) for part in message.parts]
 
 
 def _statements(messages: list[ModelMessage]) -> list[tuple[str, object, str | None, object]]:
