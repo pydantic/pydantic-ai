@@ -1879,9 +1879,10 @@ class TestBrowserUse:
             else None
         )
 
+    @pytest.mark.parametrize('llm', [TestModel(), None])
     @pytest.mark.parametrize('lifecycle', ['enter-outside-durable', 'enter-always'])
     def test_durable_engine_refused_in_agent_scope(
-        self, lifecycle: Literal['enter-outside-durable', 'enter-always']
+        self, lifecycle: Literal['enter-outside-durable', 'enter-always'], llm: TestModel | None
     ) -> None:
         """A live `'agent'`-scoped browser can't carry across durable units, whatever the engine or `llm`."""
         spec = DurabilityEngineSpec(
@@ -1890,7 +1891,7 @@ class TestBrowserUse:
             durable_container_noun='container',
             toolset_lifecycles={'function': lifecycle, 'mcp': lifecycle, 'dynamic': 'enter-never'},
         )
-        reason = BrowserUse[None](llm=TestModel(), session_scope='agent').durable_unsupported_reason(spec)
+        reason = BrowserUse[None](llm=llm, session_scope='agent').durable_unsupported_reason(spec)
         assert reason == (
             "an `'agent'`-scoped live browser cannot survive activity replay or worker restart,"
             " so use `session_scope='call'`"
