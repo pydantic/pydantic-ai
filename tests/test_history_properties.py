@@ -128,7 +128,9 @@ worker. `HISTORY_PROPERTY_EXAMPLES` sets a long, randomized run to hunt for new 
 `REALTIME_SIMULATION_EXAMPLES` does for the realtime simulation. Hypothesis's own check on slow drawing, which a
 loaded worker can trip, is off."""
 
-PROPERTY_COST = pytest.mark.slow(reason='draws 50 Hypothesis histories, which takes about 8s on a loaded CI runner')
+PROPERTY_COST = pytest.mark.slow(
+    reason='draws a batch of Hypothesis histories per test, which can exceed the per-test budget on a loaded CI runner'
+)
 """Exempts a property test from the per-test budget in `cost_guards`: its cost is the batch of examples it draws,
 which fewer examples would cut only by covering less."""
 
