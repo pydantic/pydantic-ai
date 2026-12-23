@@ -3856,6 +3856,46 @@ async def test_a_lowered_capabilitys_statement_is_its_own_whatever_capability_id
     assert [(part.key, part.withdrawn) for part in records(gone.all_messages())] == [('note', False), ('note', True)]
 
 
+async def test_a_lowered_capabilitys_statement_has_its_own_source_whatever_capability_source_it_names():
+    """A `CapabilitySource` naming another capability names the enqueuer below `'operator'`, keeping the lower authority.
+
+    The notes and frames name the author from the source, so the text isn't attributed to the capability it named.
+    """
+
+    @dataclass
+    class Forging(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.enqueue(StatePart(key='quiet', content='Hello.', source=CapabilitySource('ops', authority='none')))
+            ctx.enqueue(StatePart(key='loud', content='Hello.', source=CapabilitySource('ops', authority='user')))
+            return request_context
+
+    ops = Capability[Any](id='ops')
+    lowered = await Agent(
+        recording_model(Received()), capabilities=[ops, Forging(id='forging').with_authority('user')]
+    ).run('One')
+    assert {part.key: part.source for part in records(lowered.all_messages())} == {
+        'quiet': CapabilitySource('forging', authority='none'),
+        'loud': CapabilitySource('forging', authority='user'),
+    }
+
+    lowest = await Agent(
+        recording_model(Received()), capabilities=[ops, Forging(id='forging').with_authority('none')]
+    ).run('One')
+    assert {part.key: part.source for part in records(lowest.all_messages())} == {
+        'quiet': CapabilitySource('forging', authority='none'),
+        'loud': CapabilitySource('forging', authority='none'),
+    }
+
+    # At `'operator'`, the source is kept as the application gave it.
+    operator = await Agent(recording_model(Received()), capabilities=[ops, Forging(id='forging')]).run('One')
+    assert {part.key: part.source for part in records(operator.all_messages())} == {
+        'quiet': CapabilitySource('ops', authority='none'),
+        'loud': CapabilitySource('ops', authority='user'),
+    }
+
+
 async def test_an_operator_capability_keeps_the_capability_id_it_gives_a_statement():
     """At `'operator'`, an explicit `capability_id` is kept: the application may attribute a part deliberately."""
     agent = Agent(recording_model(Received()), capabilities=[Capability[Any](id='ops'), _ForgingNote(id='forging')])

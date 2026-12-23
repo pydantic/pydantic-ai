@@ -306,15 +306,19 @@ def _stamped(part: CapabilityPart, capability_id: str, ceiling: Authority) -> Ca
 
     A `StatePart` built without a source takes the capability's, at `ceiling`. Below `'operator'`, the part is the
     capability's whatever `capability_id` it was built with: code that reads the id, such as the withdrawal of a
-    capability's state when it's unloaded or removed, can't be told the part is another capability's. Not refused,
-    so a capability with less authority can't fail the run with it. At `'operator'`, an explicit `capability_id` is
-    kept, as the application may attribute a part deliberately.
+    capability's state when it's unloaded or removed, can't be told the part is another capability's. So is a
+    `CapabilitySource` naming another capability, which the notes and frames name as the author: it names this one,
+    keeping its authority, which is already no more than `ceiling`. Not refused, so a capability with less authority
+    can't fail the run with it. At `'operator'`, an explicit `capability_id` is kept, as the application may attribute
+    a part deliberately.
     """
     source = part.source
     if isinstance(part, StatePart) and _is_unsourced(part):
         source = OperatorSource() if ceiling == 'operator' else CapabilitySource(capability_id, authority=ceiling)
     elif _lower_authority(source.authority, ceiling) != source.authority:
         source = CapabilitySource(capability_id, authority=ceiling)
+    elif ceiling != 'operator' and isinstance(source, CapabilitySource) and source.capability_id != capability_id:
+        source = CapabilitySource(capability_id, authority=source.authority)
     attributed = (part.capability_id or capability_id) if ceiling == 'operator' else capability_id
     stamped = replace(part, capability_id=attributed, source=source)
     # Checked once the part has the authority it's sent at: a `StatePart` without a source only gets it here.
