@@ -4199,7 +4199,25 @@ class _ProgressReport(AbstractCapability[None]):
         await self.report_progress(ctx)
 
 
+class _ToolStatusReport(AbstractCapability[None]):
+    """States the run's status from a tool it contributes, which runs in an activity."""
+
+    id = 'tool_status_report'
+
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=self.id)
+
+        @toolset.tool
+        def report(ctx: RunContext[None]) -> str:
+            ctx.enqueue(StatePart(key='tool_status', content='Reported.'))
+            return 'reported'
+
+        return toolset
+
+
 def _status_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if not any(isinstance(message, ModelResponse) for message in messages):
+        return ModelResponse(parts=[ToolCallPart('report', {}, tool_call_id='report')])
     return ModelResponse(parts=[TextPart('done')])
 
 
@@ -4209,6 +4227,7 @@ _status_report_agent = Agent(
     capabilities=[
         _StatusReport(),
         _ProgressReport().with_authority('none'),
+        _ToolStatusReport(),
         TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
     ],
     deps_type=type(None),
@@ -4232,8 +4251,8 @@ def _stated(messages: list[ModelMessage]) -> list[tuple[str, object, str | None,
     ]
 
 
-async def test_durability_operation_enqueues_a_statement_without_a_source_in_its_activity(client: Client):
-    """A `StatePart` without a `source` that a durable operation enqueues is recorded as in-process.
+async def test_durability_activity_enqueues_a_statement_without_a_source(client: Client):
+    """A `StatePart` without a `source` that a durable operation or a tool enqueues is recorded as in-process.
 
     The activity's run context doesn't carry the run's `capabilities`, which the check of who's stating the key reads.
     It does carry the capability the operation runs as, so a lowered capability's statement is still held to its
@@ -4245,6 +4264,7 @@ async def test_durability_operation_enqueues_a_statement_without_a_source_in_its
         [
             ('status', 'Ready.', 'status_report', OperatorSource()),
             ('progress', 'Halfway.', 'progress_report', CapabilitySource('progress_report', authority='none')),
+            ('tool_status', 'Reported.', 'tool_status_report', OperatorSource()),
         ],
         key=repr,
     )

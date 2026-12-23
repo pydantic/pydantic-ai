@@ -1497,7 +1497,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     def _calling_capability_id(self) -> str | None:
         """The run id of the capability whose hook or tool is using this context, or `None` outside one."""
-        capability = self._capability
+        capability = self._own_capability()
         registry = self._capability_registry()
         if capability is not None:
             return next((run_id for run_id, cap in registry.items() if cap is capability), capability.id)
@@ -1687,7 +1687,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         a wrapper such as `prefix_tools(...).with_authority(...)` is the owner of what the capability it wraps enqueues.
         """
         capability_id = self._calling_capability_id()
-        owner = self._capability
+        owner = self._own_capability()
         if owner is None:
             owner = self._capability_registry().get(capability_id or '')
         if owner is None:
