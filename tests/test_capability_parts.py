@@ -1186,6 +1186,32 @@ def test_compaction_survival_requires_keep_latest_by() -> None:
         CompactionSurvival()  # pyright: ignore[reportCallIssue]
 
 
+def test_a_kind_keeps_the_lifetime_it_declares() -> None:
+    @dataclass(kw_only=True)
+    class PerRun(
+        DataCapabilityPart,
+        namespace='ok',
+        tag='x',
+        compaction_survival=CompactionSurvival(keep_latest_by=(), lifetime='run'),
+    ):
+        pass
+
+    assert PerRun(content='c', source=OperatorSource()).compaction_survival == CompactionSurvival(
+        keep_latest_by=(), lifetime='run'
+    )
+
+    with pytest.raises(UserError, match=r"takes `lifetime` as `'conversation'` or `'run'`, not 'runs'"):
+
+        @dataclass(kw_only=True)
+        class Typo(
+            DataCapabilityPart,
+            namespace='ok',
+            tag='x',
+            compaction_survival=CompactionSurvival(keep_latest_by=(), lifetime='runs'),  # pyright: ignore[reportArgumentType]
+        ):
+            pass
+
+
 def test_keep_latest_by_must_name_declared_fields() -> None:
     with pytest.raises(UserError, match=r"keeps its latest part per 'content', but declares no such field"):
 
