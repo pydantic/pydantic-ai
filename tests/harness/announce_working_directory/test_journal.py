@@ -30,14 +30,13 @@ async def _crash_and_recover(
     tool_calls: list[ToolCallPart],
     lines_of: Callable[[list[ModelMessage], AgentInfo], list[str]],
     profile: ModelProfile | None = None,
-    crashed: Callable[[str], list[list[str]]],
-    recovered: Callable[[str], list[list[str]]],
-    fresh: Callable[[str], list[list[str]]],
+    expected: Callable[[str], list[list[str]]],
 ) -> None:
     """Crash a worker on the request after its tool unit, recover it from the journal, then run in another directory.
 
-    The model calls `tool_calls` in turn, then crashes or answers. `crashed`, `recovered` and `fresh` take a run's
-    working-directory line and give the lines the model should have seen on each request of that run.
+    The model calls `tool_calls` in turn, then crashes or answers. `expected` takes a run's working-directory line
+    and gives the lines the model should have seen on each request up to the crash. The recovery replays those
+    requests and sends the crashed one again, and a fresh run makes the same requests as the crashed one.
     """
     lines: list[list[str]] = []
     tool_runs: list[str] = []
@@ -77,7 +76,7 @@ async def _crash_and_recover(
     # The worker crashes on the request after the tool unit, which still carries the line worked out before it.
     with pytest.raises(RuntimeError, match='worker crashed'):
         await build(journal, first_dir).run('go')
-    assert lines == crashed(first_line)
+    assert lines == expected(first_line)
 
     crash = False
     result = await build(journal, first_dir).run('go')
@@ -86,13 +85,13 @@ async def _crash_and_recover(
     # The recovery took the journaled responses and the tool call from the journal, worked the line out again, and
     # sent it on the request that crashed.
     assert tool_runs == ['probe']
-    assert lines == recovered(first_line)
+    assert lines == [*expected(first_line), [first_line]]
 
     # A new run in another directory works its own line out, rather than reusing the line the earlier run kept.
     lines.clear()
     result = await build({}, second_dir).run('go')
     assert result.output == 'done'
-    assert lines == fresh(second_line)
+    assert lines == expected(second_line)
 
 
 async def test_the_line_survives_a_tool_unit_and_a_recovery(tmp_path: Path) -> None:
@@ -107,9 +106,7 @@ async def test_the_line_survives_a_tool_unit_and_a_recovery(tmp_path: Path) -> N
         capability=AnnounceWorkingDirectory[None](),
         tool_calls=[ToolCallPart('probe', {}, tool_call_id='probe-1')],
         lines_of=lines_of,
-        crashed=lambda line: [[line], [line]],
-        recovered=lambda line: [[line], [line], [line]],
-        fresh=lambda line: [[line], [line]],
+        expected=lambda line: [[line], [line]],
     )
 
 
@@ -154,7 +151,5 @@ async def test_the_loaded_line_survives_a_tool_unit_and_a_recovery(
         lines_of=lines_of,
         # Inline system prompts are the voice a loaded capability's block reaches a model in.
         profile=ModelProfile(supports_inline_system_prompts=True),
-        crashed=lambda line: [[], [line], [line]],
-        recovered=lambda line: [[], [line], [line], [line]],
-        fresh=lambda line: [[], [line], [line]],
+        expected=lambda line: [[], [line], [line]],
     )
