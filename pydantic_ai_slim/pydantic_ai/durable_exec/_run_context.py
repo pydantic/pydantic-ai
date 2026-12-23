@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._capability_code import capability_voice
 from pydantic_ai._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
@@ -30,6 +31,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceRef
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE, UnavailableWorkspace
 
 from ._toolset import (
+    CapabilityVoice,
     CompactionRequestGuard,
     DispatchSnapshots,
     UnitCapabilityState,
@@ -71,6 +73,7 @@ _REHYDRATORS: tuple[tuple[str, type[Any], TypeAdapter[Any]], ...] = (
     ('_tool_name_path', list, TypeAdapter(ToolNamePath)),
     ('_run_span', dict, TypeAdapter(SpanReference)),
     ('_tool_call_span', dict, TypeAdapter(SpanReference)),
+    ('_capability_voice', list, TypeAdapter(CapabilityVoice)),
     # Not a `RunContext` field: the ref rides alongside so the unit can rebuild `workspace`.
     ('workspace_ref', dict, TypeAdapter(WorkspaceRef)),
 )
@@ -444,6 +447,11 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # Only when the harness set a managed layer for this call, so every other payload is unchanged.
         if (layers := permission_layers(ctx)) is not None:
             serialized['_permission_layers'] = layers
+        # Read from where the unit is dispatched, not from `ctx`: the capability whose code dispatches it, and the one
+        # whose conversation the run is. Context variables, which a unit on a worker starts without, so it restores
+        # them (see `capability_voice`). Only when either is set, so the application's payloads are unchanged.
+        if (voice := capability_voice()) is not None:
+            serialized['_capability_voice'] = voice
         if (tool_def := _dispatched_tool_def(ctx)) is not None:
             # The capability the dispatched tool belongs to, `None` for the application's, which `attributed_to`
             # reads as it would from the tool manager in-process. Carried only when the tool is known, so a unit

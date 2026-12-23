@@ -37,6 +37,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
+from pydantic_ai._capability_code import carried_capability_voice
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
@@ -1884,9 +1885,16 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         A unit runs outside the run's own context, so the run's `user_id` is bound from the serialized run context: a
         run the unit starts (a tool, an event handler, a model request through a Gateway-backed model) inherits it.
+        So is the voice its dispatching code had (`carried_capability_voice`): a lowered capability's durable operation
+        or tool runs as that capability's code, and a request it makes is that capability's conversation, as
+        in-process. A unit that runs in the dispatching code's own context carries none, as it already has them.
         """
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded), _run_user.bind_user_id(ctx.user_id):
+        with (
+            set_current_run_context(guarded),
+            _run_user.bind_user_id(ctx.user_id),
+            carried_capability_voice(ctx.__dict__.get('_capability_voice')),
+        ):
             yield guarded
 
     @asynccontextmanager

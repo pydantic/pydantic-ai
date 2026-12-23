@@ -40,8 +40,8 @@ CONVERSATION_OWNER_VAR: ContextVar[tuple[str, Authority] | None] = ContextVar(
 )
 """The id and authority of the capability whose code started the current agent run, or `None` for the application's.
 
-Set for each of the run's steps (see `run_step_scope`). Not carried to a durable engine's worker, where a request is
-then taken to be the application's conversation, and every system prompt below `'operator'` is framed data.
+Set for each of the run's steps (see `run_step_scope`). A durable unit that runs on a worker gets it from the unit's
+payload, with the running capability (see `capability_voice`).
 """
 
 
@@ -66,6 +66,42 @@ def conversation_owner() -> tuple[str, Authority] | None:
     if (running := _RUNNING.get()) is not None:
         return None if is_synthetic_capability_id(running[0]) else running
     return CONVERSATION_OWNER_VAR.get()
+
+
+def capability_voice() -> tuple[tuple[str, Authority] | None, tuple[str, Authority] | None] | None:
+    """The capability whose code is running and the capability whose conversation the run is, or `None` for neither.
+
+    What a durable unit dispatched now has to run with, as both are context variables, which a unit that runs on a
+    worker starts without: a durable engine's run context carries it (`DurableRunContext`), and the unit restores it
+    (`carried_capability_voice`). Without it, a `SystemPromptPart` a lowered capability's durable operation or tool
+    builds there would go out in the application's voice, and a request it makes would frame its own system prompt.
+    """
+    voice = (_RUNNING.get(), CONVERSATION_OWNER_VAR.get())
+    return None if voice == (None, None) else voice
+
+
+@contextmanager
+def carried_capability_voice(
+    voice: tuple[tuple[str, Authority] | None, tuple[str, Authority] | None] | None,
+) -> Generator[None]:
+    """Run what's inside with the `capability_voice` its durable unit was dispatched with, if the unit carried one.
+
+    Only from the run context the dispatching side serialized, never from anything a unit returns. A unit that carried
+    none, such as one dispatched by a worker that predates it, runs as before: as the operator's code, in the
+    application's conversation.
+    """
+    if voice is None:
+        yield
+        return
+    running, owner = voice
+    previous = (_RUNNING.get(), CONVERSATION_OWNER_VAR.get())
+    _RUNNING.set(running)
+    CONVERSATION_OWNER_VAR.set(owner)
+    try:
+        yield
+    finally:
+        _RUNNING.set(previous[0])
+        CONVERSATION_OWNER_VAR.set(previous[1])
 
 
 @contextmanager
