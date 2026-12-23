@@ -675,6 +675,33 @@ def test_usage_opentelemetry_attributes_include_zero_details():
     }
 
 
+def test_usage_opentelemetry_attributes_zero_tokens():
+    """Zero input_tokens or output_tokens must appear in OTel attributes.
+
+    A model that emits no output tokens (e.g. a cancelled or cached response) legitimately
+    has output_tokens=0. Dropping the attribute makes "zero tokens" indistinguishable from
+    "no usage reported". The same inconsistency existed with zero details values, which the
+    sibling test covers; this test pins the first-class token attributes specifically.
+    """
+    usage = RequestUsage(input_tokens=0, output_tokens=50)
+    assert usage.opentelemetry_attributes() == {
+        'gen_ai.usage.input_tokens': 0,
+        'gen_ai.usage.output_tokens': 50,
+    }
+
+    usage = RequestUsage(input_tokens=100, output_tokens=0)
+    assert usage.opentelemetry_attributes() == {
+        'gen_ai.usage.input_tokens': 100,
+        'gen_ai.usage.output_tokens': 0,
+    }
+
+    usage = RequestUsage(input_tokens=0, output_tokens=0)
+    assert usage.opentelemetry_attributes() == {
+        'gen_ai.usage.input_tokens': 0,
+        'gen_ai.usage.output_tokens': 0,
+    }
+
+
 def test_opentelemetry_attributes_excludes_first_class_token_details():
     """`details` entries named like a first-class token attribute must never be emitted under `details.*`.
 

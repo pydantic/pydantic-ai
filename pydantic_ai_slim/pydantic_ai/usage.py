@@ -268,10 +268,8 @@ class UsageBase:
     def opentelemetry_attributes(self) -> dict[str, int]:
         """Get the token usage values as OpenTelemetry attributes."""
         result: dict[str, int] = {}
-        if self.input_tokens:
-            result['gen_ai.usage.input_tokens'] = self.input_tokens
-        if self.output_tokens:
-            result['gen_ai.usage.output_tokens'] = self.output_tokens
+        result['gen_ai.usage.input_tokens'] = self.input_tokens
+        result['gen_ai.usage.output_tokens'] = self.output_tokens
         if self.output_reasoning_tokens:
             # Part of `output_tokens`, not in addition to it. Some adapters also keep the provider's own
             # count in `details` (e.g. `reasoning_tokens`), which stays emitted for existing queries.
