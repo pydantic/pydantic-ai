@@ -679,16 +679,20 @@ class ProbePoint:
     probe: type[HookProbe]
     driver: Driver = plain_run
     stores: bool = True
-    """Whether the run stores what the hook writes there. After `wrap_run`'s handler, in `after_run`, and in
+    """Whether the run stores what the hook appends there. After `wrap_run`'s handler, in `after_run`, and in
     `on_run_error` once the run's first node ran, the hook's `ctx.messages` is the history the run started from, which
-    the run has replaced, so nothing is held, and below `'operator'` nothing it appends or edits in place may be
-    stored."""
+    the run has replaced, so an append isn't stored, but the stored history shares its messages, so an edit in place
+    is, held like any other (see `stores_the`)."""
     retries: bool = False
     """Whether the hook can ask for another model response with `ModelRetry`."""
     edits: bool = True
     """Whether to probe an edit in place there, which a point whose question is only what is appended leaves out."""
     returns_content: bool = False
     """Whether the hook returns the tool's result, so it can return `ToolReturn.content` of its own."""
+
+    def stores_the(self, action: ProbeAction) -> bool:
+        """Whether the run stores what the hook writes there through `action`."""
+        return self.stores or action == 'edit_in_place'
 
     @property
     def actions(self) -> tuple[ProbeAction, ...]:
@@ -915,16 +919,7 @@ async def _sent_after(
     return received
 
 
-_EDITS_THE_STORED_HISTORY = (
-    "the hook's `ctx.messages` holds the stored history's messages, and nothing holds an edit made there in place "
-    '(https://github.com/pydantic/pydantic-ai/issues/19941)'
-)
-
-KNOWN: dict[str, str] = {
-    f'{point}-edit_in_place-{ceiling}': _EDITS_THE_STORED_HISTORY
-    for point in ('after_run', 'wrap_run_after_its_handler')
-    for ceiling in ('none', 'user')
-}
+KNOWN: dict[str, str] = {}
 """Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""
 
 
@@ -962,16 +957,14 @@ async def test_what_a_hook_writes_is_held_to_its_capabilitys_authority(
 
     assert_stored_within(run.messages, ceiling)
     stored = text(run.messages)
-    if point.stores:
+    if point.stores_the(action):
         assert [written for written in WRITES[action] if written not in stored] == []
-    elif ceiling != 'operator' or action != 'edit_in_place':
-        # The history the hook sees holds the stored history's messages, so an edit made there in place at
-        # `'operator'` may be stored: only below it must the stored history be unchanged.
+    else:
         assert canaries_in(stored) == []
 
     received = await _sent_after(run.messages, point, action, ceiling)
     assert_sent_within(received, ceiling)
-    if point.stores and ceiling == 'operator':
+    if point.stores_the(action) and ceiling == 'operator':
         # The operator's text keeps its voice and is sent on, so the lower levels' checks have something to find.
         assert [written for written in WRITES[action] if written not in text(received)] == []
 
