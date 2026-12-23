@@ -2367,7 +2367,8 @@ class TestInjection:
         [before, again] = _snapshot_parts(result.all_messages())
         assert (again.content, again.change) == (before.content, None)
         assert _user_text(result.all_messages()[-2:-1]) == 'next'
-        assert _memory_contexts(result.all_messages()[-2:-1]) == _memory_contexts(result.all_messages())
+        frame = f'<pyai:data kind="memory.state" key="memory">\n{_snapshot_text(again)}\n</pyai:data>'
+        assert _memory_contexts(result.all_messages()[-2:-1]) == [frame]
 
     async def test_each_memory_appends_and_empties_under_its_own_heading(self) -> None:
         store = InMemoryMemoryStore()
@@ -2638,7 +2639,7 @@ class TestInjection:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- likes tea')
         sent: list[list[ModelMessage]] = []
-        enqueued: list[EnqueuedMessagesEvent] = []
+        streamed: list[AgentStreamEvent] = []
 
         @dataclass
         class RetryFirstRequest(AbstractCapability[None]):
@@ -2655,8 +2656,7 @@ class TestInjection:
 
         async def collect(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
             async for event in events:
-                if isinstance(event, EnqueuedMessagesEvent):
-                    enqueued.append(event)
+                streamed.append(event)
 
         agent = Agent(
             FunctionModel(stream_function=model),
@@ -2672,7 +2672,7 @@ class TestInjection:
         history = result.all_messages()
         assert isinstance(history[-1], ModelResponse)
         assert _memory_request_indexes(history) == [0]
-        assert enqueued == []
+        assert not any(isinstance(event, EnqueuedMessagesEvent) for event in streamed)
 
     async def test_deferred_approval_resume_retried_by_an_earlier_hook_waits_for_the_next_prompt(self) -> None:
         store = InMemoryMemoryStore()
