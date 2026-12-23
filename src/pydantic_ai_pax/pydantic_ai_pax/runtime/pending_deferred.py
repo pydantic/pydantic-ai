@@ -265,7 +265,7 @@ class PendingCheckpoint:
         return pending
 
     async def observe(self, run_id: str | None, messages: Sequence[ModelMessage], event: AgentStreamEvent) -> None:
-        """Save a pause whose calls are all pending, re-save it when content lands at it, and strictly delete it on an inline answer.
+        """Save a pause whose calls are all pending, and strictly delete it once an inline answer settles any of them.
 
         Core yields `DeferredToolResultsEvent` (and this awaits the delete) before running the settled calls, so the
         delete is the barrier that keeps a crash after a call runs from re-asking it. A batch where a sibling already
