@@ -64,6 +64,23 @@ _EXACT_VALUE_TYPES = (str, bytes, int, float, bool, datetime, timedelta, date, t
 _MISSING = object()
 
 
+def _event_key(event_index: int, step_index: int, kind: EventKind, tool_call_id: str | None) -> str:
+    """The idempotency key of a step event, which a store applies once per run.
+
+    A tool call's event is keyed on its step, kind and call ID, which identify it on their own. The order its hook
+    runs in doesn't: parallel calls start and finish in whatever order they take, so a recovery that runs them again,
+    such as a retried Prefect flow taking cached results, could number them differently and append them a second time.
+    Any other event keeps the run's event sequence, which tells repeated events of one kind in a step apart and comes
+    out the same on replay, as those hooks run one at a time.
+
+    A call that runs its tool again within one step, such as a capability whose `wrap_tool_execute` calls its handler a
+    second time, records each kind of event once: the repeat has the same key.
+    """
+    if tool_call_id is not None:
+        return f'{step_index}:{kind}:{tool_call_id}'
+    return f'{event_index}:{step_index}:{kind}:'
+
+
 def _snapshot_key(snapshot_index: int, step_index: int, state: SnapshotState) -> str:
     return f'{snapshot_index}:{step_index}:{state}'
 
@@ -473,9 +490,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
                 tool_name=tool_name,
                 error=error,
                 metadata=metadata,
-                # Hook order is deterministic under replay. The sequence distinguishes repeated
-                # events within one step, while the other fields keep the key inspectable.
-                idempotency_key=f'{event_index}:{step_index}:{kind}:{tool_call_id or ""}',
+                idempotency_key=_event_key(event_index, step_index, kind, tool_call_id),
             )
         )
 

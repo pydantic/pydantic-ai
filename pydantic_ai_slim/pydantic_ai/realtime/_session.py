@@ -631,6 +631,14 @@ class _ResultNotSent(Exception):
         self.error = error
 
 
+class _ApprovedCallOverLimit(Exception):
+    """A call a `HandleDeferredToolCalls` handler approved, stopped before it ran because it would pass a limit."""
+
+    def __init__(self, error: UsageLimitExceeded) -> None:
+        super().__init__('The approved tool call would exceed the tool calls limit.')
+        self.error = error
+
+
 def _unsettled_call_return(call: ToolCallPart, error: BaseException) -> ToolReturnPart:
     """The return a session records when a tool call couldn't settle normally.
 
@@ -2900,17 +2908,8 @@ class RealtimeSession:
                 continue
             task, call_part = pending
             task.cancel()
-            cancelled_part = ToolReturnPart(
-                tool_name=call_part.tool_name,
-                content=INTERRUPTED_TOOL_RETURN_CONTENT,
-                tool_call_id=call_part.tool_call_id,
-                tool_kind=call_part.tool_kind,
-                ui_visibility=call_part.ui_visibility,
-                outcome='interrupted',
-                # Still held: the call's own task only lets it go once the cancellation reaches it.
-                answered_by=self._calls_answered_by.get(call_part.tool_call_id),
-            )
-            events.extend(self._complete_tool_call(call_part, cancelled_part))
+            # `answered_by` is still held: the call's own task only lets it go once the cancellation reaches it.
+            events.extend(self._complete_tool_call(call_part, self._interrupted_return(call_part)))
         return events
 
     def _handle_control_event(
@@ -3066,10 +3065,15 @@ class RealtimeSession:
 
         # Kept on the session, so the return `_run_tool` records for a call that raises names who answered it too.
         answered_by = self._calls_answered_by
+        # Whether the call holds `tool_calls_limit` budget: from dispatch, or from a handler's approval below.
+        reserved = reserved_budget
 
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
+            nonlocal reserved
             answered_by.update(results.answered_by)
             self._queue_put(DeferredToolResultsEvent(results))
+            # A call that deferred by raising holds budget from dispatch already.
+            reserved = reserved or self._reserve_for_approval(call_part, results)
             await slot.take_back_if_approved(tool_manager, results)
 
         # Replaced by the step-synchronized manager below, before the call runs.
@@ -3140,9 +3144,9 @@ class RealtimeSession:
             # `usage.tool_calls` in this same event-loop segment (so no limit check can observe the
             # reservation and the recorded call at once), and on failure or cancellation there is
             # nothing to count. Released only if it was claimed — a declaratively deferred call takes
-            # no reservation, so decrementing here would drive the counter negative and under-project
-            # every concurrent call.
-            self._tool_calls_in_flight -= int(reserved_budget)
+            # no reservation unless a handler approved it, so decrementing here would drive the counter
+            # negative and under-project every concurrent call.
+            self._tool_calls_in_flight -= int(reserved)
 
         result_part = replace(result_part, answered_by=answered_by.get(call_part.tool_call_id))
         output, wire_content = result_part.model_response_str_and_user_content()
@@ -3523,6 +3527,21 @@ class RealtimeSession:
             self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
             self._park_error(e.error)
             return
+        except _ApprovedCallOverLimit as e:
+            # A handler approved the call, but running it would pass `tool_calls_limit`, so the tool never ran. Its call
+            # streamed already, so it can't be refused: it gets the interrupted return a refused call gets once its
+            # response is recorded, and no result goes out, so the model isn't asked for another response. The limit is
+            # raised to the application, as a standard run raises it, once: sibling calls that pass it too are stopped
+            # the same way.
+            self._emit_tool_events(
+                self._complete_tool_call(call_part, self._interrupted_return(call_part)),
+                order_index=order_index,
+                ordered_events=ordered_events,
+            )
+            self._connection._tool_call_unanswered(call_part.tool_call_id)  # pyright: ignore[reportPrivateUsage]
+            if not any(isinstance(error, UsageLimitExceeded) for error in (*self._parked_errors, self._pump_error)):
+                self._park_error(e.error)
+            return
         except BaseException as e:
             result_part = replace(
                 _unsettled_call_return(call_part, e), answered_by=self._calls_answered_by.get(call_part.tool_call_id)
@@ -3627,13 +3646,42 @@ class RealtimeSession:
             return False
         return await self._handle_non_tool_pump_event(event)
 
-    def _reserves_budget(self, tool_name: str) -> bool:
-        """Whether a call counts toward `tool_calls_limit` while it runs.
+    def _interrupted_return(self, call_part: ToolCallPart) -> ToolReturnPart:
+        """The return a call gets when it's stopped before it settled, naming who answered its deferral, if anyone."""
+        return ToolReturnPart(
+            tool_name=call_part.tool_name,
+            content=INTERRUPTED_TOOL_RETURN_CONTENT,
+            tool_call_id=call_part.tool_call_id,
+            tool_kind=call_part.tool_kind,
+            ui_visibility=call_part.ui_visibility,
+            outcome='interrupted',
+            answered_by=self._calls_answered_by.get(call_part.tool_call_id),
+        )
 
-        A declaratively deferred call (`requires_approval=True`, an external tool) is resolved by a handler or
-        refused — it never reaches the tool body and so never increments `usage.tool_calls`. The graph leaves those
-        out of its own pre-check projection (`_tool_execution` builds `function_indices` from
-        `('function', 'unknown')`), so charging the budget for one here could trip the limit over a call that costs
+    def _reserve_for_approval(self, call_part: ToolCallPart, results: DeferredToolResults) -> bool:
+        """Reserve `tool_calls_limit` budget for a call if the handler approved it, and return whether it did.
+
+        A declaratively deferred call the handler approved runs now, so it counts toward `tool_calls_limit` from here,
+        as a standard run counts the calls a handler approves before running them. Raises `_ApprovedCallOverLimit`
+        when running it would pass the limit, before it runs.
+        """
+        if not isinstance(results.to_tool_call_results().get(call_part.tool_call_id), ToolApproved):
+            return False
+        try:
+            self._check_tool_call_limit()
+        except UsageLimitExceeded as e:
+            raise _ApprovedCallOverLimit(e) from e
+        self._tool_calls_in_flight += 1
+        return True
+
+    def _reserves_budget(self, tool_name: str) -> bool:
+        """Whether a call counts toward `tool_calls_limit` from dispatch.
+
+        A declaratively deferred call (`requires_approval=True`, an external tool) only reaches the tool body if a
+        handler approves it, so it isn't charged until then: `_execute_tool` checks and reserves its budget once it's
+        approved, as the graph counts handler-approved calls before running them. The graph leaves deferred calls out
+        of its first pre-check projection (`_tool_execution` builds `function_indices` from `('function', 'unknown')`),
+        so charging the budget for one here could trip the limit over a call that is denied or refused and costs
         nothing. An unknown tool name *is* charged, exactly as `'unknown'` is projected there.
         """
         tool_def = self._tool_manager.get_tool_def(tool_name)
