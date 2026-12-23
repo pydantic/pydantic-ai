@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -155,6 +155,9 @@ class Planning(AbstractCapability[AgentDepsT]):
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
 
+    _bundled_default: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether a bundle such as `PlanMode` added this on its own, rather than the user configuring it."""
+
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> Planning[AgentDepsT]:
         """Return a clone with this run's store resolved and cached (per-run isolation)."""
         # Build the toolset first so it belongs to this capability rather than to the clone.
@@ -163,6 +166,27 @@ class Planning(AbstractCapability[AgentDepsT]):
         clone._resolved_store = clone._resolve_store(ctx)
         clone._plan_calls = set()
         return clone
+
+    @classmethod
+    def _bundled(cls) -> Self:
+        """Build the default `Planning` a bundle such as `PlanMode` adds, which an explicit `Planning` overrides."""
+        planning = cls()
+        planning._bundled_default = True
+        return planning
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Merge the configurations field by field, dropping a bundled `Planning` beside an explicit one.
+
+        The bundled `Planning` `PlanMode` adds would otherwise override what an explicit configuration states,
+        such as `enable_subtasks=True`.
+        """
+        explicit = [capability for capability in capabilities if not capability.is_bundled_default()]
+        return super().combine(explicit or capabilities)
+
+    def is_bundled_default(self) -> bool:
+        """The default `Planning` `PlanMode` adds, which an explicit `Planning` from an earlier layer overrides."""
+        return self._bundled_default
 
     def resolve_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
         """Return the cached run store, or resolve one for direct toolset use."""

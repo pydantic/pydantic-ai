@@ -5489,6 +5489,52 @@ class TestLoadedMidRun:
         _assert_closed(task.owner)
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_task_that_wont_stop_doesnt_replace_the_error_the_run_failed_with(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The owner is closed with the run's error, as on the always-on path, so the drain timeout is only logged."""
+        monkeypatch.setattr('pydantic_ai_harness.sub_agents._tasks._DRAIN_SECONDS', 0.01)
+        started, release = anyio.Event(), anyio.Event()
+
+        async def stuck() -> str:
+            """Ignore cancellation until released."""
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+            return 'released'
+
+        worker = Agent(scripted(call('stuck'), text('never')), deps_type=type(None), tools=[stuck])
+
+        async def fail_once_started(messages: list[ModelMessage]) -> ModelResponse:
+            await started.wait()
+            return call('fail')
+
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Stuck work.', background=True),
+                fail_once_started,
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(worker))],
+        )
+
+        @parent.tool_plain
+        def fail() -> str:
+            raise LookupError('the run failed')
+
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            with pytest.raises(LookupError, match='the run failed'):
+                await parent.run('Go.')
+        assert 'Delegation cleanup timed out' in caplog.text
+        release.set()
+        [stuck_worker] = [task for task in asyncio.all_tasks() if task.get_name().startswith('delegate-')]
+        await stuck_worker
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_a_nested_task_gets_its_parent_and_depth_from_the_task_it_runs_in(self) -> None:
         inner = Agent(TestModel(call_tools=[], custom_output_text='inner output'), name='inner')
         inner_recorder = Recorder()
