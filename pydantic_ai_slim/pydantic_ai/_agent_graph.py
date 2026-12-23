@@ -2581,7 +2581,6 @@ def final_tool_results_request(
 class _HistoryBeforeToolCalls:
     """Where the history stood before the last response's calls ran, to find what's appended to it while they run."""
 
-    length: int
     response_index: int | None
     after_response: frozenset[int]
     """The ids of the messages after the response, such as the requests a run wrote when it paused."""
@@ -2590,7 +2589,7 @@ class _HistoryBeforeToolCalls:
     def of(cls, history: list[_messages.ModelMessage]) -> _HistoryBeforeToolCalls:
         index = last_response_index(history)
         after = frozenset(id(message) for message in history[index + 1 :]) if index is not None else frozenset[int]()
-        return cls(len(history), index, after)
+        return cls(index, after)
 
     def take_appended_requests(self, state: GraphAgentState) -> list[_messages.ModelRequest]:
         """Take the requests a tool or hook appended to the history while the calls ran out of it.
@@ -2606,7 +2605,8 @@ class _HistoryBeforeToolCalls:
         """
         history = state.message_history
         index = self.response_index
-        if len(history) <= self.length or index is None or last_response_index(history) != index:
+        # By identity rather than length: a hook that trimmed a message and appended a request leaves it no longer.
+        if index is None or last_response_index(history) != index:
             return []
         requests = [
             message

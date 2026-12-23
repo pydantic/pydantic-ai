@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _is_deferred_pause_record,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
@@ -279,12 +280,18 @@ def _capability_parts_agent(model: FunctionModel) -> Agent[Any, Any]:
 
 @dataclass
 class _AppendsBeforeTool(AbstractCapability[Any]):
-    """Appends a user request to `ctx.messages` before a tool call runs, unless the history already holds it."""
+    """Appends a user request to `ctx.messages` each time the call with `tool_call_id` runs.
+
+    It decides from the call rather than the history, so a restart that ran that call again from a history already
+    holding the request would send it twice.
+    """
+
+    tool_call_id: str = 'lookup-1'
 
     async def before_tool_execute(
         self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
     ) -> ValidatedToolArgs:
-        if 'APPENDED' not in _prompts(ctx.messages):
+        if call.tool_call_id == self.tool_call_id:
             ctx.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
         return args
 
@@ -294,8 +301,10 @@ def _appends_during_tool_calls_agent(model: FunctionModel) -> Agent[Any, Any]:
     return _with_lookup(Agent(model, instructions='Answer briefly.', capabilities=[capability]))
 
 
-def _appends_during_deferred_tool_calls_agent(model: FunctionModel) -> Agent[Any, Any]:
-    agent = Agent(model, output_type=[str, DeferredToolRequests], capabilities=[_AppendsBeforeTool()])
+def _appends_during_deferred_tool_calls_agent(model: FunctionModel, tool_call_id: str = 'lookup-1') -> Agent[Any, Any]:
+    agent = Agent(
+        model, output_type=[str, DeferredToolRequests], capabilities=[_AppendsBeforeTool(tool_call_id=tool_call_id)]
+    )
 
     @agent.tool_plain
     def fetch_report(name: str) -> str:
@@ -668,6 +677,7 @@ async def test_a_restart_that_loses_a_native_tool_or_changes_a_setting_is_detect
     schema = OutputObjectDefinition(json_schema={'type': 'object'})
     assert replace(cut.expected, output_object=schema).comparable() != cut.expected.comparable()
 
+
 def _shape(messages: Sequence[ModelMessage]) -> list[str]:
     """Each message as its kind and its parts, a user prompt by its text and a tool call or return by its ID."""
 
@@ -749,3 +759,49 @@ async def test_a_request_appended_while_tool_calls_run_before_a_deferred_pause_i
         'response: tool-call lookup-1, tool-call report-1',
         "request: tool-return lookup-1, tool-return report-1, 'APPENDED'",
     ]
+
+
+def _report_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if 'fetch_report' not in _returned(messages):
+        return _call('fetch_report', 'report-1', name='weekly')
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_a_request_appended_while_only_deferred_calls_run_is_the_pause():
+    """With every call deferred there are no results to store it with, so the marked request alone is the pause.
+
+    A run resumed from it without results pauses again rather than closing out the waiting call, and with them sends
+    the request once, after the call's return. (Resumed without results, the waiting call runs again, and so does the
+    hook that appends, so the answer is given to the paused history.)
+    """
+    sent: list[list[ModelMessage]] = []
+
+    def recording(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return _report_then_answer(messages, info)
+
+    def agent() -> Agent[Any, Any]:
+        return _appends_during_deferred_tool_calls_agent(FunctionModel(recording), tool_call_id='report-1')
+
+    paused = await agent().run('Clean up.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    history = paused.all_messages()
+    assert _shape(history) == [
+        "request: 'Clean up.'",
+        'response: tool-call report-1',
+        "request: 'APPENDED'",
+    ]
+    last = history[-1]
+    assert isinstance(last, ModelRequest) and _is_deferred_pause_record(last)
+    assert len(sent) == 1
+
+    resumed = await agent().run(message_history=history)
+    assert isinstance(resumed.output, DeferredToolRequests)
+    assert len(sent) == 1
+
+    answered = await agent().run(
+        message_history=history, deferred_tool_results=DeferredToolResults(calls={'report-1': 'ok'})
+    )
+    assert answered.output == 'done'
+    assert _prompts(sent[-1]).count('APPENDED') == 1
+    assert _shape(sent[-1])[-1] == "request: tool-return report-1, 'APPENDED'"
