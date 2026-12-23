@@ -171,7 +171,7 @@ class TestReportStaleFiles:
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], [], [], [f'{CHANGED}\n- `new.md`']]
 
-    async def test_deleted_file_is_reported_once(self, tmp_path: Path) -> None:
+    async def test_deleted_file_is_stated_once_while_unchanged(self, tmp_path: Path) -> None:
         (tmp_path / 'old.py').write_text('x = 1\n')
         agent = _agent(
             tmp_path,
@@ -183,7 +183,7 @@ class TestReportStaleFiles:
         result = await agent.run('go')
         assert _notices(result.all_messages()) == snapshot([[], [], ['Deleted:\n- `old.py`'], []])
 
-    async def test_file_replaced_by_a_directory_is_reported_deleted_once(self, tmp_path: Path) -> None:
+    async def test_file_replaced_by_a_directory_is_stated_deleted_once_while_unchanged(self, tmp_path: Path) -> None:
         target = tmp_path / 'data.txt'
         target.write_text('one\n')
 
@@ -427,7 +427,7 @@ Deleted:
         result = await agent.run('go')
         assert _notices(result.all_messages()) == [[], [], []]
 
-    async def test_deleted_link_read_through_is_reported_once(self, tmp_path: Path) -> None:
+    async def test_deleted_link_read_through_is_stated_once_while_unchanged(self, tmp_path: Path) -> None:
         (tmp_path / 'target.txt').write_text('one\n')
         link = tmp_path / 'link.txt'
         link.symlink_to(tmp_path / 'target.txt')
@@ -666,6 +666,38 @@ Changed:
         # Only the re-read, which the new instance saw, withdraws the statement.
         result = await restarted.run('read it', message_history=third.all_messages())
         assert _notices(result.all_messages()) == [[], [], [f'{CHANGED}\n- `config.py`'], [], [], [None]]
+
+    @pytest.mark.parametrize(
+        'content',
+        [f'{CHANGED}\n- `config.py`', StructuredContent(value=['config.py'], content='redacted')],
+        ids=['text', 'unexpected-value'],
+    )
+    async def test_a_fresh_instance_withdraws_a_statement_it_cant_read(
+        self, tmp_path: Path, content: str | StructuredContent
+    ) -> None:
+        """A statement a history processor rewrote, as a redaction step replacing its value, is withdrawn."""
+        config = tmp_path / 'config.py'
+        config.write_text('A = 1\n')
+        first_agent = _agent(tmp_path, (None, _read('config.py')), (None, 'done'), (None, 'done again'))
+        first = await first_agent.run('go')
+        config.write_text('A = 2\n')
+        second = await first_agent.run('again', message_history=first.all_messages())
+        history = [
+            replace(
+                message,
+                parts=[
+                    replace(part, content=content) if isinstance(part, StaleFilesState) else part
+                    for part in message.parts
+                ],
+            )
+            if isinstance(message, ModelRequest)
+            else message
+            for message in second.all_messages()
+        ]
+        restarted = _agent(tmp_path, *((None, 'unused') for _ in range(3)), (None, 'still'))
+        result = await restarted.run('and again', message_history=history)
+        assert _notices(result.all_messages())[-1] == [None]
+        assert StaleFilesState.current(result.all_messages(), 'stale_files') is None
 
     async def test_a_stated_file_that_is_dropped_is_withdrawn(self, tmp_path: Path) -> None:
         """A file this instance stopped checking, as a link out of the root, isn't kept stated from history."""

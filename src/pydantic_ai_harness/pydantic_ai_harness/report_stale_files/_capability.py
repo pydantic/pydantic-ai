@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai._framing import resembles_frame
@@ -234,8 +234,13 @@ class ReportStaleFiles(AbstractCapability[AgentDepsT]):
         if previous is None or _last_workspace(ctx.messages) != ctx.workspace.ref:
             return [], []
         content = previous.content
-        assert isinstance(content, StructuredContent), 'a `StaleFilesState` states a `StructuredContent`'
-        stated = _STATED.validate_python(content.value)
+        # A history processor may have rewritten it, as a redaction step replacing the value with text: withdraw it.
+        if not isinstance(content, StructuredContent):
+            return [], []
+        try:
+            stated = _STATED.validate_python(content.value)
+        except ValidationError:
+            return [], []
         changed = await _unrecorded(ctx.workspace, stated['changed'], recorded)
         return changed, await _unrecorded(ctx.workspace, stated['deleted'], recorded)
 

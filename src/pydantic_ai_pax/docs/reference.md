@@ -333,7 +333,9 @@ file. In an untrusted local folder, the file names reach the model as the folder
 not as your instructions; a `/workspace` conversation does not take the folder trust
 decision yet (see [Folder trust](#folder-trust)), so notices there carry operator
 authority. Records are kept in memory while Pax runs, so restarting
-Pax or reloading `coder` starts without them. The setting is tagged
+Pax or reloading `coder` starts without them; files the session's history already
+states as stale stay stated until the agent reads or writes them again, as long as
+the session is in the same workspace. The setting is tagged
 `coder-report-stale-files`, so an older Pax build ignores a saved value.
 
 ### Folder trust
