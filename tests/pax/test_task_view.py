@@ -329,6 +329,11 @@ def test_each_skipped_task_is_said_with_its_reason() -> None:
     ]
     view = TaskView(snapshot=lambda: [], act=lambda action, task_id, text: '', size=lambda: SIZE, problems=problems)
     assert view.notice == f'Skipped damaged saved task {"b" * 32}.json (Cyclic saved task ancestry); its file is kept.'
+    assert view.input.title == f'Steer · {view.notice}', 'the first frame shows the last one over the input'
+    # The activity log keeps each, wrapped to the sidebar's width.
+    logged = ''.join(''.join(view.log.lines()).split())
+    for letter in 'ab':
+        assert f'{letter * 32}.json(Cyclicsavedtaskancestry);itsfileiskept.' in logged
     assert 'Skipped damaged' not in Driver(task()).screen(), 'a view with none says nothing about them'
 
 
