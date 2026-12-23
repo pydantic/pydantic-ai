@@ -872,6 +872,7 @@ When the run continues, the events it emitted for that model request, like the [
 
 ```python {title="temporal_continue_as_new.py" test="skip - connects to a Temporal server"}
 from dataclasses import dataclass
+from typing import Literal
 
 from temporalio import workflow
 from temporalio.client import Client
@@ -879,7 +880,6 @@ from temporalio.worker import Worker
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.temporal import (
@@ -891,7 +891,7 @@ from pydantic_ai_harness.temporal import (
 
 @dataclass
 class QueuedMessages:
-    priority: PendingMessagePriority
+    priority: Literal['asap', 'when_idle']
     messages: list[ModelMessage]
 
 
