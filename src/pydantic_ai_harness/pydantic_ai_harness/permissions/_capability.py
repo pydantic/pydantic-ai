@@ -103,7 +103,7 @@ _WHAT: dict[PermissionAction, str] = {'command': 'command', 'write': 'file write
 
 _PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
 """What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
-_GIT_GLOBAL_OPTIONS = r"""(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*"""
+_GIT_GLOBAL_OPTIONS = r"""(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|(?:\\.|[^\s"'\\-])(?:\\.|[^\s\\])*\\?))?)*"""
 """Options `git` takes before its subcommand, each with its value when it takes one: `git -C repo push`, `git --no-pager -c a=b clean`."""
 
 DEFAULT_ASK_COMMANDS: tuple[str, ...] = (

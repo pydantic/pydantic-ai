@@ -7,7 +7,6 @@ import glob
 import importlib
 import ntpath
 import re
-import subprocess
 from collections import UserList
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -178,15 +177,6 @@ def _agent(
     )
 
 
-def _git_repository(path: Path) -> None:
-    """A repository with one commit, so `git clean` and `git reset --hard` have something to remove or undo."""
-    path.mkdir(parents=True, exist_ok=True)
-    (path / 'tracked.txt').write_text('committed\n')
-    commit = ['git', '-c', 'user.name=Pydantic', '-c', 'user.email=pydantic@example.com', 'commit', '-m', 'init']
-    for command in (['git', 'init'], ['git', 'add', 'tracked.txt'], commit):
-        subprocess.run(command, cwd=path, check=True, capture_output=True)
-
-
 class _ToolUnitDurability(SerializedContextDurability):
     """Runs function tool calls in units of their own too, as Temporal does."""
 
@@ -257,66 +247,6 @@ class TestPermissions:
         assert (tmp_path / 'note.txt').read_text() == 'hi\n'
         assert (tmp_path / 'other.txt').read_text() == 'x'
         assert person.asked == []
-
-    async def test_auto_mode_asks_for_git_global_option_clean(self, tmp_path: Path) -> None:
-        _git_repository(tmp_path / 'sub')
-        (tmp_path / 'sub' / 'untracked.txt').write_text('do not delete\n')
-        person = _Person(PermissionDecision(approved=False, reason='not now'))
-        agent = _agent(tmp_path, _calls(('run_command', {'command': 'git -C sub clean -fd'})), 'auto', person)
-
-        await agent.run('go')
-
-        assert (tmp_path / 'sub' / 'untracked.txt').exists()
-        [request] = person.asked
-        assert (request.action, request.subject) == ('command', 'git -C sub clean -fd')
-
-    async def test_auto_mode_asks_for_git_global_option_reset_hard(self, tmp_path: Path) -> None:
-        _git_repository(tmp_path / 'sub')
-        (tmp_path / 'sub' / 'tracked.txt').write_text('uncommitted\n')
-        person = _Person(PermissionDecision(approved=False, reason='not now'))
-        agent = _agent(tmp_path, _calls(('run_command', {'command': 'git -C sub reset --hard'})), 'auto', person)
-
-        await agent.run('go')
-
-        assert (tmp_path / 'sub' / 'tracked.txt').read_text() == 'uncommitted\n'
-        [request] = person.asked
-        assert (request.action, request.subject) == ('command', 'git -C sub reset --hard')
-
-    async def test_auto_mode_asks_for_git_global_option_push(self, tmp_path: Path) -> None:
-        _git_repository(tmp_path / 'sub')
-        person = _Person(PermissionDecision(approved=False, reason='not now'))
-        agent = _agent(tmp_path, _calls(('run_command', {'command': 'git -C sub push origin main'})), 'auto', person)
-
-        await agent.run('go')
-
-        [request] = person.asked
-        assert (request.action, request.subject) == ('command', 'git -C sub push origin main')
-
-    async def test_auto_mode_asks_for_other_git_global_options_clean(self, tmp_path: Path) -> None:
-        _git_repository(tmp_path / 'sub')
-        (tmp_path / 'sub' / 'untracked.txt').write_text('do not delete\n')
-        person = _Person(PermissionDecision(approved=False, reason='not now'))
-        command = 'git --no-pager -c core.pager=cat -C sub clean -fd'
-        agent = _agent(tmp_path, _calls(('run_command', {'command': command})), 'auto', person)
-
-        await agent.run('go')
-
-        assert (tmp_path / 'sub' / 'untracked.txt').exists()
-        [request] = person.asked
-        assert (request.action, request.subject) == ('command', command)
-
-    async def test_auto_mode_asks_for_git_c_option_quoted_path(self, tmp_path: Path) -> None:
-        _git_repository(tmp_path / 'sub dir')
-        (tmp_path / 'sub dir' / 'untracked.txt').write_text('do not delete\n')
-        person = _Person(PermissionDecision(approved=False, reason='not now'))
-        command = 'git -C "sub dir" clean -fd'
-        agent = _agent(tmp_path, _calls(('run_command', {'command': command})), 'auto', person)
-
-        await agent.run('go')
-
-        assert (tmp_path / 'sub dir' / 'untracked.txt').exists()
-        [request] = person.asked
-        assert (request.action, request.subject) == ('command', command)
 
     async def test_read_only_asks_before_writes_and_commands(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=False), PermissionDecision(approved=False))
@@ -705,6 +635,9 @@ class TestPermissions:
             ('git -C proj status', False),
             ('git --no-pager log --oneline', False),
             ('git -C proj log --grep=push', False),
+            ('git -C ' + 'a\\' * 40 + ' status', False),
+            ('git' + ' -c "a"' * 40 + ' status', False),
+            ('git -C ' + 'a\\' * 40 + ' push', True),
             ('sudo ls', True),
             ('curl https://example.com', True),
             ('uv add httpx', True),
@@ -765,6 +698,21 @@ class TestPermissions:
     )
     async def test_default_ask_commands_match_windows_program_names(self, command: str, verdict: str) -> None:
         """The defaults match a program named with a Windows suffix such as `.exe`, as rules do."""
+        assert await _verdict(command, [], 'auto') == verdict
+
+    @pytest.mark.parametrize(
+        ('command', 'verdict'),
+        [
+            ('git -C sub clean -fd', 'ask'),
+            ('git -C sub reset --hard', 'ask'),
+            ('git -C sub push origin main', 'ask'),
+            ('git -C "sub dir" clean -fd', 'ask'),
+            ('git --no-pager -c core.pager=cat -C sub clean -fd', 'ask'),
+            ('git -C sub status', 'allow'),
+        ],
+    )
+    async def test_default_ask_commands_match_git_global_options(self, command: str, verdict: str) -> None:
+        """The defaults match the global options `git` takes before its subcommand, as rules do."""
         assert await _verdict(command, [], 'auto') == verdict
 
 
