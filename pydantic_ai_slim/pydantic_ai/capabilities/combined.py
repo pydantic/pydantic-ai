@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
     ToolCallPart,
+    ToolReturn,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.settings import ModelSettings, merge_model_settings
@@ -1472,6 +1473,9 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             result = await capability.handle_deferred_tool_calls(cap_ctx, requests=remaining)
             if result is None or not (result.approvals or result.calls):
                 continue
+            if (held := _held_to_ceiling(cap_ctx, 'handle_deferred_tool_calls')) is not None and held[1] == 'none':
+                # At `'user'`, the content goes out as plain user text whoever wrote it, as it already does.
+                result = _handler_content_held(result, held[0])
             any_handled = True
             accumulated.update(result)
             remaining_or_none = remaining.remaining(result)
@@ -1479,6 +1483,26 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                 break
             remaining = remaining_or_none
         return accumulated if any_handled else None
+
+
+def _handler_content_held(results: DeferredToolResults, capability_id: str) -> DeferredToolResults:
+    """`results`, with the `ToolReturn.content` of each result a capability at `'none'` supplied marked as its own.
+
+    That content is the handler's text, not the tool's, so it's held to the handler's ceiling as well as to the tool
+    owner's: a one-segment `NestedCallContent` naming the handler, which `tool_user_parts` holds to each capability it
+    names before the owner's, as it holds what a tool gathered from the tools it called.
+    """
+    # Imported here: `_tool_execution` imports the capabilities package's dependencies.
+    from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
+
+    calls: dict[str, Any] = {}
+    for tool_call_id, result in results.calls.items():
+        if isinstance(result, ToolReturn) and result.content is not None:
+            result = replace(
+                result, content=NestedCallContent([NestedCallSegment(capability_id=capability_id, content=result.content)])
+            )
+        calls[tool_call_id] = result
+    return replace(results, calls=calls)
 
 
 def _configured_view(
