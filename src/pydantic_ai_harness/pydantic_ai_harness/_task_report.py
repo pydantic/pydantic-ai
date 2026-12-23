@@ -6,7 +6,7 @@ Kept outside `subagents` so that `guardrails` can recognize a report without imp
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypeGuard
+from typing import ClassVar, TypeGuard
 
 from pydantic_ai.messages import DataCapabilityPart, ModelRequestPart, ModelSource, UserPromptPart
 from pydantic_ai_harness._provenance import tagged_text
@@ -44,6 +44,10 @@ class TaskOutputPart(
 
     generation: int = 0
     """Which run of the task this reports on. Never sent to the model."""
+
+    _writes_tags: ClassVar[frozenset[str]] = frozenset({'partial_output'})
+    """The `<partial_output>` frame `SubAgent(keep_partial_output=True)` puts a stopped child's last text in, which is the
+    harness's own: core doesn't note the report for it, as it notes every other registered tag the child wrote."""
 
 
 @dataclass(kw_only=True)

@@ -727,7 +727,8 @@ def _body_lookalikes(
     goes right after the body (`Model._notes_around_item`). Not in the body of a kind that delivers a tool's return
     as the tool returned it (`_delivers_tool_return`), such as Pydantic AI Harness's background tool results: tools
     write their own registered frames there with `wrap()`, as they do in a `ToolReturnPart`, which isn't checked for
-    them either.
+    them either. Nor for the registered tags a kind writes in its own body (`_writes_tags`), such as the frame
+    Pydantic AI Harness puts a stopped sub-agent's partial output in.
     """
     author = part.source._author  # pyright: ignore[reportPrivateUsage]
     delivers_tool_return = isinstance(part, DataCapabilityPart) and (
@@ -744,16 +745,34 @@ def _body_lookalikes(
     for item in items:
         if (text := text_file_content(item, inlines_text_file=inlines_text_file)) is not None:
             record_lookalikes(found, 'file', text, registered=registered)
-    return [(source, _without_kind(lookalikes, part.kind)) for source, lookalikes in found.items()]
+    return _noted(part, found)
 
 
-def _without_kind(lookalikes: Lookalikes, kind: str) -> Lookalikes:
-    """`lookalikes` without the copies of `kind` among the kinds a note names.
+def _noted(part: CapabilityPart, found: dict[LookalikeSource, Lookalikes]) -> list[tuple[LookalikeSource, Lookalikes]]:
+    """What a note on `part`'s body names, for each author in `found`: not the part's own kind or own tags.
+
+    An author whose copies were all of those gets no note.
+    """
+    own_tags: frozenset[str] = (
+        part._writes_tags  # pyright: ignore[reportPrivateUsage]
+        if isinstance(part, DataCapabilityPart)
+        else frozenset()
+    )
+    noted = [(source, _without_kind(lookalikes, part.kind, own_tags)) for source, lookalikes in found.items()]
+    return [(source, lookalikes) for source, lookalikes in noted if lookalikes.tags or lookalikes.kinds]
+
+def _without_kind(lookalikes: Lookalikes, kind: str, own_tags: frozenset[str] = frozenset()) -> Lookalikes:
+    """`lookalikes` without the copies of `kind` among the kinds a note names, nor the registered tags in `own_tags`.
 
     A copy of a part's own kind in its own body gets the generic note: naming the kind there would read as
-    doubting the genuine part itself. The note names it only for copies outside that kind's parts.
+    doubting the genuine part itself. The note names it only for copies outside that kind's parts. The tags in
+    `own_tags` are the ones the kind writes in its own body (`_writes_tags`).
     """
-    return replace(lookalikes, kinds=[copied for copied in lookalikes.kinds if copied != kind])
+    return replace(
+        lookalikes,
+        tags=[tag for tag in lookalikes.tags if tag not in own_tags],
+        kinds=[copied for copied in lookalikes.kinds if copied != kind],
+    )
 
 
 def record_lookalikes(
