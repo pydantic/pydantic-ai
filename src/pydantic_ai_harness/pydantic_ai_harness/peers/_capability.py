@@ -296,11 +296,7 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     def _get_endpoint(self, address: str) -> PeerEndpoint:
         endpoint = self.network.endpoint(address)
-        if not isinstance(endpoint, PeerEndpoint):
-            raise UserError(
-                '`Peers(receive=True)` requires a `PeerEndpoint` implementing `take`, `acknowledge`, and `release`; '
-                'pass `receive=False` for a send-only `PeerOutbox` network.'
-            )
+        assert isinstance(endpoint, PeerEndpoint)
         return endpoint
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
@@ -392,8 +388,13 @@ class Peers(AbstractCapability[AgentDepsT]):
 
     def _init_run_context(self, ctx: RunContext[AgentDepsT]) -> str:
         address = self._resolve_address(ctx)
+        outbox = self._get_outbox(address)
+        if self.receive and not isinstance(outbox, PeerEndpoint):
+            raise UserError(
+                '`Peers(receive=True)` requires a `PeerEndpoint` implementing `take`, `acknowledge`, and `release`; '
+                'pass `receive=False` for a send-only `PeerOutbox` network.'
+            )
         if self._enabled_tools:
-            outbox = self._get_outbox(address)
             self._send_state(ctx).uses_lookup = isinstance(outbox, PeerLookup)
             if self.expect_reply and 'send_message' in self._enabled_tools and not isinstance(outbox, PeerReplyOutbox):
                 raise UserError(

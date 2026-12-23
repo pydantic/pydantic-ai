@@ -163,7 +163,8 @@ class PeerLookup(Protocol):
         """Resolve a model-supplied target `to` (handle, id, or host-defined alias) to matching peers.
 
         Return an empty sequence if no reachable peer matches, a single-element sequence if resolved
-        unambiguously, or multiple matches to ask the model to disambiguate.
+        unambiguously, or multiple matches to ask the model to disambiguate. An exact `PeerInfo.id`
+        match must be returned alone so the model can always disambiguate by id.
         """
         ...
 

@@ -1750,11 +1750,20 @@ class TestPeersServerSeams:
         assert len(sent) == 1
 
     async def test_receive_true_rejects_send_only_outbox_and_expect_reply_requires_reply_protocol(self) -> None:
+        from tests.harness._recording_durability import RecordingDurability
+
         outbox = _SendOnlyLookupOutbox([], [])
         net = _SendOnlyLookupNetwork(outbox)
-        agent = Agent(TestModel(call_tools=[]), capabilities=[Peers(net, address='me', receive=True)])
+        durability = RecordingDurability()
+        agent = Agent(
+            TestModel(call_tools=[]),
+            name='me',
+            capabilities=[Peers(net, address='me', receive=True, tools=()), durability],
+        )
         with pytest.raises(UserError, match='requires a `PeerEndpoint`'):
             await agent.run('go')
+        # Configuration errors fail upfront at run start, before any durable `take` step is recorded.
+        assert durability.calls == []
 
         class _V1Endpoint:
             async def list_peers(self) -> Sequence[PeerInfo]:  # pragma: no cover
@@ -1770,12 +1779,15 @@ class TestPeersServerSeams:
                 return _V1Endpoint()
 
         # `Peers(expect_reply=True)` validates `PeerReplyOutbox` upfront at run start, before any model call or send step.
+        durability_v1 = RecordingDurability()
         agent_v1 = Agent(
             TestModel(call_tools=[]),
-            capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True)],
+            name='a',
+            capabilities=[Peers(_V1Net(), address='a', receive=False, expect_reply=True), durability_v1],
         )
         with pytest.raises(UserError, match='implementing `PeerReplyOutbox`'):
             await agent_v1.run('go')
+        assert durability_v1.calls == []
 
     async def test_receive_false_skips_inbox_even_when_sibling_receives(self) -> None:
         taken: list[str] = []
