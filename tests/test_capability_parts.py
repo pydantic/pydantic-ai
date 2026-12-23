@@ -7497,10 +7497,14 @@ class _NudgesAroundTheRequest(AbstractCapability[Any]):
         return await handler(request_context)
 
 
-@pytest.mark.parametrize('hook', [_NudgesBeforeTheRequest, _NudgesInTheHistory, _NudgesAroundTheRequest])
+@pytest.mark.parametrize(
+    'child',
+    [_NudgesBeforeTheRequest(id='child'), _NudgesInTheHistory(id='child'), _NudgesAroundTheRequest(id='child')],
+    ids=['before_model_request', 'process_history', 'wrap_model_request'],
+)
 @pytest.mark.parametrize('authority', ['none', 'user'])
 def test_a_part_a_lowered_child_adds_inside_a_lowered_wrapper_stays_the_childs(
-    hook: type[AbstractCapability[Any]], authority: Authority
+    child: AbstractCapability[Any], authority: Authority
 ) -> None:
     """A wrapper's container runs the child's hook on its own, so the child's hold attributes the part to the child.
 
@@ -7508,8 +7512,8 @@ def test_a_part_a_lowered_child_adds_inside_a_lowered_wrapper_stays_the_childs(
     the child, at the child's authority, as the child wrote it. That's `'none'` for a child lowered below the wrapper,
     and the wrapper's `'user'` for one the wrapper lowers.
     """
-    child = hook(id='child').with_authority(authority)
-    wrapper = WrapperCapability[None](CombinedCapability([child]), id='wrapper').with_authority('user')
+    lowered = CombinedCapability[Any]([child.with_authority(authority)])
+    wrapper: AbstractCapability[Any] = WrapperCapability[Any](lowered, id='wrapper').with_authority('user')
     model = FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('Done.')]), profile=INLINE)
     history = Agent(model, capabilities=[wrapper]).run_sync('Run the tests.').all_messages()
     held = [part for message in history for part in getattr(message, 'parts', []) if isinstance(part, NudgePart)]
