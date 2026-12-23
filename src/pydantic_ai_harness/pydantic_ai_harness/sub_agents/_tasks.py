@@ -1341,7 +1341,8 @@ class DelegationTasks:
         return record
 
     async def _run(self, record: DelegationTask, run: Runner) -> str:
-        token = _CHILD.set(record.id)
+        # The task runs under this owner, which the worker of an owner a copy loaded mid-run opened doesn't inherit.
+        token, current = _CHILD.set(record.id), _CURRENT.set(self)
         try:
             await self.notify(record)
             with capture_run_messages() as messages:
@@ -1358,6 +1359,7 @@ class DelegationTasks:
             if (tracked := self._tracked.get(record.id)) is not None:
                 tracked.error = exc
         finally:
+            _CURRENT.reset(current)
             _CHILD.reset(token)
             self._unsteered.pop(record.id, None)
             self._live.pop(record.id, None)

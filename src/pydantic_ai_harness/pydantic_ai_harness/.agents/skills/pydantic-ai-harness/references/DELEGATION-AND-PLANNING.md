@@ -332,9 +332,8 @@ orchestrator = Agent(
   `DelegationTasks` owner.
 - A `SubAgents(task_control=..., defer_loading=True, description=...)` the model loads during a run opens its
   owner in `on_activate` and stops its tasks in `on_deactivate` (run end or unload). A copy loaded in an earlier
-  run is active from the run's start, so unloading it doesn't stop its tasks. Its tasks don't see the owner as
-  `DelegationTasks.current()`, so a delegate's default `max_depth` applies, not the owner's. Not under durable
-  execution yet: there it opens no owner and offers no task-control tools.
+  run is active from the run's start, so unloading it doesn't stop its tasks. Not under durable execution yet:
+  there it opens no owner and offers no task-control tools.
 - Without `include_self`, `dynamic_agents`, or `task_control`, delegations run in a tool activity on Temporal and
   inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):

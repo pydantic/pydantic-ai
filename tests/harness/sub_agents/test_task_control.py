@@ -5517,6 +5517,50 @@ class TestLoadedMidRun:
         assert (inner_assigned.depth, inner_assigned.parent_task_id) == (3, outer_assigned.task_id)
 
     @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_its_tasks_run_under_its_owner_inside_a_task_of_a_bound_owner(self) -> None:
+        """In a task of the copy's owner, `current()` is that owner, not the bound one, and `child_id()` is the task."""
+        seen: list[tuple[DelegationTasks | None, str | None, DelegationReports]] = []
+
+        async def probe(ctx: RunContext[None]) -> str:
+            """Record the owner and task this run is in."""
+            seen.append((DelegationTasks.current(), DelegationTasks.child_id(), _task_reports(ctx)))
+            return 'probed'
+
+        worker = Agent(scripted(call('probe'), text('worker done')), deps_type=type(None), tools=[probe])
+        parent = Agent(
+            scripted(
+                call('load_capability', id='sub_agents'),
+                call('delegate_task', agent_name='researcher', task='Probe.'),
+                text('Done.'),
+            ),
+            deps_type=type(None),
+            capabilities=[_deferred(researcher(worker))],
+        )
+
+        async def run_parent(record: DelegationTask) -> str:
+            # A tool of one of the bound owner's tasks starts another agent, whose copy loaded mid-run opens its own.
+            return (await parent.run('Go.')).output
+
+        bound = DelegationTasks()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with bound.opened():
+                with bound.bind():
+                    await bound.delegate(
+                        agent_name='outer',
+                        prompt='go',
+                        conversation_id='root',
+                        model=None,
+                        background=False,
+                        resume=None,
+                        run=run_parent,
+                    )
+
+        [(current, child_id, reports)] = seen
+        assert reports.owner is not bound
+        assert current is reports.owner
+        assert child_id == reports.task_id
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
     async def test_under_durable_execution_it_delegates_without_an_owner(self) -> None:
         recorder = Recorder()
         parent = Agent(
