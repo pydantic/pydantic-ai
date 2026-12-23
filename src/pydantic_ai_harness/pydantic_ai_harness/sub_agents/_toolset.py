@@ -522,7 +522,10 @@ class SubAgent(Generic[AgentDepsT]):
 
     read_only: bool = dataclass_field(default=False, kw_only=True)
     """Run in a `ReadOnlyWorkspace`: the parent's workspace, or the delegate's own when the parent has none. Supply only
-    trusted read-only tools as well."""
+    trusted read-only tools as well.
+
+    The delegate's own workspace is kept only when a workspace capability the agent is built with supplies it: one a
+    capability function returns is not, and the delegate runs without a workspace."""
 
     resumable: bool = dataclass_field(default=True, kw_only=True)
     """Whether a finished task can be resumed, within a `DelegationTasks` owner or with `SubAgents.task_control` set.
