@@ -66,8 +66,7 @@ _TURN_START_SENDS: list[tuple[SessionRuntime[None, str], list[str]]] = []
 class _SendOnTurnStartPlugin(Plugin):
     async def on_turn_start(self, event: TurnStart) -> None:
         shell, deliveries = _TURN_START_SENDS[0]
-        if not deliveries:
-            deliveries.append(shell.send_message('peer hello', sender='bob'))
+        deliveries.append(shell.send_message('peer hello', sender='bob'))
 
 
 def wakeup_fd() -> int:
