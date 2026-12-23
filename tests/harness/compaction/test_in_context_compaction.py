@@ -18,7 +18,6 @@ from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, Comp
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
-    CapabilityPart,
     CompactionPart,
     DataCapabilityPart,
     ImageUrl,
@@ -113,14 +112,9 @@ class _OperatorNote(InstructionCapabilityPart, namespace='test_record_lookalikes
 
 
 def _sent_text(messages: list[ModelMessage]) -> str:
-    """The text of the prompts, tool returns and capability parts in *messages*, files as their repr."""
-    texts: list[object] = []
-    for part in sent_parts(messages):
-        if isinstance(part, UserPromptPart | ToolReturnPart | SystemPromptPart):
-            texts.append(part.content)
-        elif isinstance(part, CapabilityPart):
-            texts.append(part.model_content())
-    return str(texts)
+    """The text of the prompts and tool returns in *messages*, files as their repr: capability parts arrive rendered."""
+    parts = sent_parts(messages)
+    return str([part.content for part in parts if isinstance(part, UserPromptPart | ToolReturnPart | SystemPromptPart)])
 
 
 @dataclass
