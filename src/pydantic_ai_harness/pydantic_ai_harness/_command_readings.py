@@ -5,21 +5,21 @@ import re
 PROGRAM_END = r"""(\.(exe|cmd|bat))?["']?"""
 """What may follow a program's name before its arguments: a Windows suffix such as `.exe`, and a closing quote."""
 
-SHELL_WORDS = (
+_SHELL_WORDS = (
     r"""[^\s"'\\;&|<>]|\\.|"(?:[^"\\]|\\.)*+"|'[^']*'""",
     r"""[^\s"';&|<>]|"[^"]*"|'[^']*'""",
 )
 """One shell word under two readings of a backslash: escaping the next character, as POSIX shells do, and part of a
 value, as in the Windows path `C:\\repo\\`. Every repeat in a word is possessive, so a word has one reading."""
 
-GIT_VALUE_OPTIONS = r'(?-i:-[Cc])|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
+_GIT_VALUE_OPTIONS = r'(?-i:-[Cc])|--(?:git-dir|work-tree|namespace|config-env|attr-source|shallow-file|super-prefix)'
 """The options `git` takes before its subcommand whose value is the next word, as in `-C repo` or `--git-dir .git`."""
 GIT_GLOBAL_OPTIONS = tuple(
     re.compile(
-        rf'((?<!\.)\bgit{PROGRAM_END})(?:\s++(?:(?:{GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
+        rf'((?<!\.)\bgit{PROGRAM_END})(?:\s++(?:(?:{_GIT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 """`git` and one or more options before its subcommand, each with its value when it takes one, quoted or not.
 
@@ -38,7 +38,7 @@ _PIP_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bpip3?{PROGRAM_END})(?:\s++(?:(?:{_PIP_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _NPM_VALUE_OPTIONS = (
@@ -53,7 +53,7 @@ _NPM_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bnpm{PROGRAM_END})(?:\s++(?:(?:{_NPM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _PNPM_VALUE_OPTIONS = (
@@ -67,7 +67,7 @@ _PNPM_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bpnpm{PROGRAM_END})(?:\s++(?:(?:{_PNPM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _YARN_VALUE_OPTIONS = (
@@ -85,7 +85,7 @@ _YARN_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\byarn{PROGRAM_END})(?:\s++(?:(?:{_YARN_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _GEM_VALUE_OPTIONS = r'(?-i:-C)|--config-file'
@@ -96,7 +96,7 @@ _GEM_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bgem{PROGRAM_END})(?:\s++(?:(?:{_GEM_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _CARGO_VALUE_OPTIONS = r'(?-i:-[hqvV]*[ZC])|--(?:color|config|explain)'
@@ -106,11 +106,11 @@ _CARGO_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bcargo{PROGRAM_END})(?:\s++(?:\+(?:{part})++|(?:{_CARGO_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _BREW_GLOBAL_OPTIONS = tuple(
-    re.compile(rf'((?<!\.)\bbrew{PROGRAM_END})(?:\s++(?:-(?:{part})++))++\s*+', re.IGNORECASE) for part in SHELL_WORDS
+    re.compile(rf'((?<!\.)\bbrew{PROGRAM_END})(?:\s++(?:-(?:{part})++))++\s*+', re.IGNORECASE) for part in _SHELL_WORDS
 )
 """`brew` takes no option value before its subcommand: its `--prefix`, `--cellar` and `--cache` words are info
 commands taking no value, and its other options follow the subcommand."""
@@ -125,14 +125,14 @@ _APT_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\bapt{PROGRAM_END})(?:\s++(?:(?:{_APT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 _APT_GET_GLOBAL_OPTIONS = tuple(
     re.compile(
         rf'((?<!\.)\bapt-get{PROGRAM_END})(?:\s++(?:(?:{_APT_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 _UV_VALUE_OPTIONS = (
@@ -145,7 +145,7 @@ _UV_GLOBAL_OPTIONS = tuple(
         rf'((?<!\.)\buv{PROGRAM_END})(?:\s++(?:(?:{_UV_VALUE_OPTIONS})\s++(?:{part})++|-(?:{part})++))++\s*+',
         re.IGNORECASE,
     )
-    for part in SHELL_WORDS
+    for part in _SHELL_WORDS
 )
 
 GLOBAL_OPTIONS_BY_PROGRAM: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
