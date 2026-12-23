@@ -88,7 +88,8 @@ class MemoryState(StatePart, namespace='memory', name='state', description=_STAT
 
     A statement of [keyed state](https://pydantic.dev/docs/ai/capabilities/custom/#state). Its `key` is the `Memory`
     capability's `id` (`'memory'` by default, and for an `id` of `None`), or, for an `id` no key can hold,
-    `memory:sha256:` and a digest of it. Memory is data the agent wrote in earlier runs, so it goes on the user channel in a `<pyai:data kind="memory.state">` frame, never in the application's voice, with a note saying
+    `memory:sha256:` and a digest of it. Memory is data the agent wrote in earlier runs, so it goes on the user
+    channel in a `<pyai:data kind="memory.state">` frame, never in the application's voice, with a note saying
     who wrote it: the agent, or, for a `FileMemoryStore` whose `MEMORY.md` is below `'operator'`
     [authority][pydantic_ai.workspaces.Workspace.authority_of], that file's author. It goes in as stored: text in it
     that looks like a framework frame, or opens or closes `<pyai:data>`, gets a note naming that author, not the

@@ -3128,6 +3128,20 @@ class TestInjection:
         assert statement.key == 'memory:sha256:' + hashlib.sha256(b'team notes').hexdigest()
         assert '- likes tea' in _snapshot_text(statement)
 
+    async def test_an_id_of_none_is_keyed_memory(self) -> None:
+        """A `Memory` with no `id` states its snapshot under the default key, `memory`.
+
+        Not a VCR test: the key is chosen before any request, and a `TestModel` run records the keyed statement in
+        history, where it's read back.
+        """
+        store = InMemoryMemoryStore()
+        await _seed(store, 'main/MEMORY.md', '- likes tea')
+
+        result = await Agent(TestModel(call_tools=[]), capabilities=[Memory(store=store, id=None)]).run('go')
+
+        [statement] = _snapshot_parts(result.all_messages())
+        assert statement.key == 'memory'
+
     async def test_for_run_returns_isolated_instances(self) -> None:
         capability = Memory[None]()
         first, second = await asyncio.gather(capability.for_run(_ctx()), capability.for_run(_ctx('call-2')))
