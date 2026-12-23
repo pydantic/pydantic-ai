@@ -1,4 +1,5 @@
 import re
+import sys
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
@@ -769,6 +770,32 @@ async def test_history_processor_with_context(function_model: FunctionModel, rec
         ]
     )
     assert result.new_messages() == result.all_messages()[-2:]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_history_processor_with_type_alias_context(
+    function_model: FunctionModel, create_module: Callable[[str], Any]
+):
+    """Test history processor whose context parameter uses a PEP 695 alias of `RunContext`."""
+    mod = create_module("""
+from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelMessage
+
+type Ctx = RunContext[str]
+
+seen_deps: list[str] = []
+
+
+def context_processor(ctx: Ctx, messages: list[ModelMessage]) -> list[ModelMessage]:
+    seen_deps.append(ctx.deps)
+    return messages
+    """)
+
+    agent = Agent(function_model, capabilities=[ProcessHistory(mod.context_processor)], deps_type=str)
+    result = await agent.run('test', deps='PREFIX')
+
+    assert mod.seen_deps == ['PREFIX']
+    assert result.output == 'Provider response'
 
 
 async def test_history_processor_with_context_async(
@@ -3165,3 +3192,52 @@ def drop_first(ctx: RunContext[None], messages: list[ModelMessage]) -> list[Mode
         match=r"Unable to resolve the type annotations of 'drop_first': name 'RunContext' is not defined\.",
     ):
         await agent.run('Hello')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+@pytest.mark.parametrize(
+    'alias_definition',
+    [
+        # Reading the alias value raises NameError: `ModelMessage` exists only under TYPE_CHECKING.
+        'type History = list[ModelMessage]',
+        # Reading it raises AttributeError: `myapp.history` exists only under TYPE_CHECKING.
+        'type History = list[myapp.history.Message]',
+        # Reading it raises TypeError: a string cannot be unioned with None.
+        "type History = 'list[ModelMessage]' | None",
+    ],
+    ids=['name-error', 'attribute-error', 'type-error'],
+)
+async def test_history_processor_with_unresolvable_type_alias(
+    function_model: FunctionModel, create_module: Callable[[str], Any], alias_definition: str
+):
+    """A processor whose message type is an alias with an unresolvable value still runs.
+
+    The alias is not a `RunContext`, and its value cannot be resolved, so the processor keeps
+    being called with just the messages, as it was before aliases were unwrapped when checking
+    for `RunContext`.
+    """
+    mod = create_module(f"""
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pydantic_ai import ModelMessage
+
+import types
+
+myapp = types.SimpleNamespace()
+
+{alias_definition}
+
+seen: list[int] = []
+
+
+def keep_recent(messages: History) -> History:
+    seen.append(len(messages))
+    return messages[-5:]
+""")
+    agent = Agent(function_model, capabilities=[ProcessHistory(mod.keep_recent)])
+
+    result = await agent.run('Hello')
+
+    assert mod.seen == [1]
+    assert result.output == 'Provider response'

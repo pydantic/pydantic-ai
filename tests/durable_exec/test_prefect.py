@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import os
 import re
 import threading
@@ -26,6 +27,7 @@ import httpx
 import httpx2
 import pytest
 from opentelemetry.trace import get_tracer
+from packaging.version import Version
 from pydantic import BaseModel, Field
 from pydantic.errors import PydanticUserError
 from pydantic_core import PydanticSerializationError
@@ -156,6 +158,8 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolResultSource,
     ToolsetInstructionSource,
+    UserSource,
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _PreparedToolsRecord,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import (
@@ -3170,6 +3174,28 @@ def test_cache_policy_keys_answered_by_only_when_set():
     assert projected_part('alice')['answered_by'] == 'alice'
 
 
+def test_cache_policy_keys_a_lowered_system_prompts_newer_fields_only_when_set():
+    """A lowered system prompt's `dynamic_ref` and `forwarded` stay out of its key while unset, so keys from before
+    they were added are unchanged, and are part of it when set, since `ReinjectSystemPrompt` replaces or removes the
+    part by them.
+
+    A unit test, because the claim is what the cache key is made of.
+    """
+
+    def projected_part(*, dynamic_ref: str | None = None, forwarded: bool = False) -> dict[str, Any]:
+        part = _CapabilityInstructionPart(
+            content=OperatorText('Be brief.'), source=UserSource(), dynamic_ref=dynamic_ref, forwarded=forwarded
+        )
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    unset = projected_part()
+    assert 'dynamic_ref' not in unset
+    assert 'forwarded' not in unset
+    assert projected_part(dynamic_ref='instructions')['dynamic_ref'] == 'instructions'
+    assert projected_part(forwarded=True)['forwarded'] is True
+
+
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
     """Framework parts outside `pydantic_ai.messages` still exclude per-run fields.
 
@@ -3216,7 +3242,9 @@ def test_cache_policy_excludes_a_capability_parts_per_record_fields():
 def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinned():
     """A part with no `compaction_survival` keys as before the field existed, so a flow retried across the upgrade hits.
 
-    The digest comes from main after the rendering change in #14477, before `compaction_survival` was added.
+    The digest for Prefect before 3.9.3 comes from main after the rendering change in #14477, before
+    `compaction_survival` was added. Prefect 3.9.3 and later tag tuples before hashing
+    (https://github.com/PrefectHQ/prefect/pull/23818), so the same projection has a different digest there.
     A set policy stays in the key.
 
     A unit test, because the claim is what the cache key is made of: a recorded run can't expose a key's digest, so the
@@ -3232,8 +3260,27 @@ def test_cache_policy_key_of_a_capability_part_without_a_survival_policy_is_pinn
     part = _CachedPagePart(
         content='Page text.', source=CapabilitySource('reporter', authority='none'), capability_id='reporter'
     )
-    assert key_for(part) == snapshot('193d7a543120168544c75c9d202d7a08')
-    assert key_for(replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))) != key_for(part)
+    assert key_for(part) == (
+        snapshot('7b00e8580d4e8e5a381daa9b001d4096')
+        if Version(importlib.metadata.version('prefect')) >= Version('3.9.3')
+        else snapshot('193d7a543120168544c75c9d202d7a08')
+    )
+    surviving = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=()))
+    assert key_for(surviving) != key_for(part)
+    # A part kept only for its run keys apart from one kept for the conversation, but the run a compaction stamped
+    # on it never reaches the model, so it doesn't fork the key.
+    per_run = replace(part, compaction_survival=CompactionSurvival(keep_latest_by=(), lifetime='run'))
+    assert key_for(per_run) != key_for(surviving)
+    assert key_for(replace(per_run, origin_run_id='first')) == key_for(per_run)
+
+    # The default lifetime stays out of the projected policy, so a part kept for the conversation keys as it did
+    # before `lifetime` existed; only `keep_latest_by` is in it.
+    def projected_policy(part: CapabilityPart) -> dict[str, Any]:
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]['compaction_survival']
+
+    assert projected_policy(surviving) == {'keep_latest_by': ()}
+    assert projected_policy(per_run) == {'keep_latest_by': (), 'lifetime': 'run'}
 
 
 def test_cache_policy_normalizes_a_synthetic_capability_id_on_a_source():

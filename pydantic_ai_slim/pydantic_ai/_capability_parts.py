@@ -31,6 +31,7 @@ from ._framing import (
     neutralize_lookalike_frames,
     resembles_frame,
 )
+from ._system_voice import system_voice
 from .exceptions import UserError
 from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
@@ -142,10 +143,21 @@ def demote_operator_lookalike_state(part: StatePart, capability_id: str) -> Stat
     A value a capability reads at run time, such as a file's contents, can hold such text. It's stated as framed data
     with a note saying so, as text a user or a tool wrote that looks like a frame is, rather than raising mid-run. Both
     ways a capability states a value, `get_state()` and `ctx.enqueue`, go through this, so they can't drift apart.
+
+    A file's [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource] is kept with no authority, so the note still
+    names the file, whose author wrote the text, rather than the capability that read it.
     """
     if not operator_voice_lookalike(part):
         return part
-    return replace(part, source=CapabilitySource(capability_id, authority='none'))
+    return replace(part, source=_demoted_source(part.source, capability_id))
+
+
+def _demoted_source(source: CapabilityPartSource, capability_id: str) -> CapabilityPartSource:
+    match source:
+        case WorkspaceSource():
+            return source.lowered('none')
+        case _:
+            return CapabilitySource(capability_id, authority='none')
 
 
 class LookalikeNaming(TypedDict, total=False):
@@ -208,9 +220,9 @@ def render_capability_part(
     content = part.model_content()
     authority = effective_authority(part)
     if authority == 'operator':
-        # An instruction part, whose content was checked to be a string when it was created.
+        # An instruction part, whose content was checked to be a string when it was created, at operator authority.
         assert isinstance(content, str)
-        system = SystemPromptPart(content, timestamp=part.timestamp, scope=part.scope)
+        system = system_voice(OperatorText(content), timestamp=part.timestamp, scope=part.scope)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     # A downgraded instruction part is data like any other: `kind` says what it is.
     tag = CAPABILITY_DATA_TAG
@@ -273,7 +285,10 @@ def _framed(
     lookalikes = _body_lookalikes(part, items, inlines_text_file=inlines_text_file, file_texts=file_texts(body))
     naming = _lookalike_naming(part.source)
     text = note_for(open_tag if isinstance(part, StatePart) else _note_frame(tag, attrs, open_tag))
-    note = None if text is None else SystemPromptPart(text, timestamp=part.timestamp)
+    # The framework's note, naming a frame whose tag and attributes `capability_frame_tags` checked. It can also carry
+    # a statement's `description` and a kind's declared `note`, which are sent in the application's voice by design
+    # (see `StatePart.description`). TODO(#19249): a lowered capability's description, or one revived from history.
+    note = None if text is None else system_voice(OperatorText(text), timestamp=part.timestamp)
     parts: list[SystemPromptPart | UserPromptPart] = [body] if note is None else [note, body]
     return RenderedCapabilityPart(parts=parts, body=body, note=note, lookalikes=lookalikes, naming=naming)
 
@@ -298,8 +313,9 @@ def _render_state_part(part: StatePart, *, inline_system: bool) -> RenderedCapab
     authority = effective_authority(part)
     withdrawn = part.withdrawn
     if authority == 'operator':
-        system = SystemPromptPart(
-            _operator_state_text(part, form, inline_system=inline_system), timestamp=part.timestamp
+        # A statement at operator authority.
+        system = system_voice(
+            OperatorText(_operator_state_text(part, form, inline_system=inline_system)), timestamp=part.timestamp
         )
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     attrs = _data_frame_attributes(part)
@@ -440,7 +456,8 @@ def lowered_instruction_statement(
             attrs = _capability_instructions_attributes(instructions)
             frame, _ = capability_frame_tags(CAPABILITY_DATA_TAG, attrs=attrs)
             note = f'What {author} said earlier is replaced by the accompanying {frame}.'
-        parts.append(SystemPromptPart(note, timestamp=timestamp))
+        # The framework's wording, naming the author `_author_phrase` describes and a checked frame.
+        parts.append(system_voice(OperatorText(note), timestamp=timestamp))
     if instructions is not None:
         parts.append(instructions)
     return parts
