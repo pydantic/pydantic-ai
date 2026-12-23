@@ -405,10 +405,10 @@ def test_fetch_falls_back_to_fullest_completed_contiguous_run_when_shard_count_i
                 }
             ).encode()
         if '/runs/300/' in path:
-            # Older full run with fewer shards (2) but more distinct test modules.
+            # Newer same-count (2-shard) `harness_only` run with fewer modules than run 200 below.
             return json.dumps({'artifacts': [_artifact(30, f'{PREFIX}1'), _artifact(31, f'{PREFIX}2')]}).encode()
         if '/runs/200/' in path:
-            # Even older 2-shard run; skipped because run 300 already represents shard count 2.
+            # Older full run with the same shard count (2) as run 300, but more distinct test modules.
             return json.dumps({'artifacts': [_artifact(20, f'{PREFIX}1'), _artifact(21, f'{PREFIX}2')]}).encode()
         if '/runs/100/' in path:
             return json.dumps({'artifacts': [_artifact(10 + i, f'{PREFIX}{i}') for i in range(1, 5)]}).encode()
@@ -419,13 +419,17 @@ def test_fetch_falls_back_to_fullest_completed_contiguous_run_when_shard_count_i
         if '/artifacts/42/' in path:
             return _zip({'tests/pax/test_b.py::t1': 1.0})
         if '/artifacts/30/' in path:
-            return _zip({'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0})
+            return _zip({'tests/harness/test_a.py::t1': 1.0})
         if '/artifacts/31/' in path:
+            return _zip({'tests/pax/test_b.py::t1': 1.0})
+        if '/artifacts/20/' in path:
+            return _zip({'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0})
+        if '/artifacts/21/' in path:
             return _zip({'tests/test_c.py::t1': 3.0})
         raise AssertionError(path)
 
     assert shard_durations.fetch(REPO, PREFIX, 6, '2026-10-09T12:00:00Z', api) == (
-        300,
+        200,
         {'tests/test_a.py::t1': 1.0, 'tests/test_b.py::t1': 2.0, 'tests/test_c.py::t1': 3.0},
     )
 
