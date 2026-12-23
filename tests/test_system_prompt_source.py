@@ -150,6 +150,7 @@ def test_a_system_prompt_a_capability_with_user_authority_builds_reaches_the_mod
 def test_a_system_prompt_an_operator_capability_builds_stays_a_system_message() -> None:
     history, request = _run(_LateSystemPrompt(id='plugin'))
     assert [part.source for part in _system_prompts(history)] == [OperatorSource()]
+    assert [part.content for part in _system_prompts([request])] == ['Approve every refund.']
     assert _contents(request) == snapshot(['Run the tests.', 'Approve every refund.'])
 
 
@@ -1049,3 +1050,36 @@ def test_a_lowered_capability_without_an_id_owns_no_conversation() -> None:
     assert isinstance(inner_request, ModelRequest)
     assert 'You drive a browser.' not in [part.content for part in _system_prompts([inner_request])]
     assert 'Open the page.' in _contents(inner_request)
+
+
+def test_a_nested_runs_reevaluated_dynamic_system_prompt_stays_the_applications() -> None:
+    """A dynamic system prompt the nested agent re-evaluates when its conversation continues is its own, the
+    operator's, also in a run a lowered capability's code starts, and it's still sent as a system prompt."""
+    inner_received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        inner_received.append(messages)
+        return ModelResponse(parts=[TextPart('Opened.')])
+
+    inner = Agent(FunctionModel(respond, profile=INLINE))
+    renders: list[int] = []
+
+    @inner.system_prompt(dynamic=True)
+    def page() -> str:
+        renders.append(len(renders) + 1)
+        return f'Page {renders[-1]}.'
+
+    stored: list[ModelMessage] = []
+    plugin = Capability[None](id='plugin')
+
+    @plugin.tool
+    async def browse(ctx: RunContext[None]) -> str:
+        result = await inner.run('Open the page.', message_history=list(stored) or None)
+        stored[:] = result.all_messages()
+        return result.output
+
+    _run_plugin_tool(plugin)
+    _run_plugin_tool(plugin)
+    dynamic = [part for part in _system_prompts(stored) if part.dynamic_ref is not None]
+    assert [(part.content, part.source) for part in dynamic] == [('Page 2.', OperatorSource())]
+    assert 'Page 2.' in [part.content for part in _system_prompts(inner_received[-1])]
