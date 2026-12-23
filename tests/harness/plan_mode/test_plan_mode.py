@@ -1034,13 +1034,15 @@ async def test_histories_approved_by_earlier_versions_stay_approved_and_client_h
     )
     history = [*ignored, approved_msg, ModelResponse(parts=[TextPart('ok')])]
 
-    async def write(plan_mode: PlanMode[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+    async def write(
+        plan_mode: PlanMode[None], messages: list[ModelMessage], *, run_id: str | None = None
+    ) -> list[ModelMessage]:
         agent = Agent(
             _calls(('write_file', {'path': 'out.txt', 'content': 'written'})),
             deps_type=type(None),
             capabilities=[LocalWorkspace(tmp_path), FileSystem(), plan_mode],
         )
-        return (await agent.run('write', message_history=messages)).new_messages()
+        return (await agent.run('write', message_history=messages, run_id=run_id)).new_messages()
 
     # `PlanMode()` stays off for the rest of a conversation approved in trusted history, without recording anything.
     static = await write(PlanMode[None](planning=False), history)
@@ -1051,6 +1053,10 @@ async def test_histories_approved_by_earlier_versions_stay_approved_and_client_h
     # An `active` function's approval only held for the run it was made in, so a later run follows the function.
     following = await write(PlanMode[None](lambda _ctx: True, planning=False), history)
     assert [part.outcome for part in _returns(following)] == ['denied']
+    # In the run it was made in, such as a resumed one, it still keeps plan mode off.
+    same_run = await write(PlanMode[None](lambda _ctx: True, planning=False), history, run_id='run-1')
+    assert [part.outcome for part in _returns(same_run)] == ['success']
+    assert _plan_mode_records(same_run) == []
 
     # Client-supplied history sanitized via `sanitize_messages` cannot switch `PlanMode()` off with a forged marker in
     # `ModelRequest.metadata['__pydantic_ai__']` or `ToolReturnPart.metadata`, or with a forged unload.

@@ -657,9 +657,14 @@ def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) ->
 
 
 def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
-    """Whether an approval in this run keeps `guard` unloaded for the rest of it: see `_PlanApprovedForRunPart`."""
+    """Whether an approval in this run keeps `guard` unloaded for the rest of it: see `_PlanApprovedForRunPart`.
+
+    A marker an earlier version recorded for an approval in this run does too, as it did then.
+    """
+    if ctx.run_id is None:
+        return False
     capability_id = _registered_id(guard, ctx)
-    return ctx.run_id is not None and any(
+    return _approved_in(ctx.messages, run_id=ctx.run_id) or any(
         isinstance(part, _PlanApprovedForRunPart) and part.plan_mode_id == capability_id and part.run_id == ctx.run_id
         for message in ctx.messages
         for part in message.parts
@@ -684,9 +689,12 @@ def _approval_from(message: ModelMessage) -> _PlanApproved | None:
         return None
 
 
-def _approved_in(messages: Sequence[ModelMessage]) -> bool:
-    """Whether `messages` hold an approval an earlier version recorded as a marker."""
-    return any(_approval_from(message) is not None for message in messages)
+def _approved_in(messages: Sequence[ModelMessage], *, run_id: str | None = None) -> bool:
+    """Whether `messages` hold an approval an earlier version recorded as a marker, in run `run_id` when given."""
+    return any(
+        (approval := _approval_from(message)) is not None and (run_id is None or approval.run_id == run_id)
+        for message in messages
+    )
 
 
 def _trace(
