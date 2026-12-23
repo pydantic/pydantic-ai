@@ -455,6 +455,18 @@ For immediate dispatch, Pydantic AI buffers the event before invoking listeners,
 !!! note
     Any `on_event` listener automatically enables streaming for an otherwise non-streaming `agent.run()`: model requests are made with the provider's streaming API so events exist to listen to. Providers treat streaming and non-streaming requests the same in almost all respects, but if you need to guarantee non-streamed requests, don't attach listeners.
 
+## Seeing what a capability did {#seeing-what-a-capability-did}
+
+With [Logfire](../logfire.md) set up through `logfire.instrument_pydantic_ai()`, a run's trace shows which capabilities it had and what they did:
+
+- The agent run span lists the run's capabilities in `pydantic_ai.capabilities`, and each model request span lists the ones in force on that step in `pydantic_ai.active_capabilities`.
+- A decision or a piece of work a capability records is a span of its own, tagged with `pydantic_ai.capability.id`, under the model request or tool call it acted on.
+- What a capability told the model is in the `gen_ai.input.messages` of the model request that sent it, with the note that says who wrote it.
+
+Content, including the messages, is recorded by default. Pass `include_content=False` to leave it out. See [Reading a capability's trace](custom.md#reading-a-capabilitys-trace) for an example.
+
+Some capabilities' effects are easy to miss. Their pages say what to look for in the trace: [compaction](compaction.md#compaction-events), [system reminders](../harness/system-reminders.md#telemetry), [tool approvals](../logfire.md#approval-decisions) and [permissions](../harness/permissions.md#telemetry), the [tool call judge](../harness/tool-call-judge.md#observability) and [trajectory judge](../harness/trajectory-judge.md#telemetry), [sub-agents](../harness/subagents.md#telemetry), and [state](custom.md#how-state-is-recorded).
+
 ## Provider-adaptive tools
 
 [`WebSearch`][pydantic_ai.capabilities.WebSearch], [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration], [`XSearch`][pydantic_ai.capabilities.XSearch], and [`MCP`][pydantic_ai.capabilities.MCP] each cover a single capability (web search, URL fetch, image generation, X search, MCP) across two implementations:
