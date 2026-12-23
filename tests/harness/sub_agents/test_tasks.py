@@ -3194,3 +3194,32 @@ async def test_report_delivered_into_a_request_whose_model_fails_is_queued_again
         assert len(reports) == 1
         assert record.delivered
         assert not owner.reports(conversation_id='parent')
+
+
+async def test_report_the_model_answered_is_delivered_even_if_a_later_step_fails(tmp_path: Path) -> None:
+    """Once the parent's model answers the request carrying a report, it's delivered, though a tool it calls fails."""
+
+    async def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(name='fail', json_args='{}')}
+
+    owner = DelegationTasks(directory=tmp_path)
+    async with owner.opened():
+        await delegate(owner, background=True, conversation_id='parent')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            while not owner.reports(conversation_id='parent'):
+                await anyio.lowlevel.checkpoint()
+        (record,) = owner.records.values()
+        with owner.bind():
+            agent = Agent(
+                FunctionModel(stream_function=call_failing_tool),
+                capabilities=[DelegationReports(owner, conversation_id='parent', priority='asap')],
+            )
+
+            @agent.tool_plain
+            def fail() -> str:
+                raise RuntimeError('tool failed')
+
+            with pytest.raises(RuntimeError, match='tool failed'):
+                await agent.run('next turn', conversation_id='parent')
+        assert record.delivered
+        assert not owner.reports(conversation_id='parent')

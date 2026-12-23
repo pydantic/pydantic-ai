@@ -1591,6 +1591,24 @@ class TestShellJobWatcherAndReports:
             assert [part.job_id for part in _job_notices(result.all_messages())] == ['f' * 32]
             assert not watcher.waiting('conv-a')
 
+            # Once the model answered the request carrying it, the notice is delivered, even if a later step fails.
+            watcher.on_job_started(_fake_job(job_id='9' * 32, conversation_id='conv-a', status=status_done))
+            while not watcher.waiting('conv-a'):
+                await anyio.lowlevel.checkpoint()
+
+            def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                return ModelResponse(parts=[ToolCallPart('fail', {})])
+
+            answered_agent = Agent(streamed(call_failing_tool), capabilities=[watcher.reports()])
+
+            @answered_agent.tool_plain
+            def fail() -> str:
+                raise RuntimeError('tool failed')
+
+            with pytest.raises(RuntimeError, match='tool failed'):
+                await answered_agent.run('hi', conversation_id='conv-a')
+            assert not watcher.waiting('conv-a')
+
             # A notice for a job collected while the run that would deliver it is active never appears.
             watcher.on_job_started(_fake_job(job_id='1' * 32, conversation_id='conv-a', status=status_done))
             while not watcher.waiting('conv-a'):

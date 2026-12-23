@@ -549,6 +549,32 @@ async def test_wakeup_delivered_into_a_request_whose_model_fails_is_queued_again
         assert woken == ['c1', 'c1']
 
 
+async def test_wakeup_the_model_answered_is_delivered_even_if_a_later_step_fails() -> None:
+    """Once the model answers the request carrying a wake-up, it's delivered, though a tool it then calls fails."""
+    clock = FakeClock()
+    woken: list[str | None] = []
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep, on_wakeup=woken.append)
+
+    async def call_failing_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('fail', {})])
+
+    async with registry.opened():
+        registry.schedule(prompt='Morning check', delay_seconds=10, conversation_id='c1')
+        await clock.advance(10)
+        agent = Agent(
+            _streaming_model(call_failing_tool), capabilities=[Timers(registry=registry, conversation_id='c1')]
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('tool failed')
+
+        with pytest.raises(RuntimeError, match='tool failed'):
+            await agent.run(None)
+        assert not registry.waiting(conversation_id='c1')
+        assert woken == ['c1']
+
+
 async def test_wakeup_a_failed_run_saved_in_its_request_is_not_queued_again() -> None:
     """A run that fails before acknowledging its wake-up keeps it in its request; retries don't add copies (#18843).
 
