@@ -1014,7 +1014,8 @@ _ENTITY_CLOSER: Final = re.compile(r'&(?:gt|#0*62(?![0-9])|#x0*3e(?![0-9a-f]));?
 _CONFUSABLES: Final = str.maketrans(
     {
         # Cyrillic and Greek letters that look like the Latin letters of `system`, `pyai:context` and
-        # `pyai:context_diff`.
+        # `pyai:context_diff`, then those that look like other Latin letters, for names registered with
+        # `register_tag`, such as the `l` and `k` of `plan_reminder` or `feedback`.
         'р': 'p', 'Р': 'P', 'ρ': 'p', 'Ρ': 'P',
         'а': 'a', 'А': 'A', 'α': 'a', 'Α': 'A',
         'е': 'e', 'Е': 'E', 'ε': 'e', 'Ε': 'E',
@@ -1026,6 +1027,9 @@ _CONFUSABLES: Final = str.maketrans(
         'о': 'o', 'О': 'O', 'ο': 'o', 'Ο': 'O',
         'х': 'x', 'Х': 'X', 'Χ': 'X',
         'Ν': 'N', 'і': 'i', 'І': 'I', 'ԁ': 'd',
+        'В': 'B', 'Β': 'B', 'Н': 'H', 'Η': 'H', 'Һ': 'H', 'һ': 'h', 'Ι': 'I', 'Ӏ': 'I',
+        'ӏ': 'l', 'Ј': 'J', 'ј': 'j', 'К': 'K', 'к': 'k', 'Κ': 'K', 'κ': 'k', 'Ԛ': 'Q',
+        'ԛ': 'q', 'ν': 'v', 'Ԝ': 'W', 'ԝ': 'w', 'Ζ': 'Z',
         # Latin small capitals, which NFKC leaves alone and `re.IGNORECASE` doesn't match to ASCII.
         'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
         'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u',
@@ -1054,8 +1058,9 @@ def _comparable(text: str) -> str:
 
     Entity-encoded `<`s and `>`s are decoded, compatibility forms folded (NFKC, which also turns a full-width `<` into
     `<`), invisible format characters (`_FORMAT_CHARACTERS`) dropped, and Cyrillic, Greek and small-capital
-    look-alikes of the letters in the system-voice tags folded to Latin. Entities are decoded again after that, as
-    folding can leave one behind, such as from a full-width `&`.
+    look-alikes of Latin letters (`_CONFUSABLES`) folded to Latin, for both the system-voice tags and those registered
+    with `register_tag`. Entities are decoded again after that, as folding can leave one behind, such as from a
+    full-width `&`.
 
     Every history item is checked on every request, so text that can't hold a `<` once folded, or is plain ASCII,
     skips the folding, and every pass that runs is a C-level one, linear in the length of the text.
