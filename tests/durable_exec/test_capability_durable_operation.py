@@ -1018,6 +1018,9 @@ async def test_durable_unit_end_event_response_carries_the_model_id_the_run_reco
 
     The run adds no boundary events of its own around a stream a durable unit already sent, so the end event the
     `event_stream_handler` gets is the unit's.
+
+    Not a VCR test: the claim is the unit's own event stream, with an in-process `RecordingDurability` and
+    `FunctionModel`, and no provider request to record.
     """
 
     async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1042,7 +1045,10 @@ async def test_durable_unit_end_event_response_carries_the_model_id_the_run_reco
 
 
 async def test_durable_stream_unit_outside_an_agent_run_streams_without_boundary_events() -> None:
-    """Without a `run_id` to stamp them with, a unit's events pass through without boundary events of its own."""
+    """Without a `run_id` to stamp them with, a unit's events pass through without boundary events of its own.
+
+    Not a VCR test: it checks what the unit omits, with an in-process `FunctionModel` and no provider request.
+    """
 
     async def stream_hello(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         yield 'hello'
