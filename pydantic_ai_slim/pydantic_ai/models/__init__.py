@@ -3654,7 +3654,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # The framework's fixed wording.
         announcement = _FrameworkNote(
             content=OperatorText(self._system_prompt_announcement()),
-            timestamp=first_request.timestamp or _utils.now_utc(),
+            timestamp=first_request.timestamp or _UNDATED_REQUEST_TIME,
         )
         parts = [announcement, *first_request.parts]
         return [*messages[:first_request_idx], replace(first_request, parts=parts), *messages[first_request_idx + 1 :]]

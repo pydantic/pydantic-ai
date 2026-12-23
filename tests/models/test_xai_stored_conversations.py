@@ -70,8 +70,11 @@ async def test_xai_previous_response_id_sends_only_what_follows_the_stored_respo
         pytest.param(ToolAvailabilityDeltaPart(tools_added=['lookup']), id='tool-reveal'),
     ],
 )
+@pytest.mark.parametrize(
+    'timestamp', [None, datetime(2026, 1, 1, tzinfo=UTC)], ids=['undated-request', 'dated-request']
+)
 async def test_xai_continues_after_a_generated_notice(
-    allow_model_requests: None, delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart
+    allow_model_requests: None, timestamp: datetime | None, delta: ToolAvailabilityDeltaPart | CapabilityLoadDeltaPart
 ):
     """A tool withdrawal, a capability unload, or a tool reveal renders the same on every request, so both
     follow-ups continue the stored response with only their new message instead of resending the history
@@ -94,7 +97,7 @@ async def test_xai_continues_after_a_generated_notice(
     )
     history: list[ModelMessage] = [
         ModelRequest(
-            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            timestamp=timestamp,
             parts=[UserPromptPart('First.'), delta],
         ),
         ModelResponse(parts=[TextPart('Hello.')]),
