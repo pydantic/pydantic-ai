@@ -18,11 +18,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
+from importlib.machinery import ModuleSpec
 from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias, TypeVar, cast, overload
 
 import httpx
 import httpx2
@@ -1307,6 +1308,38 @@ def drop_root_log_handlers_on_closed_streams() -> None:
 def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
     yield
     drop_root_log_handlers_on_closed_streams()
+
+
+@pytest.fixture(autouse=True)
+def main_module_unchanged() -> Iterator[None]:
+    """Fail a test that leaves `sys.modules['__main__']`, or its `__spec__`, other than it found them.
+
+    From Python 3.14, argparse names a program after `__main__.__spec__`: a spec named `__main__` makes it
+    `python <argv[0]>`, so a test that leaves one behind changes what every later argparse test in the worker prints
+    (#19805). The module and its spec are restored before the test fails, so the tests after it run as before.
+    """
+    main = sys.modules.get('__main__')
+    spec = getattr(main, '__spec__', None)
+    yield
+    after = sys.modules.get('__main__')
+    if after is not main or getattr(after, '__spec__', None) is not spec:  # pragma: no branch
+        _restore_main_module_and_fail(main, spec, after)
+
+
+def _restore_main_module_and_fail(  # pragma: no cover
+    main: ModuleType | None, spec: ModuleSpec | None, after: ModuleType | None
+) -> NoReturn:
+    """Put back the `__main__` module and spec a test found, then fail it, naming what it left behind."""
+    left = getattr(after, '__spec__', None)
+    if main is None:
+        sys.modules.pop('__main__', None)
+    else:
+        sys.modules['__main__'] = main
+        main.__spec__ = spec
+    pytest.fail(
+        f'The test left `sys.modules["__main__"]` changed: {after!r} with `__spec__` {left!r}, '
+        f'where it found {main!r} with `__spec__` {spec!r}. Restore it, as `monkeypatch.setitem` would.'
+    )
 
 
 @pytest.fixture
