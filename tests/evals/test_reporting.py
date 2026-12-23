@@ -1575,7 +1575,7 @@ async def test_render_diff_shows_bracketed_report_names_verbatim():
 
 
 async def test_render_metadata_panel_shows_bracketed_report_name_verbatim():
-    """A report name containing square brackets is shown as written in the metadata panel title."""
+    """Report names containing square brackets are shown as written in the metadata panel title, summary and diff."""
     report = EvaluationReport(name='x[/b]', cases=[], experiment_metadata={'env': 'test'})
 
     output = report.render(width=120)
@@ -1584,6 +1584,19 @@ async def test_render_metadata_panel_shows_bracketed_report_name_verbatim():
 ╭─ Evaluation Summary: x[/b] ─╮
 │ env: test                   │
 ╰─────────────────────────────╯
+┏━━━━━━━━━┳━━━━━━━━━━┓
+┃ Case ID ┃ Duration ┃
+┡━━━━━━━━━╇━━━━━━━━━━┩
+└─────────┴──────────┘
+""")
+
+    baseline = EvaluationReport(name='base[/b]', cases=[], experiment_metadata={'env': 'prod'})
+    diff_output = report.render(width=120, baseline=baseline)
+
+    assert trim_trailing_whitespace(diff_output) == snapshot("""\
+╭─ Evaluation Diff: base[/b] → x[/b] ─╮
+│ env: prod → test                    │
+╰─────────────────────────────────────╯
 ┏━━━━━━━━━┳━━━━━━━━━━┓
 ┃ Case ID ┃ Duration ┃
 ┡━━━━━━━━━╇━━━━━━━━━━┩
