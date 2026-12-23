@@ -20,7 +20,7 @@ import warnings
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import logfire
@@ -43,6 +43,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import ManagedPrompt
 from pydantic_ai_harness.logfire import ManagedPrompt as ManagedPromptFromPackage
+from tests.harness._recording_durability import RecordingDurability
 
 DEFAULT = 'You are a helpful assistant.'
 
@@ -777,3 +778,46 @@ async def test_iter_and_run_stream_resolve() -> None:
         await stream.get_output()
     assert instructions_seen(stream.all_messages()) == [DEFAULT]
     assert capability.resolved is None
+
+
+async def test_a_durable_run_records_the_resolution() -> None:
+    """Under a durable engine the resolution is a durable operation, which the engine records (#18128)."""
+    capability = ManagedPrompt('durable_slug', default=DEFAULT)
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, RecordingDurability()])
+
+    result = await agent.run('hello')
+
+    assert instructions_seen(result.all_messages()) == [DEFAULT]
+    bound = RecordingDurability.from_agent(agent)
+    assert bound is not None
+    recorded = [
+        cast(dict[str, object], value)['value']
+        for name, value in bound.results
+        if name.endswith('__capability__managed-prompt-durable_slug.resolve')
+    ]
+    assert recorded == snapshot([{'value': DEFAULT, 'label': None, 'version': None, 'reason': 'code_default'}])
+
+
+async def test_a_replayed_durable_run_reuses_the_recorded_resolution() -> None:
+    """A replay takes the recorded prompt version, not whatever resolving again would pick now (#18128)."""
+    capability = ManagedPrompt('replayed_slug', default=DEFAULT)
+    recorded = {'value': 'The recorded prompt.', 'label': 'production', 'version': 3, 'reason': 'resolved'}
+    durability = RecordingDurability(
+        journal={'prompted__capability__managed-prompt-replayed_slug.resolve': {'value': recorded, 'usage_delta': {}}}
+    )
+    agent = Agent(TestModel(), name='prompted', capabilities=[capability, durability])
+    seen: list[tuple[str | None, int | None]] = []
+
+    @agent.tool_plain
+    def grab() -> str:
+        resolved = capability.resolved
+        assert resolved is not None
+        seen.append((resolved.label, resolved.version))
+        return 'ok'
+
+    # Resolving again would now give another version.
+    with capability._variable.override('A newer prompt.'):  # pyright: ignore[reportPrivateUsage]
+        result = await agent.run('hello')
+
+    assert instructions_seen(result.all_messages()) == ['The recorded prompt.', 'The recorded prompt.']
+    assert seen == [('production', 3)]
