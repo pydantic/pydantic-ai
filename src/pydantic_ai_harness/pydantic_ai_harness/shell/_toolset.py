@@ -571,7 +571,8 @@ class ShellToolset(FunctionToolset[AgentDepsT]):
         timeout = timeout if timeout is not None else self._default_timeout
         if (time_left := unit_time_left(ctx)) is not None:
             # In a Temporal activity, stop the command before the activity times out: Temporal would run it again.
-            timeout = max(0.1, min(timeout, time_left - _RUN_COMMAND_UNIT_RESERVE))
+            # Rounded so the timeout trailer reads `1.0s`, not `0.9987s`.
+            timeout = max(0.1, min(timeout, round(time_left - _RUN_COMMAND_UNIT_RESERVE, 1)))
 
         marker = f'__harness_cwd_{uuid.uuid4().hex}_'
         interrupted = False

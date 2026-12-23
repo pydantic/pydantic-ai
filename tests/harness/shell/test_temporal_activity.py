@@ -17,7 +17,14 @@ from pathlib import Path
 import anyio
 import pytest
 
-from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, Workspace, WorkspaceCommand
+from pydantic_ai.workspaces import (
+    CommandResult,
+    FileEntry,
+    LocalWorkspaceBackend,
+    Workspace,
+    WorkspaceCommand,
+    WorkspaceTimeoutError,
+)
 from pydantic_ai_harness.shell import Shell, ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
@@ -99,6 +106,28 @@ class SlowReads(LocalWorkspaceBackend):
         result = await super().run(command, shell=shell, env=env, timeout=timeout)
         await anyio.sleep(self.delay)
         return result
+
+
+class RecordedTimeouts(LocalWorkspaceBackend):
+    """Records the `timeout` of each command and answers it without running it: timed out, or `done`."""
+
+    def __init__(self, working_dir: Path, *, time_out: bool) -> None:
+        super().__init__(working_dir)
+        self.time_out = time_out
+        self.timeouts: list[float | None] = []
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        self.timeouts.append(timeout)
+        if self.time_out:
+            raise WorkspaceTimeoutError('timed out')
+        return CommandResult(exit_code=0, stdout='done\n', stderr='')
 
 
 def _toolset() -> ShellToolset[None]:
@@ -190,19 +219,28 @@ async def test_run_command_ends_before_the_activity_times_out(tmp_path: Path, sc
     toolset = _run_command_toolset()
     short = timedelta(seconds=6)
     env = _activity(timedelta(minutes=5), schedule_to_close=short) if schedule_to_close else _activity(short)
-    started = anyio.current_time()
-    returned = await env.run(toolset.run_command, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 60', timeout=600)
-    elapsed = anyio.current_time() - started
-    # Stopped about a second in, leaving the reserve before the 6 s activity timeout, well under the 600 s asked for.
-    assert elapsed < 6
-    assert 'timed out' in str(returned).lower()
+    backend = RecordedTimeouts(tmp_path, time_out=True)
+    returned = await env.run(toolset.run_command, _ctx(backend), 'sleep 60', timeout=600)
+    # About a second, leaving the 5 s reserve before the 6 s activity timeout, not the 600 s asked for.
+    (timeout,) = backend.timeouts
+    assert timeout is not None and 0.5 <= timeout <= 1
+    assert str(returned).endswith(f'[Command timed out after {timeout}s]')
+
+
+async def test_run_command_waits_at_least_a_moment_when_the_activity_is_nearly_out(tmp_path: Path) -> None:
+    # Less time left than the reserve: the command still gets the 0.1 s floor rather than a zero or negative timeout.
+    toolset = _run_command_toolset()
+    backend = RecordedTimeouts(tmp_path, time_out=True)
+    returned = await _activity(timedelta(seconds=4)).run(toolset.run_command, _ctx(backend), 'sleep 60', timeout=600)
+    assert backend.timeouts == [0.1]
+    assert str(returned).endswith('[Command timed out after 0.1s]')
 
 
 async def test_run_command_keeps_its_timeout_in_a_long_activity(tmp_path: Path) -> None:
     toolset = _run_command_toolset()
-    returned = await _activity(timedelta(minutes=5)).run(
-        toolset.run_command, _ctx(LocalWorkspaceBackend(tmp_path)), 'sleep 0.2; echo done', timeout=20
-    )
+    backend = RecordedTimeouts(tmp_path, time_out=False)
+    returned = await _activity(timedelta(minutes=5)).run(toolset.run_command, _ctx(backend), 'echo done', timeout=20)
+    assert backend.timeouts == [20]
     assert 'done' in str(returned)
 
 
