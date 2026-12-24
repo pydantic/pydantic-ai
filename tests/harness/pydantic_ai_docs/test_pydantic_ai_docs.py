@@ -326,6 +326,48 @@ class TestPydanticAIDocsToolset:
             == '# Hooks home'
         )
 
+    async def test_link_out_of_the_docs_is_fetched_instead(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace: Workspace
+    ) -> None:
+        """An untrusted checkout can't have a page, a page's folder or the alias file read from outside its docs."""
+        page_url = f'{_REMOTE_DOCS}/agent.md'
+        overview_url = f'{_REMOTE_DOCS}/capabilities/overview.md'
+        aliases_url = f'{_REMOTE_DOCS}/model_aliases/aliases.json'
+        requested = _install_fake_httpx(
+            monkeypatch, text={page_url: _ALIASED_PAGE, overview_url: '# Remote', aliases_url: _ALIASES_JSON}
+        )
+        # Shares the docs folder's name as a prefix, which a plain string comparison would let through.
+        outside = tmp_path / 'docs-private'
+        outside.mkdir()
+        (outside / 'secret').write_text('secret', encoding='utf-8')
+        (outside / 'overview.md').write_text('secret', encoding='utf-8')
+        (outside / 'aliases.json').write_text(json.dumps({'openai:medium': 'openai:secret'}), encoding='utf-8')
+        docs = tmp_path / 'docs'
+        docs.mkdir()
+        (docs / 'agent.md').symlink_to(outside / 'secret')
+        (docs / 'capabilities').symlink_to(outside, target_is_directory=True)
+        (docs / 'model_aliases').symlink_to(outside, target_is_directory=True)
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('docs'), cache=None)
+
+        page = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+        overview = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.capabilities)
+
+        assert (page, overview) == (_RESOLVED_PAGE, '# Remote')
+        assert requested == [page_url, aliases_url, overview_url]
+
+    async def test_link_inside_the_docs_is_read(self, tmp_path: Path, workspace: Workspace) -> None:
+        """A linked docs folder, and a page linked to another file in it, are still read locally."""
+        real = tmp_path / 'checkout'
+        real.mkdir()
+        (real / 'hooks-v2.md').write_text('# Hooks local', encoding='utf-8')
+        (real / 'hooks.md').symlink_to('hooks-v2.md')
+        (tmp_path / 'docs').symlink_to(real, target_is_directory=True)
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('docs'), cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert result == '# Hooks local'
+
     async def test_tilde_is_rejected(self, workspace: Workspace) -> None:
         toolset = PydanticAIDocsToolset[object](local_docs_path=Path('~/docs'), cache=None)
 

@@ -10,9 +10,10 @@ import httpx2
 from pydantic import TypeAdapter
 
 import pydantic_ai
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._workspace import workspace_path
+from pydantic_ai_harness._workspace import is_inside_dir, workspace_path
 
 _REMOTE_BASE = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/{ref}/docs'
 """Raw-markdown base for the remote fallback at a git ref; each topic maps to
@@ -34,6 +35,13 @@ _MODEL_ALIAS_RE = re.compile(r'\{\{ ([a-z0-9-]+:[a-z]+)(\.name)? \}\}')
 
 _MODEL_ALIASES_FILE = 'model_aliases/aliases.json'
 """The file, relative to the docs directory, that maps each model alias to the model it stands for."""
+
+CONFINED_READS_PATCH = 'pydantic_ai_harness.pydantic_ai_docs.confined_reads'
+"""The replay patch for refusing a page that links out of the local docs directory.
+
+That looks up two real paths per read, in durable units a run recorded before doesn't have: such a run replays reading
+the page as it did.
+"""
 
 _MODEL_ALIASES_ADAPTER = TypeAdapter(dict[str, str])
 
@@ -165,14 +173,19 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         return text
 
     async def _read_local(self, ctx: RunContext[AgentDepsT], file: str) -> str | None:
-        """Return the local checkout's `file`, or `None` to fall back to remote."""
+        """Return the local checkout's `file`, or `None` to fall back to remote when it's missing or links out of it."""
         local_docs_path = self._run_local_docs_path()
         if local_docs_path is None:
             return None
-        local_path = local_docs_path / file
-        path = await ctx.workspace.resolve(workspace_path(local_path))
+        workspace = ctx.workspace
+        path = await workspace.resolve(workspace_path(local_docs_path / file))
+        if await replay_patched(ctx, CONFINED_READS_PATCH):
+            docs = await workspace.realpath(await workspace.resolve(workspace_path(local_docs_path)))
+            path = await workspace.realpath(path)
+            if not is_inside_dir(workspace.paths, path, docs):
+                return None
         try:
-            return await ctx.workspace.read_text(path)
+            return await workspace.read_text(path)
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return None
 

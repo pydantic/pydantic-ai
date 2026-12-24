@@ -2511,7 +2511,8 @@ CASES: dict[str, CapabilityCase] = {
         # The engines other than DBOS refused it before its run copies shared one toolset, so no earlier history records
         # these names.
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(2),
+            # The run's `ensure`, then two `realpath`s and the read. A run recorded before the patch has no `realpath`s.
+            dbos=('DBOS.patch-pydantic_ai_harness.pydantic_ai_docs.confined_reads', *_workspace_steps(4)),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
             aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
