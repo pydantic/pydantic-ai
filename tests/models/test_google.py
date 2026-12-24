@@ -151,6 +151,7 @@ with try_import() as imports_successful:
         UploadToFileSearchStoreConfigDict,
     )
 
+    from pydantic_ai.images.google import GoogleImageGenerationModel
     from pydantic_ai.models.google import (
         GeminiStreamedResponse,
         GoogleModel,
@@ -166,6 +167,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.google import GoogleProvider
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimits, UnpricedModelError
 
 if not imports_successful():  # pragma: lax no cover
     # Define placeholder errors module so parametrize decorators can be parsed
@@ -3650,6 +3652,28 @@ def test_map_usage():
         == RequestUsage()
     )
 
+    # Token detail entries without a count (or without a modality) carry no count either.
+    for details in [
+        [ModalityTokenCount(modality=MediaModality.TEXT)],
+        [ModalityTokenCount(token_count=5)],
+    ]:
+        assert _metadata_as_usage(
+            GenerateContentResponse(usage_metadata=GenerateContentResponseUsageMetadata(prompt_tokens_details=details)),
+            provider='',
+            provider_url='',
+        ) == RequestUsage(unmeasured_requests=1)
+
+    # A detail entry with a modality and a count is a reported count on its own.
+    assert _metadata_as_usage(
+        GenerateContentResponse(
+            usage_metadata=GenerateContentResponseUsageMetadata(
+                prompt_tokens_details=[ModalityTokenCount(modality=MediaModality.TEXT, token_count=5)]
+            )
+        ),
+        provider='',
+        provider_url='',
+    ) == RequestUsage(input_text_tokens=5, details={'text_prompt_tokens': 5})
+
     response = GenerateContentResponse(
         usage_metadata=GenerateContentResponseUsageMetadata(
             prompt_token_count=1,
@@ -3682,23 +3706,25 @@ def test_map_usage():
 
 
 def test_google_image_model_tokenless_usage_is_unmeasured(google_provider: GoogleProvider):
-    """Image generation runs through `GoogleModel._process_response`, so it inherits `_metadata_as_usage`."""
-    model = GoogleModel('gemini-3-pro-image', provider=google_provider)
+    """`GoogleImageGenerationModel._map_response` shares `_metadata_as_usage`, so it inherits the tokenless rule."""
+    model = GoogleImageGenerationModel('gemini-3.1-flash-image', provider=google_provider)
     response = GenerateContentResponse(
         candidates=[
             Candidate(
-                content=Content(parts=[Part(text='hello')], role='model'),
+                content=Content(
+                    parts=[Part(inline_data=Blob(data=b'fake-png-bytes', mime_type='image/png'))], role='model'
+                ),
                 finish_reason=GoogleFinishReason.STOP,
             )
         ],
         response_id='resp-1',
-        model_version='gemini-3-pro-image',
+        model_version='gemini-3.1-flash-image',
         usage_metadata=GenerateContentResponseUsageMetadata(total_token_count=4200),
     )
 
-    processed = model._process_response(response, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+    result = model._map_response('a robot', response)  # pyright: ignore[reportPrivateUsage]
 
-    assert processed.usage == RequestUsage(unmeasured_requests=1)
+    assert result.usage == RequestUsage(unmeasured_requests=1)
 
 
 async def test_google_tokenless_usage_metadata_is_unpriced_under_spend_limits(
@@ -3706,7 +3732,6 @@ async def test_google_tokenless_usage_metadata_is_unpriced_under_spend_limits(
 ):
     """End to end: metadata without token counts must not pass `SpendLimits(on_unpriced='raise')` as priced $0,
     streamed or not (#20073). Mocked because the API sends split counts on demand; the wire shape is the SDK's."""
-    from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimits, UnpricedModelError
 
     def response_with(metadata: GenerateContentResponseUsageMetadata) -> GenerateContentResponse:
         return GenerateContentResponse(
