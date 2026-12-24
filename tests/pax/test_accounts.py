@@ -961,8 +961,14 @@ def test_a_gateway_default_account_uses_a_logfire_key_on_gateway_terms(
     monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://proxy.example.com')
     assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
     assert [item.profile for item in pool(store, 'gateway/openai', settings.accounts)] == ['team']
-    # An unknown `gateway/` provider is never signed in from the environment, usable key or not.
+    # With the marker that a dotenv LOGFIRE_BASE_URL was ignored, that file's LOGFIRE_API_KEY does not count:
+    # the default account is signed out and the pool skips it, with no custom base URL involved.
     monkeypatch.delenv('PYDANTIC_AI_GATEWAY_BASE_URL')
+    monkeypatch.setenv('PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL', '1')
+    assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
+    assert [item.profile for item in pool(store, 'gateway/openai', settings.accounts)] == ['team']
+    monkeypatch.delenv('PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL')
+    # An unknown `gateway/` provider is never signed in from the environment, usable key or not.
     unknown = Settings.model_validate({'accounts': [{'account': 'gateway/not-a-provider'}]}).accounts
     assert [item.signed_in for item in accounts(store, unknown) if item.listed] == [False]
 

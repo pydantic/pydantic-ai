@@ -990,6 +990,9 @@ def test_infer_base_url_no_region():
             'pylf_v1_us_logfire', {'PYDANTIC_AI_GATEWAY_BASE_URL': 'https://proxy.example.com'}, None, id='base-url-env'
         ),
         pytest.param('pylf_v1_us_logfire', {}, 'https://proxy.example.com', id='base-url-argument'),
+        pytest.param(
+            'pylf_v1_us_logfire', {'PAIG_BASE_URL': 'https://proxy.example.com'}, None, id='paig-base-url-env'
+        ),
         pytest.param('pylf_v1_us_logfire', {}, 'https://gateway-eu.pydantic.dev/proxy', id='other-region'),
         pytest.param('logfire-key', {}, 'https://proxy.example.com', id='key-without-region'),
     ],
@@ -1053,6 +1056,7 @@ def test_gateway_self_hosted_logfire_api_key_is_not_a_gateway_key(monkeypatch: p
     [
         pytest.param({}, 'https://gateway-us.pydantic.dev/proxy/', id='own-region-argument'),
         pytest.param({'PYDANTIC_AI_GATEWAY_BASE_URL': ''}, None, id='empty-base-url-env'),
+        pytest.param({'PAIG_BASE_URL': 'https://gateway-us.pydantic.dev/proxy'}, None, id='own-region-paig-env'),
     ],
 )
 def test_gateway_logfire_api_key_with_its_own_region_base_url(

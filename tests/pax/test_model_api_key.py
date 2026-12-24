@@ -206,6 +206,11 @@ def test_the_row_offers_saved_keys_and_names_the_environment_key(
     monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://proxy.example.com')
     gateway_row = FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('api_key')
     assert gateway_row is not None and gateway_row.note == ''
+    # Likewise when a dotenv LOGFIRE_BASE_URL was ignored and no custom base URL is set.
+    monkeypatch.delenv('PYDANTIC_AI_GATEWAY_BASE_URL')
+    monkeypatch.setenv('PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL', '1')
+    gateway_row = FieldMenu(ModelSettingsSource(store, 'gateway/openai:gpt-5')).row_for('api_key')
+    assert gateway_row is not None and gateway_row.note == ''
     monkeypatch.delenv('OPENAI_API_KEY')
     unset = FieldMenu(ModelSettingsSource(store, 'openai:gpt-4.1')).row_for('api_key')
     assert unset is not None and unset.note == ''
@@ -224,6 +229,12 @@ def test_building_a_gateway_model_never_sends_a_dotenv_logfire_key_pax_ignored(m
         key_profiles.build_provider('gateway/openai')
     # The key itself stays in the environment for Pax's Logfire tools.
     assert os.environ['LOGFIRE_API_KEY'] == 'pylf_v1_us_secret'
+    # With the marker set, a real Gateway variable still builds, and so does an explicit key.
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'pylf_v1_us_gateway')
+    assert key_profiles.build_provider('gateway/openai').base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
+    monkeypatch.delenv('PYDANTIC_AI_GATEWAY_API_KEY')
+    built = key_profiles.build_provider('gateway/openai', key='pylf_v1_us_secret')
+    assert built.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
 
 
 async def test_resolving_a_plain_gateway_model_never_counts_a_dotenv_logfire_key_pax_ignored(
