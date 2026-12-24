@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, fields, replace
+from dataclasses import KW_ONLY, dataclass, replace
 
 from pydantic import JsonValue
 from pydantic_core import to_json
@@ -188,8 +188,16 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
                 return call
         if (clamped := self._cut(raw)) is None:
             return None
-        plain = ToolCallPart(**{field.name: getattr(part, field.name) for field in fields(ToolCallPart)})
-        plain = replace(plain, args={_CLAMP_ARGS_KEY: clamped}, id=None)
+        plain = ToolCallPart(
+            tool_name=part.tool_name,
+            args={_CLAMP_ARGS_KEY: clamped},
+            tool_call_id=part.tool_call_id,
+            # `ModelResponse` clears a core kind the args no longer fit, and keeps a custom one.
+            tool_kind=part.tool_kind,
+            ui_visibility=part.ui_visibility,
+            provider_name=part.provider_name,
+            provider_details=part.provider_details,
+        )
         # Escaping can make the kept slices longer than the args were.
         return plain if len(plain.args_as_json_str()) < len(raw) else None
 
