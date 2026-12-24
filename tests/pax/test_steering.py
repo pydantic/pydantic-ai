@@ -46,7 +46,6 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
 from pydantic_ai_pax.runtime import session as session_module
-from pydantic_ai_pax.runtime.peer_input import peer_message
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt, PromptWakeup
@@ -1569,7 +1568,7 @@ async def test_a_new_conversation_drops_the_steering_held_for_the_last(tmp_path:
         assert shell.steer('stale')
         tasks.cancel_scope.cancel()
     assert shell.session.unread_steering == ['stale']
-    shell.session.peer_input.put(peer_message('stale peer', sender='bob', recipient='x'), steer=False)
+    shell.session.peer_input.put('stale peer', sender='bob', recipient='x', steer=False)
     if switch == 'clear':
         await shell.session.clear()
     elif switch == 'fork':
@@ -1601,8 +1600,8 @@ async def test_closing_names_unread_peer_messages(tmp_path: Path) -> None:
     """
     transcript = StringIO()
     shell = _headless_shell(Agent(TestModel()), tmp_path, transcript, width=200)
-    shell.session.peer_input.put(peer_message('please look', sender='bob', recipient='x'), steer=False)
-    shell.session.peer_input.put(peer_message('copy', sender='eve\x1b]52;c;aGk=\x07', recipient='x'), steer=False)
+    shell.session.peer_input.put('please look', sender='bob', recipient='x', steer=False)
+    shell.session.peer_input.put('copy', sender='eve\x1b]52;c;aGk=\x07', recipient='x', steer=False)
     await shell.close('exit')
     dropped = transcript.getvalue().partition('Input that never ran is dropped:\n')[2]
     assert 'please look (from bob)' in dropped

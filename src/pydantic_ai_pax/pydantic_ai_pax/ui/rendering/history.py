@@ -125,6 +125,7 @@ async def _render_request(
         match part:
             case UserPromptPart() if is_typed_prompt(part) and not steered:
                 await renderer.finish()
+                renderer.task_reports.close()
                 print_prompt(console, prompt_text(part))
             case CompactionPart() if is_effective_compaction(part):
                 await renderer.render_compaction_part(part)

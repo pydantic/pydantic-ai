@@ -472,14 +472,22 @@ class _SeededPagePart(DataCapabilityPart, namespace='test_realtime_redaction', n
 
 @pytest.mark.parametrize('include_content', [True, False])
 async def test_seeded_capability_parts_honor_include_content(include_content: bool) -> None:
-    """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on."""
+    """Capability parts in seeded history reach the session span's `pydantic_ai.all_messages` only with content on.
+
+    The page comes from a capability the session doesn't have, so its id is withheld whatever the content setting, as
+    on a run span: nothing says it wasn't derived from an MCP server's URL.
+    """
     settings, exporter = _settings(include_content=include_content)
     history: list[ModelMessage] = [
         ModelRequest(
             parts=[
                 UserPromptPart('Check the page.'),
                 _SeededNudgePart(content=OperatorText('SENTINEL-capability-instruction'), source=OperatorSource()),
-                _SeededPagePart(content='SENTINEL-capability-data', source=ToolResultSource(tool_name='fetch')),
+                _SeededPagePart(
+                    content='SENTINEL-capability-data',
+                    source=ToolResultSource(tool_name='fetch'),
+                    capability_id='SENTINEL-unowned-page',
+                ),
             ]
         ),
         ModelResponse(parts=[TextPart('Done.')]),
@@ -494,6 +502,19 @@ async def test_seeded_capability_parts_honor_include_content(include_content: bo
     assert 'pydantic_ai.all_messages' in exported
     for sentinel in ('SENTINEL-capability-instruction', 'SENTINEL-capability-data'):
         assert (sentinel in exported) is include_content
+    pages = [
+        part
+        for message in json.loads(str((session_span.attributes or {})['pydantic_ai.all_messages']))
+        for part in message['parts']
+        if part.get('capability_kind') == 'test_realtime_redaction.page'
+    ]
+    assert [part['capability_id'] for part in pages] == ['[REDACTED]']
+    leaked = [
+        span.name
+        for span in exporter.get_finished_spans()
+        if 'SENTINEL-unowned-page' in json.dumps(dict(span.attributes or {}), default=str)
+    ]
+    assert leaked == []
 
 
 @dataclass

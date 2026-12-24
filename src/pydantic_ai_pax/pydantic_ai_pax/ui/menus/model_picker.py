@@ -142,7 +142,7 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     protected = _protected_models(context)
 
     def row(name: str) -> MenuItem:
-        return MenuItem(f'{display_label(context.store, name)}{_status(context, name, protected)}', value=name)
+        return MenuItem(f'{display_label(context.store, name)}{_status(context, name, protected, chains)}', value=name)
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
@@ -175,7 +175,15 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
     return slash_search(builder, footer=footer, key_source=menu_key, hotkeys=hotkeys)
 
 
-def _status(context: CommandContext, name: str, protected: dict[str, str]) -> str:
+def _cooldown_label(cooldowns: ModelCooldowns | None, name: str, chains: dict[str, list[str]]) -> str | None:
+    """The quota cooldown of a model, or of a chain whose every model is in one."""
+    if cooldowns is None:
+        return None
+    chain = chain_name(name)
+    return cooldowns.status_label(*([name] if chain is None else chains.get(chain, [])))
+
+
+def _status(context: CommandContext, name: str, protected: dict[str, str], chains: dict[str, list[str]]) -> str:
     tags: list[str] = []
     if name == context.settings.model:
         tags.append('current')
@@ -183,7 +191,7 @@ def _status(context: CommandContext, name: str, protected: dict[str, str]) -> st
         tags.append('settings')
     elif name in protected:
         tags.append('saved default' if protected[name] == _SAVED_DEFAULT else 'in use')
-    if context.cooldowns is not None and (cooldown := context.cooldowns.status_label(name)) is not None:
+    if (cooldown := _cooldown_label(context.cooldowns, name, chains)) is not None:
         tags.append(cooldown)
     return f' ({", ".join(tags)})' if tags else ''
 
@@ -242,7 +250,7 @@ def _picker_details(
             protected.get(item.value) or 'Ctrl+D or Delete removes this model and its settings after confirmation.'
         )
         cooldown_note = ''
-        if cooldowns is not None and (label := cooldowns.status_label(item.value)) is not None:
+        if (label := _cooldown_label(cooldowns, item.value, chains)) is not None:
             cooldown_note = f'\n\nWarning: {label}.'
         if (chain := chain_name(item.value)) is not None:
             lines = [item.value, '', *chain_details(chains.get(chain)), '', 'Enter selects this chain.']
@@ -492,7 +500,7 @@ class ModelsSource:
                 label=display_label(self._context.store, name),
                 description='' if chain is None else ' '.join(chain_details(chains.get(chain))),
                 default='',
-                note=_status(self._context, name, protected).strip(' ()'),
+                note=_status(self._context, name, protected, chains).strip(' ()'),
             )
 
         listed = _saved(names)
