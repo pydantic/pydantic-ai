@@ -2870,7 +2870,9 @@ class TestKubernetes:
         monkeypatch.chdir(tmp_path)
         monkeypatch.setenv('PATH', '.')
         (tmp_path / 'kubectl.exe').write_text('')
-        (tmp_path / 'kubectl').write_text('')
+        kubectl = tmp_path / 'kubectl'
+        kubectl.write_text('#!/bin/sh\n', encoding='utf-8')
+        kubectl.chmod(0o755)
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
         assert (
             kubernetes_provider.KubernetesProvider().missing()
