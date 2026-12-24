@@ -23,6 +23,7 @@ from pydantic_ai_pax.runtime.session import global_files_authority
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.menus.system_prompt_menu import sent_instructions
+from tests.pax.home import fake_home
 
 pytestmark = pytest.mark.skipif(
     sys.platform == 'win32', reason='`repo_context` binds a `LocalWorkspace`, not on Windows'
@@ -201,7 +202,7 @@ async def test_the_full_system_prompt_shows_an_appended_instruction_change(tmp_p
 
 async def test_untrusted_folder_loads_global_files_as_operator_and_detects_reload(tmp_path: Path) -> None:
     """User-global files stay at `'operator'` authority in an untrusted folder, while repo files stay untrusted."""
-    home = Path.home()
+    home = fake_home()
     claude = home / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text('Never run pytest locally.\n')
@@ -255,7 +256,7 @@ async def test_agents_override_beats_agents_md_in_a_directory(tmp_path: Path) ->
 
 
 async def test_codex_override_beats_the_global_codex_file(tmp_path: Path) -> None:
-    codex = Path.home() / '.codex'
+    codex = fake_home() / '.codex'
     codex.mkdir(parents=True)
     (codex / 'AGENTS.md').write_text('Plain codex rule.\n')
     (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
@@ -267,7 +268,7 @@ async def test_codex_override_beats_the_global_codex_file(tmp_path: Path) -> Non
 @pytest.mark.parametrize('saved', ['~/.codex/AGENTS.md', 'full'])
 async def test_saved_codex_path_gets_the_override(tmp_path: Path, saved: str) -> None:
     """A saved list gets the override beside Codex's global file, however that path is written."""
-    codex = Path.home() / '.codex'
+    codex = fake_home() / '.codex'
     codex.mkdir(parents=True)
     (codex / 'AGENTS.md').write_text('Saved codex rule.\n')
     (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
@@ -287,9 +288,9 @@ async def test_a_directorys_claude_folder_holds_its_instruction_file(tmp_path: P
 
 async def test_global_files_off_keeps_the_global_claude_file_out_of_the_walk_up() -> None:
     """`~/.claude/CLAUDE.md` is not the home directory's own instruction file, so the opt-out keeps it out."""
-    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude = fake_home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True)
     claude.write_text('Global rule.\n')
-    shell, _ = await _shell(Path.home(), global_file_paths=[])
+    shell, _ = await _shell(fake_home(), global_file_paths=[])
     await _turn(shell, 'first')
     assert 'Global rule.' not in repr(shell.session.messages)
