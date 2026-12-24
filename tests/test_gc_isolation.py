@@ -25,6 +25,7 @@ pytestmark = pytest.mark.subprocess(reason='garbage collector state is per-proce
 RunSession: TypeAlias = Callable[..., pytest.RunResult]
 
 WITH_PLUGIN = ('-p', 'gc_isolation')
+ON_WORKER = ('-p', 'xdist', '-n', '1')
 
 LEAK = """
 class Leak:
@@ -239,8 +240,9 @@ def test_collects():
         pytest.param('[socket.socket()]', 'unclosed <socket', id='resource-warning'),
     ],
 )
+@pytest.mark.parametrize('process', [pytest.param((), id='without-xdist'), pytest.param(ON_WORKER, id='on-a-worker')])
 def test_what_outlives_its_test_is_reported_after_the_last_test_and_fails_nothing(
-    run_session: RunSession, held: str, reported: str
+    run_session: RunSession, held: str, reported: str, process: tuple[str, ...]
 ) -> None:
     result = run_session(
         LEAK
@@ -258,6 +260,7 @@ def test_clears_it():
     held.clear()
 """,
         *WITH_PLUGIN,
+        *process,
     )
     assert outcomes(result) == ['PASSED test_clears_it', 'PASSED test_fills_a_cache']
     assert result.ret == pytest.ExitCode.OK
@@ -321,7 +324,7 @@ def run_on_worker(run_session: RunSession) -> RunSession:
     """Like `run_session`, with the tests on a `pytest-xdist` worker."""
 
     def run(source: str) -> pytest.RunResult:
-        return run_session(source, *WITH_PLUGIN, '-p', 'xdist', '-n', '1')
+        return run_session(source, *WITH_PLUGIN, *ON_WORKER)
 
     return run
 
