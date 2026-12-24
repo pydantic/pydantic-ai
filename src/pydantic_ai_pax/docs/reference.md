@@ -4490,8 +4490,9 @@ snapshot count times its history. `pax sessions compact` stores those messages a
 as newer checkpoints do, and rewrites a run's earlier snapshots into deltas of later ones, keeping the
 newest and the newest completed checkpoint whole so older Pax builds still resume from them. It works
 while sessions keep running; run `VACUUM` afterwards to shrink the file.
-Pax builds before 0.81 can't read the compacted checkpoints, so outside `full` the agent asks before
-running it from its shell.
+Pax builds before 0.81 can't read the compacted checkpoints, and builds before 0.83 read a run's earlier
+checkpoints cut short (rewinding, forking at an earlier step and search see partial histories), so
+outside `full` the agent asks before running it from its shell.
 
 ### Forking a conversation: `/fork`
 
