@@ -562,7 +562,7 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                     yield e
             # The cases cover the event union, so the match never falls through.
             case ModelResponseRejectedEvent():  # pragma: no branch
-                async for e in self._end_rejected_response():
+                async for e in self._end_rejected_response(event):
                     yield e
 
     async def _finish_run(
@@ -836,13 +836,16 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         """
         record_exception(get_current_span(), error, include_content=False, escaped=False)
 
-    async def _end_rejected_response(self) -> AsyncIterator[EventT]:
+    async def _end_rejected_response(self, event: ModelResponseRejectedEvent) -> AsyncIterator[EventT]:
         """End the part a rejected response left open, answer its tool calls, and forget its final result.
 
         The end goes through `handle_event`, as the ends the model streams do, so what a protocol adds to those applies.
         The run won't execute the tool calls of a rejected response, so each gets a `'failed'` result, or a client
-        that runs its frontend tools would run them. A response cut short answered its calls at its end already.
+        that runs its frontend tools would run them. A response cut short answered its calls at its end already. As
+        at a response's end, the calls are taken by their final name and stamp first, so one whose name grew into a
+        `'private'` tool's gets neither its end nor a result.
         """
+        self._restamp_response_tool_calls(event.response)
         if (end := self._pop_open_part_end()) is not None:
             async for e in self.handle_event(end):
                 yield e

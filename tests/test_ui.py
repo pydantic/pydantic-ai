@@ -1297,6 +1297,44 @@ async def test_event_stream_response_end_withholds_a_call_whose_grown_name_is_pr
     )
 
 
+async def test_event_stream_rejected_response_withholds_a_call_whose_grown_name_is_private():
+    """A rejected response's call whose name grew into a `'private'` tool's gets neither its end nor a result.
+
+    As at a response's end, the rejection takes the calls by the final name and stamp its response carries. Another
+    call of the response is still answered. A model can't be made to split a tool name across deltas on demand, so the
+    events are built by hand.
+    """
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+    shown = ToolCallPart('lookup', {'q': 'x'}, tool_call_id='c2')
+    started = ToolCallPart('search', None, tool_call_id='c1')
+    grown = ToolCallPart('search_internal', '{"q": ', tool_call_id='c1', ui_visibility='private')
+
+    async def event_generator():
+        yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=shown)
+        yield PartEndEvent(index=0, part=shown)
+        yield PartStartEvent(index=1, part=started)
+        yield PartDeltaEvent(index=1, delta=ToolCallPartDelta(tool_name_delta='_internal', tool_call_id='c1'))
+        yield PartDeltaEvent(index=1, delta=ToolCallPartDelta(args_delta='{"q": ', tool_call_id='c1'))
+        yield ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[shown, grown]),
+            reason=RetryFeedbackPart(content='Try again.', retry=RetryInfo(cause='model_retry')),
+            run_step=1,
+            attempt=1,
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    assert "</tool-call name='lookup'>" in events
+    assert [event for event in events if event.startswith('<function-tool-result')] == [
+        "<function-tool-result name='lookup'>"
+        'The response was rejected, so the tool call was not executed.</function-tool-result>'
+    ]
+    assert not any('search' in event for event in events if event != "<tool-call name='search'>None")
+    assert '<rejected run_step=1 attempt=1 />' in events
+
+
 async def test_event_stream_ignores_a_stale_end_of_a_superseded_execution():
     """A late `'failed'` end from a durable execution that a retry superseded leaves the retry's tool call alone.
 
