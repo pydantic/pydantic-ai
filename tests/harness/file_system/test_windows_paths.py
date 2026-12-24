@@ -150,6 +150,17 @@ class TestFileSystemOnWindows:
             '[1 matching line in 1 file]\nsrc/app.py:4:def main():',
         ]
 
+    async def test_search_names_files_over_the_size_limit(self, drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The listings that name what `rg --max-filesize` skipped run without a shell too."""
+        monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 50)
+        (drive / 'project' / 'src' / 'large.py').write_text('def main():\n' + 'x' * 100)
+        tools = FileSystem[None](tools=['search_files'], content_hashes=False)
+        search = await call_tool([tools], 'search_files', {'pattern': 'def main'}, workspace=DriveBackend(drive))
+        assert search == (
+            '[1 matching line in 1 file]\nsrc/app.py:4:def main():\n'
+            '[1 files skipped (too large or unreadable): src/large.py]'
+        )
+
     async def test_search_without_ripgrep_walks_the_files(self, drive: Path) -> None:
         """There is no POSIX `grep` or `find` to fall back to, so the files are read instead."""
         backend = DriveBackend(drive, env={'PATH': str(drive / 'no-tools')})

@@ -39,7 +39,7 @@ from pydantic_ai_harness._events import event_ctx
 from pydantic_ai_harness._workspace import raise_tool_failure, supports_commands, workspace_path
 from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._changes import Change, count_lines, skip_lines, split_lines
-from pydantic_ai_harness.file_system._command_search import run_posix_search
+from pydantic_ai_harness.file_system._command_search import TOO_LARGE, run_posix_search
 from pydantic_ai_harness.file_system._content import (
     MAX_DECODE_PIXELS,
     MAX_MEDIA_BYTES,
@@ -71,7 +71,7 @@ from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS, cut_arou
 from pydantic_ai_harness.file_system._matching import glob_match, glob_parts, linear_time_search, matching_lines
 from pydantic_ai_harness.file_system._ripgrep import Record, RipgrepNotFoundError, Unreadable, run_ripgrep
 from pydantic_ai_harness.file_system._tool_kinds import FILE_SYSTEM_TOOL_KINDS
-from pydantic_ai_harness.file_system._workspace_search import SEARCH_TIMEOUT, realpath_snippet
+from pydantic_ai_harness.file_system._workspace_search import MAX_OUTPUT_BYTES, SEARCH_TIMEOUT, realpath_snippet
 
 _P = ParamSpec('_P')
 _R = TypeVar('_R')
@@ -97,7 +97,7 @@ FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NA
 """Every tool `FileSystem` can register, in registration order."""
 
 _MAX_SEARCH_FILE_BYTES = 10 << 20
-"""Avoid remote full-file downloads for large files during Python-side content searches."""
+"""Largest file `search_files` searches; larger ones are skipped and named in a note, whichever way it searches."""
 
 _MAX_READ_FILE_BYTES = 64 << 20
 """Largest file `read_file` and `file_info` read whole.
@@ -420,7 +420,6 @@ def _search_files_arguments(
     hidden_flag: list[str],
 ) -> list[str]:
     """The `rg` arguments of a `search_files` call, filtered by `--glob` unless `fnmatch` matches its glob instead."""
-    command_glob = include_glob.removeprefix(prefix + '/') if include_glob and prefix != '.' else include_glob
     return [
         '--line-number',
         '--with-filename',
@@ -430,12 +429,30 @@ def _search_files_arguments(
         '--max-columns',
         str(_MAX_MATCH_COLUMNS),
         '--max-columns-preview',
-        *(_ripgrep_glob(command_glob, hidden_flag) if command_glob and not fnmatch_only else hidden_flag),
+        '--max-filesize',
+        str(_MAX_SEARCH_FILE_BYTES),
+        *_search_files_filters(include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag),
         '--regexp',
         pattern,
         '--',
         *targets,
     ]
+
+
+def _search_files_filters(
+    include_glob: str | None, *, prefix: str, fnmatch_only: bool, hidden_flag: list[str]
+) -> list[str]:
+    """The `rg` arguments that choose which files a `search_files` call searches."""
+    command_glob = include_glob.removeprefix(prefix + '/') if include_glob and prefix != '.' else include_glob
+    return _ripgrep_glob(command_glob, hidden_flag) if command_glob and not fnmatch_only else hidden_flag
+
+
+def _skipped_note(skipped: list[str]) -> str:
+    """The note ending a `search_files` result that skipped files too large or unreadable, naming the first ten."""
+    return (
+        f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(skipped[:10])}'
+        f'{", ..." if len(skipped) > 10 else ""}]'
+    )
 
 
 def _grep_regex(pattern: str, *, ignore_case: bool, literal: bool) -> str:
@@ -1654,10 +1671,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             scope, ctx, resolved, pattern, hits, capped=capped, unit='matches', walk_cut=walk_cut
         )
         if skipped:
-            results.append(
-                f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(skipped[:10])}'
-                f'{", ..." if len(skipped) > 10 else ""}]'
-            )
+            results.append(_skipped_note(skipped))
         return _with_walk_notice(results, walk_cut, hidden_count)
 
     async def _files_to_search(
@@ -1741,10 +1755,15 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             # fill its output cap. They are targets, not a `--glob`, which would override ignore files.
             targets = [d for d in directories if await self._stat(scope, scope.paths.join(cwd, d)) is not None]
 
+        # Neither `rg --max-filesize` nor the POSIX search skips a file named outright, so it is skipped here.
+        named_too_large = not entry.is_dir and entry.size is not None and entry.size > _MAX_SEARCH_FILE_BYTES
+        too_large = [Record(path=target, text='')] if named_too_large else []
         try:
-            if scope.bounds.lacks_ripgrep:
+            if named_too_large:
+                hits, capped, unreadable = [], False, []
+            elif scope.bounds.lacks_ripgrep:
                 raise RipgrepNotFoundError
-            if not targets:  # None of the glob's directories exists.
+            elif not targets:  # None of the glob's directories exists.
                 hits, capped, unreadable = [], False, []
             else:
                 hits, capped, unreadable = await run_ripgrep(
@@ -1773,6 +1792,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     ),
                     prepare=prepare,
                 )
+                if entry.is_dir:
+                    filters = _search_files_filters(
+                        include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag
+                    )
+                    too_large = await self._ripgrep_too_large(scope, cwd, [*filters, '--', *targets])
         except RipgrepNotFoundError:
             _fall_back_from_ripgrep(scope)
             hits, capped, unreadable = await run_posix_search(
@@ -1782,6 +1806,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 explicit_file=not entry.is_dir,
                 pattern=pattern,
                 include_hidden=include_hidden,
+                max_file_bytes=_MAX_SEARCH_FILE_BYTES,
                 limit=self._max_search_results,
                 accept=functools.partial(
                     self._selected_match,
@@ -1795,10 +1820,60 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 ),
                 prepare=prepare,
             )
+            too_large = [Record(path=skip.path, text='') for skip in unreadable if skip.reason == TOO_LARGE]
+            unreadable = [skip for skip in unreadable if skip.reason != TOO_LARGE]
         results = await self._finish_content_search(
             scope, ctx, resolved, pattern, hits, capped=capped, unit='lines or search output byte limit'
         )
+        if skipped := await self._shown_paths(
+            scope,
+            cwd,
+            too_large,
+            # The same checks as a match in these files would have passed.
+            glob=include_glob if fnmatch_only or scope.bounds.lacks_ripgrep else None,
+            prefix=prefix,
+            include_hidden=include_hidden or (bool(hidden_flag) and not scope.bounds.lacks_ripgrep),
+        ):
+            results.append(_skipped_note(skipped))
         return self._with_unreadable(scope, cwd, results or ['No matches found.'], unreadable)
+
+    async def _shown_paths(
+        self, scope: _Scope, cwd: str, records: list[Record], *, glob: str | None, prefix: str, include_hidden: bool
+    ) -> list[str]:
+        """The paths of `records` that `glob`, the patterns and hidden-path rules let a search show."""
+        if not records:
+            return []
+        prepare, permitted = self._batch_authorizer(scope, cwd)
+        await prepare(records)
+        return [
+            path
+            for record in records
+            if _glob_selects(glob, prefix, record)
+            and permitted(record)
+            and (path := self._ripgrep_entry(scope, cwd, record, include_hidden=include_hidden)) is not None
+        ]
+
+    async def _ripgrep_too_large(self, scope: _Scope, cwd: str, arguments: list[str]) -> list[Record]:
+        """The files that `rg --max-filesize` left out of a `search_files` search with `arguments` as its filters.
+
+        `rg` does not name what it skips, so what it lists with those filters is compared with what it lists
+        under the limit too. Both listings are in the same order and cut at the same output cap, and the
+        second holds a subset of the first, so it holds every file under the limit that the first one does.
+        """
+        listing = ['--files', '--sort', 'path', *arguments]
+        every, _, _ = await run_ripgrep(
+            scope.workspace, listing, cwd=cwd, limit=MAX_OUTPUT_BYTES, listing=True, accept=lambda record: record
+        )
+        searched, _, _ = await run_ripgrep(
+            scope.workspace,
+            ['--max-filesize', str(_MAX_SEARCH_FILE_BYTES), *listing],
+            cwd=cwd,
+            limit=MAX_OUTPUT_BYTES,
+            listing=True,
+            accept=lambda record: record.path,
+        )
+        kept = set(searched)
+        return [record for record in every if record.path not in kept]
 
     async def _selected_match(
         self,

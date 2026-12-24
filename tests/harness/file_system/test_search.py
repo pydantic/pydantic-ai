@@ -681,3 +681,83 @@ async def test_a_glob_naming_a_hidden_directory_searches_it_with_rg(tmp_path: Pa
     assert await tools.search_files('needle', include_glob='.github/**/*.yml', workspace=workspace) == found
     assert await tools.grep('needle', glob='.github/**', workspace=workspace) == found
     assert await tools.list_files(glob='.github/**', workspace=workspace) == '.github/workflows/ci.yml'
+
+
+async def test_files_over_the_size_limit_are_skipped_and_named_on_every_search_path(
+    tmp_path: Path, no_rg_path: str, no_rg_git_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`rg` and the POSIX fallback leave a file over the size limit unsearched and name it, as the walker does."""
+    monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 50)
+    large = 'needle\n' + 'x' * 100
+    (tmp_path / 'small.txt').write_text('needle\n')
+    (tmp_path / 'large.txt').write_text(large)
+    # `find` reads a path that starts with `-` as an option unless it is spelled `./-dash.txt`.
+    (tmp_path / '-dash.txt').write_text(large)
+    (tmp_path / 'secret.txt').write_text(large)
+    (tmp_path / 'sub').mkdir()
+    (tmp_path / 'sub' / 'big.py').write_text(large)
+    tools = FileSystem[None](root_dir=tmp_path, denied_patterns=['secret.txt']).get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    workspaces = {
+        'rg': LocalWorkspaceBackend(tmp_path),
+        'posix': LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_path}),
+        'posix without git': LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_git_path}),
+        'walker': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
+    }
+    skipped = '[{} files skipped (too large or unreadable): {}]'.format
+    for name, workspace in workspaces.items():
+        # A file the patterns deny is not named.
+        assert await tools.search_files('needle', workspace=workspace) == (
+            f'{ONE}small.txt:1:needle\n{skipped(3, "-dash.txt, large.txt, sub/big.py")}'
+        ), name
+        assert await tools.search_files('needle', include_glob='*.txt', workspace=workspace) == (
+            f'{ONE}small.txt:1:needle\n{skipped(2, "-dash.txt, large.txt")}'
+        ), name
+        assert await tools.search_files('needle', include_glob='sub/*.py', workspace=workspace) == (
+            skipped(1, 'sub/big.py')
+        ), name
+        # A file named outright is skipped and named too.
+        assert await tools.search_files('needle', path='large.txt', workspace=workspace) == (
+            skipped(1, 'large.txt')
+        ), name
+        assert await tools.search_files('needle', path='small.txt', workspace=workspace) == (
+            f'{ONE}small.txt:1:needle'
+        ), name
+
+
+async def test_posix_search_reads_each_too_large_record(tmp_path: Path, no_rg_path: str) -> None:
+    """Each NUL-terminated record the search script writes for a file over the size limit is named once.
+
+    As in `test_posix_search_reads_each_unreadable_record`, the records are written to stderr here, so a file
+    name that holds the other record prefix can be shown to stay whole.
+    """
+    too_large = '__harness_posix_too_large='
+    unreadable = '__harness_posix_unreadable='
+
+    class Answering(LocalWorkspaceBackend):
+        """A local workspace whose search script answers with `stderr` and no output."""
+
+        async def run(
+            self,
+            command: WorkspaceCommand,
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            if isinstance(command, str) and too_large in command:
+                stderr = (
+                    f'{too_large}big.txt\0grep: a warning\0{too_large}odd{unreadable}name.txt\0'
+                    f'{unreadable}locked.txt\0__harness_posix_status=0\n'
+                )
+                return CommandResult(exit_code=0, stdout='', stderr=stderr)
+            return await super().run(command, shell=shell, env=env, timeout=timeout)
+
+    for name in ('big.txt', f'odd{unreadable}name.txt', 'locked.txt'):
+        (tmp_path / name).write_text('needle\n')
+    tools = FileSystem[None]().get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    assert await tools.search_files('needle', workspace=Answering(tmp_path, env={'PATH': no_rg_path})) == (
+        f'[2 files skipped (too large or unreadable): big.txt, odd{unreadable}name.txt]\n'
+        '[1 path could not be read (Permission denied): locked.txt]'
+    )
