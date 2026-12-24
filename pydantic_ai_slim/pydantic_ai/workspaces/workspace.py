@@ -358,9 +358,9 @@ class _ShellFilesystem(SupportsFilesystem):
     utility assumptions and the base64 transfer overhead used here to preserve arbitrary bytes.
 
     It needs a POSIX `sh` with `test` and `printf`, plus `base64`, `cp`, `dd`, `mv`, `rm`, `mkdir`,
-    `find` and `wc`, `head` and `tail` for `read_range`, and `readlink` for `realpath`. A path under a
-    directory the command cannot search reads as missing: `test -e` cannot tell a permission error from a
-    missing path.
+    `find` and `wc`, `tail` and a `head` with `-c` (which POSIX lacks) for `read_range`, and `readlink` for
+    `realpath`. A path under a directory the command cannot search reads as missing: `test -e` cannot tell a
+    permission error from a missing path.
     """
 
     def __init__(self, backend: SupportsCommands):
@@ -967,8 +967,8 @@ class Workspace(WorkspaceBackend):
         below 1, raises `ValueError`. Read one byte more than you accept to tell a file that is too large, in one
         call and even while the file grows.
 
-        Uses the backend's [`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange], else `tail` and `head` in
-        its POSIX shell, with one command per 64 KiB. Without either, or through a wrapper that overrides `read_bytes`
+        Uses the backend's [`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange], else `tail` and `head -c`
+        in its POSIX shell, with one command per 64 KiB. Without either, or through a wrapper that overrides `read_bytes`
         but not `read_range`, the whole file is read and only the part returned, so memory isn't bounded.
         """
         if offset < 0:

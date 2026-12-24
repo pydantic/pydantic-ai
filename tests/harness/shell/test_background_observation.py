@@ -44,7 +44,6 @@ from pydantic_ai_harness.shell import (
     ShellJobWatcher,
     ShellToolset,
 )
-from pydantic_ai_harness.shell._jobs import Job
 
 from ..._timeouts import READINESS_WAIT_TIMEOUT
 from .._recording_durability import RecordingDurability
@@ -90,6 +89,7 @@ class _WindowsWorkspaceBackend:
         self.loaded: list[int] = []
         """The size of each read."""
         self.sizes_known = True
+        self.status_after_stat: bytes | None = None
         self.liveness_at: list[int] = []
         """`status.json` reads so far at each liveness check."""
         self.status_reads = 0
@@ -107,6 +107,11 @@ class _WindowsWorkspaceBackend:
         return path.endswith('.gitignore')
 
     async def read_bytes(self, path: str) -> bytes:
+        data = self._data(path)
+        self.loaded.append(len(data))
+        return data
+
+    def _data(self, path: str) -> bytes:
         if path.endswith('status.json'):
             self.status_reads += 1
             return self.status
@@ -114,7 +119,7 @@ class _WindowsWorkspaceBackend:
         return self.started
 
     async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
-        data = (await self.read_bytes(path))[offset : offset + length]
+        data = self._data(path)[offset : offset + length]
         self.loaded.append(len(data))
         return data
 
@@ -126,6 +131,8 @@ class _WindowsWorkspaceBackend:
             raise FileNotFoundError(path)
         data = self.status if path.endswith('status.json') else self.started
         size = len(data or b'') if self.sizes_known else None
+        if self.status_after_stat is not None:
+            self.status = self.status_after_stat
         return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=size)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
@@ -149,28 +156,6 @@ class _WindowsWorkspaceBackend:
             self.liveness_at.append(self.status_reads)
             return CommandResult(stdout='', stderr='', exit_code=0 if self.alive else 1)
         return CommandResult(stdout='42 -\n', stderr='', exit_code=0)
-
-
-async def test_a_status_swapped_for_a_large_one_is_not_loaded(tmp_path: Path) -> None:
-    """A command can replace `status.json` at any time, so a size checked before the read bounds nothing."""
-    status = anyio.Path(tmp_path / 'status.json')
-    await status.write_text('{"pid": 1, "exit_code": null}')
-    loaded: list[int] = []
-
-    class SwappingBackend(LocalWorkspaceBackend):
-        async def stat(self, path: str) -> FileEntry:
-            entry = await super().stat(path)
-            await status.write_bytes(b' ' * 1024 * 1024)
-            return entry
-
-        async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
-            data = await super().read_range(path, offset=offset, length=length)
-            loaded.append(len(data))
-            return data
-
-    job = Job(workspace=Workspace(SwappingBackend(tmp_path)), directory=str(tmp_path), pid=1, pgid=None, combined=True)
-    assert await job.watched_status() == (True, None)
-    assert loaded == [4097]
 
 
 async def _wait_finished(job: BackgroundShellJob) -> int | None:
@@ -546,6 +531,12 @@ class TestShellBackgroundEvents:
             assert await job.status() == (True, None)
             assert backend.loaded == [4097]
             backend.sizes_known = True
+            # Nor does one swapped in after its size was checked load whole.
+            backend.loaded.clear()
+            backend.status, backend.status_after_stat = b'{"pid": 42, "exit_code": null}', status
+            assert await job.status() == (True, None)
+            assert backend.loaded == [4097]
+            backend.status_after_stat = None
         # Under the size cap, nesting deep enough to exhaust the parser on some Pythons still reads as running.
         backend.status = b'[' * 2000 + b']' * 2000
         assert await job.status() == (True, None)
