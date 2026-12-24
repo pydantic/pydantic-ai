@@ -1945,11 +1945,13 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
                 defs = fixture_manager.getfixturedefs(fixture_name, item)
                 if defs is not None:  # pragma: no branch
                     name2defs[fixture_name] = defs
-        # Insert at the front (matching autouse setup/teardown ordering) so tracked clients stay open
-        # while the test's own async fixtures tear down.
-        item.fixturenames.insert(0, 'close_httpx_clients')
+        # Insert right after `track_httpx_clients` (matching its former autouse position in this module) so
+        # `_finalize_this_tests_garbage` still tears down last and tracked clients stay open while the
+        # test's own async fixtures tear down.
+        insert_at = item.fixturenames.index('track_httpx_clients') + 1
+        item.fixturenames.insert(insert_at, 'close_httpx_clients')
         if 'anyio_backend' not in item.fixturenames:
-            item.fixturenames.insert(0, 'anyio_backend')
+            item.fixturenames.insert(insert_at, 'anyio_backend')
 
 
 @pytest.fixture

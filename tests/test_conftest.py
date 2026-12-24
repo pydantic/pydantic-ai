@@ -558,6 +558,9 @@ def test_sync_test_with_async_fixture_attaches_close_httpx_clients(
     assert _sample_async_fixture == 42
     assert 'close_httpx_clients' in request.node.fixturenames
     assert 'anyio_backend' in request.node.fixturenames
+    assert request.node.fixturenames.index('_finalize_this_tests_garbage') < request.node.fixturenames.index(
+        'close_httpx_clients'
+    )
     assert request.node.fixturenames.index('close_httpx_clients') < request.node.fixturenames.index(
         '_sample_async_fixture'
     )
