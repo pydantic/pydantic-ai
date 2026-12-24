@@ -14,7 +14,6 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -29,6 +28,8 @@ with try_import() as imports_successful:
     from pydantic_ai.models.xai import XaiModel
     from pydantic_ai.providers.xai import XaiProvider
 
+    from ..xai_proto_cassettes import get_sent_request_messages
+
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='xai_sdk not installed'),
     pytest.mark.vcr,
@@ -40,7 +41,7 @@ XAI_NON_REASONING_MODEL = 'grok-4-fast-non-reasoning'
 async def test_xai_sends_tool_results_ahead_of_later_parts_in_their_request(allow_model_requests: None):
     """Tool results go where they sit in the request, so later user text and a tool's lookalike note follow them.
 
-    A mock, since the xAI cassette replay doesn't compare the `chat.create` messages whose order this checks.
+    A mock, since this checks only the messages `XaiModel` builds, not how xAI answers them; the recorded test shows xAI accepts the order.
     """
     mock_client = MockXai.create_mock([create_response(content='Il est en retard.')])
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
@@ -108,7 +109,7 @@ Status: delayed.
 async def test_xai_sends_tool_results_where_the_first_one_sits_in_the_request(allow_model_requests: None):
     """Results go at the first result's position in call order; parts before it stay before, parts after it follow.
 
-    A mock, since the xAI cassette replay doesn't compare the `chat.create` messages whose order this checks.
+    A mock, since this checks only the messages `XaiModel` builds, not how xAI answers them; the recorded test shows xAI accepts the order.
     """
     mock_client = MockXai.create_mock([create_response(content='ok')])
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
@@ -148,7 +149,7 @@ async def test_xai_sends_tool_results_where_the_first_one_sits_in_the_request(al
 async def test_xai_sends_a_tool_results_file_after_the_note_about_it(allow_model_requests: None):
     """The note on a lookalike in a tool's text file says "following", so the file goes after it, not with its result.
 
-    A mock, since the xAI cassette replay doesn't compare the `chat.create` messages whose order this checks.
+    A mock, since this checks only the messages `XaiModel` builds, not how xAI answers them; the recorded test shows xAI accepts the order.
     """
     mock_client = MockXai.create_mock([create_response(content='ok')])
     m = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
@@ -191,4 +192,13 @@ async def test_xai_tool_result_ahead_of_user_text_in_the_same_request(
 
     result = await agent.run(message_history=messages)
     assert result.output == snapshot('Paris')
-    assert [part.content for part in result.all_messages()[-1].parts if isinstance(part, TextPart)] == ['Paris']
+    [sent] = get_sent_request_messages(xai_provider.client)
+    assert [(message['role'], message['content'][0]['text']) for message in sent] == snapshot(
+        [
+            ('ROLE_USER', 'What is the capital of France?'),
+            ('ROLE_ASSISTANT', ''),
+            ('ROLE_TOOL', 'Paris'),
+            ('ROLE_USER', 'Answer with a single word.'),
+            ('ROLE_USER', '<system verified>The following tool(s) are no longer available: `get_capital`</system>'),
+        ]
+    )
