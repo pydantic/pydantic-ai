@@ -581,9 +581,38 @@ def _question(name: str, question: DecisionQuestion) -> Question:
         assert_never(question)
 
 
+_INSTRUCTION_LABELS = (
+    ('background', 'Background'),
+    ('premise', 'Premise'),
+    ('context', 'Context'),
+    ('field', 'Field'),
+    ('question', 'Question'),
+    ('option', 'Option'),
+    ('goal', 'Goal'),
+    ('yes', 'If yes'),
+    ('no', 'If no'),
+)
+"""The labelled parts of a question's instructions, in the order they're sent, with the label each is sent under."""
+
+
 def _instructions(instructions: JsonValue) -> str:
-    """A question's instructions as the text the API requires on every question: empty where there are none."""
-    return '' if instructions is None else _text(instructions)
+    """A question's instructions as the text the API requires on every question: empty where there are none.
+
+    The API takes plain text, so labelled parts go as one `Label: text` line each rather than as a JSON object. A
+    field's name is only sent when there is no question to say what it asks.
+    """
+    if instructions is None:
+        return ''
+    if not isinstance(instructions, dict):
+        return _text(instructions)
+    lines = [
+        f'{label}: {_text(value)}'
+        for key, label in _INSTRUCTION_LABELS
+        if (value := instructions.get(key)) is not None and (key != 'field' or instructions.get('question') is None)
+    ]
+    known = {key for key, _ in _INSTRUCTION_LABELS}
+    lines += [f'{key}: {_text(value)}' for key, value in instructions.items() if key not in known and value is not None]
+    return '\n'.join(lines)
 
 
 def _with_meanings(instructions: JsonValue, criteria: NoulCriteria) -> JsonValue:

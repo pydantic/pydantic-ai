@@ -345,12 +345,18 @@ async def test_output_type(
                 {
                     'type': 'predicate',
                     'name': 'urgent',
-                    'instructions': '{"field": "urgent", "question": "Does this need a reply within the hour?", "goal": "Triage a support ticket."}',
+                    'instructions': """\
+Question: Does this need a reply within the hour?
+Goal: Triage a support ticket.\
+""",
                 },
                 {
                     'type': 'choice',
                     'name': 'area',
-                    'instructions': '{"field": "area", "question": "Which team owns it?", "goal": "Triage a support ticket."}',
+                    'instructions': """\
+Question: Which team owns it?
+Goal: Triage a support ticket.\
+""",
                     'choices': [{'value': 'billing'}, {'value': 'bug'}],
                 },
             ],
@@ -387,12 +393,20 @@ async def test_yes_no_meanings_and_rubric(
             {
                 'type': 'predicate',
                 'name': 'refund',
-                'instructions': '{"field": "refund", "question": "Do they want a refund?", "goal": "Read the customer\'s mood.", "yes": "They ask for their money back.", "no": "They do not."}',
+                'instructions': """\
+Question: Do they want a refund?
+Goal: Read the customer's mood.
+If yes: They ask for their money back.
+If no: They do not.\
+""",
             },
             {
                 'type': 'score',
                 'name': 'frustration',
-                'instructions': '{"field": "frustration", "question": "How frustrated is the customer?", "goal": "Read the customer\'s mood."}',
+                'instructions': """\
+Question: How frustrated is the customer?
+Goal: Read the customer's mood.\
+""",
                 'levels': [
                     {'label': '0', 'description': 'Calm'},
                     {'label': '1', 'description': 'Frustrated'},
@@ -436,13 +450,20 @@ async def test_enum_and_nested_fields(
             {
                 'type': 'choice',
                 'name': 'team',
-                'instructions': '{"field": "team", "question": "Which team owns it?", "goal": "Assign a support ticket."}',
+                'instructions': """\
+Question: Which team owns it?
+Goal: Assign a support ticket.\
+""",
                 'choices': [{'value': 'billing'}, {'value': 'bug'}],
             },
             {
                 'type': 'predicate',
                 'name': 'customer.vip',
-                'instructions': '{"field": "customer.vip", "context": ["customer: Who is writing in."], "question": "Are they on an enterprise plan?", "goal": "Assign a support ticket."}',
+                'instructions': """\
+Context: ["customer: Who is writing in."]
+Question: Are they on an enterprise plan?
+Goal: Assign a support ticket.\
+""",
             },
         ]
     )
@@ -490,12 +511,18 @@ async def test_conversation_and_route(
                 {
                     'type': 'predicate',
                     'name': 'Ticket.urgent',
-                    'instructions': '{"field": "urgent", "premise": "If the user\'s request calls for Ticket: Triage a support ticket.", "question": "Does this need a reply within the hour?"}',
+                    'instructions': """\
+Premise: If the user's request calls for Ticket: Triage a support ticket.
+Question: Does this need a reply within the hour?\
+""",
                 },
                 {
                     'type': 'choice',
                     'name': 'Ticket.area',
-                    'instructions': '{"field": "area", "premise": "If the user\'s request calls for Ticket: Triage a support ticket.", "question": "Which team owns it?"}',
+                    'instructions': """\
+Premise: If the user's request calls for Ticket: Triage a support ticket.
+Question: Which team owns it?\
+""",
                     'choices': [{'value': 'billing'}, {'value': 'bug'}],
                 },
                 {
@@ -637,7 +664,10 @@ async def test_unmarked_levels_over_the_limit_are_a_pick_one(
             {
                 'type': 'choice',
                 'name': 'severity',
-                'instructions': '{"field": "severity", "question": "How severe is the problem?", "goal": "Rate a support ticket."}',
+                'instructions': """\
+Question: How severe is the problem?
+Goal: Rate a support ticket.\
+""",
                 'choices': [
                     {'value': '0', 'description': '0 of 10'},
                     {'value': '1', 'description': '1 of 10'},
@@ -871,14 +901,22 @@ async def test_output_enum_over_choice_limit_is_refused(allow_model_requests: No
             {
                 'type': 'predicate',
                 'name': 'q',
-                'instructions': '{"question": "Is this urgent?", "yes": "Today — before noon."}',
+                'instructions': """\
+Question: Is this urgent?
+If yes: Today — before noon.\
+""",
             },
             id='text and yes',
         ),
         pytest.param(
             NoulQuestion(criteria=NoulCriteria(false='Not today.')),
-            {'type': 'predicate', 'name': 'q', 'instructions': '{"no": "Not today."}'},
+            {'type': 'predicate', 'name': 'q', 'instructions': 'If no: Not today.'},
             id='only no',
+        ),
+        pytest.param(
+            NoulQuestion(instructions={'field': 'urgent', 'team': 'Support'}),
+            {'type': 'predicate', 'name': 'q', 'instructions': 'Field: urgent\nteam: Support'},
+            id='field without a question, and an unlabelled part',
         ),
         pytest.param(NoulQuestion(), {'type': 'predicate', 'name': 'q', 'instructions': ''}, id='nothing'),
         pytest.param(
@@ -1444,7 +1482,7 @@ async def test_images_from_assistant_and_tool_returns_keep_their_labels_and_orde
                 {
                     'type': 'predicate',
                     'name': 'value',
-                    'instructions': '{"field": "value", "question": "Does the input include an image?"}',
+                    'instructions': 'Question: Does the input include an image?',
                 }
             ],
         }
@@ -1768,12 +1806,18 @@ async def test_image_is_prepared_once_for_route_then_fill(allow_model_requests: 
                     {
                         'type': 'predicate',
                         'name': 'urgent',
-                        'instructions': '{"field": "urgent", "premise": "If the user\'s request calls for Ticket: Triage a support ticket.", "question": "Does this need a reply within the hour?"}',
+                        'instructions': """\
+Premise: If the user's request calls for Ticket: Triage a support ticket.
+Question: Does this need a reply within the hour?\
+""",
                     },
                     {
                         'type': 'choice',
                         'name': 'area',
-                        'instructions': '{"field": "area", "premise": "If the user\'s request calls for Ticket: Triage a support ticket.", "question": "Which team owns it?"}',
+                        'instructions': """\
+Premise: If the user's request calls for Ticket: Triage a support ticket.
+Question: Which team owns it?\
+""",
                         'choices': [{'value': 'billing'}, {'value': 'bug'}],
                     },
                 ],
@@ -2133,7 +2177,10 @@ async def test_overfull_speculation_picks_then_fills_under_question_limit(allow_
                     {
                         'type': 'choice',
                         'name': 'route',
-                        'instructions': '{"question": "Which of these does this call for?", "background": "Choose an action for this request."}',
+                        'instructions': """\
+Background: Choose an action for this request.
+Question: Which of these does this call for?\
+""",
                         'choices': [
                             {'value': 'Approve', 'description': 'Approve this request.'},
                             {'value': 'Notify', 'description': 'Notify the owner.'},
@@ -2160,7 +2207,11 @@ async def test_overfull_speculation_picks_then_fills_under_question_limit(allow_
                     {
                         'type': 'predicate',
                         'name': 'approved',
-                        'instructions': '{"field": "approved", "premise": "If the user\'s request calls for Approve: Approve this request.", "question": "Can this be approved?", "background": "Choose an action for this request."}',
+                        'instructions': """\
+Background: Choose an action for this request.
+Premise: If the user's request calls for Approve: Approve this request.
+Question: Can this be approved?\
+""",
                     }
                 ],
             },
