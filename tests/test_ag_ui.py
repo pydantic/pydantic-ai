@@ -13091,8 +13091,8 @@ def _resume_input(*resume: ResumeEntry) -> RunAgentInput:
 
     The history matters twice over: without a proposed call the run would emit a `RUN_ERROR`
     about resolving tool results against an empty history, and a call left unresolved by the
-    `resume[]` set would be stripped as a dangling tail with a warning — either way a test
-    asserting on `RUN_ERROR` would pass (or fail) for the wrong reason.
+    `resume[]` set would end the run with a `RUN_ERROR` about the unanswered call — either way a
+    test asserting on `RUN_ERROR` would pass (or fail) for the wrong reason.
     """
     return create_input(
         UserMessage(id='m1', content='clean up'),
@@ -13218,6 +13218,197 @@ async def test_resume_unmatched_prefixed_id_fails_the_whole_run() -> None:
     assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
     assert 'Tool call results need to be provided for all deferred tool calls' in events[-1]['message']
     assert executed == [], 'the run must fail before the sibling approval executes its tool'
+
+
+@pytestmark_interrupts
+async def test_resume_leaving_a_pending_call_unanswered_fails_the_whole_run() -> None:
+    """A `resume[]` that answers only some pending calls ends the run with a `RUN_ERROR`.
+
+    The AG-UI spec requires a `resume` to address every open interrupt. Without the check, the client-held
+    history's unanswered call would be stripped as a dangling tail and the interrupt silently dropped,
+    while the answered sibling still ran.
+    """
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:  # pragma: no cover
+        # Body never runs: the run errors before the agent resumes.
+        executed.append(path)
+        return f'deleted {path}'
+
+    answered = ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload={'approved': True})
+    run_input = _resume_input(answered, ResumeEntry(interrupt_id='int-tc-002', status='resolved', payload={}))
+    # The helper adds a history tool call per entry, so dropping the second entry afterwards leaves its call pending.
+    run_input.resume = [answered]
+
+    events = await _collect_adapter_events(agent, run_input)
+
+    assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
+    assert events[-1]['message'] == snapshot(
+        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. A `resume` has to provide a result "
+        'for every pending tool call the previous run ended with; partial resumes are not supported.'
+    )
+    assert executed == [], 'the run must fail before the answered sibling executes its tool'
+
+
+def _mixed_approval_and_deferred_agent() -> tuple[Agent[None, str | DeferredToolRequests], list[str], list[str]]:
+    """An agent whose turn ends with one approval-gated call and one `CallDeferred` call, and what ran."""
+    executed_delete: list[str] = []
+    executed_refresh: list[str] = []
+
+    agent = Agent(model=TestModel(), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        executed_delete.append(path)
+        return f'deleted {path}'
+
+    @agent.tool_plain
+    def refresh_cache(key: str) -> str:
+        executed_refresh.append(key)
+        raise CallDeferred
+
+    return agent, executed_delete, executed_refresh
+
+
+def _mixed_approval_and_deferred_input(*, deferred_tool_message: bool = False) -> RunAgentInput:
+    """A resume turn answering the `delete_file` approval beside a pending `refresh_cache` deferred call."""
+    messages: list[Message] = [
+        UserMessage(id='m1', content='clean up'),
+        AssistantMessage(
+            id='m2',
+            tool_calls=[
+                ToolCall(
+                    id='tc-001',
+                    type='function',
+                    function=FunctionCall(name='delete_file', arguments='{"path": ".env"}'),
+                ),
+                ToolCall(
+                    id='tc-002',
+                    type='function',
+                    function=FunctionCall(name='refresh_cache', arguments='{"key": "prod"}'),
+                ),
+            ],
+        ),
+    ]
+    if deferred_tool_message:
+        messages.append(ToolMessage(id='m3', tool_call_id='tc-002', content='cached'))
+    return create_input(
+        *messages,
+        resume=[ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload={'approved': True})],
+    )
+
+
+@pytestmark_interrupts
+async def test_resume_leaving_a_deferred_call_unanswered_fails_the_whole_run() -> None:
+    """A deferred call left open beside answered approvals ends the run, like an unanswered approval."""
+    agent, executed_delete, executed_refresh = _mixed_approval_and_deferred_agent()
+
+    events = await _collect_adapter_events(agent, _mixed_approval_and_deferred_input())
+
+    assert [e['type'] for e in events] == snapshot(['RUN_STARTED', 'RUN_ERROR'])
+    assert events[-1]['message'] == snapshot(
+        "`resume` leaves 1 pending tool call(s) without a result: 'tc-002'. A `resume` has to provide a result "
+        'for every pending tool call the previous run ended with; partial resumes are not supported.'
+    )
+    assert executed_delete == [], 'the run must fail before the answered approval executes its tool'
+    assert executed_refresh == []
+
+
+@pytestmark_interrupts
+async def test_resume_with_the_deferred_result_as_a_tool_message_resumes_the_run() -> None:
+    """A tool message answering the deferred call supplies its result, so the mixed turn resumes."""
+    agent, executed_delete, executed_refresh = _mixed_approval_and_deferred_agent()
+
+    events = await _collect_adapter_events(agent, _mixed_approval_and_deferred_input(deferred_tool_message=True))
+
+    assert 'RUN_ERROR' not in [e['type'] for e in events]
+    assert executed_delete == ['.env']
+    assert executed_refresh == [], 'the deferred call is answered by its tool message, not executed again'
+
+
+@pytestmark_interrupts
+async def test_resume_with_the_deferred_result_supplied_by_the_application_resumes_the_run() -> None:
+    """`deferred_tool_results` passed to the run supplies the deferred call's result, so the mixed turn resumes.
+
+    The check has to see this final result: at the point the `resume` is translated the application's
+    calls are not known yet, and checking there would fail this fully answered turn.
+    """
+    agent, executed_delete, executed_refresh = _mixed_approval_and_deferred_agent()
+    deferred = DeferredToolResults(approvals={'tc-001': True}, calls={'tc-002': 'cached'})
+
+    events = await _collect_adapter_events(agent, _mixed_approval_and_deferred_input(), deferred_tool_results=deferred)
+
+    assert 'RUN_ERROR' not in [e['type'] for e in events]
+    assert executed_delete == ['.env']
+    assert executed_refresh == [], 'the deferred call is answered by the supplied result, not executed again'
+
+
+@pytestmark_interrupts
+async def test_resume_answering_every_interrupt_beside_an_unanswered_frontend_call_resumes_the_run() -> None:
+    """A frontend tool's call is answered by a tool message, not an interrupt, so `resume[]` doesn't have to answer it."""
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(call_tools=[]), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:
+        executed.append(path)
+        return f'deleted {path}'
+
+    run_input = _resume_input(ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload={'approved': True}))
+    assistant = run_input.messages[-1]
+    assert isinstance(assistant, AssistantMessage) and assistant.tool_calls is not None
+    assistant.tool_calls.append(
+        ToolCall(id='tc-002', type='function', function=FunctionCall(name='get_weather', arguments='{}'))
+    )
+    run_input.tools = [get_weather()]
+
+    with pytest.warns(UserWarning, match=r"unresolved tool call\(s\) \['get_weather'\], which were stripped"):
+        events = await _collect_adapter_events(agent, run_input)
+
+    assert 'RUN_ERROR' not in [e['type'] for e in events]
+    assert executed == ['.env']
+
+
+@pytestmark_interrupts
+async def test_no_resume_strips_unanswered_calls_as_before() -> None:
+    """Without a `resume`, unresolved tail calls are stripped with a warning and the run continues."""
+    executed: list[str] = []
+
+    agent = Agent(model=TestModel(call_tools=[]), output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete_file(path: str) -> str:  # pragma: no cover
+        executed.append(path)
+        return f'deleted {path}'
+
+    run_input = create_input(
+        UserMessage(id='m1', content='clean up'),
+        AssistantMessage(
+            id='m2',
+            tool_calls=[
+                ToolCall(
+                    id='tc-001',
+                    type='function',
+                    function=FunctionCall(name='delete_file', arguments='{"path": ".env"}'),
+                ),
+                ToolCall(
+                    id='tc-002',
+                    type='function',
+                    function=FunctionCall(name='delete_file', arguments='{"path": "a.txt"}'),
+                ),
+            ],
+        ),
+    )
+
+    with pytest.warns(UserWarning, match=r"unresolved tool call\(s\) \['delete_file'\], which were stripped"):
+        events = await _collect_adapter_events(agent, run_input)
+
+    assert 'RUN_ERROR' not in [e['type'] for e in events]
+    assert executed == []
 
 
 def _repeated_resume_input(*payloads: dict[str, Any]) -> RunAgentInput:
@@ -14993,6 +15184,55 @@ async def test_server_message_history_resume_interrupt():
     assert conversation_view(requests[-1]) == snapshot(
         ['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt']
     )
+
+
+@pytestmark_interrupts
+async def test_server_message_history_rejects_a_resume_leaving_a_call_unanswered():
+    """With the history on the server, the agent rejects a `resume[]` that leaves a pending call unanswered."""
+    agent, _, deleted = server_history_agent()
+    stored: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='delete a.txt and b.txt')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart('delete_file', {'path': 'a.txt'}, tool_call_id='del-1'),
+                ToolCallPart('delete_file', {'path': 'b.txt'}, tool_call_id='del-2'),
+            ]
+        ),
+    ]
+
+    adapter = AGUIAdapter(agent, create_input(resume=_approve('del-1')), manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+
+    assert deleted == []
+    errors = [event.message for event in events if isinstance(event, RunErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].startswith('Tool call results need to be provided for all deferred tool calls.')
+
+
+@pytestmark_interrupts
+async def test_server_message_history_resume_with_the_deferred_result_already_stored_resumes_the_run():
+    """A stored history that already answers the deferred call lets a mixed turn resume on its approval."""
+    agent, executed_delete, executed_refresh = _mixed_approval_and_deferred_agent()
+    stored: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='clean up')]),
+        ModelResponse(
+            parts=[
+                ToolCallPart('delete_file', {'path': '.env'}, tool_call_id='tc-001'),
+                ToolCallPart('refresh_cache', {'key': 'prod'}, tool_call_id='tc-002'),
+            ]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name='refresh_cache', content='cached', tool_call_id='tc-002')]),
+    ]
+    run_input = create_input(
+        resume=[ResumeEntry(interrupt_id='int-tc-001', status='resolved', payload={'approved': True})]
+    )
+
+    adapter = AGUIAdapter(agent, run_input, manage_message_history='server')
+    events = [event async for event in adapter.run_stream(message_history=stored)]
+
+    assert not any(isinstance(event, RunErrorEvent) for event in events)
+    assert executed_delete == ['.env']
+    assert executed_refresh == [], 'the deferred call is answered by the stored result, not executed again'
 
 
 def _delete_call(tool_call_id: str, path: str) -> ToolCall:
