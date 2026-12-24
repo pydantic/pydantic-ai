@@ -1576,13 +1576,12 @@ def _keep_capability_loads(
     compaction dropped are stated after it: the step's own were recorded before the attempt compacted, so the request
     would otherwise go without them (#16742).
     """
-    host_only = host_only_capability_ids(run_context.capabilities)
     messages = keep_loaded_state(
         original,
         compacted,
         kept_from=kept_from,
         deferred_ids=deferred_capability_ids(run_context),
-        host_only=host_only,
+        host_only=host_only_capability_ids(run_context.capabilities),
     )
     messages = keep_lowered_instructions(original, messages, kept_from=kept_from)
     messages = keep_surviving_parts(original, messages, kept_from=kept_from, run_id=run_context.run_id)
@@ -1593,7 +1592,7 @@ def _keep_capability_loads(
             len(compacted),
         )
         kept_from = kept_from + inserted if index <= kept_from else index + inserted
-    return restate_loaded_instructions(original, messages, host_only=host_only), kept_from
+    return restate_loaded_instructions(original, messages), kept_from
 
 
 def _can_serve(root: AbstractCapability[Any], ctx: RunContext[Any], requested: RequestedCompaction) -> bool:
@@ -6244,6 +6243,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             loaded_parts,
             recording_targets,
             history=ctx.state.message_history,
+            # This also skips withdrawing the block of a capability that isn't deferred itself but sits in deferred
+            # groups that are all host-only, when a stale `load_capability` exchange named its own id: a compaction
+            # can then state that block again. Acceptable: uncompacted, the block was in history all along, and the
+            # loader never answered such an id as a load, so no history a run recorded holds that exchange.
             keep_without_parts={
                 capability_id
                 for capability_id, capability in ctx.deps.capabilities.items()

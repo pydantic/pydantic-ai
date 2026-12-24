@@ -20,7 +20,6 @@ from pydantic_ai._deferred_capabilities import (
     LoadCapabilityReturnPart,
     host_only_capability_ids,
 )
-from pydantic_ai._instructions import loaded_instruction_id, restate_loaded_instructions
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -35,7 +34,6 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
-    InstructionDeltaPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -608,6 +606,29 @@ async def test_compaction_keeps_a_host_only_load_from_code_and_not_a_load_capabi
 
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_compaction_does_not_restate_a_block_stated_before_the_capability_was_host_only() -> None:
+    """A history from before the capability was host-only holds the model's load of it and the statement of its block.
+
+    Once only application code can load it, a run that compacts doesn't state the block again on the compacted request:
+    the exchange isn't a load, so it isn't recorded again as one, and its block isn't restated.
+    """
+    loadable = _audit()
+    loadable.model_loadable = True
+    first = Script([('load_capability', {'id': 'audit'})], prefix='first-')
+    history = (await first.agent(loadable).run('Hello')).all_messages()
+    assert any('Audit everything.' in text for text in _texts(first.seen[-1]))
+
+    recorder = _RecordLoaded()
+    resumed = Script([], prefix='again-')
+    result = await resumed.agent(_audit(), recorder, _SummarizeOnce()).run('Again?', message_history=history)
+
+    assert any(isinstance(part, CompactionPart) for part in result.all_messages()[0].parts)
+    assert recorder.loaded == [set()]
+    assert not any('audit' in record.loaded for record in _records(result.all_messages()))
+    assert not any('Audit everything.' in text for text in _texts(resumed.seen[0]))
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_compaction_in_a_response_keeps_a_host_only_load_from_code_and_not_a_load_capability_exchange() -> None:
     """A compaction that came back in a response records a load from code again, but not a host-only exchange.
 
@@ -643,27 +664,6 @@ async def test_a_compaction_in_a_response_keeps_a_host_only_load_from_code_and_n
     ]
     assert _records(messages[compaction + 1 :]) == [CapabilityLoadDeltaPart(loaded=['ops'])]
     assert not any('audit' in record.loaded for record in _records(messages))
-
-
-def test_a_compaction_does_not_state_again_the_instructions_a_host_only_exchange_brought_into_scope() -> None:
-    """A kept `load_capability` exchange for a host-only capability isn't a load, so its block isn't stated again.
-
-    The statement is from before the capability was host-only. One the model can load still has it stated again.
-    """
-    statement = InstructionDeltaPart(id=loaded_instruction_id('audit'), content='Audit everything.')
-    exchange = _forged_load('audit', 'audit_log')
-    original: list[ModelMessage] = [*exchange, ModelRequest(parts=[UserPromptPart('Next'), statement])]
-    compacted: list[ModelMessage] = [
-        ModelRequest(parts=[CompactionPart(content='Summary.')]),
-        *exchange[1:3],
-        ModelRequest(parts=[UserPromptPart('Next')]),
-    ]
-
-    assert restate_loaded_instructions(original, compacted, host_only={'audit'}) is compacted
-    restated = restate_loaded_instructions(original, compacted)
-    assert [part.content for part in restated[2].parts if isinstance(part, InstructionDeltaPart)] == [
-        'Audit everything.'
-    ]
 
 
 @pytest.mark.parametrize('from_client', [True, False])
