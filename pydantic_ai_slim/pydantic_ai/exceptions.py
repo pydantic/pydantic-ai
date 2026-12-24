@@ -76,6 +76,7 @@ __all__ = (
     'OutputRetriesExceeded',
     'OutputTokenLimitExceeded',
     'IncompleteToolCall',
+    'ReasoningDeadlineExceeded',
     'MessageHistoryMutatedWarning',
     'UnsupportedSettingWarning',
     'DeprecatedModelWarning',
@@ -1699,6 +1700,15 @@ class OutputTokenLimitExceeded(UnexpectedModelBehavior):
 
 class IncompleteToolCall(OutputTokenLimitExceeded):
     """Error raised when a model stops due to token limit while emitting a tool call."""
+
+
+class ReasoningDeadlineExceeded(OutputTokenLimitExceeded):
+    """Raised when a turn's reasoning deadline passed before the model generated any output.
+
+    The deadline is the
+    [`openai_reasoning_deadline`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_reasoning_deadline]
+    model setting. The agent doesn't re-prompt the model, as that would start a new turn with a new deadline.
+    """
 
 
 class MessageHistoryMutatedWarning(Warning):
