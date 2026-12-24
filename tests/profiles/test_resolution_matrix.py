@@ -4940,7 +4940,7 @@ def test_alibaba_qwen():
         ),
     ],
 )
-def test_alibaba_hybrid_qwen_thinking(model_name: str, by_default: bool, expected: Any):
+def test_alibaba_hybrid_qwen_thinking(model_name: str, by_default: bool, expected: dict[str, Any]):
     """Hybrid DashScope models switch thinking with `enable_thinking`; the docs list which ones can think:
     https://www.alibabacloud.com/help/en/model-studio/deep-thinking."""
     profile = AlibabaProvider.model_profile(model_name)
