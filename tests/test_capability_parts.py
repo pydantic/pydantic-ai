@@ -1198,6 +1198,20 @@ def test_unknown_kind_round_trips_and_renders_the_same() -> None:
     )
 
 
+def test_an_unknown_kind_dumps_the_bytes_it_was_stored_as() -> None:
+    """A part loaded as unknown dumps its fields in the order its kind's class wrote them, so its JSON is unchanged.
+
+    Hashes of stored history, such as `SqliteStepStore`'s and conversation search's keys, then don't depend on whether
+    the process imported the kind.
+    """
+    stored = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[report(attempt=2)])])
+    elsewhere = stored.replace(b'"test_parts.task_report"', b'"elsewhere.task_report"')
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.task_report'"):
+        loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
+    assert isinstance(loaded[0].parts[0], UnknownCapabilityPart)
+    assert ModelMessagesTypeAdapter.dump_json(loaded) == elsewhere
+
+
 def test_stored_part_declaring_a_frame_identity_attribute_loads_and_the_framework_identity_wins() -> None:
     """A part saved before `kind` and `capability` were reserved, by a kind that declared one, still loads.
 
