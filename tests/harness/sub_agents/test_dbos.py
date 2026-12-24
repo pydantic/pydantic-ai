@@ -66,11 +66,11 @@ pytestmark = [
 ]
 
 
-@pytest.fixture
-def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
+@pytest.fixture(scope='module')
+def dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
         'name': 'subagents_dynamic',
-        'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
+        'system_database_url': f'sqlite:///{tmp_path_factory.mktemp("dbos") / "dbos.sqlite"}',
     }
     instance = launch_dbos(config)
     try:
