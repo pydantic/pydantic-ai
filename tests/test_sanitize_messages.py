@@ -2096,6 +2096,21 @@ POLICY: dict[type, Fields | Dropped] = {
                 "Data for the application, not sent to the model. Harness's `SummarizingCompaction` marks its "
                 'summaries here; the summary itself is client content, kept as `content` says.'
             ),
+            'own_model': Rewrite(
+                'reset',
+                'Only the server knows which model wrote a summary, so a client could forge it. Reset to `False`, '
+                'the default, until a note reads it.',
+                (
+                    Sentinel(
+                        before=[_request(CompactionPart('Summary.', own_model=True)), _LAST],
+                        after=[_request(CompactionPart('Summary.')), _LAST],
+                    ),
+                    Sentinel(
+                        before=[_response(CompactionPart('Summary.', own_model=True)), _LAST],
+                        after=[_response(CompactionPart('Summary.')), _LAST],
+                    ),
+                ),
+            ),
             'part_kind': _KIND,
         }
     ),

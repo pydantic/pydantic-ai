@@ -4779,8 +4779,9 @@ class CompactionPart:
     A summary the application or a capability wrote, such as Pydantic AI Harness's
     `SummarizingCompaction`, lives in a [`ModelRequest`][pydantic_ai.messages.ModelRequest] instead,
     with no `provider_name`, `id` or `provider_details`. The assistant continuing the conversation
-    didn't write it, so every provider model sends its `content` as data from the summarization
-    model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
+    didn't write it (or wrote it earlier, as with `InContextCompaction`, which
+    [`own_model`][pydantic_ai.messages.CompactionPart.own_model] records), so every provider model sends its
+    `content` as data from the summarization model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
     followed by a note in the application's voice saying the earlier conversation was compacted and
     the summary stands in for it. A `FunctionModel` receives the part itself, a `DecisionModel`
     passes it on as a summary entry, and realtime sessions send it as user text.
@@ -4851,6 +4852,16 @@ class CompactionPart:
     Pydantic AI Harness's `SummarizingCompaction` marks the summaries it writes here.
     """
 
+    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
+    """Whether the model continuing this conversation wrote the summary, as Pydantic AI Harness's
+    `InContextCompaction` has it do, rather than a separate summarization model.
+
+    Carried to [`source`][pydantic_ai.messages.CompactionPart.source] as
+    [`ModelSource.own_model`][pydantic_ai.messages.ModelSource.own_model]; the summary's authority stays `'none'`
+    either way. Left out of the serialized part when `False`, so stored histories that don't set it serialize as
+    before.
+    """
+
     part_kind: Literal['compaction'] = 'compaction'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -4874,16 +4885,17 @@ class CompactionPart:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
         # `encrypted_content` and `kind` were fields.
-        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', 'own_model': False, **state})
         self.__post_init__()
 
     @property
     def source(self) -> CapabilityPartSource:
         """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
 
-        A summary another model wrote of what it replaces.
+        A summary a model wrote of what it replaces: the conversation's own model when
+        [`own_model`][pydantic_ai.messages.CompactionPart.own_model] is set.
         """
-        return ModelSource('summarization model')
+        return ModelSource('summarization model', own_model=self.own_model)
 
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
@@ -5729,12 +5741,21 @@ class UserSource:
 
 @dataclass(frozen=True)
 class ModelSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, or the conversation's own model earlier ([`own_model`][pydantic_ai.messages.ModelSource.own_model]), such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
 
     author: str
     """The model's role, as the notes about its text name it, such as `'trajectory judge'`: "the trajectory judge"."""
 
     _: KW_ONLY
+
+    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
+    """Whether the model continuing this conversation wrote the content earlier, such as a summary it wrote of its
+    own history, rather than a separate model.
+
+    It records who wrote the text and doesn't change its authority, which stays `'none'`. Notes don't use it yet:
+    they name `author` either way. Left out of the serialized source when `False`, so stored histories that don't set
+    it serialize as before.
+    """
 
     source_kind: Literal['model'] = 'model'
     """Source type identifier, used as a discriminator."""
@@ -8581,6 +8602,8 @@ def sanitize_messages(
       carry the leading [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s: they are
       re-sent to the model even where the provider's own compaction state would normally let them
       be skipped.
+    - [`CompactionPart.own_model`][pydantic_ai.messages.CompactionPart.own_model], resetting it to `False`: only
+      the server knows which model wrote a summary.
     - [`CompactionPart`][pydantic_ai.messages.CompactionPart]s, when `strip_compaction_parts=True`
       (off by default). Everything before a compaction part is hidden from the model, so pass
       `True` whenever you combine the sanitized history with trusted server-side
@@ -9287,6 +9310,8 @@ def _sanitize_request_parts(
                 dropped_provider_file_urls,
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
+        elif isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolReturnPart):
             new_parts.append(
                 _sanitize_tool_return_part(
@@ -9332,6 +9357,22 @@ def _bounded_system_voice(
     if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
         return _client_safe_retry_feedback(part), False
     return part, False
+
+
+def _client_compaction_part(part: CompactionPart) -> CompactionPart:
+    """`part` without what only the server records on it, which a client could otherwise forge.
+
+    The provenance stamp in `provider_details`, which a client could use to keep the standing system prompt from
+    being sent again, and `own_model`, which a client could set to claim the conversation's own model wrote a summary.
+    """
+    if part.provider_details is not None and STANDING_PROMPT_PLANTED_KEY in part.provider_details:
+        provider_details = {
+            key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
+        }
+        part = replace(part, provider_details=provider_details)
+    if part.own_model:
+        part = replace(part, own_model=False)
+    return part
 
 
 def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
@@ -9651,9 +9692,9 @@ def _sanitize_response_parts(
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
-    Strips compaction provenance stamps from `CompactionPart.provider_details`, and resets `ui_visibility`
-    on tool call and return parts. With `strip_provider_part_state`, drops native tool parts and the other
-    parts' provider state, as `sanitize_messages` describes. Drops
+    Strips compaction provenance stamps from `CompactionPart.provider_details`, resets `CompactionPart.own_model`,
+    and resets `ui_visibility` on tool call and return parts. With `strip_provider_part_state`, drops native tool
+    parts and the other parts' provider state, as `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
@@ -9670,15 +9711,8 @@ def _sanitize_response_parts(
         parts = _without_provider_part_state(parts)
     new_parts: list[ModelResponsePart] = []
     for part in parts:
-        if (
-            isinstance(part, CompactionPart)
-            and part.provider_details is not None
-            and STANDING_PROMPT_PLANTED_KEY in part.provider_details
-        ):
-            provider_details = {
-                key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
-            }
-            new_parts.append(replace(part, provider_details=provider_details))
+        if isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolCallPart | NativeToolCallPart) and part.ui_visibility is not None:
             new_parts.append(replace(part, ui_visibility=None))
         elif isinstance(part, NativeToolReturnPart):
