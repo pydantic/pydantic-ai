@@ -1,6 +1,7 @@
 """`/permissions` in the shipped page: the mode chip, and the approval card a held command waits on."""
 
 import asyncio
+import gc
 import json
 import re
 import subprocess
@@ -8,7 +9,7 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import CoroutineType
+from types import AsyncGeneratorType, CoroutineType
 
 import pytest
 from anyio.from_thread import start_blocking_portal
@@ -134,8 +135,8 @@ def _server_state(approvals: Approvals) -> str:
     """Live server state for a card that missed its deadline, collected on the portal loop.
 
     The snapshot's `running` is only the channel flag `run_started` sets; `turning` is the live
-    state, so both are reported. Each portal task's coroutine chain is walked via `cr_await`, one
-    line per coroutine, ending at the awaitable it waits on.
+    state, so both are reported. Each portal task's await chain is walked one line per coroutine,
+    stepping through async generators such as `Agent.iter`'s, which a plain `cr_await` walk stops at.
     """
     fleet = approvals.fleet
     runtime = fleet.runtimes['held']
@@ -144,13 +145,22 @@ def _server_state(approvals: Approvals) -> str:
     kinds = [item.kind for item in snapshot.items[-3:]]
     lines: list[str] = []
     for task in asyncio.all_tasks() - {asyncio.current_task()}:
-        lines.append(task.get_name())
+        lines.append(repr(task))
         awaited: object = task.get_coro()
-        while isinstance(awaited, CoroutineType) and awaited.cr_frame is not None:
-            code = awaited.cr_code
-            lines.append(f'  {code.co_filename}:{awaited.cr_frame.f_lineno} in {code.co_qualname}')
-            awaited = awaited.cr_await
-        lines.append(f'  waiting on {awaited!r}')
+        while True:
+            if isinstance(awaited, CoroutineType):
+                code, frame, inner = awaited.cr_code, awaited.cr_frame, awaited.cr_await
+            else:
+                for referent in gc.get_referents(awaited):
+                    if isinstance(referent, AsyncGeneratorType):
+                        code, frame, inner = referent.ag_code, referent.ag_frame, referent.ag_await
+                        break
+                else:
+                    break
+            if frame is None:
+                break
+            lines.append(f'  {code.co_filename}:{frame.f_lineno} in {code.co_qualname}')
+            awaited = inner
     return (
         f'server questions={subjects}; channel running={snapshot.running}; runtime turning={runtime.turning}; '
         f'session running={runtime.session.running}; queued={len(snapshot.queue)}; last item kinds: {kinds}\n'
