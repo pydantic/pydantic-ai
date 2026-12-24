@@ -5,7 +5,11 @@ Every saved session through the step store's search index, and this repository's
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -36,6 +40,7 @@ from pydantic_ai_harness.conversation_search._toolset import (
     SEARCH_DEADLINE_SECONDS,
     newest_sections,
     rank_windows,
+    without_rewritten_state,
 )
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
@@ -66,6 +71,7 @@ _ConvCacheKey = tuple[int, datetime, str, str | None]
 _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
 _StepRunSpec = tuple[bool, _ConvCacheKey | None]
+_SavedRunSpec = tuple[ConversationSummary, bool]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -201,10 +207,13 @@ class RepoHistorySource:
         self._conversation_id = conversation_id
         self._active_model = active_model
         self._cross_model = cross_model
-        self._session_runs: dict[str, list[ModelMessage]] = {}
+        self._session_runs: dict[str, _SavedRunSpec] = {}
         self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
+        # A load a scan that ran out of time left running, kept, with what it loads once done, until a later scan reads
+        # that session or no longer lists it: at most one load for each listed session.
+        self._saved_loads: dict[str, tuple[_ConvCacheKey, Future[list[ModelMessage]]]] = {}
 
     async def _step_messages(self, run_id: str, *, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
         assert self._snapshot_source is not None
@@ -251,29 +260,41 @@ class RepoHistorySource:
             del self._step_cache[stale]
         return scoped, specs, latest_step_time
 
-    async def _saved_messages(
-        self,
-        entry: ConversationSummary,
-        *,
-        current_id: str,
-        cached_saved_ids: set[str],
-    ) -> list[ModelMessage]:
-        cacheable = entry.id != current_id and entry.outcome != 'running'
+    async def _saved_messages(self, entry: ConversationSummary, *, cacheable: bool) -> list[ModelMessage]:
         key = _conv_cache_key(entry)
         if cacheable:
-            cached_saved_ids.add(entry.id)
             cached = self._saved_cache.get(entry.id)
             if cached is not None and cached[0] == key:
                 return cached[1]
             self._saved_cache.pop(entry.id, None)
+        load = self._saved_loads.get(entry.id)
+        if load is None or load[0] != key:
+            # One load of a session at a time: a scan that runs out of time leaves it loading, and the next scan waits
+            # for that load rather than starting another.
+            load = self._saved_loads[entry.id] = (key, _start_load(self._sessions, entry.id))
         try:
-            saved = await self._sessions.saved(entry.id)
+            messages = await _load_result(load[1])
         except LookupError:
+            self._forget_load(entry.id, load)
             return []
-        messages = without_compaction_artifacts(saved.messages)
+        except BaseException:
+            # A failed load, such as one that found the database locked, is tried again by the next scan. A cancelled
+            # read leaves a load that hasn't finished for the next scan to wait for.
+            if load[1].done():
+                self._forget_load(entry.id, load)
+            raise
+        self._forget_load(entry.id, load)
         if cacheable and _fits(self._saved_cache, messages):
             self._saved_cache[entry.id] = (key, messages)
         return messages
+
+    def _forget_load(self, conversation_id: str, load: tuple[_ConvCacheKey, Future[list[ModelMessage]]]) -> None:
+        """Drop `load` once its result was taken.
+
+        Unless another reader of the same load already dropped it, or a load of a newer revision replaced it.
+        """
+        if self._saved_loads.get(conversation_id) is load:
+            del self._saved_loads[conversation_id]
 
     async def _load_saved_runs(
         self,
@@ -281,18 +302,23 @@ class RepoHistorySource:
         selected: Sequence[ConversationSummary],
         current_id: str,
         latest_step_time: dict[str, datetime],
-    ) -> tuple[list[RunRecord], dict[str, list[ModelMessage]]]:
+    ) -> tuple[list[RunRecord], dict[str, _SavedRunSpec]]:
+        """The `session:<id>` runs of `selected`, from the listing alone.
+
+        Their messages load in `run_history`, as step runs' do, so the search deadline covers loading them run by
+        run, newest first, instead of `list_runs` loading them all before the search reads any (#18960).
+        """
         runs: list[RunRecord] = []
-        session_runs: dict[str, list[ModelMessage]] = {}
+        session_runs: dict[str, _SavedRunSpec] = {}
         cached_saved_ids: set[str] = set()
         for entry in selected:
             if entry.message_count == 0:
                 continue
-            messages = await self._saved_messages(entry, current_id=current_id, cached_saved_ids=cached_saved_ids)
-            if not messages:
-                continue
+            cacheable = entry.id != current_id and entry.outcome != 'running'
+            if cacheable:
+                cached_saved_ids.add(entry.id)
             synthetic_id = f'{_SESSION_RUN_PREFIX}{entry.id}'
-            session_runs[synthetic_id] = messages
+            session_runs[synthetic_id] = (entry, cacheable)
             step_time = latest_step_time.get(entry.id)
             started_at = (
                 max(_utc(entry.updated_at), step_time + timedelta(microseconds=1))
@@ -302,12 +328,16 @@ class RepoHistorySource:
             runs.append(RunRecord(run_id=synthetic_id, conversation_id=entry.id, started_at=started_at))
         for stale in self._saved_cache.keys() - cached_saved_ids:
             del self._saved_cache[stale]
+        # A load left running for a session no longer listed is forgotten: its thread finishes on its own.
+        listed = {entry.id for entry, _ in session_runs.values()}
+        self._saved_loads = {key: load for key, load in self._saved_loads.items() if key in listed}
         return runs, session_runs
 
     async def list_runs(self) -> list[RunRecord]:
         """Persisted runs belonging to the current conversation or saved sessions in this repository."""
         entries = await self._sessions.listing(limit=_SCAN_LIMIT, archived=False, backfill_names=False)
-        matched = await to_thread.run_sync(_repo_summaries, entries, self._workspace())
+        # Abandoned on cancel so the search deadline isn't held up by a scan that only reads the file system.
+        matched = await to_thread.run_sync(_repo_summaries, entries, self._workspace(), abandon_on_cancel=True)
         current_id = self._conversation_id()
         if not self._cross_model:
             active_model = self._active_model()
@@ -340,12 +370,55 @@ class RepoHistorySource:
 
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Durable message record for an authorized run in scope; returns `[]` for anything else."""
-        if (messages := self._session_runs.get(run_id)) is None:
-            if (spec := self._step_runs.get(run_id)) is None:
-                return []
-            cacheable, key = spec
-            messages = await self._step_messages(run_id, cacheable=cacheable, key=key)
-        return list(messages)
+        if (saved := self._session_runs.get(run_id)) is not None:
+            entry, cacheable = saved
+            return list(await self._saved_messages(entry, cacheable=cacheable))
+        if (spec := self._step_runs.get(run_id)) is None:
+            return []
+        cacheable, key = spec
+        return list(await self._step_messages(run_id, cacheable=cacheable, key=key))
+
+
+def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[ModelMessage]]:
+    """Load a saved session's messages in a daemon thread of its own, which runs until it has, waited for or not.
+
+    The thread runs `sessions.saved` on an event loop of its own (#20065), so `saved` must not depend on the caller's
+    event loop. Pax's own catalog doesn't: its store and media store open a connection for each read, in the thread
+    that reads. The thread starts from an empty context, not the caller's, whose running-loop marker would stop
+    `anyio.run`: a span the load records is a root span, not nested under the search's.
+    """
+    loaded: Future[list[ModelMessage]] = Future()
+
+    def load() -> None:
+        try:
+            saved = anyio.run(sessions.saved, conversation_id)
+            loaded.set_result(without_compaction_artifacts(saved.messages))
+        except BaseException as exc:  # noqa: BLE001
+            # Any exception, `KeyboardInterrupt` included, is handed to whoever waits for the load, who'd otherwise
+            # wait forever. It isn't raised again: the thread would only print it, over the TUI.
+            loaded.set_exception(exc)
+
+    threading.Thread(target=load, name='pax-recall-load', daemon=True).start()
+    return loaded
+
+
+async def _load_result(loaded: Future[list[ModelMessage]]) -> list[ModelMessage]:
+    """The messages `loaded` loads, waited for on this event loop rather than in a worker thread.
+
+    So a cancel ends the wait at once, and a scan that runs out of time leaves only the load's own thread behind: a
+    read waiting in a worker thread would hold one of the event loop's shared worker threads until the load finished.
+    """
+    if not loaded.done():
+        loop = asyncio.get_running_loop()
+        finished = asyncio.Event()
+
+        def wake(_: Future[list[ModelMessage]]) -> None:
+            with suppress(RuntimeError):  # The event loop closed while the session loaded, so nothing waits for it.
+                loop.call_soon_threadsafe(finished.set)
+
+        loaded.add_done_callback(wake)
+        await finished.wait()
+    return loaded.result()
 
 
 def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:
@@ -424,26 +497,30 @@ async def _scan(
     """What `ConversationSearch` finds over `source` itself: BM25 over the newest in-scope messages.
 
     Loading stops after `_SCAN_SECONDS`, newest runs first, and what it loaded is ranked: the result then says
-    older messages were not searched, rather than the search running for as long as a large store takes to read.
+    older messages were not searched, rather than the search running for as long as a large store takes to read. The
+    limit bounds what is ranked, not what tells a state value a later statement replaced: when a loaded run may hold
+    one, the other runs of its conversation are read afterwards however long that takes, keeping only their statements.
     """
     fetched: list[tuple[RunRecord, list[ModelMessage]]] = []
+    scoped: list[RunRecord] = []
     complete = False
     with anyio.move_on_after(_SCAN_SECONDS):
-        runs = [
-            run
-            for run in await source.list_runs()
-            if (conversation_id is None or run.conversation_id == conversation_id)
-            and (run_id is None or run.run_id == run_id)
+        scoped = [
+            run for run in await source.list_runs() if conversation_id is None or run.conversation_id == conversation_id
         ]
+        runs = [run for run in scoped if run_id is None or run.run_id == run_id]
         # `list_runs` returns runs oldest first.
         for run in reversed(runs):
             fetched.append((run, await source.run_history(run_id=run.run_id)))
         complete = True
+    # Outside the time limit: a value a later statement replaced is never searched, however long that takes.
+    histories = await without_rewritten_state(source, scoped, {run.run_id: messages for run, messages in fetched})
     loaded: list[tuple[str, list[ModelMessage], int]] = []
     owners: dict[str, RunRecord] = {}
     seen: set[str] = set()
     # Oldest first, so history a later run inherits counts as the earlier run's.
-    for run, messages in reversed(fetched):
+    for run, _ in reversed(fetched):
+        messages = histories[run.run_id]
         inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
         if messages := messages[inherited:]:
             loaded.append((run.run_id, messages, inherited))

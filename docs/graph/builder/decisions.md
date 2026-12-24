@@ -173,6 +173,10 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
     The `TypeForm` class introduced in [PEP 747](https://peps.python.org/pep-0747/) should eventually eliminate the need for this workaround.
 
+Each member of a union is matched by its own rule, so a union can contain `Literal` types:
+`TypeExpression[Literal['a', 'b'] | None]` matches `'a'`, `'b'` and `None`. `Annotated` wrappers and
+`type X = ...` aliases are unwrapped first, wherever they appear in the source.
+
 
 ## Custom Matchers
 

@@ -2,14 +2,26 @@
 
 import importlib
 import re
-import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Never, Protocol, Self, TypeVar, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Generic,
+    Literal,
+    Never,
+    Protocol,
+    Self,
+    TypeVar,
+    cast,
+    final,
+    get_args,
+    get_origin,
+)
 from uuid import uuid4
 
 from anyio import to_thread
@@ -17,12 +29,11 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, JsonValue, TypeAdapter
 from pydantic.fields import FieldInfo
 from rich.console import Console, RenderableType
 from termflow.tui.completion import CompleteEvent, Completion, Document
-from typing_extensions import TypeVar as DefaultTypeVar, deprecated, get_original_bases
+from typing_extensions import TypeVar as DefaultTypeVar, get_original_bases
 
 from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, CompactionRunResult
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AgentCapability
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.messages import BinaryContent, CompactionReason, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model
 from pydantic_ai.providers import infer_provider_class
@@ -58,7 +69,7 @@ from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
 if TYPE_CHECKING:
-    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, prompt_api_key, resolve_key, save_key  # pyright: ignore[reportDeprecated]
+    from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key, save_key
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
     from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
@@ -170,7 +181,6 @@ __all__ = (
     'is_signed_in',
     'load_plugin',
     'prepare_plugin',
-    'prompt_api_key',
     'read_line',
     'resolve_key',
     'run_subcommand',
@@ -339,7 +349,11 @@ class SessionCatalog(Protocol):
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:
-        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID."""
+        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID.
+
+        It may be called from a worker thread, on an event loop of that thread's own, as repository recall loads saved
+        sessions, so it must not depend on the caller's event loop: no lock, client or task bound to it.
+        """
         ...
 
     async def rename(self, conversation_id: str, title: str) -> None:
@@ -428,8 +442,6 @@ class PluginInfo:
     """Saved settings this build ignored at the last load."""
     provides: str = ''
     """What it contributes while loaded, such as `2 commands, 1 capability`."""
-    has_menu: bool = False
-    """Whether it has a settings menu: a declared one (`settings_menu`), or its own `configure`, which runs in the terminal."""
     settings_menu: bool = False
     """Whether it declares its settings menu, which `PluginCatalog.edit_settings` can edit from anywhere."""
     settings_model: type[BaseModel] | None = None
@@ -513,8 +525,9 @@ class QueuedInput:
 
 
 MessageDelivery = Literal['started', 'queued', 'steered']
-"""How `LiveSession.send_message` delivered a message: it started a turn, steers the run, or waits for the run to end
-or, after an interrupt, for the user to resume."""
+"""How `LiveSession.send_message` delivered a message: it started a turn (also while a running turn is being
+cancelled, or once its run reads no more input), steers the run, or waits for the run to end or, after an interrupt,
+for the user to resume."""
 
 
 SendInput = Callable[[str, Sequence[BinaryContent]], None]
@@ -650,8 +663,9 @@ class LiveSession(Protocol):
     def send_message(self, text: str, /, *, sender: str, steer: bool = False) -> MessageDelivery:
         """Deliver `text` from the peer `sender` as that peer's words with no authority, never as typed input.
 
-        An idle session starts a turn on it, unless the user just interrupted it: then it waits for the next prompt
-        (`'queued'`). A running one reads it when the run would end, or at its next model request with `steer`.
+        An idle session starts a turn on it (`'started'`), and so does one whose running turn is being cancelled, or
+        whose run reads no more input as it finishes, however that run ended. After a user interrupt it instead waits
+        for the next prompt (`'queued'`). A running one reads it when the run would end, or at its next model request with `steer`.
         It never answers an open question or approval. Raises `RuntimeError` where the session
         takes no messages: a line-mode or headless prompt, or `sessions.accept_messages` off; and `ValueError` for
         blank or oversized text, or a full queue.
@@ -1223,7 +1237,7 @@ class PluginLogin:
 
     For sign-ins that store credentials, such as the subscription behind a `ModelProvider`. Keep
     secrets in the keyring, never in plugin settings, and raise `UserError` when signing in fails.
-    Name it after the model prefix it unlocks, as Pax's own `openai-codex` and `github-copilot` are.
+    Name it after the model prefix it unlocks, as Pax's own (`openai-codex`, `github-copilot`, `claude-agent`) are.
     NAME cannot be a sign-in Pax ships (including the earlier `codex` and `copilot`); when two
     plugins add one name, the later one wins. Unloading the plugin removes it. Once the sign-in
     succeeds, `models` (as `PREFIX:NAME`, such as a `ModelProvider`'s `names`) are added to the saved
@@ -1481,15 +1495,6 @@ class PluginHost(Generic[DepsT]):
         built outside the shell, such as in a test, has the current directory.
         """
         return self._directory()
-
-    # TODO(1.0): remove.
-    @property
-    @deprecated(
-        '`PluginHost.workspace` is deprecated, use `PluginHost.directory`.', category=PydanticAIDeprecationWarning
-    )
-    def workspace(self) -> Path:
-        """Deprecated alias of `directory`."""
-        return self.directory
 
     @property
     def tasks(self) -> TaskCatalog | None:
@@ -1872,13 +1877,10 @@ class Plugin(Generic[SettingsT, DepsT]):
             _validate_requires(cls.settings_type, cls.requires)
         if 'credentials' in vars(cls):
             _validate_credentials(cls)
-        # TODO(1.0): stop calling a subclass's `configure` override and drop this.
         if 'configure' in vars(cls):
-            warnings.warn(
-                f'`{cls.__name__}` overrides `Plugin.configure()`, which is deprecated and ignored from 1.0; '
-                'declare the menu with `settings_menu()` instead.',
-                PydanticAIDeprecationWarning,
-                stacklevel=2,
+            raise TypeError(
+                f'{cls.__name__} overrides `Plugin.configure()`, which Pax 1.0 no longer calls: '
+                'declare its settings and return its menu from `settings_menu()` instead.'
             )
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
@@ -1967,10 +1969,12 @@ class Plugin(Generic[SettingsT, DepsT]):
         """
         return None
 
+    @final
     async def configure(self) -> str:
         """Show the settings menu in the terminal: `/plugins configure NAME`, `c` in `/plugins`, and on enable or add.
 
-        It shows `settings_menu` and returns what changed. Overriding it is deprecated: declare the menu instead.
+        It shows `settings_menu` and returns what changed. A subclass can't override it: declare the menu with
+        `settings_menu` instead.
         """
         return await self._configure()
 
@@ -2067,7 +2071,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
     'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
-    'prompt_api_key': ('pydantic_ai_pax.config.api_keys', 'prompt_api_key'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
@@ -2107,39 +2110,6 @@ class LoadedPlugin(Generic[DepsT]):
     async def dispatch(self, event: HostEvent) -> None:
         """Hand a host event to the plugin's matching `on_*` method."""
         await getattr(self.plugin, _HANDLERS[type(event)])(event)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.handles()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def handles(self, event: type[HostEvent]) -> bool:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_handles
-
-        return plugin_handles(self, event)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.summary()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def summary(self) -> str:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_summary
-
-        return plugin_summary(self)
-
-    # TODO(1.0): remove.
-    @deprecated(
-        '`LoadedPlugin.tool_names()` is a `/plugins` menu internal and will be removed in 1.0.',
-        category=PydanticAIDeprecationWarning,
-    )
-    def tool_names(self) -> list[str] | None:
-        """Deprecated `/plugins` menu internal."""
-        from pydantic_ai_pax.plugins.loader import plugin_tool_names
-
-        return plugin_tool_names(self)
 
 
 def collect(plugin: Plugin[BaseModel, DepsT]) -> LoadedPlugin[DepsT]:

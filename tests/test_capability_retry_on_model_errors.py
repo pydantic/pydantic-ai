@@ -62,6 +62,7 @@ from pydantic_ai.usage import RequestUsage
 from ._inline_snapshot import snapshot
 from .batch_utils import FAST_BATCH_SETTINGS, SlowBatchTestModel
 from .clock_utils import Clock
+from .durable_exec.test_durable_unit_side_effects import JournalDurability
 
 
 def _http_error(
@@ -412,6 +413,106 @@ async def test_two_instances_count_the_same_attempts():
     with _recorded_sleeps(), pytest.raises(ModelServerError):
         await agent.run('x')
     assert answered == ['primary'] * 3
+
+
+async def test_an_instance_registered_twice_counts_each_registration_apart():
+    """Each registration of one instance counts the attempts on its own, as two instances do."""
+    answered: list[str] = []
+    errors: list[Exception] = [_http_error(ModelServerError, 'primary', status_code=500)] * 2
+    retry = RetryOnModelErrors(max_attempts=3)
+    agent = Agent(_flaky('primary', errors, answered), capabilities=[retry, retry])
+    with _recorded_sleeps():
+        result = await agent.run('x')
+    assert result.output == 'primary answered'
+    assert answered == ['primary'] * 3
+
+
+async def test_concurrent_runs_keep_their_own_budget():
+    """Two runs of one agent at the same time each get `max_attempts` attempts, however their attempts interleave."""
+    answered: list[str] = []
+    both_attempted = anyio.Event()
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        answered.append('primary')
+        if len(answered) <= 2:
+            # Each run's first attempt fails once both runs have made one, so their attempts interleave.
+            if len(answered) == 2:
+                both_attempted.set()
+            await both_attempted.wait()
+            raise ModelConnectionError('primary', 'reset')
+        return ModelResponse(parts=[TextPart('primary answered')])
+
+    agent = Agent(FunctionModel(respond, model_name='primary'), capabilities=[RetryOnModelErrors(max_attempts=2)])
+    outputs: list[str] = []
+
+    async def run() -> None:
+        outputs.append((await agent.run('x')).output)
+
+    with _recorded_sleeps():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run)
+            tg.start_soon(run)
+    assert outputs == ['primary answered'] * 2
+    assert answered == ['primary'] * 4
+
+
+async def test_a_durable_recovery_counts_the_same_attempts():
+    """A recovery after a durable tool call counts each step's attempts again over the journaled responses.
+
+    The attempts live on the run, in hooks that run in the durable container's code: the recovery rebuilds them as it
+    replays the run, so a retried attempt whose response was journaled is replayed as the same attempt, and the step
+    after the tool call gets its own budget.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    model_calls: list[int] = []
+    tool_runs: list[str] = []
+    crash = True
+    # One instance for both runs, as a worker's agent would hold.
+    retry = RetryOnModelErrors[None](max_attempts=2)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        answered = sum(isinstance(message, ModelResponse) for message in messages)
+        model_calls.append(answered)
+        # The first attempt of each step fails, in each run: a failed request isn't journaled.
+        if model_calls.count(answered) % 2:
+            raise ModelConnectionError('primary', 'reset')
+        if answered == 0:
+            return ModelResponse(parts=[ToolCallPart('look', {}, tool_call_id='look-1')])
+        if crash:
+            raise RuntimeError('worker crashed')
+        return ModelResponse(parts=[TextPart('done')])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(respond, model_name='primary'),
+            name='retry_on_model_errors_journal',
+            deps_type=type(None),
+            capabilities=[retry, JournalDurability(journal)],
+        )
+
+        @agent.tool_plain
+        def look() -> str:
+            tool_runs.append('look')
+            return 'seen'
+
+        return agent
+
+    # The worker crashes on the second attempt of the step after the tool call.
+    with _recorded_sleeps() as delays, pytest.raises(RuntimeError, match='worker crashed'):
+        await build().run('x')
+    assert model_calls == [0, 0, 1, 1]
+    assert (tool_runs, len(delays)) == (['look'], 2)
+
+    crash = False
+    with _recorded_sleeps() as delays:
+        result = await build().run('x')
+
+    assert result.output == 'done'
+    # The first step's failed attempt was sent again, and its retry was replayed from the journal along with the tool
+    # call. The step after it was retried once within its two attempts.
+    assert model_calls == [0, 0, 1, 1, 0, 1, 1]
+    assert (tool_runs, len(delays)) == (['look'], 2)
+    assert _kinds(result.response.failed_attempts) == snapshot([('primary', 'retry', 'ModelConnectionError', None)])
 
 
 async def test_a_usage_limit_is_not_retried():

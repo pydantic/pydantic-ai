@@ -31,11 +31,9 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import RetryModelRequest, UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.peers import (
     PEER_TOOL_NAMES,
     InMemoryPeerNetwork,
-    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -866,15 +864,29 @@ async def test_sqlite_permissions_symlinks_scrubbing_and_validation(
     with pytest.raises(UserError, match='Refusing symlink'):
         await SqlitePeerNetwork(parent_link / 'peers.sqlite').register('alice')
 
-    # Refuse an existing group/world-writable non-sticky parent directory
-    writable_dir = tmp_path / 'shared_dir'
-    writable_dir.mkdir()
-    writable_dir.chmod(0o777)
-    try:
-        with pytest.raises(UserError, match='group- or world-writable'):
-            await SqlitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
-    finally:
-        writable_dir.chmod(0o700)
+    # Refuse an existing group/world-writable parent directory, sticky (like `/tmp`) or not
+    for mode in (0o777, 0o1777):
+        writable_dir = tmp_path / f'shared_dir_{mode:o}'
+        writable_dir.mkdir()
+        writable_dir.chmod(mode)
+        try:
+            with pytest.raises(UserError, match='group- or world-writable'):
+                await SqlitePeerNetwork(writable_dir / 'peers.sqlite').register('alice')
+        finally:
+            writable_dir.chmod(0o700)
+
+    # Refuse a WAL sidecar another user owns
+    real_lstat = os.lstat
+
+    def lstat(path: str | os.PathLike[str]) -> os.stat_result:
+        result = real_lstat(path)
+        owner = result.st_uid + 1 if os.fspath(path).endswith('-wal') else result.st_uid
+        return os.stat_result((*result[:4], owner, *result[5:10]))
+
+    monkeypatch.setattr(os, 'lstat', lstat)
+    with pytest.raises(UserError, match='file not owned by current user'):
+        await SqlitePeerNetwork(tmp_path / 'sidecar' / 'peers.sqlite').register('alice')
+    monkeypatch.setattr(os, 'lstat', real_lstat)
 
     db_path = tmp_path / 'priv' / 'peers.sqlite'
     net = SqlitePeerNetwork(db_path)
@@ -983,15 +995,11 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(UserError, match='`max_received_per_request` must be positive'):
         Peers(sqlite_net, max_received_per_request=0)
     with pytest.raises(UserError, match='`tools` must be a sequence of tool names'):
-        Peers(sqlite_net, tools=False)  # type: ignore[call-overload]
+        Peers(sqlite_net, tools=False)  # pyright: ignore[reportArgumentType]
     with pytest.raises(UserError, match='`tools` must be a sequence of tool names'):
         Peers(sqlite_net, tools='list_peers')
     with pytest.raises(UserError, match='Unknown peer tool'):
         Peers(sqlite_net, tools=['unknown_tool'])
-    with pytest.warns(HarnessDeprecationWarning, match='LocalPeerInbox'):
-        legacy_inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
-    with pytest.raises(UserError, match='`inbox=` cannot be passed with a `PeerNetwork`'):
-        Peers(sqlite_net, inbox=legacy_inbox)  # type: ignore[call-overload]
     assert Peers(sqlite_net, defer_loading=True).defer_loading is True
     with pytest.raises(UserError, match='resolver returned an empty address'):
         agent = Agent(
@@ -1010,47 +1018,10 @@ async def test_peers_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(UserError, match='needs a static `address`'):
         Agent(FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])), capabilities=[Peers(_MinimalNet())])
 
-    # Custom PeerConnection rejects address=, max_received_per_request=, tools=() without inbox
-    class _ConnOnly:
-        async def peers(self) -> list[PeerInfo]:  # pragma: no cover
-            return []
-
-        async def send(
-            self, recipient: str, text: str, *, key: str, reply_to: str | None = None
-        ) -> PeerDelivery:  # pragma: no cover
-            raise AssertionError
-
-    with pytest.raises(UserError, match=r'`Peers\(address=\.\.\.\)` requires a `PeerNetwork`'):
-        Peers(_ConnOnly(), address='a')  # type: ignore[call-overload]
-    with pytest.raises(UserError, match='`max_received_per_request` requires a `PeerNetwork`'):
-        Peers(_ConnOnly(), max_received_per_request=1)  # type: ignore[call-overload]
-    with pytest.raises(UserError, match=r'`Peers\(connection, tools=\(\)\)` requires an `inbox=`'):
-        Peers(_ConnOnly(), tools=())  # type: ignore[call-overload]
-
     # Peers.combine agrees on identical instances
     mem = InMemoryPeerNetwork()
     cap = Peers(mem, address='alice')
     assert Peers.combine([cap, cap]) is cap
-
-    # Dynamic address resolver cannot combine with deprecated inbox=
-    with pytest.warns(HarnessDeprecationWarning), pytest.raises(UserError, match='cannot be combined with a dynamic'):
-        Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-            name='a',
-            capabilities=[
-                Peers(InMemoryPeerNetwork(), address=lambda ctx: 'a', inbox=LocalPeerInbox())  # pyright: ignore[reportDeprecated]
-            ],
-        )
-
-    # Pre-registered InMemoryPeerNetwork member rejects a different deprecated inbox=
-    pre_net = InMemoryPeerNetwork()
-    await pre_net.register('existing')
-    with pytest.warns(HarnessDeprecationWarning), pytest.raises(UserError, match='already in use'):
-        Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-            name='existing',
-            capabilities=[Peers(pre_net, inbox=LocalPeerInbox())],  # pyright: ignore[reportDeprecated]
-        )
 
 
 async def test_ambiguous_handle_triggers_model_retry() -> None:
@@ -1171,7 +1142,7 @@ async def test_tokenless_endpoint_and_unregister_reuse() -> None:
     assert _peer_texts(reuse_res.all_messages()) == ['a:after-unreg']
 
 
-async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_dedup(tmp_path: Path) -> None:
+async def test_sqlite_explicit_registration_and_bounded_dedup(tmp_path: Path) -> None:
     # SqlitePeerNetwork uses explicit register()/unregister() so departed processes do not stay discoverable
     db = tmp_path / 'explicit.sqlite'
     net = SqlitePeerNetwork(db)
@@ -1208,36 +1179,6 @@ async def test_sqlite_explicit_registration_custom_network_dispatch_and_bounded_
     await alice.run('find and message bob')
     bob_res = await bob.run('check')
     assert _peer_texts(bob_res.all_messages()) == ['host:early', 'alice:hello-sqlite']
-
-    # Shape-based dispatch: a PeerNetwork that also exposes a host-level `peers()` method is not treated as legacy
-    class _HostNetworkWithPeersMethod:
-        def __init__(self, inner: InMemoryPeerNetwork) -> None:
-            self._inner = inner
-
-        def endpoint(self, address: str) -> PeerEndpoint:
-            return self._inner.endpoint(address)
-
-        async def peers(self) -> list[PeerInfo]:  # pragma: no cover
-            return []
-
-    inner = InMemoryPeerNetwork()
-    await inner.deliver(
-        sender=PeerSender(id='s', handle='s'), recipient='worker', text='ok-dispatch', idempotency_key='k1'
-    )
-    wrapped_agent = Agent(
-        FunctionModel(
-            lambda m, i: ModelResponse(parts=[TextPart('ok')]),
-            stream_function=_stream_fn(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-        ),
-        name='worker',
-        capabilities=[Peers(_HostNetworkWithPeersMethod(inner), tools=())],
-    )
-    wrapped_res = await wrapped_agent.run('go')
-    assert _peer_texts(wrapped_res.all_messages()) == ['s:ok-dispatch']
-
-    # Invalid object raises UserError instead of silently falling back to legacy
-    with pytest.raises(UserError, match='`Peers` requires a `PeerNetwork`'):
-        Peers(object())  # type: ignore[call-overload]
 
     # Reusing an unregistered address on InMemoryPeerNetwork with a pending message preserves the message
     pre_mem = InMemoryPeerNetwork()
