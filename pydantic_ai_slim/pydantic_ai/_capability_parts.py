@@ -657,97 +657,56 @@ def _lookalike_naming(source: CapabilityPartSource) -> LookalikeNaming:
     return naming
 
 
-def render_capability_parts(messages: list[ModelMessage], *, summary_note_last: bool = False) -> list[ModelMessage]:
+def render_capability_parts(messages: list[ModelMessage]) -> list[ModelMessage]:
     """`messages` with every capability part rendered in place, with no lookalike notes, or `messages` itself when there's none.
 
-    For the paths with no lookalike pass: a second model reading a transcript, and a realtime session's seeded history.
-    `summary_note_last` puts a compaction summary's note behind its body, where `prepare_messages` places it for a
-    standard request (`_rendered_capability_part`).
+    For the paths with no lookalike pass, such as a second model reading a transcript.
     """
     if not has_capability_parts(messages):
         return messages
     return [
-        replace(message, parts=_render_parts(message.parts, summary_note_last=summary_note_last))
+        replace(message, parts=_render_parts(message.parts))
         if isinstance(message, ModelRequest) and _has_capability_parts(message)
         else message
         for message in messages
     ]
 
 
-def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """`messages` rendered as [`render_capability_parts`][pydantic_ai._capability_parts.render_capability_parts] does, for a realtime session.
+def neutralized_structured_body(part: CapabilityPart) -> CapabilityPart:
+    """`part` with the framing tags in its `StructuredContent` body or items neutralized, below operator authority.
 
-    The live channel puts the rendered text in the conversation's own turn, where no lookalike note can say who wrote
-    a framing tag in a body. So in the body of a part with less than operator authority, every framing tag (`<system>`
-    included) is neutralized as `&lt;`, as the harness's frames did before they became capability parts, in every
-    spelling the lookalike check reads as one (`neutralize_lookalike_frames`). The stored parts are left as they are.
-
-    TODO(#12507): give the live channel lookalike notes instead, and send these bodies as written.
+    A lookalike note can't name the author of tags in a structured body (see `_body_lookalikes`), so a realtime
+    session, which sends every other body as written behind its notes, neutralizes the tags in this one as `&lt;`,
+    whether it's the whole body or an item in it. `part` itself is returned when there's none.
     """
-    if not has_capability_parts(messages):
-        return messages
-    return render_capability_parts(
-        [
-            replace(message, parts=[_neutralized(part) for part in message.parts])
-            if isinstance(message, ModelRequest)
-            else message
-            for message in messages
-        ],
-        summary_note_last=True,
+    content = part.model_content()
+    if isinstance(content, str) or effective_authority(part) == 'operator':
+        return part
+    if isinstance(content, StructuredContent):
+        return replace(part, content=_neutralized_structured(content))
+    if not any(isinstance(item, StructuredContent) for item in content):
+        return part
+    return replace(
+        part,
+        content=[_neutralized_structured(item) if isinstance(item, StructuredContent) else item for item in content],
     )
 
 
-def neutralized_structured_body(part: CapabilityPart) -> CapabilityPart:
-    """`part` with the framing tags in a lone `StructuredContent` body neutralized, if it's below operator authority.
-
-    A lookalike note can't name the author of tags in a structured body (see `_body_lookalikes`), so the live channel's
-    delivery of one neutralizes them as `render_capability_parts_for_live_channel` does.
-    """
-    if isinstance(part.model_content(), StructuredContent):
-        neutralized = _neutralized(part)
-        assert isinstance(neutralized, CapabilityPart)
-        return neutralized
-    return part
-
-
-def _neutralized(part: ModelRequestPart) -> ModelRequestPart:
-    """`part` with the framing tags in its body neutralized, if it's a capability part below operator authority."""
-    if not isinstance(part, CapabilityPart) or effective_authority(part) == 'operator':
-        return part
-    if isinstance(part, StatePart) and part.withdrawn:
-        return part
-    content = part.model_content()
-    if isinstance(content, str):
-        return replace(part, content=neutralize_lookalike_frames(content))
-    if isinstance(content, StructuredContent):
-        return replace(part, content=replace(content, content=neutralize_lookalike_frames(content.content)))
-    items = [
-        neutralize_lookalike_frames(item)
-        if isinstance(item, str)
-        else replace(item, content=neutralize_lookalike_frames(item.content))
-        if isinstance(item, TextContent)
-        else item
-        for item in content
-    ]
-    return replace(part, content=items)
+def _neutralized_structured(content: StructuredContent) -> StructuredContent:
+    return replace(content, content=neutralize_lookalike_frames(content.content))
 
 
 def _has_capability_parts(message: ModelMessage) -> bool:
     return isinstance(message, ModelRequest) and any(isinstance(part, CapabilityPart) for part in message.parts)
 
 
-def _render_parts(parts: Sequence[ModelRequestPart], *, summary_note_last: bool) -> list[ModelRequestPart]:
+def _render_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
     rendered: list[ModelRequestPart] = []
     for part in parts:
         if isinstance(part, CapabilityPart):
-            # No profile to ask: a second model reads a transcript, and a realtime session sends every mid-conversation
-            # system message as a `<system>` block in the user turn, so a withdrawal is worded for one.
-            new = render_capability_part(part, inline_system=False)
-            if summary_note_last and isinstance(part, _ConversationSummaryPart):
-                # A summary's note follows it, as in a standard request.
-                rendered.extend(p for p in (new.body, new.note) if p is not None)
-            else:
-                rendered.extend(new.parts)
+            # No profile to ask: a second model reads a transcript, so a withdrawal is worded for one with no inline
+            # system prompts.
+            rendered.extend(render_capability_part(part, inline_system=False).parts)
         else:
             rendered.append(part)
     return rendered

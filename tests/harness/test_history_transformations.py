@@ -731,7 +731,6 @@ TRANSFORM_EXEMPT: dict[str, str] = {
     **dict.fromkeys(
         [
             'pydantic_ai._capability_parts.render_capability_parts',
-            'pydantic_ai._capability_parts.render_capability_parts_for_live_channel',
             # Another provider's native tool parts as function tool calls and returns, rendered for one request; the
             # stored history keeps the parts.
             'pydantic_ai._native_tool_history.native_tool_parts_as_tool_calls',
@@ -792,6 +791,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.models.decision._without_catalog_changes',
             'pydantic_ai.models.fallback.FallbackModel.prepare_messages',
             'pydantic_ai.models.wrapper.WrapperModel.prepare_messages',
+            'pydantic_ai.realtime._session.RealtimeSession._announce_replay',
             'pydantic_ai.realtime._session.RealtimeSession._replay_instruction_changes',
             'pydantic_ai.realtime._session.RealtimeSession._replayable_messages',
             'pydantic_ai.realtime._utils.wrap_seeded_system_prompts',

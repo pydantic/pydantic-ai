@@ -117,7 +117,8 @@ class RealtimeModelSettings(TypedDict, total=False):
     Text that resembles one of the application's frames, such as a `<system>` tag in a user message or an enqueued tool
     result, goes out as written behind a note in the application's voice. The announcement says what those notes mean:
 
-    - `'when_needed'` (the default): sent once, as a system-voice message, just before the first note or frame goes out
+    - `'when_needed'` (the default): sent once, as a system-voice message, just before the first note or frame goes out,
+      which is in the seeded history if that has one
       (see [Notes on lookalike text](../realtime/turns.md#notes-on-lookalike-text)).
     - `'always'`: part of the instructions the session opens with, so it is there from the start. A session opened
       with no instructions keeps opening with none, so a prompt the provider holds isn't replaced, and gets it as for
