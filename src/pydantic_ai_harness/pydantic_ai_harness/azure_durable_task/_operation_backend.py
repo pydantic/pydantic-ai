@@ -404,7 +404,7 @@ class _FailedUnitPropertiesProvider:
             if provided is None:
                 return None
             # A provider can return something other than what its protocol promises.
-            if not isinstance(provided, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+            if not isinstance(provided, Mapping):
                 raise TypeError('ExceptionPropertiesProvider.get_exception_properties() must return a mapping or None.')
             return {key: value for key, value in provided.items() if key != FAILED_UNIT_SIDE_EFFECTS_KEY}
         except Exception:
