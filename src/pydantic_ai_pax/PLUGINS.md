@@ -1657,7 +1657,7 @@ saved session, whatever its repository, through harness `SqliteIndexedHistorySou
 `sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
 short resumes. Before competing for that lock, each session's process warms the index for its own
-repository (the same sessions `RepoHistorySource` selects, across every model), so repository recall is
+repository (the newest sessions `RepoHistorySource` selects, for any model), so repository recall is
 served from the index for those conversations, and the current one, once that scoped pass finishes,
 while the full build of every other repository's sessions goes on (in this process or another holding the
 lock). A search reaching past the repository, and the whole repository until its scoped pass finishes,

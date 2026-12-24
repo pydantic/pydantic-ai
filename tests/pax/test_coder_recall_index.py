@@ -616,6 +616,11 @@ def _match_ids(matches: Sequence[HistoryMatch]) -> list[str]:
     return sorted(match.conversation_id for match in matches if match.conversation_id is not None)
 
 
+# Recall served from the index never scans, so this never runs.
+async def _never_scan(*args: object, **kwargs: object) -> HistoryMatches:  # pragma: no cover
+    raise AssertionError('recall scanned instead of using the warmed index')
+
+
 class _NeverScanned:
     """A fallback that proves recall used the index: scanning it is a test failure."""
 
@@ -985,6 +990,64 @@ async def test_the_current_conversation_saved_after_the_warm_up_keeps_recall_on_
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await index.wait()
     await index.stop(_OWNER)
+
+
+async def test_the_warm_up_indexes_only_the_newest_repository_sessions_recall_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The warm-up indexes the newest sessions repository recall reads, for any model, not the whole repository.
+
+    With more repository sessions than `_MAX_REPO_SESSIONS`, it warms the newest overall and the newest held with
+    each model, so a large repository's first pass stays small. Recall served from it reads the same newest sessions
+    the scan would, and never scans.
+    """
+    monkeypatch.setattr(coder_recall, '_MAX_REPO_SESSIONS', 2)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    for conversation_id in ('oldest', 'older', 'newer', 'newest'):
+        await _save(store, steps, conversation_id, repo)
+    await _save(store, steps, 'other-model', repo, model='openai:gpt-5')
+    index = search_index(steps)
+    assert index is not None
+
+    real = index.source.search
+    release, warmed = anyio.Event(), anyio.Event()
+
+    async def gated(query: str, **kwargs: object) -> object:
+        if _is_full_build(kwargs):
+            await release.wait()
+        result = await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        if kwargs.get('conversation_ids') is not None:
+            warmed.set()
+        return result
+
+    monkeypatch.setattr(index.source, 'search', gated)
+    monkeypatch.setattr(coder_recall, '_scan', _never_scan)
+
+    host = _coder_host(workspace=repo, conversation_id='current', steps=steps, sessions=catalog)
+    plugin = CoderPlugin[None].from_host(host)
+    await plugin.on_session_start(SessionStart(agent=Agent(TestModel())))
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await warmed.wait()
+    assert not index.ready
+    # The newest two overall (`other-model`, `newest`) and the newest two held with each model, and no older ones.
+    assert index.scope_warmed({'other-model', 'newest', 'newer'})
+    assert not index.scope_warmed({'older'})
+    assert not index.scope_warmed({'oldest'})
+
+    result, _ = await _run_search(host=host, query='garnet')
+    assert 'garnet-newest' in result
+    assert 'garnet-newer' in result
+    assert 'garnet-older' not in result
+    assert 'garnet-oldest' not in result
+    assert 'garnet-other-model' not in result
+
+    release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    await plugin.on_session_end(SessionEnd(reason='exit'))
 
 
 async def test_the_coder_session_warms_the_repository_and_recall_uses_the_index_for_its_model(

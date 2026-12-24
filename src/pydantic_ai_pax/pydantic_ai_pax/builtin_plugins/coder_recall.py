@@ -610,30 +610,47 @@ def _repo_conversation_ids(
     sessions: SessionCatalog,
     workspace: Callable[[], Path],
     *,
-    held: Callable[[ConversationSummary], bool],
+    select: Callable[[list[ConversationSummary]], set[str]],
 ) -> Callable[[], Awaitable[set[str]]]:
-    """The unarchived conversations in `workspace`'s repository (and verified worktrees) that `held` keeps.
+    """The conversations `select` picks from the unarchived ones in `workspace`'s repository and verified worktrees.
 
-    The scoped index warm-up registers this over every model (`held` keeps all), so recall's model-filtered scope
-    is always a subset once the warm-up is done, whatever the active model; recall checks that subset against it.
+    `select` gets them newest first, as `RepoHistorySource.list_runs` matches them.
     """
 
     async def ids() -> set[str]:
         entries = await sessions.listing(limit=_SCAN_LIMIT, archived=False, backfill_names=False)
         matched = await to_thread.run_sync(_repo_summaries, entries, workspace(), abandon_on_cancel=True)
-        return {entry.id for entry in matched if held(entry)}
+        return select(matched)
 
+    return ids
+
+
+def _newest(matched: Sequence[ConversationSummary], keep: Callable[[ConversationSummary], bool]) -> set[str]:
+    """The newest `_MAX_REPO_SESSIONS` of `matched` that `keep` keeps, as `RepoHistorySource.list_runs` cuts them."""
+    return {entry.id for entry in [entry for entry in matched if keep(entry)][:_MAX_REPO_SESSIONS]}
+
+
+def _newest_for_any_model(matched: list[ConversationSummary]) -> set[str]:
+    """What recall's scope can hold under any model: the newest sessions overall, and the newest held with each model.
+
+    Recall without `cross_model` cuts the sessions held with the active model, so warming the newest of every
+    model's sessions covers it whichever model is active, without indexing the whole repository first.
+    """
+    ids = _newest(matched, lambda entry: True)
+    for model in {entry.model for entry in matched}:
+        ids |= {entry.id for entry in [entry for entry in matched if held_with(entry, model)][:_MAX_REPO_SESSIONS]}
     return ids
 
 
 def repo_scope(host: PluginHost[DepsT]) -> Callable[[], Awaitable[set[str]]] | None:
     """The scoped warm-up for `host`'s repository, indexed before the full build, or `None` without a catalog.
 
-    It covers the same repository and verified worktrees `RepoHistorySource` scans, across every model.
+    It covers the sessions `RepoHistorySource` scans in the same repository and verified worktrees, for any model:
+    the newest overall and the newest held with each model.
     """
     if host.sessions is None:
         return None
-    return _repo_conversation_ids(host.sessions, lambda: host.directory, held=lambda entry: True)
+    return _repo_conversation_ids(host.sessions, lambda: host.directory, select=_newest_for_any_model)
 
 
 def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:
@@ -672,7 +689,14 @@ def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -
                 scope=_repo_conversation_ids(
                     host.sessions,
                     lambda: host.directory,
-                    held=lambda entry: cross_model or held_with(entry, active_model()),
+                    select=lambda matched: _newest(
+                        matched,
+                        lambda entry: (
+                            entry.id == host.conversation.conversation_id
+                            or cross_model
+                            or held_with(entry, active_model())
+                        ),
+                    ),
                 ),
                 conversation_id=lambda: host.conversation.conversation_id,
             )
