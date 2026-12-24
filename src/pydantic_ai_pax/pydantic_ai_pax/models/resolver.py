@@ -93,6 +93,24 @@ def _saved_base_url(store: SettingsStore, name: str) -> str | None:
     return None
 
 
+def _saved_settings_refused(store: SettingsStore, name: str) -> bool:
+    """Whether building `name` on its one account fails for a `base_url` or `api_key` saved for it."""
+    built: dict[str, str] = {}
+    if _saved_api_key(store, name) is not None:
+        built['api_key'] = ''
+    if _saved_base_url(store, name) is not None:
+        built['base_url'] = ''
+    if not built:
+        return False
+    provider = parse_model(name).provider
+    try:
+        # A plugin can't take a prefix Pax already runs, so any other prefix is a plugin's.
+        _check_built(provider, built, plugin=not _runs_already(provider))
+    except UserError:
+        return True
+    return False
+
+
 def saved_key_names() -> frozenset[str]:
     """The names of the `/keys` entries, read once; none when the key store can't be read."""
     from pydantic_ai_pax.config.api_keys import load_keys
@@ -227,7 +245,9 @@ def _pool_member_usable(
 ) -> bool:
     """Whether a pooled `Account` can run `model_name`, by the same rule as a single account."""
     pinned = member.pinned(model_name)
-    return _account_has_credentials(store, parse_model(pinned), name=pinned, keys=keys, checked=checked)
+    return not _saved_settings_refused(store, pinned) and _account_has_credentials(
+        store, parse_model(pinned), name=pinned, keys=keys, checked=checked
+    )
 
 
 def _pool_has_credentials(
@@ -248,6 +268,12 @@ def _pool_has_credentials(
     members = pool(store, ref.provider, listed_accounts)
     if mode == 'several' and len(members) <= 1:
         return None
+    # Like `ModelResolver._usable`, a pool skips a plugin account that can't be built, and fails on any other.
+    members = [
+        member
+        for member in members
+        if member.plugin_login is None or not _saved_settings_refused(store, member.pinned(ref.name))
+    ]
     return bool(members) and all(
         _pool_member_usable(store, member, model_name=ref.name, keys=keys, checked=checked) for member in members
     )
@@ -297,17 +323,8 @@ def model_has_credentials(
     ref = parse_model(name)
     if not ref.provider:
         return True
-    built: dict[str, str] = {}
-    if _saved_api_key(store, name) is not None:
-        built['api_key'] = ''
-    if _saved_base_url(store, name) is not None:
-        built['base_url'] = ''
-    if built:
-        try:
-            # A plugin can't take a prefix Pax already runs, so any other prefix is a plugin's.
-            _check_built(ref.provider, built, plugin=not _runs_already(ref.provider))
-        except UserError:
-            return False
+    if _saved_settings_refused(store, name):
+        return False
     if (
         pooled := _pool_has_credentials(
             store,
