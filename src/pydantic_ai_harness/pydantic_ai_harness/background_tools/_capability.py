@@ -939,9 +939,12 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     @property
     def _wrapper_toolset_rewrites_only_framework_text(self) -> bool:
         # Its wrapper only adds the `run_in_background` argument, which it writes itself, to the tools it passes
-        # through, so a lowered instance isn't refused for it. A subclass that overrides `get_wrapper_toolset` may
-        # rewrite them otherwise, so it is.
-        return type(self).get_wrapper_toolset is BackgroundTools.get_wrapper_toolset
+        # through, so a lowered instance isn't refused for it. A subclass that overrides `get_wrapper_toolset` or
+        # `_prepare_tools`, which returns the definitions it passes through, may rewrite them otherwise, so it is.
+        return (
+            type(self).get_wrapper_toolset is BackgroundTools.get_wrapper_toolset
+            and type(self)._prepare_tools is BackgroundTools._prepare_tools
+        )
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         wrapped: AbstractToolset[AgentDepsT] = PreparedToolset(toolset, self._prepare_tools)

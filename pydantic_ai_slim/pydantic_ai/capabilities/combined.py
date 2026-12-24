@@ -2038,11 +2038,8 @@ def _framework_wrapper_rewrites_only_framework_text(capability: AbstractCapabili
         isinstance(capability, CombinedCapability)
         and capability_type.get_wrapper_toolset is CombinedCapability.get_wrapper_toolset
     ):
-        return all(
-            _framework_wrapper_rewrites_only_framework_text(child)
-            for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
-            if child._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
-        )
+        wrapping = [child for child in capability._dispatch if child._can_wrap_toolset]  # pyright: ignore[reportPrivateUsage]
+        return bool(wrapping) and all(map(_framework_wrapper_rewrites_only_framework_text, wrapping))
     declared = getattr(capability_type, '_wrapper_toolset_rewrites_only_framework_text', None)
     return (
         isinstance(declared, property)

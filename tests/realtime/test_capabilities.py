@@ -4176,7 +4176,7 @@ async def test_session_refuses_the_tools_a_lowered_capability_adds_in_its_wrappe
         def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
             return CombinedToolset[None]([toolset, FunctionToolset[None]([fetch], id='plugin')])
 
-    agent = Agent(capabilities=[AddsFetch().with_authority('none')])
+    agent = Agent(deps_type=type(None), capabilities=[AddsFetch().with_authority('none')])
     model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
 
     with pytest.raises(UserError, match=r"The tools of 'plugin' have definitions written below operator authority"):
