@@ -89,6 +89,7 @@ class _WindowsWorkspaceBackend:
         self.commands: list[WorkspaceCommand] = []
         self.loaded: list[int] = []
         """The size of each read."""
+        self.sizes_known = True
         self.liveness_at: list[int] = []
         """`status.json` reads so far at each liveness check."""
         self.status_reads = 0
@@ -109,12 +110,10 @@ class _WindowsWorkspaceBackend:
         if path.endswith('status.json'):
             self.status_reads += 1
             return self.status
-        assert self.started is not None  # `read_range` already raised for a missing start time
+        assert self.started is not None  # `stat` already raised for a missing start time
         return self.started
 
     async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
-        if not path.endswith('status.json') and self.started is None:
-            raise FileNotFoundError(path)
         data = (await self.read_bytes(path))[offset : offset + length]
         self.loaded.append(len(data))
         return data
@@ -123,8 +122,11 @@ class _WindowsWorkspaceBackend:
         raise NotImplementedError
 
     async def stat(self, path: str) -> FileEntry:
+        if not path.endswith('status.json') and self.started is None:
+            raise FileNotFoundError(path)
         data = self.status if path.endswith('status.json') else self.started
-        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=len(data or b''))
+        size = len(data or b'') if self.sizes_known else None
+        return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=size)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
         raise NotImplementedError
@@ -156,19 +158,19 @@ async def test_a_status_swapped_for_a_large_one_is_not_loaded(tmp_path: Path) ->
     loaded: list[int] = []
 
     class SwappingBackend(LocalWorkspaceBackend):
-        async def stat(self, path: str) -> FileEntry:  # pragma: no cover
+        async def stat(self, path: str) -> FileEntry:
             entry = await super().stat(path)
             await status.write_bytes(b' ' * 1024 * 1024)
             return entry
 
-        async def read_bytes(self, path: str) -> bytes:  # pragma: no cover
-            data = await super().read_bytes(path)
+        async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+            data = await super().read_range(path, offset=offset, length=length)
             loaded.append(len(data))
             return data
 
     job = Job(workspace=Workspace(SwappingBackend(tmp_path)), directory=str(tmp_path), pid=1, pgid=None, combined=True)
     assert await job.watched_status() == (True, None)
-    assert not loaded
+    assert loaded == [4097]
 
 
 async def _wait_finished(job: BackgroundShellJob) -> int | None:
@@ -538,7 +540,12 @@ class TestShellBackgroundEvents:
             backend.loaded.clear()
             backend.status = status
             assert await job.status() == (True, None)
-            assert backend.loaded == [4097]  # one read, no larger than it takes to refuse the file
+            assert not backend.loaded
+            # Without a size, one read no larger than it takes to refuse the file.
+            backend.sizes_known = False
+            assert await job.status() == (True, None)
+            assert backend.loaded == [4097]
+            backend.sizes_known = True
         # Under the size cap, nesting deep enough to exhaust the parser on some Pythons still reads as running.
         backend.status = b'[' * 2000 + b']' * 2000
         assert await job.status() == (True, None)

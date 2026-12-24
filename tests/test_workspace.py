@@ -2636,6 +2636,28 @@ async def test_shell_read_range_names_a_missing_utility(tmp_path: Path, missing:
 
 
 @posix_only
+@pytest.mark.parametrize('kept', [4, 5])
+async def test_shell_read_range_refuses_cut_off_output(tmp_path: Path, kept: int) -> None:
+    """Output cut to valid base64 (4 characters) or invalid (5) is an error, never a short read."""
+    (tmp_path / 'a.txt').write_text('hello')
+
+    class CutOffBackend(RunOnlyWorkspaceBackend):
+        async def run(
+            self,
+            command: str | Sequence[str],
+            *,
+            shell: bool = False,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> CommandResult:
+            result = await super().run(command, shell=shell, env=env, timeout=timeout)
+            return replace(result, stdout=result.stdout[:kept])
+
+    with pytest.raises(WorkspaceError, match='damaged or incomplete output'):
+        await Workspace(CutOffBackend(LocalWorkspaceBackend(tmp_path))).read_range('a.txt', length=5)
+
+
+@posix_only
 @pytest.mark.parametrize('run_only', [False, True])
 async def test_read_range_refuses_what_read_bytes_refuses(tmp_path: Path, run_only: bool) -> None:
     backend = LocalWorkspaceBackend(tmp_path)
