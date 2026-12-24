@@ -418,8 +418,6 @@ def _recency_candidates(sections: list[Section]) -> list[tuple[datetime, int, in
 
 def recent_windows(sections: list[Section], *, limit: int, context_lines: int) -> list[tuple[Section, range, int]]:
     """Up to `limit` newest non-overlapping windows across `sections`, ordered by message timestamp descending."""
-    if limit == 0:
-        return []
     windows: list[tuple[Section, range, int]] = []
     shown: set[tuple[int, int]] = set()
     for _, section_index, line_index in _recency_candidates(sections):
@@ -463,7 +461,12 @@ def _exposes_since(source: HistorySource | SearchableHistorySource | HistorySour
 def _match_labels(match: HistoryMatch) -> tuple[str, ...]:
     labels: list[str] = []
     if match.timestamp is not None:
-        labels.append(f'{normalize_utc(match.timestamp):%Y-%m-%d %H:%M UTC}')
+        try:
+            timestamp = normalize_utc(match.timestamp)
+        except OverflowError:
+            pass
+        else:
+            labels.append(f'{timestamp:%Y-%m-%d %H:%M UTC}')
     if section := _section_label(match.run_id, match.conversation_id):
         labels.append(section)
     if match.title:

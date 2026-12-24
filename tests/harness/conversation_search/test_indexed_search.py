@@ -413,6 +413,11 @@ class TestSourceResolverAndSince:
                     title='   ',
                     timestamp=datetime(2026, 12, 21, 9, 0),
                 ),
+                HistoryMatch(
+                    messages=[ModelRequest(parts=[UserPromptPart('boundary')])],
+                    conversation_id='chat-1',
+                    timestamp=datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1))),
+                ),
             ]
         )
 
@@ -524,29 +529,41 @@ class TestSourceResolverAndSince:
 
         import anyio
 
-        monkeypatch.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
+        with monkeypatch.context() as patched:
+            patched.setattr('pydantic_ai_harness.conversation_search._toolset.SEARCH_DEADLINE_SECONDS', 0)
 
-        async def slow_resolver(ctx: RunContext[None]) -> _DatedSource:
-            await anyio.lowlevel.checkpoint()
-            return _DatedSource()  # pragma: no cover
+            async def slow_resolver(ctx: RunContext[None]) -> _DatedSource:
+                await anyio.lowlevel.checkpoint()
+                return _DatedSource()  # pragma: no cover
 
-        result = await _search(ConversationSearch[None](slow_resolver, scope='all'), {'query': 'q'})
-        assert 'The history search did not answer in time.' in result
+            result = await _search(ConversationSearch[None](slow_resolver, scope='all'), {'query': 'q'})
+            assert 'The history search did not answer in time.' in result
 
-        # Blocking sync resolver also respects the deadline via abandon_threads_on_cancel
+        # Cancelling while a blocking sync resolver is running abandons its worker thread without waiting
         from tests._timeouts import READINESS_WAIT_TIMEOUT
 
+        entered = threading.Event()
         release = threading.Event()
+        done = threading.Event()
         try:
 
             def blocking_resolver(ctx: RunContext[None]) -> _DatedSource:
+                entered.set()
                 release.wait(timeout=READINESS_WAIT_TIMEOUT)
+                done.set()
                 return _DatedSource()
 
-            sync_result = await _search(ConversationSearch[None](blocking_resolver, scope='all'), {'query': 'q'})
-            assert 'The history search did not answer in time.' in sync_result
+            task = asyncio.create_task(
+                _search(ConversationSearch[None](blocking_resolver, scope='all'), {'query': 'q'})
+            )
+            assert await anyio.to_thread.run_sync(entered.wait, READINESS_WAIT_TIMEOUT, abandon_on_cancel=True)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not done.is_set()
         finally:
             release.set()
+            done.wait(timeout=READINESS_WAIT_TIMEOUT)
 
     async def test_history_source_since_filter_and_recency_listing(self) -> None:
         store = InMemoryStepStore()

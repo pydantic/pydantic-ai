@@ -273,7 +273,12 @@ async def test_store_source_since_and_empty_query_listing() -> None:
         ],
     )
     await _save(
-        store, 'all-old', [ModelRequest(parts=[UserPromptPart('ancient zebra', timestamp=t_old)], timestamp=t_old)]
+        store,
+        'all-old',
+        [
+            ModelRequest(parts=[UserPromptPart('ancient zebra', timestamp=t_old)], timestamp=t_old),
+            ModelRequest(parts=[CompactionPart(content='undated summary')]),
+        ],
     )
 
     # Full scan (no truncation): naive `since` is normalized to UTC and actually filters out pre-cutoff messages & runs
