@@ -496,7 +496,10 @@ async def test_prompt_over_mixed_batch_pause_denies_only_the_held_call(tmp_path:
     assert reads == ['notes.txt']
     assert ran == []
     assert [returns['read_file'] for returns in seen_returns] == ['contents of notes.txt'] * 2
-    assert seen_returns[1]['run_command'] == UNANSWERED
+    assert [returns['run_command'] for returns in seen_returns] == [
+        'The tool call was interrupted before a result was produced.',
+        UNANSWERED,
+    ]
 
 
 async def test_startup_resume_reasks_pending_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

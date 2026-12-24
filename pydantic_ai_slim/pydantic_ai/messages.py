@@ -10696,12 +10696,13 @@ class DeferredToolRequestsEvent:
 
     _: KW_ONLY
 
-    completed_results: ModelRequest | None = None
+    completed_results: Annotated[ModelRequest | None, pydantic.Field(exclude=True)] = None
     """The results of the step's other tool calls, which already ran, or `None` if there are none.
 
     They aren't in [`RunContext.messages`][pydantic_ai.tools.RunContext.messages] yet while a handler waits. To save a
     history that can be resumed if the process stops during the wait, append this request to those messages: a run
     given that history and no new prompt then only runs the calls that were waiting. Always `None` in a realtime session.
+    Left out when the event is serialized, so an event handler a durable engine sends the event to gets `None`.
     """
 
     event_kind: Literal['deferred_tool_requests'] = 'deferred_tool_requests'

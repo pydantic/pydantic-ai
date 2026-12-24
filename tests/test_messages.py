@@ -1507,34 +1507,11 @@ def test_deferred_tool_events_serialization_roundtrip():
                 'metadata': {'call_1': {'foo': 'bar'}},
                 'validated_args': {},
             },
-            'completed_results': {
-                'parts': [
-                    {
-                        'tool_name': 'done_tool',
-                        'content': 'done',
-                        'tool_call_id': 'done_1',
-                        'tool_kind': None,
-                        'ui_visibility': None,
-                        'metadata': None,
-                        'timestamp': '2026-01-01T00:00:00Z',
-                        'outcome': 'success',
-                        'retry': None,
-                        'answered_by': None,
-                        'part_kind': 'tool-return',
-                    }
-                ],
-                'timestamp': None,
-                'instructions': None,
-                'kind': 'request',
-                'run_id': None,
-                'conversation_id': None,
-                'metadata': None,
-                'state': 'complete',
-            },
             'event_kind': 'deferred_tool_requests',
         }
     )
-    assert adapter.validate_python(serialized) == requests_event
+    # `completed_results` repeats what earlier events carried, so it doesn't add to a durable engine's payload.
+    assert adapter.validate_python(serialized) == replace(requests_event, completed_results=None)
 
     results_event = DeferredToolResultsEvent(
         results=DeferredToolResults(

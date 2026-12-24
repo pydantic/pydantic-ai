@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
     CapabilityPart,
     CapabilitySource,
     CompactionSurvival,
+    DeferredToolRequestsEvent,
     FileUrl,
     InstructionDeltaPart,
     ModelRequestAttempt,
@@ -370,6 +371,9 @@ def _excluded_fields(obj: object, *, message_fields: frozenset[str]) -> frozense
         # Derived from `deferred_capability_ids`, which stays in the key: a run that gains a deferred capability still
         # forks it. Left out so the keys of runs that already had one stay what they were before the field was added.
         excluded_fields |= {'may_add_deferred_tools'}
+    elif isinstance(obj, DeferredToolRequestsEvent):
+        # Repeats results that earlier events carried. Left out so keys stay what they were before the field was added.
+        excluded_fields |= {'completed_results'}
     return excluded_fields | _unset_newer_fields(obj)
 
 
