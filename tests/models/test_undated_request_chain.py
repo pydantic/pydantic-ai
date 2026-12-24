@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from openai import AsyncOpenAI
 
@@ -21,7 +21,7 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, NativeCompaction
 from pydantic_ai.messages import CompactionSurvival, DataCapabilityPart, OperatorSource
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [pytest.mark.anyio]
@@ -51,6 +51,7 @@ class EmitOnce(AbstractCapability[Any]):
 
 
 def _responses_payload(n: int) -> dict[str, Any]:
+    output: list[dict[str, Any]]
     if n <= 2:
         output = [{'id': f'fc_{n}', 'type': 'function_call', 'call_id': f'call_{n}', 'name': 'ping', 'arguments': '{}'}]
         input_tokens = 500 if n == 1 else 100
@@ -87,11 +88,11 @@ async def test_undated_request_keeps_openai_chain(allow_model_requests: None, mo
     bodies: list[dict[str, Any]] = []
     responses = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal responses
         bodies.append(json.loads(request.content))
         if request.url.path.endswith('/compact'):
-            return httpx.Response(
+            return httpx2.Response(
                 200,
                 json={
                     'id': 'cmp_1',
@@ -102,7 +103,7 @@ async def test_undated_request_keeps_openai_chain(allow_model_requests: None, mo
                 },
             )
         responses += 1
-        return httpx.Response(200, json=_responses_payload(responses))
+        return httpx2.Response(200, json=_responses_payload(responses))
 
     # Advance on every read, so any wall-clock fallback renders differently on each turn.
     now = datetime(2026, 1, 1, tzinfo=UTC)
@@ -114,12 +115,12 @@ async def test_undated_request_keeps_openai_chain(allow_model_requests: None, mo
 
     monkeypatch.setattr('pydantic_ai._utils.now_utc', fake_now_utc)
 
-    client = AsyncOpenAI(api_key='test', http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    client = AsyncOpenAI(api_key='test', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
     model = OpenAIResponsesModel('gpt-6.2-astra', provider=OpenAIProvider(openai_client=client))
     agent = Agent(
         model,
         instructions='Be brief.',
-        model_settings={'openai_previous_response_id': 'auto'},
+        model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
         capabilities=[EmitOnce(), CompactionThreshold(tokens=200), NativeCompaction()],
     )
 
