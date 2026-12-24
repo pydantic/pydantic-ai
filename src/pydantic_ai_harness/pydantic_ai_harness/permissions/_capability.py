@@ -19,9 +19,8 @@ from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
 from pydantic_ai._enqueue import register_acted_on_metadata
-from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -1422,6 +1421,30 @@ _carried: ContextVar[Sequence[CarriedLayer] | None] = ContextVar('_carried_manag
 _CARRIED_LAYERS = TypeAdapter(list[CarriedLayer])
 
 
+class CarriedLayers(AbstractCapability[Any]):
+    """Owns the managed layers a delegation carries into its durable units.
+
+    Not `Permissions` itself: a unit's agent may lack the `Permissions` the run was given. Core restores a payload
+    recorded by version 1.0 under this state's name.
+    """
+
+    layers: ClassVar[CapabilityState[list[CarriedLayer]]] = CapabilityState(
+        list[CarriedLayer], scope='tool_call', tool_access='copy'
+    )
+
+
+_CALL_LAYERS = CarriedLayers()
+
+
+def call_layers(ctx: RunContext[Any]) -> list[CarriedLayer] | None:
+    """The managed layers the tool call carries into its durable units, `None` without any."""
+    try:
+        return _CALL_LAYERS.layers(ctx) or None
+    except UserError:
+        # Not a tool call of a run, such as an application calling the toolset itself, so no hook set any.
+        return None
+
+
 def carried_layers(data: object) -> list[CarriedLayer]:
     """The managed layer a durable unit received, validated, so a malformed journal entry fails closed here."""
     return _CARRIED_LAYERS.validate_python(data)
@@ -1463,7 +1486,7 @@ def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
     """Carry the run's managed layer into the durable units a delegation starts, only when there is one.
 
     Set on the call's own context, which a unit receives only when set, so a durable engine records other calls, and
-    every call without a layer, as before. A private core field (waiver, #18151).
+    every call without a layer, as before.
     """
     if not (ctx.durability.active and (delegation := _delegation(ctx, call))):
         return
@@ -1475,7 +1498,7 @@ def _carry_layer(ctx: RunContext[Any], call: ToolCallPart) -> None:
         # It may not delegate at all, so refuse only if the unit does.
         layers = [_UNCARRIABLE]
     if layers:
-        set_permission_layers(ctx, _CARRIED_LAYERS.dump_python(layers))
+        _CALL_LAYERS.layers(ctx)[:] = layers
 
 
 def _delegation(ctx: RunContext[Any], call: ToolCallPart) -> Literal['known', 'possible'] | None:

@@ -58,6 +58,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -89,6 +90,7 @@ from pydantic_ai_harness.permissions import (
     parse_permission_rules,
     permission_requests,
 )
+from pydantic_ai_harness.permissions._capability import CarriedLayer, CarriedLayers, call_layers
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import (
     InMemoryTransport,
@@ -4361,7 +4363,7 @@ class TestInheritedBySubAgents:
         [tool_unit] = [key for name, key in durability.calls if 'check' in name]
         contexts: list[RunContext[object]] = [value for value in tool_unit if isinstance(value, RunContext)]
         [ctx] = contexts
-        assert '_permission_layers' not in DurableRunContext.serialize_run_context(ctx)
+        assert '_tool_call_state' not in DurableRunContext.serialize_run_context(ctx)
 
     @staticmethod
     async def _durable_delegation(
@@ -4441,6 +4443,18 @@ class TestInheritedBySubAgents:
                 'A managed permission rule denied this tool call, so it did not run. Do not retry it. Reason: Checks are off.'
             ]
         )
+
+    async def test_a_layer_holds_between_workers_on_2_84_and_later(self) -> None:
+        """In a rolling deploy either side may dispatch the unit, and a dropped layer would lift the limits."""
+        ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), tool_call_id='d1')
+        assert call_layers(ctx) is None
+        ctx = ctx.with_capability_state()
+        layers = [CarriedLayer(max_mode='read-only', managed_rules=[], ask_commands=['rm'])]
+        CarriedLayers().layers(ctx)[:] = layers
+        payload = DurableRunContext.serialize_run_context(ctx)
+        assert payload['_permission_layers'] == layers
+        del payload['_tool_call_state']
+        assert call_layers(DurableRunContext[object].deserialize_run_context(payload, None)) == layers
 
     async def test_a_metadata_match_json_would_change_is_refused(self) -> None:
         managed = Permissions[object](managed_rules=[PermissionRule('deny', tools={'tags': ('abc',)})])

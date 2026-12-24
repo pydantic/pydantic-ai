@@ -11,7 +11,6 @@ from prefect.utilities.importtools import to_qualified_name
 from pydantic import BaseModel
 
 from pydantic_ai import ToolsetTool
-from pydantic_ai._run_context import permission_layers
 from pydantic_ai._utils import TOOL_CALL_ID_PREFIX
 from pydantic_ai.durable_exec._workspace import WorkspaceCall
 from pydantic_ai.messages import (
@@ -227,9 +226,14 @@ def _project_run_context(value: RunContext[object]) -> dict[str, Any]:
         # A tool reading `user_id` must not replay a result computed for another user. Projected only
         # when set, so the keys of runs without one are unchanged.
         **({'user_id': value.user_id} if value.user_id is not None else {}),
-        # A delegation run under a different managed permission layer can end differently, so it must not replay
-        # another's result. Projected only when set, so the keys of runs without one are unchanged.
-        **({'_permission_layers': layers} if (layers := permission_layers(value)) is not None else {}),
+        # A tool reads what its call's hooks set, such as a delegation's managed permission layer, so a call with other
+        # values must not replay its result. Projected only when set, so other keys are unchanged.
+        **(
+            {'_tool_call_state': values}
+            if (call_state := value._tool_call_state) is not None  # pyright: ignore[reportPrivateUsage]
+            and (values := call_state.snapshot())
+            else {}
+        ),
         # A durable `process_history` reads the parameters of the request it processes the history for (its tools,
         # output schema, instructions), so two requests that differ only in them must not replay each other's
         # processed history. Hashed like a model-request task's own parameters, with their sets sorted for a

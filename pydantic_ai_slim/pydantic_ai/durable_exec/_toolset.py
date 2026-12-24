@@ -30,7 +30,7 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
-from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT, ToolCallState
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import (
     EnqueueGuard,
@@ -1021,6 +1021,11 @@ class UnitCapabilityState(CapabilityStateValues):
         self._container_noun = container_noun
         self.run_values = run_values
 
+    def new_tool_call_state(self) -> ToolCallState:
+        # The call's hooks get the run's copy of a capability, and its tool the instance the agent was built with: only
+        # the run's values know they're one.
+        return ToolCallState(self.run_values)
+
     def _get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
         if state.tool_access == 'refuse' and self.run_values is not None:
             return self.run_values.get(capability, state)
@@ -1085,6 +1090,7 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
         ),
         _cancellation=CancelGuard(cancel_not_supported_message(unit_noun, container_noun)),
         _run_state=UnitCapabilityState(snapshot, unit_noun, container_noun),
+        _tool_call_state=None if (call_state := ctx._tool_call_state) is None else call_state.copy(),  # pyright: ignore[reportPrivateUsage]
     )
     if (tool_manager := ctx.tool_manager) is not None and tool_manager.ctx is not None:
         # A tool call the unit makes through the run's tool manager, as `SubAgents` does, runs on the unit's context,

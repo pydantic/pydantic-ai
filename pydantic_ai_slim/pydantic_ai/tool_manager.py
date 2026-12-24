@@ -30,7 +30,6 @@ from ._parts_manager import tool_def_ui_visibility
 from ._run_context import (
     AgentDepsT,
     RunContext,
-    _PermissionLayers,  # pyright: ignore[reportPrivateUsage]
     set_current_run_context,
     tool_function_scope,
 )
@@ -809,6 +808,7 @@ class ToolManager(Generic[AgentDepsT]):
     ) -> RunContext[AgentDepsT]:
         """Build the execution context for a tool call."""
         assert self.ctx is not None
+        run_state = self.ctx._run_state  # pyright: ignore[reportPrivateUsage]
         return replace(
             self.ctx,
             # The manager executing the call, not the one carried by `self.ctx`: a wrapper that
@@ -829,8 +829,7 @@ class ToolManager(Generic[AgentDepsT]):
             tool_call_metadata=metadata,
             # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
             _answered_by=None,
-            # Each call's own: a layer `Permissions` sets for one call must not reach another's units.
-            _permission_layers=_PermissionLayers(),
+            _tool_call_state=None if run_state is None else run_state.new_tool_call_state(),
             partial_output=allow_partial,
         )
 
@@ -1823,7 +1822,10 @@ class ToolManager(Generic[AgentDepsT]):
 
         name = validated.call.tool_name
 
-        run_state = validated.ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        ctx = validated.ctx
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        if (call_state := ctx._tool_call_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            ctx = replace(ctx, _tool_call_state=call_state.copy())
         try:
             # The call works on its own copies of `tool_access='copy'` capability state, as it would inside a durable
             # unit, and writes back what it changed when it finishes. The user is bound per call, so a run a tool
@@ -1831,13 +1833,14 @@ class ToolManager(Generic[AgentDepsT]):
             # starts isn't asked about by this run's `resolve_model_settings`, whichever toolset runs it.
             with (
                 run_state.tool_call_scope() if run_state is not None else nullcontext(),
-                _run_user.bind_user_id(validated.ctx.user_id),
+                _run_user.bind_user_id(ctx.user_id),
+                set_current_run_context(ctx),
                 tool_function_scope(),
             ):
                 tool_result = await self.toolset.call_tool(
                     name,
                     validated.validated_args,
-                    validated.ctx,
+                    ctx,
                     validated.tool,
                 )
         except ToolFailed as e:

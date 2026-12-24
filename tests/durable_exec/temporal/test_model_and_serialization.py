@@ -1310,7 +1310,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_run_span',  # set in a traced run, so span creation can parent to the run span; defaults to `None`
         '_tool_call_span',  # set during a traced tool call, so span creation can link to it; defaults to `None`
         '_tool_refusal',  # only a new dispatch on a legacy run carries the workflow's refusal
-        '_permission_layers',  # set only when a tool call carries a managed permission layer; defaults to empty
+        '_tool_call_state',  # serialized only when the call's hooks set `scope='tool_call'` capability state
     }
     carried_via_derived_key = {
         # Serialized as `_capability_state`, the `tool_access='copy'` values an activity starts from, and only when

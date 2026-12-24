@@ -37,13 +37,17 @@ __all__ = ('CapabilityState', 'CapabilityStateScope', 'CapabilityStateToolAccess
 
 StateT = TypeVar('StateT')
 
-CapabilityStateScope: TypeAlias = Literal['run', 'activation']
+CapabilityStateScope: TypeAlias = Literal['run', 'activation', 'tool_call']
 """How long a capability's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] lasts.
 
 - `'run'`: until the run ends. It survives the capability being deactivated and activated again.
 - `'activation'`: until the capability is deactivated, after its
   [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] returns. Activating it again starts
   from a fresh value.
+- `'tool_call'`: for one tool call, from its first hook to its last. Each call starts from a fresh value, also one a tool
+  makes itself, and nothing is written back to the run. It needs `tool_access='copy'`: the tool, and each durable unit
+  the call starts, gets a copy of what the call's hooks set, and what it changes there is dropped. Using it outside a
+  tool call raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
 A `'conversation'` scope is planned: see https://github.com/pydantic/pydantic-ai/issues/17858.
 """
@@ -76,7 +80,8 @@ as a tool, gets:
   raises a [`UserError`][pydantic_ai.exceptions.UserError] if it can't tell their values apart. Two calls running at
   the same time that change the same state raise:
   see [`CapabilityState`][pydantic_ai.capabilities.CapabilityState]. A tool that changes such state should be
-  `sequential`, unless each parallel call writes its own state.
+  `sequential`, unless each parallel call writes its own state. With `scope='tool_call'`, nothing is written back, so
+  calls never conflict.
 """
 
 
@@ -170,11 +175,13 @@ class CapabilityState(Generic[StateT]):
                 `tool_access='copy'`, it must be a class (such as a dataclass or `list[str]`) or a function with a
                 return annotation, of a type Pydantic can serialize, and it should return equal values each time it's
                 called.
-            scope: How long the value lasts: `'run'` (the default) or `'activation'`. Keep limits and anything else
-                that must not reset when the model unloads and reloads the capability at `'run'`.
+            scope: How long the value lasts: `'run'` (the default), `'activation'` or `'tool_call'`. Keep limits and
+                anything else that must not reset when the model unloads and reloads the capability at `'run'`.
             tool_access: `'refuse'` (the default) or `'copy'`, which a tool that reads or changes the state needs.
                 See [`CapabilityStateToolAccess`][pydantic_ai.capabilities.CapabilityStateToolAccess].
         """
+        if scope == 'tool_call' and tool_access != 'copy':
+            raise UserError("`CapabilityState(..., scope='tool_call')` needs `tool_access='copy'`.")
         self.factory = factory
         self.scope = scope
         self.tool_access = tool_access
@@ -204,6 +211,14 @@ class CapabilityState(Generic[StateT]):
         return partial(self._get, instance)
 
     def _get(self, capability: AbstractCapability[Any], ctx: RunContext[Any]) -> StateT:
+        if self.scope == 'tool_call':
+            if (call_state := ctx._tool_call_state) is None:  # pyright: ignore[reportPrivateUsage]
+                raise UserError(
+                    f"`{self._label}` has `scope='tool_call'`, so it's only available during a tool call: use the "
+                    'context a tool or its hooks receive, or call `with_capability_state()` on a hand-built '
+                    '`RunContext` for testing.'
+                )
+            return call_state.get(capability, self)
         store = ctx._run_state  # pyright: ignore[reportPrivateUsage]
         if store is None:
             raise UserError(
@@ -425,6 +440,39 @@ class StateCopies:
         return copy
 
 
+class ToolCallState:
+    """One tool call's `scope='tool_call'` values, shared by the copies of its `RunContext`.
+
+    Kept apart from the run's values, so they can't be written back to the run or reach a call the tool makes itself.
+    `run_values` resolves a `for_run` copy and the instance it was made from to one value; a unit in another process
+    has none, only the `snapshot` it was dispatched with.
+    """
+
+    def __init__(
+        self, run_values: CapabilityStateValues | None = None, *, snapshot: Mapping[str, Any] | None = None
+    ) -> None:
+        self._run_values = run_values
+        self._snapshot = snapshot or {}
+        self._copies = StateCopies(
+            self._snapshot,
+            key=state_key if run_values is None else run_values._key,  # pyright: ignore[reportPrivateUsage]
+            one_capability_per_key=run_values is not None,
+        )
+
+    def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
+        if self._run_values is not None:
+            capability = self._run_values._handle(capability)  # pyright: ignore[reportPrivateUsage]
+        return self._copies.get(capability, state)
+
+    def snapshot(self) -> dict[str, Any]:
+        """The serialized values that were set: one still equal to what its factory creates is left out."""
+        return {**self._snapshot, **{key: value for key, _, value in self._copies.changes()}}
+
+    def copy(self) -> ToolCallState:
+        """The values for the tool or a durable unit to work on, whose changes the call's hooks don't see."""
+        return ToolCallState(self._run_values, snapshot=self.snapshot())
+
+
 TOOL_CALL_OUTCOMES: tuple[type[Exception], ...] = (
     ApprovalRequired,
     CallDeferred,
@@ -543,6 +591,10 @@ class CapabilityStateValues:
             copies.set(self._owner(capability, state), state, value)
         else:
             self._set(self._owner(capability, state), state, value)
+
+    def new_tool_call_state(self) -> ToolCallState:
+        """Fresh `scope='tool_call'` values for a tool call of this run."""
+        return ToolCallState(self)
 
     def snapshot(self) -> dict[str, Any]:
         """The serialized `tool_access='copy'` values by `state_key`, for a durable unit or tool call to start from.

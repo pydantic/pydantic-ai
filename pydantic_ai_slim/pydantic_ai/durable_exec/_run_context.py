@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
 from pydantic_ai import messages as _messages
+from pydantic_ai._capability_state import ToolCallState
 from pydantic_ai._deferred_capabilities import CodeUnloadedCache, context_code_unloaded_capability_ids
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai._mcp_apps import app_resource_uri
@@ -17,8 +18,6 @@ from pydantic_ai._run_context import (
     CapabilityEventT,
     CustomEventT,
     ToolNamePath,
-    _PermissionLayers,  # pyright: ignore[reportPrivateUsage]
-    permission_layers,
 )
 from pydantic_ai._usage_reservations import reserved_usage_limits
 from pydantic_ai.capabilities.abstract import select_workspace
@@ -125,8 +124,8 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # `user_id` is likewise serialized only when set, and `None` is what a run without one carries.
 # `trace_include_content` is defaulted to `False` so a payload without it records no content and a
 # capability that reads it doesn't raise.
-# `_permission_layers` is carried only when the harness set a managed layer for the call, so other payloads are
-# unchanged; `__init__` wraps what arrives, `None` included, in a fresh holder.
+# `_tool_call_state` is carried only when the call's hooks set some, so other payloads are unchanged; see
+# `_unit_tool_call_state`.
 # `_run_span` and `_tool_call_span` are carried only in a traced run, and `None` is what an untraced run
 # has: a payload without them, also from a worker that predates them, opens its spans as before.
 # `_enclosing_runs` holds live contexts and is never carried: a run started inside a unit is started in the
@@ -141,8 +140,13 @@ _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_run_span', None),
     ('_tool_call_span', None),
     ('_tool_refusal', None),
-    ('_permission_layers', None),
+    ('_tool_call_state', None),
 )
+
+# TODO(v3): drop. A worker on 2.84 carries the managed layer of the harness's `Permissions` under a key of its own. Both
+# are written and either is read, as a delegation whose layer is ignored runs without its limits.
+_MANAGED_LAYERS_STATE = 'CarriedLayers.layers'
+_MANAGED_LAYERS_2_84 = '_permission_layers'
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
 # still spells the old name. A unit can be dispatched by one worker version and replayed by another,
@@ -209,8 +213,11 @@ class DurableRunContext(RunContext[AgentDepsT]):
         for name, wire_type, adapter in _REHYDRATORS:
             if isinstance(value := self.__dict__.get(name), wire_type):
                 self.__dict__[name] = adapter.validate_python(value)
-        if not isinstance(layers := self.__dict__['_permission_layers'], _PermissionLayers):
-            self.__dict__['_permission_layers'] = _PermissionLayers(layers)
+        self.__dict__['_tool_call_state'] = _unit_tool_call_state(
+            self.__dict__['_tool_call_state'],
+            layers=self.__dict__.pop(_MANAGED_LAYERS_2_84, None),
+            in_tool_call=self.__dict__.get('tool_call_id') is not None,
+        )
         # `dataclasses.replace` rebuilds a context from its instance fields, so only the carried
         # fields (plus the dispatch snapshots) are listed: a copy made inside the unit keeps them.
         setattr(
@@ -453,9 +460,7 @@ class DurableRunContext(RunContext[AgentDepsT]):
         # New dispatches on legacy runs can reach a worker that saw none of the preceding calls.
         if (refusal := ctx._tool_refusal) is not None:
             serialized['_tool_refusal'] = refusal
-        # Only when the harness set a managed layer for this call, so every other payload is unchanged.
-        if (layers := permission_layers(ctx)) is not None:
-            serialized['_permission_layers'] = layers
+        serialized.update(_carried_tool_call_state(ctx._tool_call_state))
         if (tool_def := _dispatched_tool_def(ctx)) is not None:
             # The capability the dispatched tool belongs to, `None` for the application's, which `attributed_to`
             # reads as it would from the tool manager in-process. Carried only when the tool is known, so a unit
@@ -519,6 +524,25 @@ class DurableRunContext(RunContext[AgentDepsT]):
         )
         ctx._expose_field('_run_state')
         return ctx
+
+
+def _carried_tool_call_state(call_state: ToolCallState | None) -> dict[str, Any]:
+    """The payload keys for what a call's hooks set, none when they set nothing, so other payloads are unchanged."""
+    if call_state is None or not (values := call_state.snapshot()):
+        return {}
+    layers = values.get(_MANAGED_LAYERS_STATE)
+    return {'_tool_call_state': values, **({} if layers is None else {_MANAGED_LAYERS_2_84: layers})}
+
+
+def _unit_tool_call_state(
+    carried: ToolCallState | dict[str, Any] | None, *, layers: Any, in_tool_call: bool
+) -> ToolCallState | None:
+    """The `scope='tool_call'` values of a unit's context, `None` for a unit that isn't part of a tool call."""
+    if isinstance(carried, ToolCallState):
+        return carried
+    if layers is not None:
+        carried = {_MANAGED_LAYERS_STATE: layers, **(carried or {})}
+    return ToolCallState(snapshot=carried) if carried or in_tool_call else None
 
 
 def _restore_workspace(ctx: RunContext[Any], agent: AbstractAgent[Any, Any], engine_spec: DurabilityEngineSpec) -> None:
