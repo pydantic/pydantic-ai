@@ -15,7 +15,8 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic_ai._utils import override_now_utc
 from pydantic_ai.durable_exec._record_ids import replay_stable_record_ids
-from pydantic_ai.messages import DataCapabilityPart, OperatorSource
+from pydantic_ai._state_parts import _fresh  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.messages import DataCapabilityPart, OperatorSource, StatePart
 
 START = datetime(2020, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
 
@@ -23,6 +24,10 @@ START = datetime(2020, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
 @dataclass(kw_only=True)
 class _NotePart(DataCapabilityPart[str], namespace='test_record_ids', name='note', tag='note'):
     """A capability part, created by the tests in and out of durable code."""
+
+
+class _NoteState(StatePart, namespace='test_record_ids', name='note_state'):
+    """A keyed state statement, which the framework restates with a new `record_id`."""
 
 
 def _create_at(reading: datetime, record_ids: list[str]) -> None:
@@ -87,3 +92,15 @@ def test_parallel_contexts_get_their_ids_in_any_order():
     assert _created_at([b, a]) == in_order[::-1]
     same_reading = _created_at([a, a])
     assert same_reading[0] != same_reading[1]
+
+
+def test_a_restated_state_part_draws_its_record_id_from_the_source():
+    """The framework's restatement of a key gets its `record_id` as a new part does, so a replay restates it alike."""
+    part = _NoteState(key='note', content='first', source=OperatorSource())
+
+    def restated() -> str:
+        with override_now_utc(lambda: START), replay_stable_record_ids('run'):
+            return _fresh(part, content='second').record_id
+
+    assert restated() == restated() != part.record_id
+    assert uuid.UUID(restated()).int >> 80 == int(START.timestamp() * 1000)
