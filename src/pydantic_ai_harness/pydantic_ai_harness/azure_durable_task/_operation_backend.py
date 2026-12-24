@@ -16,6 +16,7 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 from durabletask import task
 from durabletask.exception_properties import ExceptionPropertiesProvider
 from durabletask.grpc_options import GrpcChannelOptions
+from durabletask.serialization import JsonDataConverter
 from durabletask.internal import helpers as _helpers, orchestrator_service_pb2 as _pb
 from durabletask.worker import TaskHubGrpcWorker
 from google.protobuf.json_format import MessageToDict, ParseDict
@@ -380,19 +381,21 @@ class _FailedUnitPropertiesProvider:
     It keeps the properties of the provider the worker was configured with, if any. The side effects property is set
     only on the error `_carry_failed_unit_side_effects` marked, and taken out of the configured provider's properties
     at every depth, so only this module puts it in failure details. It never raises: the SDK drops every property of an
-    error whose provider raised.
+    error whose provider raised. Under a worker's own data converter it records no side effects at all.
     """
 
-    def __init__(self, wrapped: ExceptionPropertiesProvider | None, logger: logging.Logger) -> None:
+    def __init__(self, wrapped: ExceptionPropertiesProvider | None, logger: logging.Logger, *, carries: bool) -> None:
         self.wrapped = wrapped
         self._logger = logger
+        self.carries = carries
+        """Whether it records the side effects property, which it doesn't under a worker's own data converter."""
         self.scopes = 1
         """The `worker_scope`s using this provider, which the last of them to exit uninstalls."""
 
     def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
         properties = self._wrapped_properties(exception)
         encoded = exception.__dict__.get(_FAILED_UNIT_PROPERTY_ATTRIBUTE)
-        if isinstance(encoded, str):
+        if self.carries and isinstance(encoded, str):
             properties = {**(properties or {}), FAILED_UNIT_SIDE_EFFECTS_KEY: encoded}
         return properties
 
@@ -445,7 +448,14 @@ def _recording_failed_unit_properties(worker: TaskHubGrpcWorker) -> Generator[No
         provider = current
         provider.scopes += 1
     else:
-        provider = _FailedUnitPropertiesProvider(current, worker._logger)  # pyright: ignore[reportPrivateUsage]
+        # Exception properties don't go through the worker's data converter, so under one of its own, which may encrypt
+        # what the history records, a failed activity carries nothing in the clear.
+        carries = type(worker._data_converter) is JsonDataConverter  # pyright: ignore[reportPrivateUsage]
+        provider = _FailedUnitPropertiesProvider(
+            current,
+            worker._logger,  # pyright: ignore[reportPrivateUsage]
+            carries=carries,
+        )
         worker._exception_properties_provider = provider  # pyright: ignore[reportPrivateUsage]
     try:
         yield

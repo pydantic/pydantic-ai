@@ -166,7 +166,8 @@ completed results from history. This shapes how you write agents for it:
   properties of the one you configured. The `TaskFailedError` keeps its type, and the property is taken
   off it, so an orchestration that fails with it doesn't pass it on. An error the run decides on by its
   type, such as a model error or one a retry can't fix, fails its activity without them, and so do side
-  effects that encode to more than 32 KiB of JSON. History export and the Durable Task Scheduler
+  effects that encode to more than 32 KiB of JSON, and so does a worker with its own `data_converter`,
+  which exception properties don't go through. History export and the Durable Task Scheduler
   dashboard show exception properties, so anyone who can read an orchestration's history there can read
   what its failed activities enqueued and emitted.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler

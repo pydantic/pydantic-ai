@@ -12,7 +12,7 @@ from typing import Any, TypeVar
 import pytest
 from durabletask import client, task, worker
 from durabletask.exception_properties import ExceptionPropertiesProvider
-from durabletask.serialization import DEFAULT_DATA_CONVERTER
+from durabletask.serialization import DEFAULT_DATA_CONVERTER, DataConverter
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_jsonable_python
 
@@ -44,10 +44,15 @@ class _Instance:
 class InMemoryWorker(worker.TaskHubGrpcWorker):
     """Replay real SDK histories in process, without gRPC, service threads or wall-clock waits."""
 
-    def __init__(self, *, exception_properties_provider: ExceptionPropertiesProvider | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        exception_properties_provider: ExceptionPropertiesProvider | None = None,
+        data_converter: DataConverter | None = None,
+    ) -> None:
         self._registry = Registry()
         self._logger = logging.getLogger(__name__)
-        self._data_converter = DEFAULT_DATA_CONVERTER
+        self._data_converter = data_converter or DEFAULT_DATA_CONVERTER
         self._exception_properties_provider = exception_properties_provider
         self._is_running = False
         self.now = datetime(2026, 1, 1)

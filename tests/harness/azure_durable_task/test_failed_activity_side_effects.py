@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable, Generator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import cast
 
 import pytest
 from pydantic import JsonValue
@@ -24,6 +24,7 @@ from ...conftest import try_import
 
 with try_import() as imports_successful:
     from durabletask import task
+    from durabletask.serialization import JsonDataConverter
     from google.protobuf import struct_pb2
 
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
@@ -41,10 +42,10 @@ _PROPERTY = '_pydantic_ai_failed_unit_side_effects'
 
 @dataclass(kw_only=True)
 class SlowWorkspace(CustomEvent, name='harness_test_azure_durable_task_slow_workspace'):
-    detail: dict[str, Any]
+    detail: dict[str, JsonValue]
 
 
-_DETAIL: dict[str, Any] = {'seconds': 5, 'nested': {'ids': [1, 2]}}
+_DETAIL: dict[str, JsonValue] = {'seconds': 5, 'nested': {'ids': [1, 2]}}
 """An event field whose ints would come back as floats if the side effects crossed as protobuf `Struct` numbers."""
 
 
@@ -55,7 +56,7 @@ class EnqueueThenRaise:
     agent: Agent[None, str]
     recovered: list[Exception]
     """The errors the `on_tool_execute_error` hook recovered from, once per replay."""
-    events: list[dict[str, Any]]
+    events: list[dict[str, JsonValue]]
     """The `detail` of each `SlowWorkspace` event the run got, once per replay."""
 
 
@@ -67,7 +68,7 @@ def enqueue_then_raise(
     With `recover`, a hook recovers the error.
     """
     recovered: list[Exception] = []
-    events: list[dict[str, Any]] = []
+    events: list[dict[str, JsonValue]] = []
 
     async def stream_tool_then_text(
         messages: list[ModelMessage], info: AgentInfo
@@ -225,7 +226,7 @@ class TestFailedActivitySideEffects:
         """
 
         class NoProperties:
-            def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
+            def get_exception_properties(self, exception: Exception) -> Mapping[str, object] | None:
                 return None
 
         worker = InMemoryWorker(exception_properties_provider=NoProperties())
@@ -236,6 +237,24 @@ class TestFailedActivitySideEffects:
         assert failed.properties is not None
         assert list(failed.properties) == [_PROPERTY]
         assert not recovered_task_failure(run).details.properties
+
+    def test_a_worker_with_its_own_data_converter_drops_them(self) -> None:
+        """Exception properties don't go through a worker's data converter, so under one of its own, which may encrypt
+        what the history records, a failed activity carries nothing in the clear.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
+        """
+
+        class OwnConverter(JsonDataConverter):
+            pass
+
+        worker = InMemoryWorker(data_converter=OwnConverter())
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'))
+        with registered_agent(worker, run.agent):
+            assert user_prompts(worker, run) == ['go']
+        [failed] = failed_activities(worker)
+        assert failed.properties is None
+        recovered_task_failure(run)
 
     def test_side_effects_over_the_limit_are_dropped(self, durable_worker: InMemoryWorker) -> None:
         """An activity whose side effects encode to more than 32 KiB fails with the tool's error, without them.
@@ -288,7 +307,7 @@ class TestFailedActivitySideEffects:
         """
 
         class TenantProperties:
-            def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
+            def get_exception_properties(self, exception: Exception) -> Mapping[str, object] | None:
                 return {
                     'tenant': 'acme',
                     _PROPERTY: 'forged',
@@ -341,10 +360,11 @@ class TestFailedActivitySideEffects:
         """
 
         class BrokenProperties:
-            def get_exception_properties(self, exception: Exception) -> Any:
+            def get_exception_properties(self, exception: Exception) -> Mapping[str, object] | None:
                 if provided is None:
                     raise RuntimeError('broken provider')
-                return provided
+                # Deliberately not what the protocol promises.
+                return cast('Mapping[str, object] | None', provided)
 
         worker = InMemoryWorker(exception_properties_provider=BrokenProperties())
         run = enqueue_then_raise(lambda: RuntimeError('flaky'))
