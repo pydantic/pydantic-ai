@@ -479,8 +479,8 @@ class RunUsage(UsageBase):
     def reserved_requests(self) -> int:
         """Number of model requests that runs sharing this object have in flight, not yet counted in `requests`.
 
-        A run only reserves its requests when a `request_limit` applies to it. Reservations belong to this object: they
-        aren't copied, serialized or added to other usage.
+        A run with a `request_limit` reserves its requests; one without may not, so its requests can be missing here.
+        Reservations belong to this object: they aren't copied, serialized or added to other usage.
         """
         return reserved_requests(self)
 
@@ -488,8 +488,9 @@ class RunUsage(UsageBase):
     def reserved_tool_calls(self) -> int:
         """Number of tool calls that runs sharing this object have in flight, not yet counted in `tool_calls`.
 
-        This includes the call that's reading it. A run only reserves its tool calls when a `tool_calls_limit` applies
-        to it. Reservations belong to this object: they aren't copied, serialized or added to other usage.
+        A run with a `tool_calls_limit` reserves its tool calls, including one that's reading this; one without may not,
+        so its calls can be missing here. Reservations belong to this object: they aren't copied, serialized or added to
+        other usage.
         """
         return reserved_tool_calls(self)
 
