@@ -21,7 +21,7 @@ from pydantic_ai._deferred_capabilities import (
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
-from pydantic_ai._utils import BaseExceptionGroup
+from pydantic_ai._utils import BaseExceptionGroup, note_dropped_errors
 from pydantic_ai.capabilities._deactivation import suspends_run
 from pydantic_ai.capabilities.abstract import durable_container_spec
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
@@ -243,6 +243,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 # The refusal stands, and doesn't consume retries; a failed rollback is chained onto it for logs.
                 raise error from ExceptionGroup('Rolling back the refused load failed', rollback_errors)
             if not isinstance(error, Exception) or isinstance(error, (*engine_errors, _GatedInSession)):
+                # What rolling back raised goes in its notes, which a cancellation's traceback shows.
+                note_dropped_errors(error, 'Rolling back the load', rollback_errors)
                 raise
             if rollback_errors:
                 error = ExceptionGroup(
