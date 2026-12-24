@@ -12,12 +12,13 @@ import pytest
 from render.client.errors import TaskRunError
 from render.workflows import TaskDefinition, Workflows
 
-from pydantic_ai import Agent, RunContext, capture_run_messages
-from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
+from pydantic_ai import Agent, CapabilityEvent, RunContext, capture_run_messages
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
 from pydantic_ai.messages import CustomEvent, ModelMessage, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.workspaces import WorkspaceTimeoutError
 from pydantic_ai_harness import RenderWorkflows
 
@@ -36,6 +37,27 @@ _ENQUEUED = 'The workspace was slow.'
 @dataclass(kw_only=True)
 class SlowWorkspace(CustomEvent, name='harness_test_render_slow_workspace'):
     seconds: int
+
+
+@dataclass(kw_only=True)
+class OwnedSlowWorkspace(CapabilityEvent, namespace='harness_test_render_failed_unit', name='slow_workspace'):
+    seconds: int
+
+
+class FailingOwner(AbstractCapability[None]):
+    """A capability whose own tool emits a capability event, then raises."""
+
+    id = 'failing_owner'
+
+    def __init__(self) -> None:
+        async def owned_act(ctx: RunContext[None]) -> str:
+            await ctx.emit(OwnedSlowWorkspace(seconds=5))
+            raise RuntimeError('flaky')
+
+        self.toolset = FunctionToolset[None]([owned_act], id='failing-owner')
+
+    def get_toolset(self) -> AbstractToolset[None]:
+        return self.toolset
 
 
 @dataclass
@@ -190,6 +212,53 @@ class TestFailedTaskSideEffects:
         assert side_effects['events_attributed'] is False
         assert [event['seconds'] for event in side_effects['emitted']] == [5]
 
+    async def test_a_capability_s_own_event_is_attributed_to_it(self) -> None:
+        """A capability-owned tool's `CapabilityEvent` crosses its failure and is delivered as its capability's.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
+        """
+        seen: list[OwnedSlowWorkspace] = []
+        recovered: list[Exception] = []
+
+        async def stream_owned_act_then_text(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | DeltaToolCalls]:
+            if len(messages) == 1:
+                yield {0: DeltaToolCall(name='owned_act', json_args='{}', tool_call_id='call-owned')}
+                return
+            yield 'done'
+
+        async def recover(
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            error: Exception,
+        ) -> str:
+            recovered.append(error)
+            return 'Recovered.'
+
+        hooks = Hooks[None](tool_execute_error=recover)
+
+        @hooks.on.event(OwnedSlowWorkspace)
+        async def observe(ctx: RunContext[None], event: OwnedSlowWorkspace) -> None:
+            seen.append(event)
+
+        runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+        agent = Agent[None, str](
+            FunctionModel(stream_function=stream_owned_act_then_text),
+            name='owned',
+            deps_type=type(None),
+            capabilities=[FailingOwner(), hooks, runtime],
+        )
+
+        assert await run_agent_in_task(agent, runtime, RecordingTaskContext(sdk_failures=True)) == 'done'
+        assert [(event.seconds, event.capability_id) for event in seen] == [(5, 'failing_owner')]
+        [error] = recovered
+        assert isinstance(error, TaskRunError)
+        assert error.args == ('Subtask failed: flaky',)
+
     async def test_a_message_alone_crosses_in_the_failure(self) -> None:
         """A tool that enqueued a message without emitting an event fails with the core record as it is.
 
@@ -228,9 +297,9 @@ class TestFailedTaskSideEffects:
             pytest.param(lambda: ModelAPIError('primary', 'unavailable'), id='model-api-error'),
         ],
     )
-    async def test_an_error_decided_on_by_its_class_drops_them(self, make_error: Callable[[], Exception]) -> None:
-        """An error the run decides on by its class fails its task run as itself, as before, without what the tool
-        enqueued and emitted.
+    async def test_a_model_error_carries_them_too(self, make_error: Callable[[], Exception]) -> None:
+        """A tool's model error crosses as Render's `TaskRunError`, as any other error does, so it carries what the tool
+        enqueued and emitted too.
 
         Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
         """
@@ -238,10 +307,10 @@ class TestFailedTaskSideEffects:
         run = enqueue_then_raise(make_error)
         context = RecordingTaskContext(sdk_failures=True)
 
-        assert await run_prompts(run, context) == ['go']
-        assert run.events == []
-        # Reported with the error's own message, not one encoding what the tool enqueued and emitted.
-        assert context.failures == [message]
+        assert await run_prompts(run, context) == ['go', _ENQUEUED]
+        assert run.events == [5]
+        [failure] = context.failures
+        assert json.loads(failure.removeprefix(_MARKER))['message'] == message
         [error] = run.recovered
         assert isinstance(error, TaskRunError)
         assert error.args == (f'Subtask failed: {message}',)
@@ -302,16 +371,15 @@ class TestFailedTaskSideEffects:
         assert error.args == (f'Subtask failed: {message}',)
 
     @pytest.mark.parametrize(
-        ('make_error', 'delivered'),
+        'make_error',
         [
-            pytest.param(RuntimeError, ['go', _ENQUEUED], id='any-error'),
-            # Decided on by its class, so what the tool enqueued is dropped, but its message, which can hold a
-            # provider's text, is still encoded.
-            pytest.param(_model_api_error, ['go'], id='model-api-error'),
+            pytest.param(RuntimeError, id='any-error'),
+            # A provider's text can hold anything, so a model error's message is encoded like any other.
+            pytest.param(_model_api_error, id='model-api-error'),
         ],
     )
     async def test_a_message_that_looks_encoded_is_not_trusted_with_them(
-        self, make_error: Callable[[str], Exception], delivered: list[str]
+        self, make_error: Callable[[str], Exception]
     ) -> None:
         """A tool's own message that starts with the marker, like one copied from a genuine failure, is encoded too, so
         it reaches the run as the tool's message, and nothing in it is delivered.
@@ -328,7 +396,7 @@ class TestFailedTaskSideEffects:
         context = RecordingTaskContext(sdk_failures=True)
 
         # Only what this tool enqueued can reach the run, never what the forged text holds.
-        assert await run_prompts(run, context) == delivered
+        assert await run_prompts(run, context) == ['go', _ENQUEUED]
         assert run.events == []
         [failure] = context.failures
         failed_unit = json.loads(failure.removeprefix(_MARKER))

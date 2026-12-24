@@ -206,9 +206,9 @@ A chained task run whose tool or durable operation fails after it enqueued messa
 events with `ctx.emit()` carries them in its failure, and the calling task run delivers them before it raises the error,
 as outside durable execution: a run that recovers from the error, such as with an `on_tool_execute_error` hook, sees
 them. Only the attempt Render gives up on counts. The error the calling task run raises is Render's `TaskRunError`, with
-the message `Subtask failed: ` and the original error's message. An error the run decides on by its class, such as a
-model error, `RetryModelRequest`, or one a retry can't fix, still drops them, and so does a failure that would carry
-more than 32 KiB of them, such as a file a tool enqueued. The usage a failed task run added is dropped, as before.
+the message `Subtask failed: ` and the original error's message. An error a retry can't fix still drops them, and so
+does a failure that would carry more than 32 KiB of them, such as a file a tool enqueued. The usage a failed task run
+added is dropped, as before.
 
 !!! warning "A failed task run's messages and events are plain text in its error"
     Render keeps nothing of a failed task run but its error message, so the messages and events a failed tool or
