@@ -202,6 +202,7 @@ async def test_tool_call_state_reaches_the_calls_unit_and_isnt_recorded_in_its_r
 
         @agent.tool
         async def outer(ctx: RunContext[None]) -> str:
+            assert limits.limits(ctx) == ['limits outer']
             limits.limits(ctx).append('changed in the unit')
             assert ctx.tool_manager is not None
             return str(await ctx.tool_manager.handle_call(ToolCallPart('inner', {}, tool_call_id='nested')))
