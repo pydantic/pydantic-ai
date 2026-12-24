@@ -904,7 +904,7 @@ _SERVER_OWN_SYSTEM_PROMPT = (
 _UNRUN_CALL_ANSWERED = (
     "a streamed response the run doesn't keep, one a hook rejected or replaced, has its tool calls answered with a "
     "synthetic `'failed'` or `'interrupted'` result, so the frontend doesn't run them (#13260); the client keeps the "
-    "response and that result and sends them back, while the server's history holds neither; #14478"
+    "response and that result and sends them back, while the server's history holds neither; #20058"
 )
 
 
