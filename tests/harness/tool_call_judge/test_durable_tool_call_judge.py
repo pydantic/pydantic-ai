@@ -13,6 +13,7 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
@@ -34,8 +35,7 @@ def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
         'name': 'durable_tool_call_judge',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:
@@ -88,6 +88,27 @@ def issue_refund(amount: int) -> str:
 @DBOS.workflow(name='durable_judge')
 async def _workflow() -> str:
     return (await _agent.run('refund the customer')).output
+
+
+_misnamed_agent: Agent[None, str] = Agent(
+    FunctionModel(_respond),
+    name='misnamed_judge',
+    deps_type=type(None),
+    capabilities=[
+        ToolCallJudge[None](FunctionModel(_judge_respond), id='misnamed', tools=['refund'], question='Harmful?'),
+        DBOSDurability[None](),
+    ],
+)
+
+
+@_misnamed_agent.tool_plain(name='issue_refund')
+def _misnamed_refund(amount: int) -> str:
+    return f'refunded {amount}'
+
+
+@DBOS.workflow(name='misnamed_judge')
+async def _misnamed_workflow() -> str:
+    return (await _misnamed_agent.run('refund the customer')).output
 
 
 def test_the_judge_has_no_default_id() -> None:
@@ -200,3 +221,9 @@ async def test_dbos_replays_the_recorded_timeout(dbos: DBOS) -> None:
 
     assert _hung_refunds == [], 'the replay asked the judging model again'
     assert [v.verdict for v in _hung_verdicts] == ['block', 'block']
+
+
+async def test_dbos_warns_about_a_tool_the_run_never_had(dbos: DBOS) -> None:
+    """The per-run coverage copy is seen through DBOS: the misnamed judge checks nothing and says so."""
+    with SetWorkflowID(str(uuid.uuid4())), pytest.warns(UserWarning, match="names 'refund'"):
+        assert await _misnamed_workflow() == 'done'

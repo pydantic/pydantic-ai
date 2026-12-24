@@ -1648,8 +1648,9 @@ async def test_openrouter_cache_messages_breakpoint_on_trailing_system_message_r
 ) -> None:
     """On an Anthropic route, a breakpoint on a mid-conversation `system` message at the end of the request is cached.
 
-    The system prompt moves past the user prompt to the end of the request, where OpenRouter keeps it native, so the
-    automatic message breakpoint lands on it, and OpenRouter forwards it: the first request writes its whole prompt.
+    The system prompt moves past the user prompt to the end of the request, where Anthropic's API takes it natively,
+    so the automatic message breakpoint lands on it, and OpenRouter forwards it: the first request writes its whole
+    prompt.
     The next request reads all of it up to that system message (recorded: 4,438 of the 4,451 tokens written), where
     an assistant turn now follows the message. Measured with raw requests, the read stops there whether or not the
     message keeps its `cache_control` and whatever its content's shape.

@@ -137,7 +137,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.mark.temporal
-@pytest.mark.xdist_group(name='harness-temporal')
+@pytest.mark.xdist_group(name='harness-temporal-coder-durable-engines')
 @skip_temporal_sandbox_on_314
 def test_temporal_example(workspace: Path) -> None:
     pytest.importorskip('temporalio')

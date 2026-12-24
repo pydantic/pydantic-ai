@@ -37,16 +37,18 @@ from pydantic_ai_pax.models.accounts import (
 from pydantic_ai_pax.models.profiles import ALL, DEFAULT, check_name, provider_of, with_profile
 from pydantic_ai_pax.models.usage import UsageFetch
 from pydantic_ai_pax.plugins import PluginLogin
-from pydantic_ai_pax.plugins.menus import Action, Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Action, ActionFieldSource, Dialogs, FieldRow, Option, SettingsMenu
 from pydantic_ai_pax.ui.menus.account_usage import UsageBoard
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import (
     SAVE_AND_CLOSE_DETAILS,
     TERMINAL,
+    RowHandlers,
     Runners,
     is_save_and_close,
     save_and_close_item,
 )
+from pydantic_ai_pax.ui.menus.frame import pane_width
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.plugin_menu import Redrawable
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
@@ -119,7 +121,7 @@ class AccountsMenu:
         elif is_save_and_close(item):
             lines = [SAVE_AND_CLOSE_DETAILS]
         if self.notice:
-            width = max(20, terminal_size()[0] - _LIST_WIDTH - 4)
+            width = pane_width(terminal_size()[0], _LIST_WIDTH)
             lines += ['', *textwrap.wrap(self.notice, width)]
         return '\n'.join(lines)
 
@@ -135,8 +137,8 @@ class AccountsMenu:
             lines += ['', *place]
         if usage := self.usage.details(item.login):
             lines += ['', *usage]
-        if item.plugin_login is not None:
-            lines += ['', 'Its plugin keeps the sign-in.']
+        if item.keeper is not None:
+            lines += ['', f'{item.keeper} keeps the sign-in.']
         return lines
 
     def add(self, menu: Redrawable, item: MenuItem) -> MenuResult:
@@ -221,7 +223,7 @@ async def open_accounts_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     usage: Callable[[Account], UsageFetch | None] = lambda _: None,
     runners: Runners = TERMINAL,
     listed: Sequence[AccountSettings] = (),
@@ -257,7 +259,7 @@ async def _run_menu(
     *,
     login: Login,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     runners: Runners,
     listed: Sequence[AccountSettings],
     load_usage: Callable[[list[Account]], None],
@@ -294,7 +296,7 @@ async def _sign_out(
     leaving: Account,
     *,
     dialogs: Dialogs,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     messages: list[str],
 ) -> None:
     """Sign out of `leaving` once the user confirms, and drop its cached provider."""
@@ -302,7 +304,7 @@ async def _sign_out(
     await menu.usage.stop(leaving.login)
     menu.notice = await sign_out_account(store, leaving, dialogs) or None
     if menu.notice is not None:
-        forget(leaving.login)
+        await forget(leaving.login)
         messages.append(menu.notice)
 
 
@@ -399,12 +401,13 @@ async def rename_account(store: SettingsStore, item: Account, dialogs: Dialogs) 
 
 async def sign_out_account(store: SettingsStore, item: Account, dialogs: Dialogs) -> str:
     """Sign out of `item` once the user confirms; empty when they keep it."""
-    if not await dialogs.confirm(
-        title=f'Sign out of {item.login}?',
-        yes='Sign out',
-        no='Keep account',
-        description='Deletes the saved login. Models naming this account stop working.',
-    ):
+    if item.keeper is None:
+        title, yes = f'Sign out of {item.login}?', 'Sign out'
+        description = 'Deletes the saved login. Models naming this account stop working.'
+    else:
+        title, yes = f'Remove {item.login} from the list?', 'Remove'
+        description = f'{item.keeper} keeps the sign-in. /login {item.login} adds the account back.'
+    if not await dialogs.confirm(title=title, yes=yes, no='Keep account', description=description):
         return ''
     return await to_thread.run_sync(sign_out, store, item)
 
@@ -424,8 +427,8 @@ def account_key(item: Account) -> str:
 def _summary(item: Account, found: Sequence[Account]) -> str:
     """What the page says about an account: how to use it, and its place among the provider's."""
     lines = [f'Use {item.pinned("MODEL")}.', *_place(item, found)]
-    if item.plugin_login is not None:
-        lines.append('Its plugin keeps the sign-in.')
+    if item.keeper is not None:
+        lines.append(f'{item.keeper} keeps the sign-in.')
     return ' '.join(lines)
 
 
@@ -448,7 +451,7 @@ def _state(item: Account) -> str:
     return 'signed in' if item.signed_in else 'signed out'
 
 
-class AccountsSource:
+class AccountsSource(ActionFieldSource):
     """Every account as a row, in the order `@*` tries them, and a row that adds one."""
 
     title = 'Accounts'
@@ -484,10 +487,6 @@ class AccountsSource:
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Accounts change through their action, not typed text."""
         return 'Choose the account to change it.'
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Accounts change through their action, not typed text."""
-        raise ValueError('Choose the account to change it.')
 
     def reset(self, row: FieldRow) -> str:
         """Signing out asks first, through the account's action."""
@@ -532,7 +531,7 @@ async def _change(
     key: str,
     store: SettingsStore,
     sign_in: SignIn,
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     plugins: Callable[[], Mapping[str, PluginLogin]],
     listed: Sequence[AccountSettings],
 ) -> list[str]:
@@ -545,7 +544,7 @@ async def _change(
         Option(value='rename', label='Rename...', description='Change the name shown for it.'),
         *_moves(item, found),
     ]
-    leave = 'Remove from the list' if item.plugin_login is not None else 'Sign out...'
+    leave = 'Remove from the list' if item.keeper is not None else 'Sign out...'
     options.append(Option(value='sign-out', label=leave))
     title = f'{item.provider} · {item.name}'
     match await dialogs.choose(title=title, options=options, description=_summary(item, found)):
@@ -560,7 +559,7 @@ async def _change(
         case 'sign-out':
             message = await sign_out_account(store, item, dialogs)
             if message:
-                forget(item.login)
+                await forget(item.login)
         case _:
             message = ''
     return [message] if message else []
@@ -571,19 +570,19 @@ def accounts_settings_menu(
     *,
     sign_in: SignIn,
     plugins: Callable[[], Mapping[str, PluginLogin]],
-    forget: Callable[[str], None],
+    forget: Callable[[str], Awaitable[None]],
     listed: Sequence[AccountSettings] = (),
 ) -> SettingsMenu:
     """`/accounts` as a declared menu: a row per account to sign in, rename, reorder, or sign out, and one to add one.
 
     `sign_in` is `/login`'s handler for one target, `plugins` the loaded plugins' sign-ins, and `forget`
-    drops a cached provider once its account signs out. Reads the accounts, so call it off the loop.
+    drops a cached provider once its account signs out.
     """
     change = partial(_change, store=store, sign_in=sign_in, forget=forget, plugins=plugins, listed=listed)
-    found = accounts(store, listed)
-    actions: dict[str, Action] = {account_key(item): partial(change, key=account_key(item)) for item in found}
-    actions[ADD] = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
-    return SettingsMenu(source=AccountsSource(store, listed), actions=actions, searchable=False)
+    add: Action = partial(_add, store=store, sign_in=sign_in, plugins=plugins, listed=listed)
+    source = AccountsSource(store, listed)
+    actions = RowHandlers[Action](source, lambda key: add if key == ADD else partial(change, key=key))
+    return SettingsMenu(source=source, actions=actions, searchable=False)
 
 
 def choose_account(

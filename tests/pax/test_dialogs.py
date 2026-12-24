@@ -19,12 +19,10 @@ from pydantic import BaseModel
 from rich.console import Console
 from rich.text import Text
 from termflow.ansi import make_link
-from termflow.tui import MenuItem
 from termflow.tui.menu import Menu, MenuResult
 from termflow.tui.pager import Pager
 from termflow.tui.textinput import TextInput, TextInputResult
 
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai_pax.config.input_bindings import KEYBOARD_LABELS, KeyboardLabels
 from pydantic_ai_pax.plugins import Plugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
@@ -35,7 +33,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import holding_output
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
-from tests.pax.menu_script import UNTIL_CLOSED, Script, pick, typed
+from tests.pax.menu_script import UNTIL_CLOSED, Script, labels, pick, preview, typed
 
 CLOSED = MenuResult(cancelled=True)
 
@@ -48,16 +46,6 @@ def shows(menus: list[Menu], result: MenuResult) -> Runners:
         return result
 
     return Runners(run_list=run, run_choice=run)
-
-
-def labels(menu: Menu) -> list[str]:
-    return [item.label for item in menu._items]  # pyright: ignore[reportPrivateUsage]
-
-
-def preview(menu: Menu, item: MenuItem) -> str:
-    render = menu._preview  # pyright: ignore[reportPrivateUsage]
-    assert render is not None
-    return render(item)
 
 
 @pytest.mark.parametrize('keyboard', KEYBOARD_LABELS)
@@ -400,10 +388,20 @@ async def test_wait_links_each_url_and_folds_one_too_long_for_the_pane(monkeypat
 
 
 @pytest.mark.parametrize('columns', [81, 200])
-async def test_wait_folds_urls_to_the_pane_termflow_draws(monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
-    """Termflow cuts a row wider than its pane, closing escape and all, so each folded row must fit what it draws."""
+@pytest.mark.parametrize(
+    ('prefix', 'query'),
+    [
+        ('Open', 'x' * 300),
+        ('你好世界 open', 'x' * 300),
+        ('Open', '你' * 150),  # A double-width character straddles each fold.
+    ],
+)
+async def test_wait_folds_urls_to_the_pane_termflow_draws(
+    monkeypatch: pytest.MonkeyPatch, columns: int, prefix: str, query: str
+) -> None:
+    """Termflow cuts a row wider than its pane, closing escape and all, so each folded row must fit the cells it draws."""
     monkeypatch.setattr(dialogs, 'terminal_size', lambda: (columns, 60))
-    url = 'https://example.test/authorize?' + 'x' * 300
+    url = 'https://example.test/authorize?' + query
     shown = threading.Event()
     frames: list[list[str]] = []
 
@@ -414,7 +412,7 @@ async def test_wait_folds_urls_to_the_pane_termflow_draws(monkeypatch: pytest.Mo
         return CLOSED
 
     async def task(show: Callable[[str], None]) -> None:
-        show(f'Open {url}.')
+        show(f'{prefix} {url}.')
         shown.set()
         await anyio.sleep_forever()
 
@@ -534,18 +532,7 @@ async def test_a_declared_menu_needs_a_terminal_to_configure_there() -> None:
 
 
 async def test_without_a_menu_there_is_nothing_to_configure() -> None:
-    with pytest.warns(
-        PydanticAIDeprecationWarning,
-        match=r'`Custom` overrides `Plugin.configure\(\)`.*declare the menu with `settings_menu\(\)` instead',
-    ):
-
-        class Custom(Plugin[Settings]):
-            async def configure(self) -> str:
-                return 'custom'
-
-    custom, bare = plugin(Custom, terminal=True), plugin(Bare, terminal=True)
-    assert custom.settings_menu() is None
-    assert await custom.configure() == 'custom'
+    bare = plugin(Bare, terminal=True)
     assert bare.settings_menu() is None
     with pytest.raises(NotImplementedError, match='has no settings menu'):
         await bare.configure()

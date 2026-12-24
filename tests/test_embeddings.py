@@ -166,6 +166,7 @@ async def test_bedrock_embedding_model_blocks_requests_when_disabled():
             await model.embed('hello', input_type='query')
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not voyageai_installed, reason='voyageai not installed')
 @pytest.mark.usefixtures('voyageai_imported')
 async def test_voyageai_embedding_model_blocks_requests_when_disabled():
@@ -457,6 +458,7 @@ class TestOpenAI:
                 model_name='test-model',
                 provider_name='openai',
                 timestamp=IsDatetime(),
+                usage=RequestUsage(unmeasured_requests=1),
             )
         )
 
@@ -714,6 +716,7 @@ class TestCohere:
         )
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not voyageai_installed, reason='VoyageAI not installed')
 @pytest.mark.usefixtures('voyageai_imported')
 @pytest.mark.vcr
@@ -2388,6 +2391,7 @@ def stsb_bert_tiny_model():
     return _load_stsb_bert_tiny_model()
 
 
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.skipif(not sentence_transformers_installed, reason='SentenceTransformers not installed')
 @pytest.mark.usefixtures('sentence_transformers_imported')
 class TestSentenceTransformers:
@@ -2573,6 +2577,7 @@ class TestSentenceTransformers:
     or not bedrock_imports_successful(),
     reason='some embedding package was not installed',
 )
+@pytest.mark.xdist_group(name='torch')
 @pytest.mark.usefixtures('voyageai_imported')
 def test_known_embedding_model_names():  # pragma: lax no cover
     from pydantic_ai.embeddings.voyageai import LatestVoyageAIEmbeddingModelNames

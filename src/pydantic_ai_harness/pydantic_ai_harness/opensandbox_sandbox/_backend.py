@@ -60,6 +60,7 @@ from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_timeout,
     command_argv,
+    lifecycle_span,
     require_asyncio,
     run_to_completion,
     running_on_asyncio,
@@ -626,13 +627,18 @@ class OpenSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem,
         async with self._lock:
             sandbox = self._sandbox
             if sandbox is None:
-                sandbox = await self._create() if self._ref is None else await self._attach(self._ref.id)
-                self._sandbox = sandbox
-            elif self._sandbox_timeout is not None:
-                # The server only has an expiry time, so each operation moves it a full timeout away.
-                await self._renew(sandbox)
-            if self._resolved_working_dir is None:
-                self._resolved_working_dir = await self._enter_working_dir(sandbox)
+                with lifecycle_span(self, 'opensandbox', attach=self._ref is not None):
+                    sandbox = await self._create() if self._ref is None else await self._attach(self._ref.id)
+                    self._sandbox = sandbox
+                    if self._resolved_working_dir is None:
+                        self._resolved_working_dir = await self._enter_working_dir(sandbox)
+            else:
+                if self._sandbox_timeout is not None:
+                    # The server only has an expiry time, so each operation moves it a full timeout away.
+                    await self._renew(sandbox)
+                if self._resolved_working_dir is None:
+                    # A sandbox whose working directory failed earlier retries it here.
+                    self._resolved_working_dir = await self._enter_working_dir(sandbox)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
 

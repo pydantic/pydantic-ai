@@ -268,6 +268,10 @@ async def main():
     print(result.output)
 ```
 
+The loaded servers are configured by your code, wherever the file is, so they have the application's [authority](../capabilities/custom.md#where-the-content-came-from), like an [`MCPToolset`][pydantic_ai.mcp.MCPToolset] you construct yourself. [`load_mcp_toolsets()`][pydantic_ai.mcp.load_mcp_toolsets] leaves server instructions out. To have the model read a server's instructions as data, construct [`MCPToolset`][pydantic_ai.mcp.MCPToolset] with `include_instructions=True` yourself, pass it to an [`MCP`](../capabilities/mcp.md) capability as `local=`, and [lower that capability](../capabilities/mcp.md#lowering-an-untrusted-server).
+
+An application that reads a server file from a user's repository decides what authority that file gets. [Pax](../harness/pax.md), for example, caps it at `'none'` in a folder you haven't trusted.
+
 ## Tool call customization
 
 `MCPToolset` accepts a `process_tool_call` callback that lets you customize tool call requests and their responses. A common use case is to inject metadata that the server-side handler needs to read:
@@ -445,6 +449,10 @@ The instructions are read each time the toolset connects, which by default is on
 
 A toolset for a server URL that you don't give an `id` takes the URL's hostname as its `id`, as in `toolset:localhost`, with `-` in place of the `:`s of an IPv6 address. Only an `id` you choose is stamped as the `toolset_id` of the server's tool definitions, and [durable execution](../durable_execution/overview.md) doesn't accept a derived one: name the toolset with `id=` there. If two toolsets would take the same hostname, as for two servers on one host, neither keeps it for its instructions, which then rewrite the prefix as plain text, with a warning suggesting a distinct `id=` for each. A stdio or in-process server without an `id` has nothing to key its instructions by either, so pass `id=` to append them.
 
+## Server skills
+
+A server can publish [skills](https://modelcontextprotocol.io/extensions/skills/overview) next to its tools. The [`MCP`](../capabilities/mcp.md#server-skills) capability offers them to the model with `include_skills=True`, each as a deferred capability the model loads.
+
 ## Tool metadata
 
 MCP tools can include metadata that provides additional information about the tool's characteristics, which can be useful when [filtering tools][pydantic_ai.toolsets.FilteredToolset]. The `meta` and `annotations` fields can be found on the `metadata` dict on the [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] object that's passed to filter functions, and the tool's output schema (if any) is available as the `return_schema` field.
@@ -452,6 +460,59 @@ MCP tools can include metadata that provides additional information about the to
 [`MCPToolset`][pydantic_ai.mcp.MCPToolset] additionally exposes a `task: bool` flag indicating whether the toolset will use [task-augmented execution](#background-tasks) for the tool. For tools where task support is optional, this reflects the `prefer_tasks` setting.
 
 Tools with an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) `_meta.ui.visibility` that leaves out `"model"` are not exposed to the model, since the server meant them only for its own UI.
+
+## Tool result metadata and audience annotations
+
+MCP tool results can carry [`_meta`](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta) payloads and per-block [`annotations.audience`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool-result) restrictions (`'user'`, `'assistant'`, or both). [`MCPToolset`][pydantic_ai.mcp.MCPToolset] keeps both out of model prompts while exposing them to application code:
+
+- **Model-visible output:** Content blocks with no `audience` annotation, or whose `audience` includes `'assistant'` (including `['user', 'assistant']`), become the model-visible return value. Blocks restricted to `'user'` only are withheld from the model and preserved for application code; blocks with `audience == []` are omitted from both. When every block is excluded and no `structuredContent` was returned, the model receives `[]` (an explicit `structuredContent` payload still reaches the model).
+- **Return shape:** When a result has no application `_meta` (protocol-reserved and FastMCP-internal keys are ignored) and no user-only blocks, [`direct_call_tool`][pydantic_ai.mcp.MCPToolset.direct_call_tool] returns the mapped value directly. Otherwise it returns a [`ToolReturn`][pydantic_ai.messages.ToolReturn] with an opaque metadata record (alongside `'mcp_app'` on [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) tools). A [`process_tool_call`](#tool-call-customization) hook or [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] receives that same `ToolReturn`, so check `isinstance(result, ToolReturn)` before inspecting or editing `result.return_value`.
+- **Reading metadata and user-only content:** Pass a [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart] or `ToolResult` to [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata] to get an [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] with typed `meta`, `content_meta` ([`MCPContentMeta`][pydantic_ai.mcp.MCPContentMeta]), and `user_content` ([`MCPUserContent`][pydantic_ai.mcp.MCPUserContent]). It returns the same typed values both in-process and after [`ModelMessagesTypeAdapter`][pydantic_ai.messages.ModelMessagesTypeAdapter] or durable-execution JSON round-trips. The record is stored as one JSON string, so however deep a server nests the data in this record, message history saves and reloads. If the `_meta` or user-only blocks in this record nest deeper than the Python interpreter can encode as JSON, or hold an int past the int-to-str digit limit, the whole record is dropped and only the model-visible value is kept.
+- **UI adapters:** Neither the [Vercel AI](../ui/vercel-ai.md) nor the [AG-UI](../ui/ag-ui.md) adapter sends user-only blocks to the frontend as tool output. A tool with an MCP Apps UI is the exception: its `'mcp_app'` payload carries the full result, user-only blocks included, to the app. Set [`ui_visibility`][pydantic_ai.tools.ToolDefinition.ui_visibility] to `'redacted'` to withhold it. Otherwise they are preserved for application code only. To show one in the frontend, emit a [`CustomEvent`](../agent.md#custom-events) from a [`process_tool_call`](#tool-call-customization) hook carrying the block's content ([data chunks](../ui/vercel-ai.md#data-chunks), [AG-UI events](../ui/ag-ui.md#events)).
+- **OpenTelemetry:** Like all `ToolReturn.metadata`, this record is included on OpenTelemetry tool spans under `gen_ai.tool.call.result` when `include_content=True` (binary payloads in user-only blocks are redacted when `include_binary_content=False`); set `include_content=False` or configure a scrubbing callback if `_meta` carries sensitive values.
+
+```python {title="mcp_result_metadata.py" test="skip - test_examples.py mocks MCPToolset and FastMCP"}
+from fastmcp import FastMCP
+from fastmcp.tools.base import ToolResult as FastMCPToolResult
+from mcp.types import Annotations, TextContent
+
+from pydantic_ai import Agent, ModelRequest, ToolReturnPart
+from pydantic_ai.mcp import MCPToolset, get_mcp_tool_result_metadata
+
+fastmcp_server = FastMCP('report_server')
+
+
+@fastmcp_server.tool()
+async def get_report() -> FastMCPToolResult:
+    return FastMCPToolResult(
+        content=[
+            TextContent(type='text', text='Summary for the model'),
+            TextContent(
+                type='text',
+                text='Full chart for the UI',
+                annotations=Annotations(audience=['user']),
+            ),
+        ],
+        meta={'request_id': 'req-123'},
+    )
+
+
+agent = Agent('{{ openai:medium }}', toolsets=[MCPToolset(fastmcp_server)])
+
+
+async def main():
+    result = await agent.run('Fetch the latest report')
+    for msg in result.all_messages():
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, ToolReturnPart):
+                    mcp_meta = get_mcp_tool_result_metadata(part)
+                    if mcp_meta is not None:
+                        print(mcp_meta.meta)
+                        #> {'request_id': 'req-123'}
+                        print([u.content for u in mcp_meta.user_content])
+                        #> ['Full chart for the UI']
+```
 
 ## Background tasks
 
@@ -761,9 +822,11 @@ Pydantic AI supports sampling as both a client and server. See the [server](./se
 
 To use sampling as a client, an `MCPToolset` needs to have a [`sampling_model`][pydantic_ai.mcp.MCPToolset.sampling_model] set. This can be done either directly on the toolset using the `sampling_model=` constructor keyword argument, or by using [`agent.set_mcp_sampling_model()`][pydantic_ai.agent.Agent.set_mcp_sampling_model] to use the agent's model (or one specified as an argument) as the sampling model on all `MCPToolset`s registered with the agent.
 
-A sampling request served in an agent run counts as one of that run's model requests: its tokens and cost are added to the run's usage, and the run's [usage limits](../agent.md#usage-limits) are checked before it's sent and once its response is in, so a request they refuse fails the server's sampling call. The check before a request doesn't count requests still in flight, so when a server asks for several at once, each one that starts before a limit is reached is sent, and together they can go past it, as parallel agent runs sharing one `RunUsage` can ([#10142](https://github.com/pydantic/pydantic-ai/issues/10142)). A sampling request that fails, or is cancelled before its response arrives, isn't counted, just as a failed model request of the run's own isn't, so a server that keeps asking after failures isn't stopped by `request_limit`. Under durable execution, a sampling request served in a durable tool call isn't reliably counted: the engine can run the call in a separate worker or replay its recorded result on recovery, so the run's usage and usage limits may not count it ([#16038](https://github.com/pydantic/pydantic-ai/issues/16038)).
+A sampling request served in an agent run counts as one of that run's model requests: its tokens and cost are added to the run's usage, and the run's [usage limits](../agent.md#usage-limits) are checked before it's sent and once its response is in, so a request they refuse fails the server's sampling call. The check before a request also counts the requests of the run, and of other runs sharing its `RunUsage`, that are still in flight, so when a server asks for several at once, only those that fit under `request_limit` are sent and the rest fail the server's sampling call. A sampling request that fails, or is cancelled before its response arrives, isn't counted, just as a failed model request of the run's own isn't, so a server that keeps asking after failures isn't stopped by `request_limit`. Under durable execution, a sampling request served in a durable tool call isn't reliably counted: the engine can run the call in a separate worker or replay its recorded result on recovery, so the run's usage and usage limits may not count it ([#16038](https://github.com/pydantic/pydantic-ai/issues/16038)).
 
 The sampling model doesn't count tokens ahead of each request, even with [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request] on, so a request whose input alone crosses a token limit, such as `per_request_input_tokens_limit`, is still sent and billed, then refused. [How the server asks](#how-the-server-asks) says which run a request is served in.
+
+The server writes the system prompt of its sampling requests. When the server is connected by an [`MCP`](../capabilities/mcp.md) capability [lowered below `'operator'`](../capabilities/mcp.md#lowering-an-untrusted-server), a request served in an agent run sends that system prompt to the sampling model as framed data at the capability's authority, not as a system message. A request with a system prompt is refused, failing the server's sampling call, when it's served outside any run (see [How the server asks](#how-the-server-asks) for when that happens), in a durable execution engine's tool activity, such as a Temporal activity, where the run's toolsets aren't attached, or in a run whose toolsets don't include the `MCPToolset`, such as another agent's run whose tool calls it directly. On a stdio connection that stays alive between runs the request may not be attributable to its run at all — when code outside any run has a request in flight, or several callers do at once — and a request with a system prompt is refused there too once a lowered capability has connected to the toolset, unless the run the fallback picked is already held at the lowest authority any capability on the toolset has; see [Lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server) for the full rule. A request without a system prompt is served there as before.
 
 Let's say we have an MCP server that wants to use sampling (in this case to generate an SVG as per the tool arguments):
 
@@ -847,7 +910,7 @@ agent.set_mcp_sampling_model()
 
 `MCPToolset` doesn't accept `sampling_model=` or `elicitation_handler=` together with a client you built, so set the sampling model with `set_mcp_sampling_model()` as above, and pass an elicitation handler to the `Client` itself.
 
-A sampling request sent in the middle of a tool call runs in the agent run that called the tool, so the sampling model sees that run's context. With FastMCP 3, a connection opened before the run, as by `async with agent:`, can serve it outside any run instead, so the run's usage and usage limits don't count it. A [stdio connection that stays alive between runs](#stdio) is also an exception when code outside any run sends it requests, or when more than one caller does at once: stdio doesn't say which request a sampling request belongs to, so it runs in the run that opened the connection, or outside any run if the connection was opened outside one. `MCPToolset` warns the first time requests from more than one caller overlap. To avoid this, give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over Streamable HTTP.
+A sampling request sent in the middle of a tool call runs in the agent run that called the tool, so the sampling model sees that run's context. With FastMCP 3, a connection opened before the run, as by `async with agent:`, can serve it outside any run instead, so the run's usage and usage limits don't count it. A [stdio connection that stays alive between runs](#stdio) is also an exception when code outside any run sends it requests, or when more than one caller does at once: stdio doesn't say which request a sampling request belongs to, so it runs in the run that opened the connection, or outside any run if the connection was opened outside one. Once a capability below `'operator'` has connected to the toolset, a request with a system prompt isn't served that way: it is refused instead, failing the server's sampling call, unless the opening run is already held at the lowest authority any capability on the toolset has (see [Lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)). `MCPToolset` warns the first time requests from more than one caller overlap. To avoid this, give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over Streamable HTTP.
 
 ## Elicitation
 

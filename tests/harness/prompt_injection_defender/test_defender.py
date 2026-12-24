@@ -16,11 +16,24 @@ from stackone_defender.classifiers.tier2_classifier import Tier2Classifier
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import CachePoint, TextContent, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.messages import (
+    CachePoint,
+    ModelMessage,
+    ModelResponse,
+    TextContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserContent,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.prompt_injection_defender import PromptInjectionDefender
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.harness._recording_durability import RecordingDurability
 
 requires_onnx = pytest.mark.skipif(importlib.util.find_spec('onnxruntime') is None, reason='requires ONNX Runtime')
@@ -38,7 +51,7 @@ def _observe() -> PromptDefense:
 def _make_ctx(exporter: InMemorySpanExporter | None = None, *, include_content: bool = False) -> RunContext[object]:
     ctx: RunContext[object] = RunContext(
         deps=None, model=TestModel(), usage=RunUsage(), run_id='run-1', trace_include_content=include_content
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks count their matches in.
     if exporter is not None:
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -58,7 +71,11 @@ async def _run(
     ctx: RunContext[object] | None = None,
 ) -> Any:
     return await cap.after_tool_execute(
-        ctx or _make_ctx(), call=_call(tool_name), tool_def=ToolDefinition(name=tool_name), args={}, result=result
+        (ctx or _make_ctx()).attributed_to(cap),
+        call=_call(tool_name),
+        tool_def=ToolDefinition(name=tool_name),
+        args={},
+        result=result,
     )
 
 
@@ -363,6 +380,28 @@ async def test_blocks_injection_in_bare_string_result() -> None:
     assert isinstance(out, ToolReturn)
 
 
+@pytest.mark.parametrize(
+    'result',
+    [
+        pytest.param(['Line one.', INJECTION], id='list'),
+        pytest.param(('Line one.', INJECTION), id='tuple'),
+        pytest.param([['Line one.', INJECTION]], id='nested-list'),
+        pytest.param([{'body': 'ok'}, INJECTION], id='mixed-list'),
+        pytest.param(ToolReturn(return_value=['Line one.', INJECTION]), id='tool-return-value'),
+    ],
+)
+async def test_blocks_injection_in_string_list_result(result: object) -> None:
+    out = await _run(PromptInjectionDefender(block_high_risk=True), result)
+    assert isinstance(out, ToolReturn)
+    assert isinstance(out.return_value, str)
+    assert 'withheld' in out.return_value
+
+
+async def test_clean_string_list_result_passes_through() -> None:
+    result = ['Line one.', 'Line two.']
+    assert await _run(PromptInjectionDefender(block_high_risk=True), result) is result
+
+
 async def test_blocked_result_includes_prompt_injection_diagnostics() -> None:
     out = await _run(PromptInjectionDefender(block_high_risk=True), {'body': INJECTION})
     assert isinstance(out, ToolReturn)
@@ -440,14 +479,17 @@ async def test_blocks_injection_past_large_array_threshold() -> None:
 async def test_default_configuration_records_flagged_verdict_span() -> None:
     exporter = InMemorySpanExporter()
     result = {'body': INJECTION}
-    assert await _run(PromptInjectionDefender(), result, ctx=_make_ctx(exporter)) is result
+    assert await _run(PromptInjectionDefender(id='defender'), result, ctx=_make_ctx(exporter)) is result
     [span] = _flagged_spans(exporter)
+    # Without content, the sanitized field names, which come from the tool result, are left out.
     assert dict(span.attributes or {}) == {
         'gen_ai.tool.name': 'fetch',
         'gen_ai.tool.call.id': 'call-1',
-        'prompt_injection.action': 'reported',
-        'prompt_injection.risk_level': 'high',
-        'prompt_injection.detections': ('ignore_previous',),
+        'pydantic_ai.capability.id': 'defender',
+        'pydantic_ai.capability.namespace': 'prompt_injection',
+        'pydantic_ai.prompt_injection.action': 'reported',
+        'pydantic_ai.prompt_injection.risk_level': 'high',
+        'pydantic_ai.prompt_injection.detections': ('ignore_previous',),
     }
 
 
@@ -457,8 +499,8 @@ async def test_blocked_verdict_span_includes_fields_only_with_content() -> None:
     await _run(PromptInjectionDefender(block_high_risk=True), {'body': INJECTION}, ctx=ctx)
     [span] = _flagged_spans(exporter)
     attributes = span.attributes or {}
-    assert attributes['prompt_injection.action'] == 'blocked'
-    assert attributes['prompt_injection.fields_sanitized'] == ('body',)
+    assert attributes['pydantic_ai.prompt_injection.action'] == 'blocked'
+    assert attributes['pydantic_ai.prompt_injection.fields_sanitized'] == ('body',)
 
 
 async def test_tier2_score_recorded_on_span(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -477,7 +519,7 @@ async def test_tier2_score_recorded_on_span(monkeypatch: pytest.MonkeyPatch) -> 
     exporter = InMemorySpanExporter()
     await _run(PromptInjectionDefender(), {'body': 'x'}, ctx=_make_ctx(exporter))
     [span] = _flagged_spans(exporter)
-    assert (span.attributes or {})['prompt_injection.tier2_score'] == 0.9
+    assert (span.attributes or {})['pydantic_ai.prompt_injection.tier2_score'] == 0.9
 
 
 async def test_clean_result_records_no_span() -> None:
@@ -517,6 +559,76 @@ async def test_agent_passes_clean_result_through() -> None:
     result = await agent.run('go')
     returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
     assert returns[0].content == {'body': 'quarterly numbers'}
+
+
+async def test_agent_warns_about_a_listed_tool_the_run_never_had() -> None:
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=['fetch']), capabilities=[PromptInjectionDefender(tools=['fetch_url'])]
+    )
+
+    @agent.tool_plain
+    def fetch() -> dict[str, str]:
+        return {'body': INJECTION}
+
+    with pytest.warns(UserWarning, match=r"`PromptInjectionDefender\(tools=\.\.\.\)` names 'fetch_url'") as caught:
+        await agent.run('go')
+    assert caught[0].filename.endswith('prompt_injection_defender/_capability.py'), 'attributed to the hook'
+
+
+async def test_the_run_span_records_the_matched_call_count() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent: Agent[None, str] = Agent(
+        TestModel(call_tools=['fetch', 'other']), capabilities=[PromptInjectionDefender(tools=['fetch'])]
+    )
+    agent.instrument = InstrumentationSettings(tracer_provider=provider)
+
+    @agent.tool_plain
+    def fetch() -> str:
+        return 'quarterly numbers'
+
+    @agent.tool_plain
+    def other() -> str:
+        return 'unscanned'
+
+    await agent.run('go')
+    await agent.run('go')
+    counts = [
+        (span.attributes or {})['pydantic_ai.prompt_injection.matched_calls']
+        for span in exporter.get_finished_spans()
+        if span.name == 'prompt_injection coverage'
+    ]
+    assert counts == [1, 1], 'each run counts its own matches'
+
+
+async def test_runs_share_the_classifier_probe_and_a_clean_run_skips_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    probed: list[str] = []
+    find_spec = importlib.util.find_spec
+
+    def recording(name: str) -> object:
+        probed.append(name)
+        return find_spec(name)
+
+    monkeypatch.setitem(sys.modules, 'tokenizers', None)
+    monkeypatch.setattr(onnx_classifier, '_session_cache', {})
+    monkeypatch.setattr(importlib.util, 'find_spec', recording)
+
+    def agent_with(defender: PromptInjectionDefender[object]) -> Agent[object, str]:
+        agent: Agent[object, str] = Agent(TestModel(call_tools=['fetch']), capabilities=[defender])
+
+        @agent.tool_plain
+        def fetch() -> dict[str, str]:
+            return {'body': 'quarterly numbers'}
+
+        return agent
+
+    await agent_with(PromptInjectionDefender()).run('go')
+    assert 'onnxruntime' not in probed, 'a pattern-only run never searches the import path'
+    classifying = agent_with(PromptInjectionDefender(PromptDefense(block_high_risk=True)))
+    await classifying.run('go')
+    await classifying.run('go')
+    assert probed.count('onnxruntime') == 1, 'per-run copies share the probe'
 
 
 # --- Durable execution ------------------------------------------------------
@@ -590,3 +702,61 @@ async def test_classification_routing_on_a_json_codec_engine(
     bound = RecordingDurability.from_agent(agent)
     assert bound is not None
     assert [name.rsplit('.', 1)[1] for name, _ in bound.calls if '__capability__defender.' in name] == operations
+
+
+async def test_recovery_after_a_tool_unit_counts_the_same_matches() -> None:
+    """A recovery replays the journaled tool call, and its hook classifies and counts it again in the run's state.
+
+    The worker crashes on the request after the tool call, once the failed run reported its coverage. The recovered
+    run takes the response and the tool call from the journal: `after_tool_execute` withholds the replayed result and
+    counts it in the recovered run's state, without running the tool again.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+    crash = True
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    # One instance for both attempts, as a worker's agent would hold: the recovery must not see the first attempt's
+    # count.
+    defender = PromptInjectionDefender[None](block_high_risk=True, tools=['fetch'], id='defender')
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            return ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='fetch-1')])
+        if crash:
+            raise RuntimeError('worker crashed')
+        [returned] = [part.content for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
+        return ModelResponse(parts=[TextPart(str(returned))])
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(model),
+            name='defended_journal',
+            deps_type=type(None),
+            capabilities=[defender, JournalDurability(journal)],
+        )
+        agent.instrument = InstrumentationSettings(tracer_provider=provider)
+
+        @agent.tool_plain
+        def fetch() -> dict[str, str]:
+            tool_runs.append('fetch')
+            return {'body': INJECTION}
+
+        return agent
+
+    with pytest.raises(RuntimeError, match='worker crashed'):
+        await build().run('go')
+
+    crash = False
+    result = await build().run('go')
+
+    assert 'withheld' in result.output
+    # The tool call came from the journal, and each attempt counted it once in its own run's state.
+    assert tool_runs == ['fetch']
+    counts = [
+        (span.attributes or {})['pydantic_ai.prompt_injection.matched_calls']
+        for span in exporter.get_finished_spans()
+        if span.name == 'prompt_injection coverage'
+    ]
+    assert counts == [1, 1]

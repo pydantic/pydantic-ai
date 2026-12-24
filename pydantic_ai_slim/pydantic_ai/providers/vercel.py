@@ -1,6 +1,5 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
 from pydantic import SecretStr
@@ -82,6 +81,8 @@ _VERCEL_VENDOR_PROFILES: dict[str, ModelProfileFunc] = {
 class VercelProvider(_OpenAISDKProvider):
     """Provider for Vercel AI Gateway API."""
 
+    credential_env_vars = ('VERCEL_AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN')
+
     @property
     def name(self) -> str:
         return 'vercel'
@@ -134,7 +135,7 @@ class VercelProvider(_OpenAISDKProvider):
     ) -> None:
         # Support Vercel AI Gateway's standard environment variables
         api_key = secret_value(api_key)
-        api_key = api_key or os.getenv('VERCEL_AI_GATEWAY_API_KEY') or os.getenv('VERCEL_OIDC_TOKEN')
+        api_key = api_key or self.credential_from_env()
 
         if not api_key and openai_client is None:
             raise UserError(

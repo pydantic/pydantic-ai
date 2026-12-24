@@ -12,6 +12,7 @@ import httpx
 import httpx2
 import pytest
 from genai_prices import calc_price
+from pydantic import JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -26,11 +27,13 @@ from pydantic_ai import (
 )
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, Instrumentation
-from pydantic_ai.models import ModelRequestContext, infer_model
+from pydantic_ai.models import ModelRequestContext, infer_model, infer_model_profile
+from pydantic_ai.providers import infer_provider_class
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import raises, snapshot
-from ..conftest import TestEnv, try_import
+from ..conftest import RequestCapture, TestEnv, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client
@@ -43,6 +46,7 @@ with try_import() as imports_successful:
     from pydantic_ai.models.groq import GroqModel
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers import Provider
+    from pydantic_ai.providers._gateway_doubleword import DoublewordGatewayProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.gateway import (
@@ -719,6 +723,154 @@ def test_infer_model_gateway_route_without_own_provider():
     assert isinstance(model, OpenAIChatModel)
     assert model.model_name == 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
     assert model.base_url == f'{GATEWAY_BASE_URL}/doubleword/'
+
+
+_DOUBLEWORD_BODY_KEYS = ('reasoning_effort', 'thinking', 'thinking_token_budget', 'chat_template_kwargs', 'extra_body')
+
+
+@pytest.mark.vcr(ignore_hosts=['*'])
+@pytest.mark.parametrize(
+    'model_name, thinking, expected',
+    [
+        ('deepseek-ai/DeepSeek-V4.1-Flash', None, {}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', False, {'reasoning_effort': 'none'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', True, {'reasoning_effort': 'medium'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'minimal', {'reasoning_effort': 'minimal'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'low', {'reasoning_effort': 'low'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'high', {'reasoning_effort': 'high'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'xhigh', {'reasoning_effort': 'xhigh'}),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'max', {'reasoning_effort': 'max'}),
+        # The family profile marks R1 as always reasoning, so `thinking=False` sends the lowest effort, not `'none'`.
+        # Doubleword doesn't list or serve R1: the row pins the profile's always-on flag, which no served model sets.
+        ('deepseek-ai/DeepSeek-R1', False, {'reasoning_effort': 'minimal'}),
+        # Qwen and GLM have no thinking control in the family profiles, so nothing is sent.
+        ('Qwen/Qwen3-30B-A3B', False, {}),
+        ('zai-org/GLM-5.3', 'high', {}),
+        ('some-model-without-a-vendor', False, {}),
+    ],
+)
+async def test_gateway_doubleword_thinking(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    model_name: str,
+    thinking: ThinkingLevel | None,
+    expected: dict[str, JsonValue],
+):
+    """Unit (not VCR): the claim is the request body built for every model family, including ones that are not served.
+
+    `test_gateway_doubleword_thinking_live` records the served DeepSeek V4.1 Flash cases against the Gateway.
+
+    A thinking model gets a top-level `reasoning_effort` (`'none'` for `thinking=False`, or `'minimal'` on
+    always-on models) and none of the provider-specific fields Doubleword rejects; a model the family profile
+    doesn't mark as thinking gets nothing.
+    """
+    http_client = request_capture.http_client(transport=httpx2.MockTransport(_chat_completion))
+    provider = gateway_provider('doubleword', http_client=http_client, api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    settings: ModelSettings = {} if thinking is None else {'thinking': thinking}
+    await Agent(OpenAIChatModel(model_name, provider=provider), model_settings=settings).run('hi')
+    body = request_capture.body()
+    assert {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body} == expected
+
+
+@pytest.mark.parametrize(
+    'thinking, expected_effort',
+    [pytest.param(False, 'none', id='disabled'), pytest.param('high', 'high', id='high')],
+)
+async def test_gateway_doubleword_thinking_live(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    gateway_api_key: str,
+    thinking: ThinkingLevel,
+    expected_effort: str,
+):
+    """Doubleword accepts the `reasoning_effort` the route sends, and `thinking=False` turns its reasoning off.
+
+    The request is recorded against the Gateway's `doubleword` route; the body is read off the wire, since the
+    cassette's default matchers ignore it.
+    """
+    provider = gateway_provider(
+        'doubleword',
+        api_key=gateway_api_key,
+        base_url=os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.info/proxy'),
+        http_client=request_capture.client,
+    )
+    agent = Agent(OpenAIChatModel('deepseek-ai/DeepSeek-V4.1-Flash', provider=provider))
+    result = await agent.run('Say hi.', model_settings={'thinking': thinking})
+
+    body = request_capture.body()
+    assert {key: body[key] for key in _DOUBLEWORD_BODY_KEYS if key in body} == {'reasoning_effort': expected_effort}
+    if thinking is False:
+        assert result.usage.details['reasoning_tokens'] == 0
+
+
+def test_gateway_doubleword_profile_with_gateway_prefix():
+    """`gateway_provider` also takes the route as `gateway/doubleword`, and it gets the same profiles.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    model_name = 'deepseek-ai/DeepSeek-V4.1-Flash'
+    prefixed = gateway_provider('gateway/doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    plain = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    assert prefixed.model_profile(model_name) == plain.model_profile(model_name)
+
+
+def test_gateway_doubleword_infer_paths():
+    """The class and profile inference paths resolve `gateway/doubleword` to its own provider, like the instance path.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    assert infer_provider_class('gateway/doubleword') is DoublewordGatewayProvider
+    with pytest.raises(ValueError, match='Unknown provider: doubleword'):
+        infer_provider_class('doubleword')
+    profile = infer_model_profile('gateway/doubleword:deepseek-ai/DeepSeek-V4.1-Flash')
+    assert profile.get('supports_thinking') is True
+    efforts = profile.get('openai_reasoning_efforts')
+    assert efforts is not None and 'none' in efforts
+
+
+@pytest.mark.parametrize(
+    'model_name', ['deepseek-ai/DeepSeek-V4.1-Flash', 'Qwen/Qwen3-30B-A3B', 'meta-llama/Llama-4-Scout']
+)
+def test_gateway_doubleword_keeps_the_routes_output_and_system_prompt_flags(model_name: str):
+    """A family profile layers on top of the profile `OpenAIProvider` gives the route, so a family that only says
+    whether the model thinks doesn't turn off the structured output and system prompt flags the route had.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    keys = ('supports_json_schema_output', 'supports_json_object_output', 'supports_inline_system_prompts')
+    provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    profile = provider.model_profile(model_name)
+    assert profile is not None
+    route_profile = OpenAIProvider.model_profile(model_name)
+    assert route_profile is not None
+    assert {key: profile.get(key) for key in keys} == {key: route_profile.get(key) for key in keys}
+    assert {key: profile.get(key) for key in keys} == dict.fromkeys(keys, True)
+
+
+def test_gateway_doubleword_gpt_oss_cannot_force_tool_choice():
+    """The Harmony family profile layers over the route's, so `openai/gpt-oss-*` loses forced tool choice there (the matrix pins its schema transformer).
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    profile = provider.model_profile('openai/gpt-oss-120b')
+    assert profile is not None
+    assert profile.get('supports_forced_tool_choice') is False
+
+
+@pytest.mark.parametrize(
+    'model_name, may_tokenize',
+    [('deepseek-ai/DeepSeek-V4.1-Flash', True), ('Qwen/Qwen3-30B-A3B', True), ('gpt-5', False)],
+)
+def test_gateway_doubleword_keeps_special_token_escaping(model_name: str, may_tokenize: bool):
+    """The `doubleword` route escapes chat-template tokens in content for open-weight models, as `OpenAIProvider` does.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    profile = provider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('may_tokenize_special_tokens_in_content') is may_tokenize
 
 
 @patch.dict(

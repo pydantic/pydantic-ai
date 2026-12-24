@@ -15,8 +15,8 @@ from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, UserPromptPart
+from pydantic_ai.exceptions import ModelHTTPError, ModelQuotaExceededError
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, SubAgents, TaskControl
@@ -24,9 +24,13 @@ from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime import session_runtime
+from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
+from pydantic_ai_pax.runtime.process import PaxProcess
+from pydantic_ai_pax.runtime.prompt_overrides import PromptOverrides
 from pydantic_ai_pax.runtime.session import Session
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from tests.harness.sub_agents._sent import sent_texts
 
 
 class _Entered:
@@ -90,7 +94,7 @@ def _session(build: _Builder) -> Session[None, str]:
     return session
 
 
-def _shell(tmp_path: Path, build: _Builder, process: ClaiProcess[None] | None = None):
+def _shell(tmp_path: Path, build: _Builder, process: PaxProcess[None] | None = None):
     shell = create_shell(
         Agent(TestModel()),
         deps=None,
@@ -232,6 +236,33 @@ async def test_models_of_a_turn_whose_task_runs_close_once_none_does() -> None:
     assert build.closed == [True] * 3
 
 
+async def test_a_fallback_answer_keeps_the_exhausted_models_cooldown() -> None:
+    """A turn the selection's fallback answers after the selected model hit its quota leaves that model in cooldown."""
+
+    def exhausted() -> ModelQuotaExceededError:
+        return ModelQuotaExceededError('a:x', 'usage limit reached', body={'resets_in_seconds': 3600})
+
+    async def failing(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise exhausted()
+        yield ''  # pragma: no cover
+
+    async def answering(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    async def build(name: str) -> FunctionModel:
+        return FunctionModel(stream_function=failing if name == 'a:x' else answering, model_name=name)
+
+    cooldowns = ModelCooldowns(clock=lambda: 1_000.0)
+    cooldowns.record_error('a:x', exhausted())
+    session = Session(create_stock_agent(TestModel()), deps=None)
+    session.resolve_model, session.expand_model, session.model = build, lambda _: ['a:x', 'b:y'], 'a:x'
+    session.model_cooldowns = cooldowns
+    result = await session.prompt('go')
+    await session.close_models()
+    assert result.output == 'done'
+    assert cooldowns.remaining('a:x') == 3600.0
+
+
 async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
     """A task from an earlier turn keeps the model it falls back to until it settles, though a turn ends mid-resolve."""
     failing, resolving, release, fell_back, finishing = (anyio.Event() for _ in range(5))
@@ -243,7 +274,8 @@ async def test_a_task_keeps_a_model_it_falls_back_to_until_it_settles() -> None:
         yield 'child done'
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        prompts = [part.content for part in messages[-1].parts if isinstance(part, UserPromptPart)]
+        # The child's task arrives as the delegating agent's message, which `sent_texts` unwraps.
+        prompts = sent_texts(messages[-1:])
         if 'child' in prompts:
             await failing.wait()
             raise ModelHTTPError(503, 'a:x')
@@ -360,12 +392,26 @@ async def test_a_task_another_session_runs_keeps_none_of_this_sessions_models(tm
     await shell.close('exit')
 
 
+async def test_a_fork_refuses_an_inline_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def with_effort(text: str, **kwargs: object) -> PromptOverrides:
+        return PromptOverrides(text='', model='a:x', effort_key='effort', effort='high')
+
+    monkeypatch.setattr(session_runtime, 'parse_prompt_overrides', with_effort)
+    shell = _shell(tmp_path, _Builder())
+    with pytest.raises(ValueError, match=r'^/fork takes no \+EFFORT'):
+        await shell.commands.execute_async('/fork $a:x+high hello')
+    assert shell.forks.records == ()
+    await shell.close('exit')
+
+
 async def test_a_fork_closes_its_models_after_its_turn(tmp_path: Path) -> None:
     build = _Builder()
     shell = _shell(tmp_path, build)
-    await shell.commands.execute_async('/fork @a:x hello')
+    await shell.commands.execute_async('/fork $a:x hello')
     (record,) = shell.forks.records
     await record.task
-    assert record.status == 'done'
-    assert build.closed == [True]
+    assert (record.status, record.model) == ('done', 'a:x')
+    assert build.closed == [True, True], (
+        'the `$a:x` word is probed and closed, as in a prompt, then the fork closes its own'
+    )
     await shell.close('exit')

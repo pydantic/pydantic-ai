@@ -27,8 +27,7 @@ from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins import notion
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import api_keys
-from pydantic_ai_pax.config.api_keys import KeyReference
-from pydantic_ai_pax.config.credential_store import load_codex_credentials, save_codex_credentials
+from pydantic_ai_pax.config.credential_store import load_credentials, save_credentials
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, http_client
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
@@ -87,6 +86,10 @@ def sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(SignIn, 'attempts', 0)
     monkeypatch.setattr(SignIn, 'error', None)
     monkeypatch.setattr(SignIn, 'unfinished', False)
+
+
+def choose_saved_key(name: str) -> None:
+    save_credentials(account=notion.ACCOUNT, value=f'{{"token": {{"name": "{name}"}}}}')
 
 
 async def store_sign_in() -> None:
@@ -203,7 +206,7 @@ async def test_enable_opens_the_menu_and_every_option_saves_immediately(
     )
     assert shown.opened == ['list', 'text', 'list', 'choice', 'list', 'choice', 'list', 'choice', 'list']
     assert api_keys.load_keys()['NOTION_API_KEY'].get_secret_value() == 'ntn-new'
-    assert load_codex_credentials(account='notion') == '{"token":{"name":"NOTION_API_KEY"}}'
+    assert load_credentials(account='notion') == '{"token":{"name":"NOTION_API_KEY"}}'
     assert shell.saved() == {'auth': 'key', 'read_only': False, 'include_instructions': False}
     assert 'ntn-new' not in repr(shell.store.plugins())
     capability = await shell.built()
@@ -235,17 +238,17 @@ async def test_reopening_repicks_a_saved_key_and_resets_options_without_reinstal
     assert set(api_keys.load_keys()) == {'NOTION_API_KEY', 'TEAM_NOTION'}
 
 
-async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path) -> None:
+async def test_a_chosen_key_is_resolved_each_run_and_fails_closed(tmp_path: Path, store: SettingsStore) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-first')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    choose_saved_key('NOTION_API_KEY')
     shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('notion')
     assert (await shell.built()).auth == 'ntn-first'
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-second')
     assert (await shell.built()).auth == 'ntn-second', 'replacing the key in /keys reaches every consumer'
-    assert api_keys.key_users(name='NOTION_API_KEY') == ['notion']
+    assert api_keys.key_users(name='NOTION_API_KEY', store=store) == ['notion']
     with pytest.raises(ValueError, match='used by notion'):
-        api_keys.rename_key(name='NOTION_API_KEY', new_name='OTHER')
+        api_keys.rename_key(name='NOTION_API_KEY', new_name='OTHER', store=store)
     api_keys.delete_key(name='NOTION_API_KEY')
     with pytest.raises(UserError, match='NOTION_API_KEY is missing'):
         await shell.built()
@@ -307,7 +310,7 @@ async def test_entering_a_new_value_asks_before_replacing_a_shared_key(confirm: 
 @pytest.mark.parametrize('entry', [Back(), Type(text='   ')])
 async def test_cancelled_or_blank_entry_changes_nothing(entry: Answer) -> None:
     assert (await act(settings_menu(), 'key', [entry]))[0] == []
-    assert load_codex_credentials(account='notion') is None and api_keys.load_keys() == {}
+    assert load_credentials(account='notion') is None and api_keys.load_keys() == {}
 
 
 async def test_closing_the_terminal_menu_unchanged_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,7 +451,7 @@ async def test_key_only_mode_warns_and_never_opens_a_browser(tmp_path: Path) -> 
         await shell.built()
     assert await shell.run('/notion status') == 'No Notion key is selected. Choose one with /plugins configure notion.'
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    choose_saved_key('NOTION_API_KEY')
     await shell.loader.reload('notion')
     assert shell.output.getvalue().count('no key selected') == 1, 'a chosen key silences the warning'
     assert await shell.run('/notion') == 'Notion connects with NOTION_API_KEY from /keys.'
@@ -458,7 +461,7 @@ async def test_key_only_mode_warns_and_never_opens_a_browser(tmp_path: Path) -> 
 
 async def test_browser_sign_in_is_the_default_and_ignores_a_chosen_key(tmp_path: Path) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    choose_saved_key('NOTION_API_KEY')
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')
@@ -470,7 +473,7 @@ async def test_browser_sign_in_is_the_default_and_ignores_a_chosen_key(tmp_path:
 async def test_automatic_saved_by_an_earlier_build_means_the_browser(tmp_path: Path) -> None:
     assert notion.NotionSettings.model_validate({'auth': None}) == notion.NotionSettings()
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    choose_saved_key('NOTION_API_KEY')
     shell = Shell(tmp_path, {'auth': None, 'read_only': True})
     await shell.loader.enable('notion')
     assert await shell.capability() is None, 'the chosen key is not used, and no browser opens'
@@ -482,7 +485,7 @@ async def test_automatic_saved_by_an_earlier_build_means_the_browser(tmp_path: P
 
 
 async def test_invalid_selection_fails_closed_and_the_menu_offers_a_new_choice(tmp_path: Path) -> None:
-    save_codex_credentials(account='notion', value='{"token": "ntn-inline"}')
+    save_credentials(account='notion', value='{"token": "ntn-inline"}')
     shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('notion')
     with pytest.raises(UserError, match='key choice is invalid'):
@@ -563,7 +566,7 @@ async def test_logout_forgets_the_sign_in_and_the_choice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vault: Vault
 ) -> None:
     api_keys.save_key(name='NOTION_API_KEY', value='ntn-token')
-    notion.select_key(KeyReference(name='NOTION_API_KEY'))
+    choose_saved_key('NOTION_API_KEY')
     await store_sign_in()
     shell = Shell(tmp_path)
     await shell.loader.enable('notion')

@@ -95,9 +95,15 @@ class _FunctionTools(Plugin):
         ]
 
 
+class _PeersTools(Plugin):
+    def get_capabilities(self) -> list[AgentCapability[None]]:
+        return [Peers(InMemoryPeerNetwork())]
+
+
 def test_tool_names_are_the_function_tools_known_before_a_run() -> None:
     host: PluginHost[None] = PluginHost(name='tools', console=Console(file=io.StringIO()), settings={})
     assert plugin_tool_names(load_plugin(_FunctionTools, host)) == ['port_scan', 'whois']
+    assert plugin_tool_names(load_plugin(_PeersTools, host)) == ['list_peers', 'send_message']
 
 
 def test_tool_names_are_unknown_when_a_function_builds_tools_per_run() -> None:
@@ -109,7 +115,6 @@ def test_tool_names_are_unknown_when_a_function_builds_tools_per_run() -> None:
 @pytest.mark.parametrize(
     'unknown',
     [
-        pytest.param(Peers(network=InMemoryPeerNetwork()), id='toolset-built-once-bound'),
         pytest.param(Unbound(), id='get-toolset-raises'),
         pytest.param(Capability(toolsets=[FunctionToolset([whois]).prefixed('lookup')]), id='prefixed'),
         pytest.param(Capability(toolsets=[FunctionToolset([whois]).renamed({'domain_info': 'whois'})]), id='renamed'),
@@ -282,7 +287,7 @@ class TestMinimal:
         def rebuild(factory: Callable[[], object]) -> object:
             return factory()
 
-        monkeypatch.setattr('pydantic_ai_pax.app.reload_clai', rebuild)
+        monkeypatch.setattr('pydantic_ai_pax.app.reload_pax', rebuild)
         store = SettingsStore(tmp_path / 'config.db')
         store.save_plugin(SCANNER)
         text = await _start(

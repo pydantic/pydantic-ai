@@ -12,8 +12,6 @@ tasks to the Exa Agent API as deferred tool calls.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/exa/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Exa Search: excerpts first, full pages on request
@@ -94,7 +92,6 @@ page ends with `[... page text truncated at N characters]`. At the
 10,000-character API maximum Exa cannot return the extra character that reveals
 truncation, so no marker appears. `web_search` returns at most `max_results`
 results, even if Exa returns more.
-`num_results` is the deprecated name of `max_results` and still works, with a warning.
 
 A `web_search` query with no matches returns `No results found for {query!r}.`,
 which the model can relay to the user. An empty page or deep search answer, an
@@ -386,7 +383,7 @@ On Temporal an activity has 60 seconds by default, which `deep_search` can
 exceed. Give the tool calls longer with
 `TemporalDurability(toolset_activity_config={'exa_search': ActivityConfig(...)})`,
 keyed by the capability's `id`,
-as in [Temporal timeouts](../durable_execution/temporal.md#harness-command-timeouts). `ExaAgent` polls its run in a capability
+as in [Temporal timeouts](temporal.md#harness-command-timeouts). `ExaAgent` polls its run in a capability
 activity, which takes the base `activity_config`, so set its
 `start_to_close_timeout` above `timeout`.
 
@@ -437,14 +434,16 @@ To use the provider's search where there is one and Exa's elsewhere, either:
   Exa's `web_search` instead, so the filter still holds: on Gemini, whose
   native search takes no domain filters, setting either list means Exa
   searches.
-- Or pass Exa's search as the fallback of core `WebSearch`, to configure the
-  native search with `WebSearch`'s own options:
+- Or pass Exa's search and page reader as the fallbacks of core `WebSearch` and
+  `WebFetch`, to configure the native tools with their own options; the model
+  then sees `web_search` and `web_fetch` on every model:
 
   ```python
-  from pydantic_ai.capabilities import WebSearch
+  from pydantic_ai.capabilities import WebFetch, WebSearch
   from pydantic_ai_harness.exa import ExaSearch
 
-  WebSearch(local=ExaSearch(max_results=10).web_search_tool())
+  search = ExaSearch(max_results=10)
+  capabilities = [WebSearch(local=search.web_search_tool()), WebFetch(local=search.web_fetch_tool())]
   ```
 
 Don't combine `WebSearch()` with the default `ExaSearch()` on native-search

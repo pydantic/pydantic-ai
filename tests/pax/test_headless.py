@@ -28,7 +28,8 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionStart
 from pydantic_ai_pax.plugins.process_plugins import handled_session
-from pydantic_ai_pax.runtime.process import ClaiProcess
+from pydantic_ai_pax.runtime.permissions import protected_paths
+from pydantic_ai_pax.runtime.process import PaxProcess
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -183,6 +184,60 @@ def test_cli_invalid_prompt(monkeypatch: pytest.MonkeyPatch, args: list[str]) ->
     with pytest.raises(SystemExit) as error:
         cli.run()
     assert error.value.code == 2
+
+
+def test_cli_keeps_a_symlinked_database_folder_as_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store opens the resolved database, and `protected_paths` still spells the folder as typed."""
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'link/config.db', '-p', 'hello'])
+    seen: list[SettingsStore] = []
+
+    async def run_headless(*, store: SettingsStore, **_: object) -> int:
+        seen.append(store)
+        return 0
+
+    monkeypatch.setattr(headless, 'run_headless', run_headless)
+    with pytest.raises(SystemExit):
+        cli.run()
+    [store] = seen
+    assert store.path == tmp_path / 'real' / 'config.db'
+    assert tmp_path / 'link' / 'config.db' in store.typed_paths
+    assert f'{tmp_path}/link/sessions.db*' in protected_paths(store)
+
+
+@pytest.mark.parametrize(
+    ('handed', 'also_typed'),
+    [(None, []), ('other/config.db', []), ('real/config.db', ['real/config.db']), ('not-a-json-list', [])],
+)
+def test_cli_normalizes_the_typed_database_path_and_ignores_a_stray_handover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handed: str | None, also_typed: list[str]
+) -> None:
+    """A `..` in `--database` is dropped; a handed-over path joins the typed one only when it names the opened database.
+
+    A handover that is not a JSON list of paths adds none.
+    """
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'link').symlink_to(tmp_path / 'real', target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', 'real/../link/config.db', '-p', 'hello'])
+    monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', '')
+    monkeypatch.delenv('PAX_RELAUNCH_DATABASE_AS_TYPED')
+    if handed is not None:
+        handover = '{' if handed == 'not-a-json-list' else json.dumps([str(tmp_path / handed)])
+        monkeypatch.setenv('PAX_RELAUNCH_DATABASE_AS_TYPED', handover)
+    seen: list[SettingsStore] = []
+
+    async def run_headless(*, store: SettingsStore, **_: object) -> int:
+        seen.append(store)
+        return 0
+
+    monkeypatch.setattr(headless, 'run_headless', run_headless)
+    with pytest.raises(SystemExit):
+        cli.run()
+    [store] = seen
+    assert store.typed_paths == (tmp_path / 'link' / 'config.db', *(tmp_path / name for name in also_typed))
 
 
 @pytest.mark.parametrize('interrupt', [False, True])
@@ -559,17 +614,17 @@ async def test_run_headless_closes_process_codex_providers_on_exit(
     """
     store = SettingsStore(tmp_path / 'config.db')
     captured: list[OpenAICodexProvider] = []
-    real_open = ClaiProcess.open
+    real_open = PaxProcess.open
 
     @classmethod
-    def capturing_open(cls: type[ClaiProcess[None]], *args: object, **kwargs: object) -> ClaiProcess[None]:
+    def capturing_open(cls: type[PaxProcess[None]], *args: object, **kwargs: object) -> PaxProcess[None]:
         process = real_open(*args, **kwargs)  # pyright: ignore[reportArgumentType]
         captured.append(
             CodexAuth(Console(file=io.StringIO()), providers=process.codex_providers).account_provider('openai-codex')
         )
         return process
 
-    monkeypatch.setattr(ClaiProcess, 'open', capturing_open)
+    monkeypatch.setattr(PaxProcess, 'open', capturing_open)
     code = await headless.run_headless(
         text='hi',
         settings=Settings(model='test'),
