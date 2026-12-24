@@ -787,7 +787,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         """The models `name` runs on, or `name` alone when it can't run, which resolving it reports."""
         try:
             return await self.host.expand_model(name)
-        except UserError:
+        except Exception:  # noqa: BLE001 -- a plugin's account check can raise anything; it mustn't fail the turn.
             return (name,)
 
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:

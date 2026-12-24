@@ -1197,7 +1197,7 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
 
     async def expand(name: str) -> list[str]:
         if name == 'chain:gone':
-            raise UserError('No chain named gone.')
+            raise RuntimeError('token refresh failed')
         return chains.get(name, [name])
 
     models = {'review': 'chain:review', 'spare': 'chain:spare', 'gone': 'chain:gone', 'only': 'b:y'}
