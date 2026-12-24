@@ -1953,11 +1953,16 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
                 skipped.add(id(ref))
                 walk(ref, depth - 1, indent + '  ')
 
-    # Only on a test that has already failed. `tests/gc_isolation.py` freezes every object again before the next test.
+    # Only on a test that has already failed.
     gc.unfreeze()
-    # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
-    if (target := alive()) is not None:
-        walk(target, 3, '')
+    try:
+        # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
+        if (target := alive()) is not None:
+            walk(target, 3, '')
+    finally:
+        # Frozen again as `tests/gc_isolation.py` left it, so teardown's collection doesn't finalize earlier tests'
+        # garbage, whose warnings would add errors to this failure. This test's own objects are frozen with them.
+        gc.freeze()
     return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
 
 
