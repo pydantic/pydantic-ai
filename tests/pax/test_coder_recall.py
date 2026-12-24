@@ -692,7 +692,49 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
         conversation_id=lambda: 'conv-now',
     )
     after_vanish = await fresh_source.list_runs()
-    assert 'session:conv-imported' not in {run.run_id for run in after_vanish}
+    # Listed from the listing alone, so the deletion shows only once its messages are read.
+    assert 'session:conv-imported' in {run.run_id for run in after_vanish}
+    assert await fresh_source.run_history(run_id='session:conv-imported') == []
+
+
+async def test_a_saved_session_that_never_loads_does_not_hold_up_listing_or_newer_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`list_runs` lists saved sessions without loading them, so newer step runs are still read (#18960)."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = InMemoryStepStore()
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    await store.save(
+        summary=ConversationSummary(
+            id='conv-old-imported', workspace=str(repo), created_at=t0, updated_at=t0, outcome='completed'
+        ),
+        messages=_exchange('old-imported-detail', 'ok'),
+    )
+    await _record_step_run(
+        steps,
+        run_id='run-newest',
+        conversation_id='conv-now',
+        messages=_exchange('newest-step-detail', 'ok'),
+        started_at=t0 + timedelta(minutes=5),
+    )
+    loads: list[str] = []
+
+    async def hanging_saved(conversation_id: str) -> SavedConversation:  # pragma: no cover -- only if listing loads
+        loads.append(conversation_id)
+        await anyio.Event().wait()
+        raise AssertionError('unreachable')
+
+    monkeypatch.setattr(catalog, 'saved', hanging_saved)
+    source = RepoHistorySource(
+        step_store=steps, sessions=catalog, workspace=lambda: repo, conversation_id=lambda: 'conv-now'
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        runs = await source.list_runs()
+        assert [run.run_id for run in runs] == ['session:conv-old-imported', 'run-newest']
+        assert 'newest-step-detail' in str(await source.run_history(run_id='run-newest'))
+    assert loads == []
 
 
 async def test_caches_idle_and_finished_runs_invalidates_on_update_and_refreshes_active_runs(
