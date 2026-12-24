@@ -46,7 +46,10 @@ class IncomingMessageSource(Protocol[AgentDepsT]):
         Implementations must be idempotent per `(address, read_key)`: retrying the same `read_key`
         after a crash between committing the read and recording the durable step must return the
         exact same ordered batch (including an empty batch). `read_key` includes the run ID so
-        sequential runs sharing an `address` never collide.
+        sequential runs sharing an `address` never collide. When mounting multiple sources or
+        accepting sender-supplied IDs from untrusted channels, prefix `IncomingMessage.id` per
+        channel (for example `f'{channel}:{row_id}'`) so channels cannot collide in the run's
+        `enqueue_id` deduplication set.
 
         Args:
             ctx: The current run context.
@@ -108,7 +111,7 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
         for other in capabilities[1:]:
             if other != first:
                 raise UserError(
-                    f'Multiple `IncomingMessages` capabilities share id {first.id!r} with different configurations; '
+                    f'Multiple `IncomingMessages` capabilities with id {first.id!r} disagree on configuration; '
                     'pass distinct `id=` values to attach more than one.'
                 )
         return first
@@ -140,12 +143,7 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
         at_end: bool,
     ) -> list[IncomingMessage]:
         assert self.source is not None
-        source_ctx = (
-            replace(ctx, _capability=None)
-            if self._effective_authority == 'operator'
-            else replace(ctx, _capability=self)
-        )
-        return list(await self.source.read(source_ctx, address=address, read_key=read_key, at_end=at_end))
+        return list(await self.source.read(ctx, address=address, read_key=read_key, at_end=at_end))
 
     def _enqueue_batch(self, ctx: RunContext[Any], batch: Sequence[IncomingMessage]) -> None:
         # Preserve lowered authority ceilings (e.g. `.with_authority('none')`); at full operator
@@ -179,7 +177,12 @@ class IncomingMessages(AbstractCapability[AgentDepsT]):
                 state.read_seq += 1
                 phase = 'end' if at_end else 'before'
                 read_key = f'{run_id}:{state.read_seq}:{phase}:{run_ctx.run_step}'
-                batch = await self._read_source(run_ctx, resolved_address, read_key, at_end)
+                read_ctx = (
+                    replace(run_ctx, _capability=None)
+                    if self._effective_authority == 'operator'
+                    else replace(run_ctx, _capability=self)
+                )
+                batch = await self._read_source(read_ctx, resolved_address, read_key, at_end)
                 self._enqueue_batch(run_ctx, batch)
                 return len(batch)
 

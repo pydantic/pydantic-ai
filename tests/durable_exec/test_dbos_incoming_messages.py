@@ -22,6 +22,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import IncomingMessage, IncomingMessages
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 pytest.importorskip('dbos')
 
@@ -221,7 +222,7 @@ async def test_dbos_native_mid_run_bounded_dedup_and_replay(dbos: DBOS, records:
     wf_id = f'dbos-incoming-{uuid.uuid4()}'
     with SetWorkflowID(wf_id):
         handle = await DBOS.start_workflow_async(native_incoming_workflow, 'start', True)
-    await asyncio.wait_for(records.tool_started.wait(), timeout=5)
+    await asyncio.wait_for(records.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
     await send_to_run(wf_id, 'first', message_id='m1')
     await send_to_run(wf_id, 'first-dup', message_id='m1')
@@ -250,7 +251,7 @@ async def test_dbos_native_address_client_unambiguous_keys_and_malformed_payload
     wf_id = f'dbos-addr-{uuid.uuid4()}'
     with SetWorkflowID(wf_id):
         handle = await DBOS.start_workflow_async(addressed_incoming_workflow, 'start')
-    await asyncio.wait_for(records.tool_started.wait(), timeout=5)
+    await asyncio.wait_for(records.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
     # Inject a stray malformed payload AHEAD of the valid message with max_per_read=1:
     # malformed payload warns and skips without starving the valid message!

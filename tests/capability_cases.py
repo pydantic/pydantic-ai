@@ -846,6 +846,7 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
         build=lambda _: IncomingMessages(source=_EmptyIncomingSource()),
+        streams=(),
     ),
     'HandleDeferredToolCalls': CapabilityCase(
         Anonymous('`CombinedCapability` chains handlers via `remaining`'),
