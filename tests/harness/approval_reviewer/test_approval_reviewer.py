@@ -1257,7 +1257,8 @@ class TestCheapModelDefault:
         [review_settings] = seen
         assert review_settings is not None
         assert {key: value for key, value in review_settings.items() if key.startswith('claude_agent_')} == {
-            'claude_agent_config_dir': tmp_path
+            'claude_agent_config_dir': tmp_path,
+            'claude_agent_inherit_mcp_servers': False,
         }
 
     async def test_no_model_reviews_on_the_run_model_without_a_small_sibling(self) -> None:

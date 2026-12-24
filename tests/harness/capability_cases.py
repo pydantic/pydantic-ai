@@ -2524,15 +2524,27 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(), cls(cache=False)),
         ),
         calls=CALLS['PydanticAIDocs'],
-        # The engines other than DBOS refused it before its run copies shared one toolset, so no earlier history records
-        # these names.
         durable_steps=DurableSteps(
-            dbos=_workspace_steps(2),
+            # The run asks the patch for confined reads as it starts, which engines that record a patch answer as a step
+            # list first. DBOS then records the run's `ensure`, three `realpath`s and the read.
+            dbos=('DBOS.patch-pydantic_ai_harness.pydantic_ai_docs.confined_reads', *_workspace_steps(5)),
             temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
             prefect=('Capability: workspace.call', 'Call Tool: read_pyai_docs'),
-            aws_lambda=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
-            absurd=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
-            pgtask=('capability__workspace.call', 'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs'),
+            aws_lambda=(
+                'pydantic_ai:patch:pydantic_ai_harness.pydantic_ai_docs.confined_reads',
+                'capability__workspace.call',
+                'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs',
+            ),
+            absurd=(
+                'pydantic_ai:patch:pydantic_ai_harness.pydantic_ai_docs.confined_reads',
+                'capability__workspace.call',
+                'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs',
+            ),
+            pgtask=(
+                'pydantic_ai:patch:pydantic_ai_harness.pydantic_ai_docs.confined_reads',
+                'capability__workspace.call',
+                'function_toolset__pydantic_ai_docs.call_tool:read_pyai_docs',
+            ),
             azure_durable_task=(
                 'capability__workspace.call',
                 'function_toolset__pydantic_ai_docs.call_tool',

@@ -39,6 +39,7 @@ from pydantic_ai_harness.planning import (
     Planning,
     PlanStatusChangedEvent,
 )
+from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._recording_durability import RecordingDurability
@@ -288,6 +289,54 @@ async def test_dbos_recovery_reports_the_same_shell_job(dbos: DBOS) -> None:
         while json.loads(status_path.read_text(encoding='utf-8')).get('exit_code') is None:
             await anyio.sleep(0.01)  # pragma: lax no cover
     assert (_SHELL_DIRECTORY / 'side-effects.txt').read_text().splitlines() == ['one']
+
+
+@pytest.fixture
+def docs_agent(tmp_path: Path) -> Agent[None, str]:
+    """Reads one page from a local docs directory. Not async, since it writes the page."""
+    (tmp_path / 'hooks.md').write_text('# Hooks', encoding='utf-8')
+    return Agent(
+        _call_tools(('read_pyai_docs', {'topic': 'hooks'})),
+        name='docs_agent',
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace[None](tmp_path),
+            PydanticAIDocs[None](local_docs_path=tmp_path),
+            DBOSDurability[None](),
+        ],
+    )
+
+
+async def test_dbos_recovers_a_docs_read_recorded_before_it_was_confined(
+    dbos: DBOS, docs_agent: Agent[None, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow recorded before `PydanticAIDocs` looked up real paths recovers without the steps it never recorded.
+
+    Answering `False` for the patch stands in for the code before the upgrade, which never asked it.
+    """
+    engine = DBOSEngine()
+    marker = 'pydantic_ai_harness.pydantic_ai_docs.confined_reads'
+    patch = DBOS.patch_async
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return patch_name != marker and await patch(patch_name)
+
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(DBOS, 'patch_async', before_the_patch)
+        recorded = await engine.run(docs_agent, 'go')
+    assert recorded.output == 'done'
+    # One workspace call for the page, and none for real paths.
+    assert recorded.units == [
+        'capability__workspace.call',
+        'model.request',
+        'capability__workspace.call',
+        'model.request',
+    ]
+
+    # After every step, before the last model request, and before the page read.
+    for after in (None, 3, 2):
+        recovered = await engine.recover(recorded, after=after)
+        assert (recovered.output, recovered.units) == ('done', recorded.units)
 
 
 class _SlowReadPlanStore(InMemoryPlanStore):

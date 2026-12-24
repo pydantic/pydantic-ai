@@ -282,6 +282,23 @@ class TestV2LifecycleAndStreaming:
         await client.wait_for_idle()
         assert calls == 1
 
+    async def test_on_turn_started_gets_each_turn_but_no_replay(self) -> None:
+        """The hook is called with every accepted prompt's task, a queued one included, and not for a retried prompt."""
+        started: list[tuple[str, asyncio.Task[None]]] = []
+
+        class Adapter(PydanticAIACPv2Agent[None, str]):
+            def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
+                started.append((session_id, task))
+
+        adapter = Adapter(Agent(TestModel()))
+        client = V2WireClient()
+        sid = await _start_v2(adapter, client)
+        for key in ('k1', 'k1', 'k2'):
+            await adapter.prompt(session_id=sid, prompt=[_v2_text('hi')], idempotency_key=key)
+        assert [session_id for session_id, _ in started] == [sid, sid]
+        assert not any(task.done() for _, task in started)
+        await asyncio.wait_for(asyncio.gather(*(task for _, task in started)), timeout=READINESS_WAIT_TIMEOUT)
+
     async def test_prompt_queue_is_bounded_by_count(self) -> None:
         """A session holds a bounded number of unfinished turns; a retry of an accepted prompt still gets its receipt."""
         release = asyncio.Event()

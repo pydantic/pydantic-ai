@@ -7097,6 +7097,25 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         """The full value as text, which is what the model reads, or `None` for a withdrawal."""
         return None if self.withdrawn else _text_of(self.content)
 
+    def frame_overhead(self) -> int:
+        """The number of characters a full statement of this part adds around its value when it reaches the model.
+
+        Below `'operator'` authority, that's the `<pyai:data>` opening tag with the `key` and the kind's attributes, its
+        closing tag, and the line breaks that put a multi-line value on lines of its own; the note isn't counted, as it
+        goes in a message of its own. At `'operator'`, it's the `<pyai:context>` element the value goes in, with the
+        kind's `description` before the value and the sentence after it, but not the `<system>` block a model without
+        mid-conversation system messages also wraps it in.
+
+        A capability that sizes a state value to a budget, such as a memory snapshot within a token limit, subtracts
+        this rather than a copy of the frame that drifts when the frame changes. It measures a full statement, the
+        longest form: a change is only sent as a diff when that's shorter. To measure it before the value is known,
+        build the part with the key, source and attribute values it will carry and a placeholder value: one with a line
+        break for a multi-line value, as the line breaks around it depend on it.
+        """
+        from ._capability_parts import state_frame_overhead
+
+        return state_frame_overhead(self)
+
     def _rendered_attributes(self) -> dict[str, str | None]:
         """The key, then the attributes the kind declares."""
         return {'key': self.key, **super()._rendered_attributes()}

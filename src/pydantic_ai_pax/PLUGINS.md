@@ -600,7 +600,7 @@ The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) b
 `Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
 `list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
 timers survive between turns within the active conversation, the status row shows the pending timer
-count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
+count, `/timers [cancel <id|all>]` inspects or cancels them, Ctrl+X after Esc stops them with the other background work, and firing while idle calls `host.wake()`
 to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
 `/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
 timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
@@ -1422,10 +1422,12 @@ capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `pax_pl
 loads from code on the next prompt: its instructions are appended to the conversation. Capability
 ids that start with `pax_plugin_` are reserved for these groups. On
 `--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
-conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
-this conversation was closed, Pax has no record of its load here. Resuming can then add its
-instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
-history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+conversation's plugin modes in the same settings database. Each request also saves, in its
+message's metadata, which plugins its instructions were built with. A plugin enabled elsewhere while
+this conversation was closed isn't among them, so resuming appends it too, as does a fork whose
+history ends before the load. A history without that record, from an older Pax or just
+compacted down to a summary, takes every plugin loaded at its next request into the instructions,
+which can change the cached prefix once. Reloading it appends what changed; disabling it appends a withdrawal
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,
 declaring a class authority below operator, or overriding any hook stays bound as before, since a
@@ -3924,7 +3926,7 @@ What does not apply under `pax acp`:
   `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
   stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
   calls, with `approvals` masked so held writes and commands always reach the ACP client
-- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `get_spinners()`,
+- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `background_work()`, `get_spinners()`,
   `get_side_panels()`, `get_logins()`, `settings_menu()`, and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`,
   `on_history_replaced`, `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`,

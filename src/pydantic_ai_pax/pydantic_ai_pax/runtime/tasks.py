@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -67,7 +68,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_harness.sub_agents._errors import error_summary_line
-from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
+from pydantic_ai_pax.plugins import BackgroundWork, TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
@@ -1392,6 +1393,31 @@ class Tasks:
         record = self._record(task_id)
         await self.owner.cancel(record.id)
         await self.owner.save(record)
+
+    def background_work(self) -> list[BackgroundWork]:
+        """This conversation's running background tasks and backgrounded tool calls."""
+        return [
+            *(
+                BackgroundWork(
+                    id=record.id,
+                    kind='background task',
+                    name=f'{record.agent_name} {record.id[:8]}',
+                    stop=partial(self.stop, record.id),
+                )
+                for record in self.records()
+                if record.background and record.status == 'running'
+            ),
+            *(
+                BackgroundWork(
+                    id=tool.id,
+                    kind='tool call',
+                    name=tool.preview or tool.tool_name,
+                    stop=partial(self.stop, tool.id),
+                )
+                for tool in self.tool_records()
+                if tool.status == 'running'
+            ),
+        ]
 
     def background(self, task_id: str) -> None:
         record = self._record(task_id)

@@ -217,32 +217,25 @@ class _PreviewTarget:
     """Single `LocalWorkspace` root to resolve relative paths against, or `None` for a non-local workspace."""
 
 
-@dataclass(eq=False)
-class _Turn:
-    """A v2 prompt's turn task, holding the resources it was sent on open until it ends."""
-
-    resources: '_SessionResources'
-    task: asyncio.Task[None]
-
-    def __post_init__(self) -> None:
-        self.resources.turns.add(self)
-        self.task.add_done_callback(self._ended)
-
-    def _ended(self, _task: asyncio.Task[None]) -> None:
-        self.resources.turns.discard(self)
-        if not self.resources.turns and self.resources.on_idle is not None:
-            self.resources.on_idle()
-
-
 @dataclass
 class _SessionResources:
     loader: SessionPlugins[None]
     stack: AsyncExitStack
     models: AsyncExitStack = field(default_factory=AsyncExitStack)
-    turns: set[_Turn] = field(default_factory=set[_Turn])
-    """v2 turns dispatched on these resources that have not ended, so they must stay open."""
+    in_use: bool = False
+    """Whether a v2 turn is running on these resources, so they must stay open; a session runs one at a time."""
     on_idle: Callable[[], None] | None = None
-    """Called when the last of `turns` ends, once a resume has retired these resources."""
+    """Called when that turn ends, once a resume has retired these resources."""
+
+    @contextmanager
+    def running(self) -> Generator[None]:
+        self.in_use = True
+        try:
+            yield
+        finally:
+            self.in_use = False
+            if self.on_idle is not None:
+                self.on_idle()
 
     async def close(self, reason: SessionEndReason) -> None:
         """Plugins can still resolve models during session teardown."""
@@ -254,11 +247,11 @@ class _SessionResources:
 
 @dataclass
 class _RetiredResources:
-    """Session resources a v2 resume replaced, which turns sent before it still run on (v1 cancels them)."""
+    """Session resources a v2 resume replaced, which the turn running then still uses (v1 cancels it)."""
 
-    by_session: dict[str, list[_SessionResources]] = field(default_factory=dict[str, list[_SessionResources]])
     locks: dict[str, Lock] = field(default_factory=dict[str, Lock])
-    closing: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
+    closing: dict[asyncio.Task[None], str] = field(default_factory=dict[asyncio.Task[None], str])
+    """Tasks closing retired resources, with the session each belongs to."""
 
     @asynccontextmanager
     async def rebuilding(
@@ -266,43 +259,44 @@ class _RetiredResources:
         session: ACPSession | ACPv2Session,
         sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]],
     ) -> AsyncGenerator[None]:
-        """Rebuild a session's resources one request at a time.
+        """Rebuild a session's resources one request at a time, then retire the ones a v2 rebuild replaced.
 
-        A v2 rebuild sets the current resources aside, puts them back if it fails, and otherwise retires them
-        until the turns sent on them end.
+        Nothing is awaited after the rebuild, so no turn starts on the new resources before the harness has their
+        config. The next rebuild waits for the replaced ones to close instead.
         """
         session_id = session.session_id
         async with self.locks.setdefault(session_id, Lock()):
-            entry = sessions.pop(session_id, None) if isinstance(session, ACPv2Session) else None
-            try:
-                yield
-            except BaseException:
-                if entry is not None:
-                    sessions[session_id] = entry
-                raise
+            await self.wait_closed(session_id)
+            entry = sessions.get(session_id) if isinstance(session, ACPv2Session) else None
+            yield
             if entry is not None:
-                await self.retire(session_id, entry[1])
+                self.retire(session_id, entry[1])
 
-    async def retire(self, session_id: str, resources: _SessionResources) -> None:
-        if not resources.turns:
-            with CancelScope(shield=True):
-                await resources.close('exit')
-            return
-        self.by_session.setdefault(session_id, []).append(resources)
-        resources.on_idle = partial(self.close_idle, session_id, resources)
+    def retire(self, session_id: str, resources: _SessionResources) -> None:
+        """Close replaced resources, once the turn running on them ends."""
+        if resources.in_use:
+            resources.on_idle = partial(self.close, session_id, resources)
+        else:
+            self.close(session_id, resources)
 
-    def close_idle(self, session_id: str, resources: _SessionResources) -> None:
-        """Close retired resources whose last turn just ended."""
-        retired = self.by_session[session_id]
-        retired.remove(resources)
-        if not retired:
-            del self.by_session[session_id]
-        task = asyncio.get_running_loop().create_task(resources.close('exit'))
-        self.closing.add(task)
-        task.add_done_callback(self.closing.discard)
+    def close(self, session_id: str, resources: _SessionResources) -> None:
+        task = asyncio.get_running_loop().create_task(self._close(resources))
+        self.closing[task] = session_id
+        task.add_done_callback(self.closing.pop)
+
+    async def _close(self, resources: _SessionResources) -> None:
+        """Report a failure on stderr: the request that replaced the resources has already been answered."""
+        try:
+            await resources.close('exit')
+        except Exception as exc:  # noqa: BLE001 -- plugin and model teardown can raise anything.
+            print(f"Closing a resumed session's replaced resources failed: {exc!r}", file=sys.stderr)
+
+    async def wait_closed(self, session_id: str) -> None:
+        if tasks := [task for task, owner in self.closing.items() if owner == session_id]:
+            await asyncio.wait(tasks)
 
     def forget(self, session_id: str) -> None:
-        """Drop a closed session's lock; the harness cancels its turns first, which closes what they retired."""
+        """Drop a closed session's lock."""
         self.locks.pop(session_id, None)
 
     async def close_all(self) -> None:
@@ -434,7 +428,7 @@ class _ManagedPaxACPAgent(PaxACPAgent):
 
 
 class _ManagedPaxACPv2Agent(PaxACPv2Agent):
-    """`PaxACPv2Agent` that dispatches each prompt task to its session's bound agent and live-session context."""
+    """`PaxACPv2Agent` that dispatches each turn to its session's bound agent and live-session context."""
 
     def __init__(
         self,
@@ -452,7 +446,6 @@ class _ManagedPaxACPv2Agent(PaxACPv2Agent):
     ) -> None:
         self._current_agent: ContextVar[AbstractAgent[None, str] | None] = ContextVar('pax_acp_v2_agent', default=None)
         self._current_preview: ContextVar[_PreviewTarget | None] = ContextVar('pax_acp_v2_preview', default=None)
-        self._dispatching: ContextVar[_SessionResources | None] = ContextVar('pax_acp_v2_dispatching', default=None)
         super().__init__(
             _SessionAgent(self._current_agent),
             name=name,
@@ -466,42 +459,15 @@ class _ManagedPaxACPv2Agent(PaxACPv2Agent):
         self._session_context = session_context
         self._on_close = on_close
 
-    async def prompt(
-        self,
-        session_id: str,
-        prompt: list[
-            v2_schema.TextContentBlock
-            | v2_schema.ImageContentBlock
-            | v2_schema.AudioContentBlock
-            | v2_schema.ResourceContentBlock
-            | v2_schema.EmbeddedResourceContentBlock
-            | v2_schema.SkillContentBlock
-            | v2_schema.OtherContentBlock
-        ],
-        idempotency_key: str | None = None,
-        **kwargs: object,
-    ) -> v2_schema.PromptResponse:
-        # `super().prompt(...)` spawns the background turn task with `asyncio.create_task`, which
-        # snapshots all three ContextVars (`_current_agent`, `_current_preview`, and `handling()`).
+    @contextmanager
+    def turn_context(self, session_id: str) -> Generator[None]:
+        """Run a turn on the resources its session has when it starts, holding them open until it ends."""
         agent, live_session, preview_target, resources = self._session_context(session_id)
-        agent_token = self._current_agent.set(agent)
-        preview_token = self._current_preview.set(preview_target)
-        dispatching_token = self._dispatching.set(resources)
-        with handling(live_session):
-            try:
-                return await super().prompt(
-                    session_id=session_id, prompt=prompt, idempotency_key=idempotency_key, **kwargs
-                )
-            finally:
-                self._dispatching.reset(dispatching_token)
-                self._current_preview.reset(preview_token)
-                self._current_agent.reset(agent_token)
-
-    def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
-        """Hold the resources the turn was sent on open until it ends; the base `prompt` calls it inside ours."""
-        resources = self._dispatching.get()
-        assert resources is not None
-        _Turn(resources, task)
+        # Set for the turn's own task, which ends with the turn.
+        self._current_agent.set(agent)
+        self._current_preview.set(preview_target)
+        with resources.running(), handling(live_session):
+            yield
 
     async def close_session(self, session_id: str, **kwargs: object) -> v2_schema.CloseSessionResponse:
         response = await super().close_session(session_id, **kwargs)
@@ -889,6 +855,7 @@ async def open_acp_router(
         with CancelScope(shield=True):
             async with retired.locks.setdefault(session_id, Lock()):
                 await close_resources(session_id)
+                await retired.wait_closed(session_id)
             retired.forget(session_id)
 
     async def build_session(session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:

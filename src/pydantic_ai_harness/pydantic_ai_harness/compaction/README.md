@@ -1143,6 +1143,11 @@ server-side conversation settings are not inherited, and a summarizer with its o
 nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
 `claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
 
+A summary on the run's model also turns off provider-side continuation and provider-native tools set
+on the model itself, such as `openai_conversation_id` and `openai_native_tools`; set them in
+`model_settings` to turn them back on. The model's own `extra_body` is
+still sent.
+
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
 summary agent; the outer agent's capabilities do not run on the summary call.

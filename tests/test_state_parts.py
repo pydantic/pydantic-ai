@@ -22,6 +22,7 @@ from pydantic import BaseModel, field_serializer
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext, _state_parts
+from pydantic_ai._capability_parts import render_capability_parts
 from pydantic_ai._state import RESTATE_AFTER, json_patch, json_text
 from pydantic_ai._state_parts import (
     _DIFF_MAX_LINES,  # pyright: ignore[reportPrivateUsage]
@@ -4643,3 +4644,58 @@ async def test_a_state_change_an_empty_json_patch_cant_express_is_sent_in_full(
 
     sent = [text for text in received.texts() if text.startswith('<pyai:data ')]
     assert sent[-1] == f'<pyai:data kind="pydantic_ai.state" key="acct">{json_text(after)}</pyai:data>'
+
+
+def _rendered_statement_text(part: StatePart) -> str:
+    """The text a full statement of `part` reaches the model as: its frame on the user channel, or a system message."""
+    [request] = render_capability_parts([ModelRequest(parts=[part])])
+    assert isinstance(request, ModelRequest)
+    body = next((p for p in request.parts if isinstance(p, UserPromptPart)), None)
+    if body is None:
+        [system] = request.parts
+        assert isinstance(system, SystemPromptPart)
+        return system.content
+    assert not isinstance(body.content, str)
+    return ''.join(item.content for item in body.content if isinstance(item, TextContent))
+
+
+@pytest.mark.parametrize(
+    'part',
+    [
+        pytest.param(StatePart(key='ui', content='Settings page.'), id='data-one-line'),
+        pytest.param(StatePart(key='ui', content='Settings page.\nDark mode on.'), id='data-multi-line'),
+        pytest.param(
+            StatePart(key='ui', content=StructuredContent({'page': 'settings'}), source=OperatorSource()),
+            id='operator-structured',
+        ),
+        pytest.param(
+            StatePart(
+                key='repo_context/src/AGENTS.md',
+                content='Use uv.',
+                source=CapabilitySource('repo', authority='operator'),
+            ),
+            id='operator-one-line',
+        ),
+        pytest.param(
+            StatePart(key='ui', content='Line one.\nLine two.', source=CapabilitySource('ui', authority='user')),
+            id='user',
+        ),
+    ],
+)
+def test_state_frame_overhead_is_what_a_full_statement_adds_around_the_value(part: StatePart) -> None:
+    """`frame_overhead()` matches the text core renders around the value, at each authority.
+
+    Not a VCR test: it compares the measurement with core's own rendering, which no model request is needed for.
+    """
+    value = part.content if isinstance(part.content, str) else part.content.content
+    assert part.frame_overhead() == len(_rendered_statement_text(part)) - len(value)
+
+
+def test_state_frame_overhead_counts_the_key_and_the_line_breaks_of_a_multi_line_value() -> None:
+    """The overhead below `'operator'` is the tags with the key, plus a line break on each side of a multi-line value.
+
+    Not a VCR test: it pins arithmetic on a part, which no model request is needed for.
+    """
+    tags = len('<pyai:data kind="pydantic_ai.state" key="ui">') + len('</pyai:data>')
+    assert StatePart(key='ui', content='One line.').frame_overhead() == tags
+    assert StatePart(key='ui', content='Line one.\nLine two.').frame_overhead() == tags + 2
