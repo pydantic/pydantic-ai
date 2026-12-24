@@ -111,7 +111,7 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # suspends the task by ending the run.
         steps_identified_by_start_order=True,
         # A signal wait or a durable sleep raises `TaskSuspended`, which ends the run until pgtask wakes the task.
-        _suspends_by_ending_run=True,
+        keeps_tasks_across_waits=False,
         # A replayed tool step whose arguments differ from the recorded call's fails the run.
         nondeterminism_error_types=(ReplayDivergenceError,),
     )
