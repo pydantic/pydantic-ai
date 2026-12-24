@@ -88,9 +88,18 @@ def render_to_ansi(
     return output.getvalue()
 
 
+def escaped_char(char: str) -> str:
+    r"""`char` as the escape Python would write: `\xNN` up to U+00FF, `\uNNNN` up to U+FFFF, else `\UNNNNNNNN`.
+
+    Always the full width, so U+202E reads as `\u202e` rather than the escape `\x20` followed by the text `2e`.
+    """
+    code = ord(char)
+    return f'\\x{code:02x}' if code <= 0xFF else f'\\u{code:04x}' if code <= 0xFFFF else f'\\U{code:08x}'
+
+
 def terminal_text(text: str, *, keep: str = '\n\t') -> str:
     """Make untrusted control characters inert before terminal rendering, except those in `keep`."""
-    return ''.join(char if char.isprintable() or char in keep else f'\\x{ord(char):02x}' for char in text)
+    return ''.join(char if char.isprintable() or char in keep else escaped_char(char) for char in text)
 
 
 PROSE = '\n\t' + JOINERS_AND_MARKS

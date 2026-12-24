@@ -95,6 +95,7 @@ from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.compaction import ClampOversizedMessages
+from pydantic_ai_harness.peers import Peers
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -133,7 +134,7 @@ from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
-from pydantic_ai_pax.runtime.peer_input import PeerInput
+from pydantic_ai_pax.runtime.peer_input import PeerInbox
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingCheckpoint,
     PendingDeferred,
@@ -278,8 +279,8 @@ async def scope_authority(directory: Path) -> Authority:
     """The most `authority` folder trust gives the files in `directory` during the running session's run.
 
     In the session's trust scope, `'operator'`: the session's own decision is what `workspace_authority` gives. In
-    another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
-    and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
+    another scope, the decision you made for that folder, and `'none'` without one. `'operator'` outside a session's
+    run, and for a host that decides trust itself.
     """
     if (folder := _FOLDER_AUTHORITY.get()) is None or folder.trust is None:
         return 'operator'
@@ -1084,8 +1085,10 @@ class SelectionFallback(ModelFallback[DepsT]):
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: int | None = field(repr=False)
     _on_selection: bool = field(repr=False)
+    _cooldowns: ModelCooldowns | None = field(repr=False, compare=False)
+    """Where each model that hits its quota is recorded: outer capabilities see only the whole chain fail."""
 
-    def __init__(self, *models: str) -> None:
+    def __init__(self, *models: str, cooldowns: ModelCooldowns | None = None) -> None:
         # Every model, the first included: an inherited model may be any of them, and core skips the ones tried.
         super().__init__(*models)
         self.selection = frozenset(models)
@@ -1093,6 +1096,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         self._ran_as = []
         self._judged_step = None
         self._on_selection = False
+        self._cooldowns = cooldowns
 
     @property
     def token(self) -> object:
@@ -1101,7 +1105,9 @@ class SelectionFallback(ModelFallback[DepsT]):
 
     def for_delegate(self) -> 'SelectionFallback[object]':
         """A `SelectionFallback` sharing this selection's identity and ran-as map, usable by any delegate."""
-        copy: SelectionFallback[object] = SelectionFallback(*(model for model in self.models if isinstance(model, str)))
+        copy: SelectionFallback[object] = SelectionFallback(
+            *(model for model in self.models if isinstance(model, str)), cooldowns=self._cooldowns
+        )
         copy._reselect = self._reselect
         copy._ran_as = self._ran_as
         return copy
@@ -1120,6 +1126,9 @@ class SelectionFallback(ModelFallback[DepsT]):
     def _ran_as_name(self, model: Model) -> str | None:
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
+
+    def _name_of(self, request_context: ModelRequestContext) -> str | None:
+        return request_context.model_id or self._ran_as_name(request_context.model)
 
     def _kept_in_child(self) -> bool:
         """Whether a delegated task keeps this suppressed fallback: yes, unless the turn hands it another one."""
@@ -1152,6 +1161,8 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelResponse:
         if not self._on_selection:
             raise error
+        if self._cooldowns is not None:
+            self._cooldowns.record_error(self._name_of(request_context), error)
         return await super().on_model_request_error(ctx, request_context=request_context, error=error)
 
     async def after_model_request(
@@ -1159,7 +1170,10 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelResponse:
         if not self._on_selection:
             return response
-        return await super().after_model_request(ctx, request_context=request_context, response=response)
+        accepted = await super().after_model_request(ctx, request_context=request_context, response=response)
+        if self._cooldowns is not None:
+            self._cooldowns.clear(self._name_of(request_context))
+        return accepted
 
 
 @dataclass
@@ -1921,7 +1935,7 @@ class Session(Generic[DepsT, OutputT]):
             Callable[[str], AbstractAsyncContextManager[Sequence[ModelRequestPart]]] | None
         ) = None
         """Cancel/drain unresolved detached tool calls for the active conversation, committing only after persist."""
-        self.peer_input = PeerInput[DepsT]()
+        self.peer_input = PeerInbox()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
         """Whether its last run read `peer_input`; one with a sole group capability cannot (#16708)."""
@@ -2008,7 +2022,7 @@ class Session(Generic[DepsT, OutputT]):
         self.resolve_trust: Callable[[Path], Awaitable[WorkspaceTrust]] | None = None
         """Looks up the process-shared `WorkspaceTrust` when the session moves to another directory."""
         self.project_instructions: Callable[[], ProjectInstructions[DepsT] | None] = lambda: None
-        """The project file's `instructions` you have not approved, added to each run as marked user-channel data."""
+        """The project file's `instructions` you have not approved, stated to each run as the repository's data."""
         self.resolve_model: ModelNameResolver = lambda name: name
         self.expand_model: Callable[[str], Sequence[str] | Awaitable[Sequence[str]]] = lambda name: [name]
         """The models a selected name runs on, in order: a run falls back through the later ones with `ModelFallback`."""
@@ -2300,7 +2314,7 @@ class Session(Generic[DepsT, OutputT]):
             self._auxiliary_usage.clear()
             self._drop_held_steering()
             # Peer messages were addressed to the conversation this replaces.
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
             if self.write_diffs is not None:
@@ -2367,7 +2381,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self._drop_held_steering()
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -2427,8 +2441,10 @@ class Session(Generic[DepsT, OutputT]):
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
         if self.conversations is not None:
-            summary = replace(self.summary, outcome='ready', run_id=None, model=self.model)
-            self.summary = await self.conversations.save(summary=await self._with_checkout(summary), messages=messages)
+            summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
+            # Cancelled once the store committed, the session keeps that revision, so its next save, of the history
+            # from before this replacement, isn't refused as changed in another process.
+            self.summary = await self._committed(self.conversations.save(summary=summary, messages=messages))
             self._unsaved_turn = False
         self._messages = list(messages)
         if self.write_diffs is not None:
@@ -2643,7 +2659,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self._drop_held_steering()
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -2754,13 +2770,14 @@ class Session(Generic[DepsT, OutputT]):
         self._unsaved_turn = False
 
     async def _committed(self, write: Awaitable[ConversationSummary]) -> ConversationSummary:
-        """Await a turn's store write, keeping the revision it committed if the turn is cancelled meanwhile.
+        """Await a store write of this conversation, keeping the revision it committed if cancelled meanwhile.
 
-        Esc and Ctrl+C cancel a turn with `Task.cancel`, which the shield around the store's worker thread doesn't
-        stop: the thread commits while the turn moves on. The session would then keep the revision from before that
-        commit, and every later save of the conversation would be refused as changed in another process.
+        Esc and Ctrl+C cancel a turn, or a command such as `/compact`, with `Task.cancel`, which the shield around the
+        store's worker thread doesn't stop: the thread commits while the caller moves on. The session would then keep
+        the revision from before that commit, and every later save of the conversation would be refused as changed in
+        another process.
 
-        So the write runs in a task of its own, and a cancelled turn cancels it through anyio instead: a write that
+        So the write runs in a task of its own, and a cancelled caller cancels it through anyio instead: a write that
         hasn't reached the worker thread, or that is stuck, ends at once, while the store's shield lets a commit in
         that thread finish, and its revision is kept.
         """
@@ -2919,7 +2936,7 @@ class Session(Generic[DepsT, OutputT]):
         if selected is not None:
             selection.append(SessionModels[DepsT](self._resolve_model_id))
         if len(models) > 1:
-            selection.append(SelectionFallback[DepsT](*models))
+            selection.append(SelectionFallback[DepsT](*models, cooldowns=self.model_cooldowns))
         run_model = selected
         capabilities = [*self.plugins, *selection]
         if isinstance(self._base_agent, StockAgent):
@@ -2982,7 +2999,7 @@ class Session(Generic[DepsT, OutputT]):
         if not is_stock or selected is None:
             additions.append(SessionModels[DepsT](self._resolve_model_id))
         if len(override_models) > 1:
-            additions.append(SelectionFallback[DepsT](*override_models))
+            additions.append(SelectionFallback[DepsT](*override_models, cooldowns=self.model_cooldowns))
         if not additions:
             return override_models[0], capabilities
         base = capabilities if is_stock else [*self.plugins]
@@ -3369,7 +3386,7 @@ class Session(Generic[DepsT, OutputT]):
         self.reads_peer_input = not _would_flatten_group(capabilities)
         if not self.reads_peer_input and (unread := len(self.peer_input.pending)):
             # Taken while the last run could read them; this one never will, so they are dropped, not held.
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
             self._append_prompt_capabilities(capabilities, before_workspace=before_workspace)
@@ -3377,7 +3394,10 @@ class Session(Generic[DepsT, OutputT]):
 
     def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
         # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-        capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+        peers = Peers[DepsT](
+            self.peer_input, address='session', tools=(), max_received_per_request=None, id='pax_peer_input'
+        )
+        capabilities[before_workspace:before_workspace] = [peers, ClampOversizedParts[DepsT]()]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
@@ -3538,6 +3558,7 @@ class Session(Generic[DepsT, OutputT]):
             self._pending_steering.clear()
             self._steering_requests.clear()
             self._delivered_steering = 0
+            self.peer_input.drop_read(self._messages)
             self._running = False
             self.typed_prompt = None
             if cancelled and self.on_cancel_stage is not None:

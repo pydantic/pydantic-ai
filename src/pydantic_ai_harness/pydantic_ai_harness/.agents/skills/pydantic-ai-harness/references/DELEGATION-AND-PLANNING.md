@@ -64,7 +64,9 @@ print(PlanItem.model_validate(item).status.value)
 Key parameters:
 
 - `guidance=None`: `None` = built-in guidance, `''` = none, a string replaces it.
-- `store=None`: `None` = fresh in-memory plan per run. Pass a `PlanStore` to persist.
+- `store=None`: `None` = fresh in-memory plan per run. Under a durability capability (with no `store` or
+  `store_resolver`) the plan lives in the run's capability state instead, and plan tools run one at a time. Pass a
+  `PlanStore` to persist; under durable execution it must be reachable from every worker.
 - `store_resolver=None`: `Callable[[RunContext], PlanStore]`, wins over `store` (per-tenant stores).
 - `enable_subtasks=False`, `inject=True` (show the model the plan). Turn on caching on the model (such
   as `anthropic_cache_messages`).
@@ -185,13 +187,25 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file at
-  `'none'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
-  can't shadow another one; read operator-owned ones through `workspace=`. One at `'user'` loads, with none of its
-  text in the application's voice: its name and description are listed in the parent's conversation as framed
-  data (the instructions' listing points there), and its body goes in the child's user turn, after the delegated
-  task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never reach
-  `tool_resolver` (a warning when it names any), so the child has no tools of its own.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. Each definition takes its
+  file's workspace authority (`authority_of(path)`); on a name clash `'operator'` beats `'user'` beats `'none'`
+  (and explicit agents and `self` beat all), the lower one skipped with a warning. One at `'user'` loads, with none
+  of its text in the application's voice: its name and description are listed in the parent's conversation as
+  framed data (the instructions' listing points there), and its body goes in the child's user turn, after the
+  delegated task (before a user prompt, when there is one), not in the child's instructions. Its `tools` never
+  reach `tool_resolver` (a warning when it names any), so the child has no tools of its own. One at `'none'` is
+  skipped unread with a warning by default; with `untrusted_agents='ask'` (only for a run that surfaces approvals:
+  `DeferredToolRequests` in `output_type`, or a `HandleDeferredToolCalls` handler that finds the call with
+  `person_only_request(...)` and approves it with `approval_metadata('person')`, not `approval_ask`, which answers
+  only `Permissions`' calls; else the first delegation raises `UserError`)
+  it is listed only by a `list_repository_agents` tool (tool output), and every `delegate_task` to it raises
+  `ApprovalRequired` with `{'reason': ..., 'permissions': {'person_only': True}}`: it runs only on an approval
+  recorded with `approval_metadata('person')` (an agent's approval re-holds it; one recording no one is refused;
+  a `message_task` resuming a finished task of it asks the same way, steering a running one doesn't; decided from
+  the call alone, so it works across processes, and any person's approval of the call counts, even one another
+  gate on it asked for),
+  then like a `'user'` one, its body framed at `'none'`; `agent_overrides` doesn't apply to it. Give the folder
+  `'operator'` authority (Pax: `/trust`) to give its definitions full authority.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child separate accounting for its own budget, added to the
   parent's usage when it ends; the parent's limits still apply while it runs, checked before each
@@ -444,7 +458,7 @@ Always pass both `allow_discover` and `allow_send` whenever one built-in network
 
 **3. Receive-only agent (Slack, webhooks, or CLI steering without peer tools):**
 
-Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions.
+Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions. Add `priority='when_idle'` so a run already in progress reads the message only once it would otherwise end.
 
 ### Implementing a custom `PeerNetwork` (e.g. Postgres)
 
@@ -572,10 +586,10 @@ typed = Agent('test', capabilities=[Advisor('openai:gpt-5.6-sol', output_type=De
 ```
 
 `Advisor(model, *, native=True, local=True, output_type=str, max_uses=None, max_tokens=None,
-caching=None, forward_history=False, id=None, defer_loading=False, description=None)`. By
-default it uses the provider tool where it applies (history gets provider-native parts) and the
-`advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`). `local=False`
-requires the provider tool; `native=False` always uses the function tool.
+caching=None, forward_history=False, model_settings=None, id=None, defer_loading=False,
+description=None)`. By default it uses the provider tool where it applies (history gets provider-native
+parts) and the `advisor` function tool otherwise (history gets a `ToolCallPart` and `ToolReturnPart`).
+`local=False` requires the provider tool; `native=False` always uses the function tool.
 
 The executor decides when to consult. To require a consultation before a verdict, use
 `native=False` and check this run's history in an output validator:
@@ -595,6 +609,7 @@ Gotchas:
   `local=False`, `local=False` without an `anthropic:`/`openrouter:` string, OpenRouter native
   with `max_uses`. `local=False` with an executor on a different provider raises `UserError` at run time.
 - A `Model` instance, a non-default `output_type`, or `max_uses` on OpenRouter select local execution.
+- `model_settings` apply to local consultations only, beneath `max_tokens`; they don't rule out the native advisor.
 - `max_uses` can be a callable `(ctx) -> int`, resolved per executor request, for a budget across runs
   kept in `deps`. Below 1, the native tool is omitted and the local tool returns its limit message.
 - Local path: the advisor sees only the consultation prompt (plus completed history, including
@@ -606,7 +621,7 @@ Gotchas:
   request was counted in the shared `usage` since the consultation started, in which case the error
   propagates.
 - Two `Advisor`s with the same `id` merge, a `None` option taking the other instance's value, two
-  list `output_type`s combining, and any other option the later one's. With different `id`s, their
+  list `output_type`s or `model_settings` combining, and any other option the later one's. With different `id`s, their
   built `advisor` tools conflict.
 - Durable runs: DBOS records each local consultation under the default `id` (`advisor`; keep it stable once
   deployed). Under Temporal and Prefect use `local=False`: their activity- or task-local usage doesn't merge

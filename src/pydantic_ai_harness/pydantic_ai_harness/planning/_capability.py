@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import (
     DataCapabilityPart,
     ModelMessage,
@@ -25,7 +26,7 @@ from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart
 from pydantic_ai_harness._run_capability import find_run_capability
 from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
-from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
+from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore, RunPlan, RunStatePlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
     SUBTASK_TOOL_NAMES,
@@ -36,6 +37,7 @@ from pydantic_ai_harness.planning._toolset import (
     frame_plan_text,
     render_plan,
     resolve_run_store,
+    run_durability,
     tool_call_store,
 )
 from pydantic_ai_harness.planning._types import PlanItem
@@ -66,6 +68,9 @@ _SUBTASK_GUIDANCE = (
 _PLAN_SOURCE = ModelSource('agent')
 """Who wrote a recorded plan: the agent's model, whose plan tools stored the steps, so it has no authority."""
 
+_SEQUENTIAL_PLAN_TOOLS_PATCH = 'pydantic_ai_harness:planning_sequential_plan_tools'
+"""The replay patch for running plan tool calls one at a time when the plan is the run's capability state."""
+
 
 @dataclass(kw_only=True)
 class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan_reminder', tag='plan_reminder'):
@@ -93,8 +98,9 @@ class Planning(AbstractCapability[AgentDepsT]):
     user channel. The history only grows, so the prompt cache and the model's earlier reasoning
     stay valid. Configure prompt caching on the model (such as `anthropic_cache`).
 
-    By default each run gets a fresh in-memory plan. Pass a `store` (or `store_resolver`)
-    to persist it, e.g. `SqlitePlanStore` or `PostgresPlanStore`.
+    By default each run gets a fresh plan, kept by the run: under durable execution it lives in the
+    workflow and survives tool calls running in separate activities, steps or tasks, and recovery. Pass a
+    `store` (or `store_resolver`) to persist it across runs, e.g. `SqlitePlanStore` or `PostgresPlanStore`.
 
     ```python
     from pydantic_ai import Agent
@@ -114,7 +120,7 @@ class Planning(AbstractCapability[AgentDepsT]):
     """
 
     store: PlanStore | None = None
-    """Storage backend. `None` keeps a fresh in-memory plan per run; pass a store to persist it across runs."""
+    """Storage backend. `None` keeps a fresh plan per run, held by the run; pass a store to persist it across runs."""
 
     store_resolver: Callable[[RunContext[AgentDepsT]], PlanStore] | None = None
     """Optional per-run store resolver, e.g. `lambda ctx: ctx.deps.plan_store`."""
@@ -152,8 +158,22 @@ class Planning(AbstractCapability[AgentDepsT]):
     _plan_calls: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     """The ids of this run's plan tool calls that are running or replied with the plan."""
 
+    _sequential_plan_tools: bool | None = field(default=None, init=False, repr=False, compare=False)
+    """Whether this run's plan tools run one call at a time, as the run's durable engine answered in `before_run`.
+
+    `None` until asked, and for a run that doesn't keep its plan in its capability state, which the answer doesn't
+    concern. See `_runs_plan_tools_sequentially`.
+    """
+
     _toolset: PlanningToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one `planning` toolset, shared with every per-run copy so durable execution sees the leaf it registered."""
+
+    _run_plan: ClassVar[CapabilityState[RunPlan]] = CapabilityState(RunPlan, tool_access='copy')
+    """The run's plan when no `store` or `store_resolver` is configured.
+
+    Declared with `tool_access='copy'`, so a plan tool that runs in a durable unit works on a copy and carries its
+    change back in the unit's recorded result: the next tool call, and a replay, see the plan it left.
+    """
 
     _bundled_default: bool = field(default=False, init=False, repr=False, compare=False)
     """Whether a bundle such as `PlanMode` added this on its own, rather than the user configuring it."""
@@ -165,7 +185,43 @@ class Planning(AbstractCapability[AgentDepsT]):
         clone = copy(self)
         clone._resolved_store = clone._resolve_store(ctx)
         clone._plan_calls = set()
+        clone._sequential_plan_tools = None
         return clone
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Ask the run's durable engine, once and before any tool runs, whether plan tools run one call at a time.
+
+        A durable run that keeps its plan in its capability state runs its plan tool calls one at a time. A run that an
+        engine recorded before that change scheduled them alongside other tool calls, and keeps doing so when it
+        replays, so its replay finds its recorded units where it recorded them. Such a run also keeps the outcome of two
+        plan calls that overlap: the last one to finish replaces the plan, as it did before the plan was kept in the
+        run's capability state, rather than raising.
+
+        It's asked only where the answer changes the scheduling: not where the engine runs function tools in workflow
+        code, nor where the run executes tool calls one at a time, which already run the plan tools alone.
+        """
+        if not self._keeps_run_plan(ctx):
+            return
+        sequential = ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
+        if ctx.durability.runs_function_tools_inline or sequential:
+            return
+        self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
+        if not self._sequential_plan_tools:
+            run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+            assert run_state is not None, 'a run has its capability state'
+            run_state.last_writer_wins(self, Planning._run_plan)
+
+    def _runs_plan_tools_sequentially(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the run's plan tools run one call at a time, which they do only with the plan in its capability state.
+
+        Asked of the run's copy of the capability, which holds the engine's answer from `before_run`. Elsewhere, such as
+        inside a durable unit in another process, or before `before_run` ran, it's `True`, the new behavior.
+        """
+        if not self._keeps_run_plan(ctx):
+            return False
+        run_capability = find_run_capability(ctx, self, self._planning_toolset)
+        answer = None if run_capability is None else run_capability._sequential_plan_tools
+        return True if answer is None else answer
 
     @classmethod
     def _bundled(cls) -> Self:
@@ -200,7 +256,17 @@ class Planning(AbstractCapability[AgentDepsT]):
             return self.store_resolver(ctx)
         if self.store is not None:
             return self.store
+        if self._keeps_run_plan(ctx):
+            return RunStatePlanStore(lambda: self._run_plan(ctx))
         return InMemoryPlanStore()
+
+    def _keeps_run_plan(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the plan is the run's `CapabilityState`: no store is configured, and the agent has a durability.
+
+        A durable agent's plan tool calls may each run in their own durable unit, in another process, so the plan
+        can't live in a store object. Other runs keep an `InMemoryPlanStore` on the run's copy of the capability.
+        """
+        return self.store is None and self.store_resolver is None and run_durability(ctx) is not None
 
     def get_toolset(self) -> AgentToolset[AgentDepsT] | None:
         """Provide the stable `planning` toolset, shared with every per-run copy."""
@@ -222,7 +288,12 @@ class Planning(AbstractCapability[AgentDepsT]):
         return self._toolset
 
     async def _run_store(self, ctx: RunContext[AgentDepsT]) -> PlanStore:
-        """The run's store: this copy's own when `for_run` resolved it, the running plan tool call's, or the tree's."""
+        """The run's store: this copy's own when `for_run` resolved it, the running plan tool call's, or the tree's.
+
+        The run's own plan is read through `ctx` every time, as inside a durable unit `ctx` holds the unit's copy.
+        """
+        if self._keeps_run_plan(ctx):
+            return RunStatePlanStore(lambda: self._run_plan(ctx))
         if self._resolved_store is not None:
             return self._resolved_store
         if (store := tool_call_store()) is not None:

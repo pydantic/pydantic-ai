@@ -1043,8 +1043,9 @@ async def test_anthropic_reads_the_summary(
 def test_otel_renders_a_request_side_summary_as_text(include_content: bool):
     settings = InstrumentationSettings(include_content=include_content)
 
+    marker = {'compaction_kind': 'summary'}
     assert CompactionPart(content=SUMMARY).otel_message_parts(settings) == [
-        {'type': 'text', 'content': SUMMARY} if include_content else {'type': 'text'}
+        {'type': 'text', 'content': SUMMARY, **marker} if include_content else {'type': 'text', **marker}
     ]
     assert CompactionPart(content='').otel_message_parts(settings) == []
 

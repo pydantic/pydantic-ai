@@ -332,10 +332,16 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         return _INSTRUCTIONS
 
     def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
-        """Refuse an engine that enters function toolsets outside its container, when `llm` is unset.
+        """Refuse every durable engine in `'agent'` scope, and one that may run tools elsewhere when `llm` is unset.
 
-        Such a unit may run in another process, and its run context has no `model` for the browser agent.
+        An `'agent'`-scoped session is a live browser, which cannot be checkpointed across durable units or
+        worker restarts. A unit that may run in another process has no run's `model` for the browser agent.
         """
+        if self.session_scope == 'agent':
+            return (
+                f"an `'agent'`-scoped live browser cannot survive {spec.durable_unit_noun} replay or worker restart,"
+                " so use `session_scope='call'`"
+            )
         if self.llm is None and spec.toolset_lifecycles.get('function') == 'enter-outside-durable':
             return f"without `llm`, `browse_web` needs the run's model, which the tool's {spec.durable_unit_noun} doesn't carry"
         return None

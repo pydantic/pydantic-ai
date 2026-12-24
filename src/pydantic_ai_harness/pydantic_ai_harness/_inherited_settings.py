@@ -2,18 +2,28 @@
 
 Data-handling, safety/compliance, attribution/metadata, residency/routing settings and request headers carry over,
 so a choice such as `openai_store=False` holds for every request a run makes. Output-shaping, timeout, retry,
-reasoning, tool and server-side conversation settings stay scoped to the outer run.
+reasoning, tool and server-side conversation settings stay scoped to the outer run. Provider-side continuation and
+provider-native tools are turned off, so the model's own defaults don't bring them back.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from functools import cache
+from typing import Literal, Never
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 
+from pydantic_ai._utils import redact_url
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import AbstractModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.realtime.settings import RealtimeModelSettings
-from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
+from pydantic_ai.tools import AgentDepsT, RunContext
+
+from ._models import is_request_response_model
 
 
 @with_config(ConfigDict(arbitrary_types_allowed=True))
@@ -51,8 +61,39 @@ _INHERITED_RUN_SETTINGS: frozenset[str] = (
 ) | {'extra_headers'}
 
 
+class _IsolatedSettings(ModelSettings, total=False):
+    """What a nested request turns off, since the run's model can carry these as its own settings.
+
+    Merging settings can't remove a key, so each gets the value its adapter reads as unset, which for the IDs is
+    outside their declared type.
+    """
+
+    openai_conversation_id: None
+    openai_previous_response_id: None
+    xai_previous_response_id: None
+    anthropic_container: Literal[False]
+    openai_native_tools: list[Never]
+    google_interactions_native_tools: list[Never]
+    claude_agent_inherit_mcp_servers: Literal[False]
+
+
+_ISOLATED_SETTINGS: _IsolatedSettings = {
+    # A fixed ID appends to that conversation, or continues that response; `None` sends no ID.
+    'openai_conversation_id': None,
+    'openai_previous_response_id': None,
+    'xai_previous_response_id': None,
+    # A fixed container is sent even without code execution; `False` sends none.
+    'anthropic_container': False,
+    # Sent beside the request's own tools; an empty list adds none.
+    'openai_native_tools': [],
+    'google_interactions_native_tools': [],
+    # Offers the user's own MCP servers unless the request turns tools off; `False` offers none.
+    'claude_agent_inherit_mcp_servers': False,
+}
+
+
 @cache
-def inherited_settings_adapter() -> TypeAdapter[_InheritedRunSettings]:
+def _inherited_settings_adapter() -> TypeAdapter[_InheritedRunSettings]:
     return TypeAdapter(_InheritedRunSettings)
 
 
@@ -74,7 +115,47 @@ def inherit_run_model_settings(
     return inherited or None
 
 
-def inherited_run_settings(ctx_settings: ModelSettings | RealtimeModelSettings | None) -> ModelSettings | None:
-    """`inherit_run_model_settings`, validated as `ModelSettings` for a nested agent."""
-    inherited = inherit_run_model_settings(ctx_settings)
-    return inherited_settings_adapter().validate_python(inherited) if inherited else None
+def nested_run_settings(inherited: Mapping[str, object] | None) -> ModelSettings:
+    """The settings of a nested request on the run's model: `inherited`, without continuation or provider-native tools."""
+    settings = _inherited_settings_adapter().validate_python(inherited or {})
+    return merge_model_settings(_ISOLATED_SETTINGS.copy(), settings) or {}
+
+
+def inherited_run_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
+    """The settings of a nested request a tool call makes on `ctx.model`."""
+    inherited = inherit_run_model_settings(ctx.model_settings) or {}
+    if 'extra_headers' in inherited and not _settings_are_for_model(ctx):
+        del inherited['extra_headers']
+    return nested_run_settings(inherited)
+
+
+def _settings_are_for_model(ctx: RunContext[AgentDepsT]) -> bool:
+    """Whether `ctx.model_settings` were resolved for `ctx.model`.
+
+    After `ModelFallback` moves on, `ctx.model` stays the step's model while `ctx.model_settings` holds the settings of
+    the fallback that answered. The latest response is this run's: the settings are unset until its first request.
+    """
+    response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
+    return response is not None and any(_answered(model, response) for model in _candidates(ctx.model))
+
+
+def _candidates(model: AbstractModel) -> Iterator[AbstractModel]:
+    """The models a request to `model` can go to: a `FallbackModel` sends each of its own the same settings."""
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    if isinstance(model, FallbackModel):
+        for candidate in model.models:
+            yield from _candidates(candidate)
+    else:
+        yield model
+
+
+def _answered(model: AbstractModel, response: ModelResponse) -> bool:
+    # A response records its provider's URL, which `XaiModel.base_url` doesn't give.
+    provider = model.provider if is_request_response_model(model) else None
+    endpoint = model.base_url if provider is None else provider.base_url
+    if endpoint is not None and response.provider_url is not None:
+        # A recorded `provider_url` is redacted.
+        return response.provider_url == redact_url(endpoint)
+    # Without both URLs, such as with a `FunctionModel` or a response a hook built, only a different model is told apart.
+    return response.model_name is None or response.model_id == model.model_id

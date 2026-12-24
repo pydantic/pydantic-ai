@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Collection, Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Self
 
@@ -11,7 +12,7 @@ from .._run_context import AgentDepsT, RunContext
 from ..messages import InstructionPart
 from ._definition_authority import DefinitionAuthorityToolset
 from ._definition_gate import _gets_gate  # pyright: ignore[reportPrivateUsage]
-from ._instruction_collection import InstructionContribution
+from ._instruction_collection import RELAYS, InstructionContribution, flatten_instruction_contributions
 from .abstract import AbstractToolset, ToolsetTool
 from .combined import CombinedToolset
 from .external import TOOL_SCHEMA_VALIDATOR
@@ -298,9 +299,17 @@ def capability_wrapper_toolset(
     its hooks do, so `ctx.attributed_capability_id` names it there. The toolset it wraps gets an unattributed context,
     as the run gives every toolset, so the tools beneath aren't taken for the capability's. A tool call isn't attributed
     here: it's attributed through its tool's `capability_id`.
+
+    Below `'operator'`, the wrapper's instructions are the capability's, stated in its block (see
+    `resolve_capability_block_instructions`) rather than in the prefix; those of the toolset it wraps aren't its own.
     """
-    result = capability.get_wrapper_toolset(_AttributingToolset(wrapped=toolset, capability=None))
-    return None if result is None else _AttributingToolset(wrapped=result, capability=capability)
+    key = object()
+    result = capability.get_wrapper_toolset(_AttributingToolset(wrapped=toolset, capability=None, key=key))
+    return None if result is None else _AttributingToolset(wrapped=result, capability=capability, key=key)
+
+
+_COLLECTING_WRAPPER: ContextVar[object | None] = ContextVar('_COLLECTING_WRAPPER', default=None)
+"""The `key` of the capability wrapper whose own instructions `capability_instructions` is collecting."""
 
 
 @dataclass
@@ -308,6 +317,8 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
     """Runs the toolset it wraps, but not its tool calls, under a context attributed to `capability`, or to none."""
 
     capability: AbstractCapability[AgentDepsT] | None
+    key: object = field(kw_only=True, repr=False, compare=False)
+    """Shared by the one around a capability's wrapper and the one around the toolset that wrapper wraps."""
 
     def _context(self, ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
         return ctx._attributed_to(self.capability)  # pyright: ignore[reportPrivateUsage]
@@ -325,7 +336,71 @@ class _AttributingToolset(WrapperToolset[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT]
     ) -> list[InstructionContribution[AgentDepsT]]:
         # Both the normal collection walk and a wrapper calling get_instructions directly delegate here.
-        return await super()._collect_child_instruction_contributions(self._context(ctx))
+        if self.capability is None and _COLLECTING_WRAPPER.get() is self.key and not _relayed_to_an_author(self):
+            # What the toolset the wrapper wraps says isn't the capability's, and no wrapper above it is writing
+            # instructions of its own from it, so it isn't asked again for the capability's block.
+            return []
+        contributions = await super()._collect_child_instruction_contributions(self._context(ctx))
+        if self.capability is None or self.capability._effective_authority == 'operator':  # pyright: ignore[reportPrivateUsage]
+            return contributions
+        # Below operator authority, what the wrapper says is stated in its capability's block, as its `get_toolset()`
+        # toolsets' instructions are (`capability_instructions`): only what the toolset it wraps says goes on.
+        wrapped = self._wrapped_tree()
+        return [contribution for contribution in contributions if id(contribution.source) in wrapped]
+
+    async def capability_instructions(self, ctx: RunContext[AgentDepsT]) -> list[InstructionPart]:
+        """What the capability's wrapper says itself, leaving out what the toolset it wraps says.
+
+        A part the wrapper passes along from that toolset unchanged stays that toolset's, in the prefix; one it wrote,
+        or rewrote from that toolset's, is the wrapper's. That toolset is only asked again when a wrapper above it
+        writes its own `get_instructions`, which can rewrite what it says: a wrapper that only passes its children
+        along can't, so it's asked with that toolset saying nothing.
+        """
+        token = _COLLECTING_WRAPPER.set(self.key)
+        try:
+            contributions = await super()._collect_child_instruction_contributions(self._context(ctx))
+        finally:
+            _COLLECTING_WRAPPER.reset(token)
+        wrapped = self._wrapped_tree()
+        return flatten_instruction_contributions(
+            [contribution for contribution in contributions if id(contribution.source) not in wrapped]
+        )
+
+    def _wrapped_tree(self) -> set[int]:
+        """The ids of the toolset the capability's wrapper wraps and those beneath it, through `_instruction_children`.
+
+        Instruction collection walks the same children, so every part from that toolset names one of them as its
+        source.
+        """
+        tree: set[int] = set()
+        pending: list[tuple[AbstractToolset[AgentDepsT], bool]] = [(self.wrapped, False)]
+        while pending:
+            node, beneath = pending.pop()
+            if beneath or (isinstance(node, _AttributingToolset) and node.capability is None and node.key is self.key):
+                beneath = True
+                tree.add(id(node))
+            pending.extend((child, beneath) for child in node._instruction_children())
+        return tree
+
+
+def _relayed_to_an_author(toolset: AbstractToolset[Any]) -> bool:
+    """Whether `toolset` is being collected for a toolset above it whose own `get_instructions` is running."""
+    relays = RELAYS.get()
+    return relays is not None and relays.covers(toolset)
+
+
+def capability_wrappers(
+    toolset: AbstractToolset[AgentDepsT], capability: AbstractCapability[AgentDepsT]
+) -> list[_AttributingToolset[AgentDepsT]]:
+    """The wrappers `capability.get_wrapper_toolset()` returned in `toolset`, as instruction collection reaches them."""
+    found: list[_AttributingToolset[AgentDepsT]] = []
+    pending: list[AbstractToolset[AgentDepsT]] = [toolset]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _AttributingToolset) and node.capability is capability:
+            found.append(node)
+        pending.extend(node._instruction_children())  # pyright: ignore[reportPrivateUsage]
+    return found
 
 
 def _lowered_beneath(toolset: AbstractToolset[AgentDepsT]) -> bool:

@@ -90,6 +90,7 @@ from pydantic_ai_harness.sub_agents import (
 from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import StreamCountingModel, no_leaked_tasks
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 from tests.harness.conftest import IsDatetime
 
 TASK_REPORT_ORIGIN = 'pydantic-ai-harness.subagents.report.v1'
@@ -183,7 +184,7 @@ def _build_ctx_and_req(
         run_step=run_step,
         trace_include_content=trace_include_content,
         tracer=tracer if tracer is not None else NoOpTracer(),
-    )
+    ).with_capability_state()  # The run's capability state, which the hooks keep what they screened in.
     return run_ctx, req_ctx
 
 
@@ -2926,6 +2927,91 @@ class TestInputGuardrailEnteringParts:
         assert seen == ['hello', 'FORBIDDEN first']
         assert len(sent) == 1, 'the request carrying the blocked message was not sent'
         assert result.output == 'no'
+
+    async def test_a_queued_message_is_screened_once_per_registration(self) -> None:
+        """Each registration of one guardrail keeps its own record of what it screened, so the inner one doesn't skip."""
+        seen, guard = self._guard()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        input_guardrail = InputGuardrail(guard=guard)
+        agent = Agent(FunctionModel(respond), capabilities=[input_guardrail, input_guardrail])
+
+        @agent.tool
+        def queue(ctx: RunContext[object]) -> str:
+            ctx.enqueue('queued message')
+            return 'ok'
+
+        await agent.run('hello')
+
+        assert seen == ['hello', 'hello', 'queued message', 'queued message']
+
+    async def test_a_queued_message_before_a_synthetic_reply_is_screened_across_a_durable_recovery(self) -> None:
+        """A recovery replays the journaled tool call, and the history the guard saw on the first request is seen again.
+
+        The tool queues a request with a secret and a synthetic reply after it, so the secret sits before the history's
+        last response, and only the history the guard saw on the first request, kept in the run's state, tells it
+        apart as new. The run is cut off on the second request, after the guard redacted it, so the recovered run
+        takes the tool call and the verdicts from the journal and must redact the secret again before resending it.
+        """
+        journal: dict[tuple[str, int], object] = {}
+        guard_calls: list[str] = []
+        tool_runs: list[str] = []
+        sent: list[str] = []
+        crash = True
+
+        def guard(prompt: str) -> GuardrailResult:
+            guard_calls.append(prompt)
+            return GuardrailResult.replace('[redacted]') if 'SECRET' in prompt else GuardrailResult.allow()
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(repr(messages))
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('queue', '{}', tool_call_id='c1')])
+            if crash:
+                raise RuntimeError('worker crashed')
+            return ModelResponse(parts=[TextPart('done')])
+
+        # One instance for both attempts, as a worker's agent would hold.
+        input_guardrail = InputGuardrail[None](guard=guard, id='input_guardrail')
+
+        def build() -> Agent[None, str]:
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_input_guardrail',
+                deps_type=type(None),
+                capabilities=[input_guardrail, JournalDurability(journal)],
+            )
+
+            @agent.tool
+            def queue(ctx: RunContext[None]) -> str:
+                tool_runs.append('queue')
+                ctx.enqueue(
+                    ModelRequest(parts=[UserPromptPart('the SECRET value')]),
+                    ModelResponse(parts=[TextPart('synthetic')]),
+                    ModelRequest(parts=[UserPromptPart('follow-up')]),
+                )
+                return 'ok'
+
+            return agent
+
+        with pytest.raises(RuntimeError, match='worker crashed'):
+            await build().run('hello')
+        assert guard_calls == ['hello', 'the SECRET value', 'follow-up']
+        assert len(sent) == 2 and 'SECRET' not in sent[1] and '[redacted]' in sent[1]
+
+        crash = False
+        result = await build().run('hello')
+
+        assert result.output == 'done'
+        # The tool call and every verdict came from the journal: only the request that crashed was sent again.
+        assert tool_runs == ['queue']
+        assert guard_calls == ['hello', 'the SECRET value', 'follow-up']
+        assert len(sent) == 3 and 'SECRET' not in sent[2] and '[redacted]' in sent[2]
+        assert 'SECRET' not in repr(result.all_messages())
 
     async def test_queued_text_content_reaches_the_guard_as_the_text_the_model_sees(self) -> None:
         seen, guard = self._guard()

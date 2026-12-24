@@ -35,7 +35,7 @@ from .._instrumentation import (
     run_otel_messages,
     safe_to_json,
     serialize_any,
-    unowned_state_capability_ids,
+    unowned_part_capability_ids,
 )
 from ..messages import ModelMessage, ModelResponse
 from ..models.instrumented import InstrumentationSettings
@@ -185,7 +185,7 @@ class SessionInstrumentation:
         Attaches the session's own usage, run context, and the conversation to the span, mirroring the
         classic agent-run span's end-of-run contract. No-op (returning `None`) when instrumentation
         is disabled or no span was started. `capability_ids` are the session's capabilities, whose state
-        statements keep their ids (see `unowned_state_capability_ids`). `new_message_index` counts
+        statements and data parts keep their ids (see `unowned_part_capability_ids`). `new_message_index` counts
         `ModelMessage`s (the realtime run result's unit); the span attribute counts `pydantic_ai.all_messages`
         entries instead.
         """
@@ -314,14 +314,15 @@ class SessionInstrumentation:
         """The ids the session's spans withhold from `messages`.
 
         Those are the session's URL-derived MCP ids, the MCP names in `messages`, whose provenance is lost, and the ids
-        of state statements from capabilities not in `capability_ids` (see `unowned_state_capability_ids`).
+        of state statements and data parts from capabilities not in `capability_ids` (see
+        `unowned_part_capability_ids`).
         """
         parameters = self.model_request_parameters
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
         )
         include_content = self.settings is not None and self.settings.include_content
-        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_state_capability_ids(
+        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_part_capability_ids(
             messages, capability_ids, include_content=include_content
         )
 
@@ -335,8 +336,8 @@ class SessionInstrumentation:
     ) -> None:
         """Close a response's `chat` span, attaching its messages, usage, and state.
 
-        `capability_ids` are the session's capabilities, whose state statements keep their ids (see
-        `unowned_state_capability_ids`).
+        `capability_ids` are the session's capabilities, whose state statements and data parts keep their ids (see
+        `unowned_part_capability_ids`).
         """
         settings = self.settings
         span = self.chat_spans.pop(response_id, None)

@@ -345,7 +345,9 @@ window. An exemption lets a release that is hours old into the lock, and from th
     each with the less indented lines above it (its job and step), at the merge base and at the head, so a line that a
     diff leaves as context but moves to another step counts. That costs two reads a file, so it compares at most
     `MAX_TEXT_COMPARES` files: a pull request with more changed files than that under `.github/` or at the `Makefile`
-    needs the approval, unread. A renamed file that holds a matching line counts as changed.
+    needs the approval, unread. An added or removed file whose diff GitHub sent is not compared and uses none of
+    that budget: its diff holds every line, so it decides alone. A symbolic link is the exception: its diff holds only
+    its target, so it is compared. A renamed file that holds a matching line counts as changed.
   - **Pushes and renames.** The pusher walk reads each file at the path it had at that push, from the renames that git
     reports between the push and the head, so a push before a later rename keeps its pusher excluded. A rename git
     does not detect (a heavily edited file) is not followed. A commit that git cannot compare with the head (a force
@@ -942,7 +944,8 @@ starts none of them.
 
 The merge queue runs the whole `ci.yml` matrix on the commit that then lands on `main`. On the `push`, `classify`
 outputs `reuse`, so only the jobs that feed later runs run, and `check` allows the other jobs to skip. `quality` is
-one of them: `pyright_trend.py` reads its Pyright step's timing from `main` runs. A run on `main` is still what saves
+one of them: `pyright_trend.py` reads its Pyright step's timing from `main` runs. `workflow-checks` is another: its
+policy check fetches gh-aw's current compatibility file. A run on `main` is still what saves
 the uv caches and the test-durations baseline, so the whole matrix runs when no merge-group run succeeded on the
 commit, when the push changes a file that keys those caches, on the first push of each six hours, and when a lookup
 fails.
@@ -961,8 +964,8 @@ Give a new uv cache key only to an environment that no job caches yet. A job tha
 job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
 the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
-Python, about 3 GB each below Python 3.14, and `quality`, `docs-only`, `test-examples` and
-`test-harness-browser-use` restore it.
+Python, about 3 GB each below Python 3.14, and `quality`, `workflow-checks`, `docs-only`,
+`test-examples` and `test-harness-browser-use` restore it.
 
 setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
 job's image: on another one it never finds the key and downloads the whole environment again. For
@@ -1038,7 +1041,7 @@ To change the runtime, import a later commit of `src/pydantic_ai_harness/gh-aw/p
 its `lock_version`, and recompile. The release run recompiles the definition's lock with `--upgrade` for each final
 release, so moving the import to a later commit also moves the rest of the closure. No Dependabot entry names the
 lock's directory.
-The `quality` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
+The `workflow-checks` job of `ci.yml` installs the imported commit's lock and imports the workflow policy on it, so it fails when
 the lock leaves out a package the policy needs.
 Each workflow targets Refuseless (`https://api.refuseless.com/v1`, secret `REFUSELESS_API_KEY`) via `OPENAI_BASE_URL`
 and `OPENAI_API_KEY` injected by the AWF api-proxy, with model expression

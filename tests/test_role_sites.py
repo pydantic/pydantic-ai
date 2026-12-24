@@ -128,6 +128,11 @@ ROLE_SITES: dict[Site, str] = {
         'the same fixed no-output feedback, `<system>`-tagged user text in the standing run '
         '(`_retry_feedback_speaks_for_the_harness`)'
     ),
+    (CORE + 'models/__init__.py', 'Model._native_tool_parts_as_tool_calls', SYSTEM_PART): (
+        "the framework's fixed `NATIVE_TOOL_HISTORY_ANNOUNCEMENT` with the first response with another provider's "
+        'native tool calls; a fixed line that quotes no one. The calls themselves are assistant tool calls, and their '
+        'results tool returns'
+    ),
     (CORE + 'models/__init__.py', 'Model._insert_inline_announcement#2', SYSTEM_PART): (
         "the framework's own announcement (`lookalike_note_announcement`) next to the first statement of state, where "
         'the system prompt would otherwise have it; a fixed line that quotes no one'
@@ -373,6 +378,11 @@ ROLE_SITES: dict[Site, str] = {
     (HARNESS + 'conversation_search/_fts.py', '_keys_fingerprint#3', SYSTEM_PART): (
         'builds a fixed probe of a compaction summary only to fingerprint how the search index derives its keys; it '
         'is never sent'
+    ),
+    (HARNESS + 'conversation_search/_logfire.py', '_request_part', SYSTEM_PART): (
+        'rebuilds a `role: system` entry of a run history read back from Logfire traces, for search excerpts and '
+        '`run_history`; conversation search renders it as a `System:` text line inside a tool result, never as a '
+        'system message, and `otel_to_messages` documents the result is for reading, not for continuing a run'
     ),
     (HARNESS + 'tool_output_limits/_payload.py', 'measure', SYSTEM_PART): (
         'builds a throwaway request only to estimate tokens of `text`; it is never sent'

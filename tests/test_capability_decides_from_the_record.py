@@ -48,9 +48,23 @@ _OPERATOR_SKILL_KEEPS_ITS_NAME = (
 )
 _DEFINITION_FROM_WORKSPACE = (
     "UNVERIFIED: reads a disk sub-agent definition's level from the `WorkspaceSource` it just built with "
-    "`WorkspaceSource.from_workspace`: `'none'` skips the file, below `'operator'` keeps it out of the instructions "
-    "as framed data, and at `'user'` a file over the size limit is skipped; nothing is raised"
+    "`WorkspaceSource.from_workspace`: below `'operator'` it keeps the source, so the definition stays out of the "
+    "instructions, and a file over the size limit is skipped; at `'none'`, unless `untrusted_agents='ask'`, "
+    'the file is skipped unread with a warning; nothing is raised'
 )
+_DEFINITION_TIER = (
+    'UNVERIFIED: reads the level of the `WorkspaceSource` `load_definitions` built for a disk sub-agent definition '
+    "from the workspace, not from the file's text, to pick its tier: the precedence on a name clash, a `'user'` one "
+    "listed as framed data, and a `'none'` one listed only by `list_repository_agents` and run only on a person's "
+    'approval; a lower level only takes text out of the instructions, and nothing is raised'
+)
+
+_RESTATED_AT_THE_LOWER_LEVEL = (
+    "builds a carried-over nested file's record: of the `WorkspaceSource` history stored and the one `authority_of` "
+    "gives its path now, it keeps the lower, and skips the check for one already at `'none'`; it can only lower the "
+    'record, never lift it'
+)
+
 
 DECISION_SITES: dict[Site, str] = {
     (CORE + 'capability.py', 'Capability._collect_state', AUTHORITY_READ): _STATE_CEILING,
@@ -91,7 +105,7 @@ DECISION_SITES: dict[Site, str] = {
         '`effective_authority` then applies, and never raises what the file may do'
     ),
     (HARNESS + 'repo_context/_capability.py', 'RepoContext.for_run', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
-    (HARNESS + 'repo_context/_capability.py', 'RepoContext._load_run_context', AUTHORITY_READ): (
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._autoload', AUTHORITY_READ): (
         "UNVERIFIED: loads an instruction file into the operator's instructions only when its path is at "
         "`'operator'` in the workspace when it is read; the level comes from `authority_of`, as a `WorkspaceSource` "
         "would record it, not from the file's text (#18167 moves this onto one workspace primitive)"
@@ -100,31 +114,35 @@ DECISION_SITES: dict[Site, str] = {
         'UNVERIFIED: lists the files `before_run` loads, by the same path level, so the label list matches what '
         'was loaded'
     ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files', AUTHORITY_READ): (
+        _RESTATED_AT_THE_LOWER_LEVEL
+    ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files#2', AUTHORITY_READ): (
+        _RESTATED_AT_THE_LOWER_LEVEL
+    ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._reconcile_stated_files#3', AUTHORITY_READ): (
+        _RESTATED_AT_THE_LOWER_LEVEL
+    ),
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._surface', AUTHORITY_READ): (
+        "points at a nested file stated under a digest key when its `WorkspaceSource` is below `'operator'`, where "
+        "the description that names its directory can't carry repository text; the pointer sends the path as data, "
+        'so it can only lower what the file may do'
+    ),
+    (HARNESS + 'repo_context/_capability.py', '_noted_before_state', AUTHORITY_READ): (
+        'picks which text a note an earlier version left for an unchanged nested file holds, the walk-up rendering at '
+        "`'operator'` or the raw contents below it, only on the replay path of a run recorded before keyed state; it "
+        "decides whether to skip a workspace call, and the level comes from the workspace's `WorkspaceSource`"
+    ),
     (HARNESS + 'repo_context/_capability.py', '_lower_source', AUTHORITY_READ): (
         "UNVERIFIED: builds a nested file's record: of the `WorkspaceSource`s for the path it was found by and the "
         'file a link resolves to, it keeps the lower, so a link can only lower the record, never lift it'
     ),
-    (HARNESS + 'repo_context/_capability.py', '_noted_text', AUTHORITY_READ): (
-        'UNVERIFIED: picks which text an earlier note for an unchanged nested file would hold, the walk-up rendering '
-        "at `'operator'` or the raw contents below it, to compare with history; it only decides whether to send the "
-        "file again, and the level comes from the workspace's `WorkspaceSource`, not from the file's text"
-    ),
-    (HARNESS + 'repo_context/_capability.py', '_inline_text', AUTHORITY_READ): (
-        "UNVERIFIED: sends a nested file in the application's voice only when the `WorkspaceSource` RepoContext "
-        "built for its path (`_lower_source`) is at `'operator'`, as the walk-up loads the same file into the "
-        "instructions; the level comes from the workspace, not from the file's text"
-    ),
-    (HARNESS + 'repo_context/_capability.py', '_inline_text', FRAME_MATCH): (
-        "UNVERIFIED: an `'operator'` nested file whose rendering looks like a framework frame is sent as data "
-        "instead of in the application's voice: a filter that can only lower the file, never a decision that "
-        'grants anything'
-    ),
-    (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._notice', AUTHORITY_READ): (
-        "records the least trusted of the changed files' `WorkspaceSource`s as the notice's source: it chooses "
+    (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._statement', AUTHORITY_READ): (
+        "records the least trusted of the stale files' `WorkspaceSource`s as the statement's source: it chooses "
         'the record, and can only lower it'
     ),
     (HARNESS + 'report_stale_files/_capability.py', '_render', FRAME_MATCH): (
-        "keeps a path that looks like a framework frame out of the notice's operator-voice text, counting it "
+        "keeps a path that looks like a framework frame out of the statement's operator-voice text, counting it "
         'instead: a filter that only removes text, never a decision that grants anything'
     ),
     (HARNESS + 'skills/_capability.py', 'Skills.for_run', AUTHORITY_READ): _SKILL_LISTED_AS_DATA,
@@ -137,7 +155,8 @@ DECISION_SITES: dict[Site, str] = {
     (HARNESS + 'skills/_loader.py', 'settle_name_clash#2', AUTHORITY_READ): _OPERATOR_SKILL_KEEPS_ITS_NAME,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
     (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#2', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
-    (HARNESS + 'sub_agents/_disk.py', '_read_definition_file#3', AUTHORITY_READ): _DEFINITION_FROM_WORKSPACE,
+    (HARNESS + 'sub_agents/_capability.py', '_authority', AUTHORITY_READ): _DEFINITION_TIER,
+    (HARNESS + 'sub_agents/_capability.py', 'SubAgents._list_lowered', AUTHORITY_READ): _DEFINITION_TIER,
     (HARNESS + 'sub_agents/_toolset.py', '_with_parent_authority', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
     (PAX_CAPABILITIES + 'coder_skill_commands.py', 'SkillCommands._source', AUTHORITY_READ): (
         "UNVERIFIED: loads a skill as the user's own only when the `WorkspaceSource` it just built for the skill's "

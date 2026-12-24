@@ -5933,16 +5933,43 @@ class TestDynamicCatalog:
 
     # -- capability per-run state -----------------------------------------
 
-    async def test_for_run_returns_fresh_state_when_enabled(self) -> None:
+    async def test_in_flight_announcements_are_kept_per_run(self) -> None:
+        """One instance announces a tool in each run that finds it: the in-flight announcements are the run's state."""
         cap = CodeMode[object](dynamic_catalog=True)
-        cap._in_flight_announcements.add('foo')  # pyright: ignore[reportPrivateUsage]
-        fresh = await cap.for_run(build_run_context(None))
-        assert fresh is not cap
-        assert fresh._in_flight_announcements == set()  # pyright: ignore[reportPrivateUsage]
+        first = await _discovery_ctx('weather')
+        second = await _discovery_ctx('weather')
+        for ctx in (first, second):
+            await cap.after_tool_execute(
+                ctx,
+                call=ToolCallPart(tool_name='search_tools', args={}, tool_call_id='c1'),
+                tool_def=_search_tool_def(),
+                args={},
+                result=_WEATHER_DISCOVERY,
+            )
 
-    async def test_for_run_returns_self_when_disabled(self) -> None:
-        cap = CodeMode[object](dynamic_catalog=False)
+        assert cap._in_flight_announcements(first) == {'weather'}  # pyright: ignore[reportPrivateUsage]
+        assert cap._in_flight_announcements(second) == {'weather'}  # pyright: ignore[reportPrivateUsage]
+        assert first.pending_messages is not None and len(first.pending_messages) == 1
+        assert second.pending_messages is not None and len(second.pending_messages) == 1
+
+        await cap.before_model_request(first, request_context=None)  # pyright: ignore[reportArgumentType]
+        assert cap._in_flight_announcements(first) == set()  # pyright: ignore[reportPrivateUsage]
+        assert cap._in_flight_announcements(second) == {'weather'}  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.parametrize('dynamic_catalog', [True, False])
+    async def test_for_run_returns_self_without_speculation(self, dynamic_catalog: bool) -> None:
+        """Without `speculate` there's no per-run coordinator, and the announcements live on the run, so no copy."""
+        cap = CodeMode[object](dynamic_catalog=dynamic_catalog)
         assert await cap.for_run(build_run_context(None)) is cap
+
+    async def test_for_run_gives_each_run_its_own_speculation_coordinator(self) -> None:
+        cap = CodeMode[object](speculate=['add'])
+        first = await cap.for_run(build_run_context(None))
+        second = await cap.for_run(build_run_context(None))
+        assert first is not cap and second is not cap
+        assert first._speculation is not None  # pyright: ignore[reportPrivateUsage]
+        assert first._speculation is not second._speculation  # pyright: ignore[reportPrivateUsage]
+        assert first.speculation_stats is second.speculation_stats is cap.speculation_stats
 
     # -- discovery announcement: local search path ------------------------
 
@@ -6964,7 +6991,9 @@ async def _discovery_ctx(*names: str) -> RunContext[object]:
     """A run context for this step of a `CodeMode(dynamic_catalog=True)` run whose `run_code` takes over the deferred
     tools with these names once a search finds them, for announcement tests that drive the hooks directly."""
     tools = [Tool(_forecast, name=name, defer_loading=True) for name in names]
-    return await build_ctx(None, CodeModeToolset(wrapped=FunctionToolset[object](tools), dynamic_catalog=True))
+    ctx = await build_ctx(None, CodeModeToolset(wrapped=FunctionToolset[object](tools), dynamic_catalog=True))
+    # The hooks keep the in-flight announcements in the run's capability state, which a hand-built context lacks.
+    return ctx.with_capability_state()
 
 
 def _forecast(city: str) -> str:

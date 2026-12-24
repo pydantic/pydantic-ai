@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
@@ -1688,7 +1689,9 @@ async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(absurd: AsyncAbs
     )
     async with running_task_context(absurd) as ctx:
         assert (await agent.run('go')).output == 'done'
-    assert any('.unit-' in name for name in await checkpoints(absurd, ctx.task_id))
+    guard, request = sorted(await checkpoints(absurd, ctx.task_id))
+    assert guard.startswith('guarded__capability__guard.guard.unit-')
+    assert request == 'guarded__model.request'
 
 
 @dataclass
@@ -1721,9 +1724,18 @@ class _AsksReplayPatch(AbstractCapability[None]):
             self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
 
 
+async def _answer_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Async, so the run calls it on the event loop.
+
+    A sync function runs on an AnyIO worker thread, whose work item keeps the attempt's copied context until the
+    thread gets round to dropping it. That's after the run has its result, so it can outlast the run (#19288).
+    """
+    return ModelResponse(parts=[TextPart('done')])
+
+
 def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
     return Agent(
-        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        FunctionModel(_answer_done, model_name='fn'),
         name='patched',
         deps_type=type(None),
         capabilities=[capability, AbsurdDurability()],
@@ -1920,6 +1932,56 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
     ]
 
 
+def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
+    """What keeps the object `alive` points at alive, as chains of referrers six levels deep, for a failure message.
+
+    `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
+    (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
+    objects that existed before each test (`tests/gc_isolation.py`), and `gc.get_referrers()` doesn't see frozen
+    objects, so only holders created during this test are reported. Six levels reach past the containers a context
+    variable's value sits in (HAMT node, HAMT, `Context`) to the `Task` or `Handle` that holds them.
+    """
+    skipped: set[int] = set()
+    lines: list[str] = []
+
+    def describe(ref: object) -> str:
+        if inspect.isframe(ref):
+            return f'frame {ref.f_code.co_qualname} ({ref.f_code.co_filename}:{ref.f_lineno})'
+        try:
+            text = repr(ref)[:160]
+        except Exception as error:
+            # One bad `__repr__` mustn't replace the report with an unrelated traceback.
+            text = f'<repr failed: {error!r}>'
+        return f'{type(ref).__qualname__}: {text}'
+
+    def walk(target: object, depth: int, indent: str) -> None:
+        referrers = gc.get_referrers(target)
+        skipped.add(id(referrers))
+        for ref in referrers:
+            if id(ref) in skipped or (inspect.isframe(ref) and ref.f_code.co_name in {'walk', '_who_holds'}):
+                continue
+            if len(lines) >= 200:
+                # Deep enough to reach a `Task` behind a context, so bounded in breadth instead.
+                return
+            lines.append(f'{indent}{describe(ref)}')
+            if depth > 1:
+                skipped.add(id(ref))
+                walk(ref, depth - 1, indent + '  ')
+
+    # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
+    if (target := alive()) is None:
+        return "The attempt's task context was freed after the check, so it was released late rather than leaked"
+    walk(target, 6, '')
+    if len(lines) >= 200:
+        lines.append('... (cut at 200 referrers)')
+    if not lines:
+        return (
+            "The attempt's task context is still alive, with no referrer visible to `gc.get_referrers()`: its holder "
+            'was created before this test and is frozen by tests/gc_isolation.py, or is not tracked by gc (see #19288)'
+        )
+    return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
+
+
 async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
     """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
     answers: list[bool] = []
@@ -1934,7 +1996,8 @@ async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> N
     await asyncio.sleep(0)
     gc.collect()
     assert answers == [True]
-    assert attempt() is None
+    if attempt() is not None:  # pragma: no cover
+        pytest.fail(_who_holds(attempt))
 
 
 async def test_replay_patch_recording_that_failed_fails_the_attempt(
