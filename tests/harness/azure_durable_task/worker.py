@@ -71,9 +71,7 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         name = orchestrator if isinstance(orchestrator, str) else orchestrator.__name__
         return self._start(name, self._data_converter.serialize(input), instance_id or f'run-{len(self.instances)}')
 
-    def _start(
-        self, name: str, encoded: str | None, instance_id: str, *, parent: tuple[str, int] | None = None
-    ) -> str:
+    def _start(self, name: str, encoded: str | None, instance_id: str, *, parent: tuple[str, int] | None = None) -> str:
         record = _Instance(name=name, input=encoded, parent=parent)
         record.new_events.append(ph.new_execution_started_event(name, instance_id, encoded))
         self.instances[instance_id] = record
