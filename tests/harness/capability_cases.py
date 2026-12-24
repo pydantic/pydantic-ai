@@ -103,6 +103,7 @@ from pydantic_ai_harness import (
     ToolBridge,
     ToolCallJudge,
     ToolOutputLimits,
+    ToolTimeout,
     TrajectoryJudge,
     WarnNearLimits,
     WorkLog,
@@ -453,6 +454,10 @@ def _check_working_directory(merged: AnnounceWorkingDirectory[None]) -> None:
 
 def _check_current_time(merged: AnnounceCurrentTime[None]) -> None:
     assert (merged.timezone, merged.precision) == ('Asia/Tokyo', 'hour')
+
+
+def _check_tool_timeout(merged: ToolTimeout[None]) -> None:
+    assert merged.timeout == 10.0
 
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
@@ -1243,6 +1248,15 @@ CASES: dict[str, CapabilityCase] = {
             ),
             _check_current_time,
         )
+    ),
+    'ToolTimeout': CapabilityCase(
+        Combines(
+            'one default timeout per agent; the shorter one wins, so neither bound is loosened',
+            lambda: (ToolTimeout[None](10.0), ToolTimeout[None](30.0)),
+            _check_tool_timeout,
+        ),
+        build=lambda tmp_path: [ToolTimeout(30.0)],
+        streams=(),
     ),
     'LabelCrossModelHistory': CapabilityCase(
         Combines(

@@ -219,6 +219,7 @@ _CAPABILITY_PAGE_META = {
     'system-reminders.md': ('system_reminders', 'System Reminders'),
     'detect-loops.md': ('detect_loops', 'Detect Loops'),
     'tool-budgets.md': ('tool_budgets', 'Tool Budgets'),
+    'tool-timeout.md': ('tool_timeout', 'Tool Timeout'),
     'report-remaining-budget.md': ('report_remaining_budget', 'Report Remaining Budget'),
     'report-tool-errors.md': ('report_tool_errors', 'Report Tool Errors'),
     'trajectory-judge.md': ('trajectory_judge', 'Trajectory Judge'),

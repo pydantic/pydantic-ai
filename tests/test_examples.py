@@ -194,6 +194,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'temporal.md',
         'timers.md',
         'tool-budgets.md',
+        'tool-timeout.md',
         'wrap-up-at-limits.md',
     }
 )

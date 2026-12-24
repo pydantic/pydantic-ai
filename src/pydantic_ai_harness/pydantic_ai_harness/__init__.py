@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
     from .tool_output_limits import ToolOutputLimits
+    from .tool_timeout import ToolTimeout
     from .trajectory_judge import TrajectoryJudge
     from .warn_on_cache_busts import WarnOnCacheBusts
     from .work_log import WorkLog
@@ -366,6 +367,7 @@ __all__ = [
     'ToolGuardrail',
     'ToolGuardrailFunc',
     'ToolOutputLimits',
+    'ToolTimeout',
     'ToolResultGuardrailFunc',
     'ToolResultInfo',
     'TrajectoryJudge',
@@ -558,6 +560,7 @@ _LAZY_EXPORTS = {
     'ToolGuardrail': 'guardrails',
     'ToolGuardrailFunc': 'guardrails',
     'ToolOutputLimits': 'tool_output_limits',
+    'ToolTimeout': 'tool_timeout',
     'ToolResultGuardrailFunc': 'guardrails',
     'ToolResultInfo': 'guardrails',
     'TrajectoryJudge': 'trajectory_judge',

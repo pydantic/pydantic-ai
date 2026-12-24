@@ -37,6 +37,7 @@ judge model, and have the agent revise its answer before the run ends. All are
 | Have a second model review the run and steer it when it drifts | `TrajectoryJudge` |
 | Interrupt an agent that keeps repeating the same tool call, result, or response, or repeats itself within a streaming response | `DetectLoops` |
 | Cap calls per tool or per run, or refuse exact repeats, and let the run continue | `ToolBudgets(per_tool=..., total=..., refuse_repeats=...)` |
+| Give every function tool one default timeout, including tools from toolsets and other capabilities | `ToolTimeout(30)` |
 | Have the agent review and revise its answer before the run ends | `RefineOutput` |
 | Send an exception a tool raises to the model instead of ending the run | `ReportToolErrors(format_error=...)` |
 | Send a coding agent back to run its checks before it finishes after an edit | `RequireVerification` |
@@ -1043,6 +1044,36 @@ print([part.metadata for part in parts if isinstance(part, ToolReturnPart) and p
   budget may then run instead of being refused. For the same refusals on replay under Temporal,
   DBOS, or Prefect, reserve the budget for tools the model calls directly.
 - Emits a `tool call refused` span (`pydantic_ai.tool_budgets.reason`, `gen_ai.tool.name`, `gen_ai.tool.call.id`).
+
+## ToolTimeout
+
+Gives every function tool that has no `timeout=` of its own one default timeout, whichever toolset the tool
+comes from. `Agent(tool_timeout=...)` covers only the tools registered on the agent.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.toolsets import FunctionToolset
+
+from pydantic_ai_harness import ToolTimeout
+
+
+async def lookup(name: str) -> str:
+    return f'No record of {name}.'
+
+
+agent = Agent('anthropic:claude-opus-5-5', toolsets=[FunctionToolset([lookup])], capabilities=[ToolTimeout(30)])
+```
+
+- A call that runs past the timeout is abandoned; the model gets `Timed out after 30 seconds.` as a retry
+  counted in the tool's `retries`.
+- A tool's own `timeout=` is kept. `ToolTimeout` applies in place of `FunctionToolset(timeout=...)` and
+  `Agent(tool_timeout=...)`, even when that default is shorter: a tool definition doesn't carry them.
+- Only `FunctionToolset` enforces a tool timeout: tools of an MCP server, an external toolset or a custom
+  `AbstractToolset` are not bounded, nor are output tools.
+- `timeout` must be greater than zero (`UserError` otherwise).
+- Under `CodeMode`, each tool a snippet calls is bounded on its own.
+- Two on one agent combine into one with the shorter timeout; one passed to a run replaces the agent's.
+  Emits no spans.
 
 ## ReportToolErrors
 
