@@ -5177,14 +5177,14 @@ def _run_preparing(
     capability: AbstractCapability[Any],
     respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse] | None = None,
     history: list[ModelMessage] | None = None,
-) -> AgentRunResult[Any]:
+) -> AgentRunResult[_Answer] | AgentRunResult[str]:
     """A run after an earlier exchange, or `history`, with an output tool for `prepare_output_tools` to prepare."""
     model = FunctionModel(respond or (lambda messages, info: _answer(hook)))
+    messages = _an_earlier_exchange() if history is None else history
     if hook == 'prepare_output_tools':
-        agent: Agent[None, Any] = Agent(model, output_type=_Answer, capabilities=[capability])
-    else:
-        agent = Agent(model, capabilities=[capability])
-    return agent.run_sync('Run the tests.', message_history=_an_earlier_exchange() if history is None else history)
+        agent = Agent(model, output_type=_Answer, capabilities=[capability])
+        return agent.run_sync('Run the tests.', message_history=messages)
+    return Agent(model, capabilities=[capability]).run_sync('Run the tests.', message_history=messages)
 
 
 @pytest.mark.parametrize('ceiling', ['none', 'user'])
