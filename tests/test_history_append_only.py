@@ -26,11 +26,13 @@ import pytest
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, ModelRetry, RunContext, TextOutput
+from pydantic_ai._instrumentation import ANY_ADAPTER, _model_request_parameters_adapter  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
     CombinedCapability,
     Hooks,
+    Instrumentation,
     NativeTool,
     PrepareTools,
     ProcessHistory,
@@ -51,6 +53,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
@@ -815,6 +819,29 @@ async def test_checks_report_what_they_catch(
     expected = pytest.fail.Exception if outcome == 'fail' else pytest.xfail.Exception
     with pytest.raises(expected, match=re.escape(report)):
         check_conversation('example', result, known=known, allowed=allowed)
+
+
+async def test_inject_clock_keeps_the_request_parameters_adapter_buildable(
+    monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+) -> None:
+    """An instrumented run under the injected clock doesn't leave the fallback request-parameters adapter cached.
+
+    The swap replaces `datetime` in loaded `pydantic_ai` modules; building `TypeAdapter(ModelRequestParameters)`
+    then fails on `XSearchTool`'s `datetime` fields, and the adapter cache keeps that failure under the clean
+    registry key (#20212).
+    """
+    _model_request_parameters_adapter.cache_clear()
+    try:
+        clock = inject_clock(monkeypatch)
+        await run_conversation(
+            'anthropic',
+            [Instrumentation(settings=InstrumentationSettings(include_content=True))],
+            Scenario(),
+            clock,
+        )
+        assert _model_request_parameters_adapter(tuple(NATIVE_TOOL_TYPES.values())) is not ANY_ADAPTER
+    finally:
+        _model_request_parameters_adapter.cache_clear()
 
 
 def test_a_capability_without_defaults_needs_a_fixture(tmp_path: Path):
