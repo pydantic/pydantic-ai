@@ -487,6 +487,17 @@ async def test_a_denied_gated_call_is_recorded_as_denied_with_its_metadata() -> 
                 raise SkipToolExecution(ToolDenied('Not allowed.', metadata={'rule': 'r1'}))
             return args
 
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[None],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: object,
+        ) -> object:
+            raise AssertionError('a denied call has no result')  # pragma: no cover
+
     agent = Agent(
         model(Seen(), gate_call('lookup', '{"query": "x"}')),
         deps_type=type(None),
