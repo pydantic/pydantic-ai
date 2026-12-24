@@ -733,6 +733,109 @@
       ]
     }
   },
+  "pydantic_ai_slim/pydantic_ai/_incoming_messages.py": {
+    "IncomingMessage": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_incoming_messages.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::<module>"
+      ]
+    },
+    "IncomingMessage.content": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_incoming_messages.py::DBOSIncomingMessageTransport.read",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::_IncomingReceiver.__call__"
+      ]
+    },
+    "IncomingMessage.id": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_incoming_messages.py::DBOSIncomingMessageTransport.read",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::_IncomingReceiver.__call__"
+      ]
+    },
+    "IncomingMessageTransport": {
+      "engines": [
+        "dbos",
+        "durable_exec",
+        "temporal"
+      ],
+      "kinds": [
+        "annotation_only",
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_incoming_messages.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::<module>"
+      ]
+    },
+    "IncomingMessageTransport.close_if_empty": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::TemporalIncomingMessageTransport.close_if_empty"
+      ]
+    },
+    "IncomingMessageTransport.drain_on_pause": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::TemporalIncomingMessageTransport.drain_on_pause"
+      ]
+    },
+    "IncomingMessageTransport.open_run": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::TemporalIncomingMessageTransport.open_run"
+      ]
+    },
+    "IncomingMessageTransport.read": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_incoming_messages.py::DBOSIncomingMessageTransport.read",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::TemporalIncomingMessageTransport.read"
+      ]
+    }
+  },
   "pydantic_ai_slim/pydantic_ai/_instructions.py": {
     "AgentInstructions": {
       "engines": [
@@ -5528,6 +5631,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_incoming_messages.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_external_events.py::<module>",
@@ -5546,6 +5650,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_function_toolset.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_incoming_messages.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_mcp_toolset.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",

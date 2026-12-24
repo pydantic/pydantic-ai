@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ._incoming_messages import IncomingMessageTransport
     from .durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 
 __all__ = ('RunDurability',)
@@ -136,3 +137,10 @@ class RunDurability:
         if capability is None or not capability.in_durable_context or capability.in_durable_unit:
             return True
         return await capability._patched(patch_id)  # pyright: ignore[reportPrivateUsage]
+
+    def _incoming_message_transport(self) -> IncomingMessageTransport | None:
+        """The active durable engine's native `IncomingMessageTransport`, or `None`."""
+        capability = self._capability
+        if capability is None or not capability.in_durable_context:
+            return None
+        return capability.incoming_message_transport()

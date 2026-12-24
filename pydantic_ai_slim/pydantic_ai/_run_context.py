@@ -1545,6 +1545,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
         *content: EnqueueContent,
         priority: PendingMessagePriority = 'asap',
         placement: PendingMessagePlacement = 'append',
+        enqueue_id: str | None = None,
     ) -> str | None:
         """Enqueue content to be injected into the conversation.
 
@@ -1613,6 +1614,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
                 argument decides where an enqueued one lands; its own
                 [`placement`][pydantic_ai.messages.StatePart.placement] applies to the statements recorded from
                 `get_state()` and the `state` decorators.
+            enqueue_id: Optional caller-chosen non-empty identifier for this enqueue call. When provided,
+                delivery is deduplicated across the run so a repeated `enqueue_id` (whether still queued,
+                already delivered, or retried across durable units) is delivered at most once; the call
+                still returns `enqueue_id` idempotently.
 
         Returns:
             The `enqueue_id` of the queued message, echoed on the
@@ -1622,8 +1627,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Raises:
             UserError: If the run or realtime session has ended, or this `RunContext` isn't backed
                 by a running agent's queue (e.g. the synthetic context from
-                `Agent.system_prompt_parts`), since there'd be nowhere to deliver the message; or if
-                content placed `'before_prompt'` is anything but data capability parts.
+                `Agent.system_prompt_parts`), since there'd be nowhere to deliver the message; if
+                `enqueue_id` is empty; or if content placed `'before_prompt'` is anything but data
+                capability parts.
         """
         if self.pending_messages is None:
             raise UserError(
@@ -1634,6 +1640,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
             *content,
             priority=priority,
             placement=placement,
+            enqueue_id=enqueue_id,
             _tool_call=None if self.tool_call_id is None else (self.tool_call_id, self.run_step),
             _stated=lambda: self._enqueue_attribution()[0] is not None,
         )
@@ -1718,11 +1725,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
         capability_id, hand_built = self._stamp_as_caller(pending)
         queue = self.pending_messages
         assert queue is not None
-        record_hook_enqueue(queue, pending.enqueue_id)
         if call_order is not None and isinstance(queue, PendingMessageQueue):
             queue.append_in_call_order(pending, call_order)
         else:
             queue.append(pending)
+        record_hook_enqueue(queue, pending.enqueue_id)
         self._warn_if_hand_built(capability_id, hand_built, stacklevel=stacklevel)
 
     @staticmethod

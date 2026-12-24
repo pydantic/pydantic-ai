@@ -88,6 +88,7 @@ from ._function_toolset import (
     refuses_output_while_pending,
     rolls_up_child_workflow_usage,
 )
+from ._incoming_messages import DBOSIncomingMessageTransport
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
 from ._spec import DBOS_ENGINE_SPEC
@@ -752,6 +753,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     def external_event_waiter(self) -> DBOSExternalEventWaiter:
         """Wait for external events durably, with a DBOS message the workflow receives with `DBOS.recv_async`."""
         return DBOSExternalEventWaiter(self.name)
+
+    def incoming_message_transport(self) -> DBOSIncomingMessageTransport:
+        """Receive incoming messages durably via bounded zero-timeout `DBOS.recv_async`."""
+        return DBOSIncomingMessageTransport()
 
 
 _child_workflow_config_adapter = TypeAdapter(ChildWorkflowConfig)
