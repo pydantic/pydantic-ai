@@ -5745,8 +5745,8 @@ class TestAutoBackground:
         @dataclass
         class QueuesANote(AbstractCapability[None]):
             async def after_tool_validate(
-                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
-            ) -> Any:
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 ctx.enqueue('A note queued before the call ran.')
                 return args
 
@@ -5798,8 +5798,8 @@ class TestAutoBackground:
 
         class ApprovalGate(AbstractCapability[None]):
             async def before_tool_execute(
-                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-            ) -> dict[str, Any]:
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 # The threshold passes while the hook runs, before the tool body starts.
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
@@ -5827,8 +5827,8 @@ class TestAutoBackground:
         @dataclass
         class QueuesANote(AbstractCapability[None]):
             async def after_tool_validate(
-                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
-            ) -> Any:
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
                 ctx.enqueue('A note queued before the call ran.')
                 return args
 
@@ -5920,3 +5920,15 @@ class TestAutoBackground:
         assert isinstance(combined, BackgroundTools)
         assert combined.auto_background_after == 5
         assert combined.background_on_queued_work is False
+
+        combined = BackgroundTools.combine([BackgroundTools(), BackgroundTools(background_on_queued_work=True, tools=[])])
+
+        assert isinstance(combined, BackgroundTools)
+        assert combined.auto_background_after is None
+        assert combined.background_on_queued_work is True
+
+    def test_from_spec_takes_both_options(self) -> None:
+        capability = BackgroundTools.from_spec(auto_background_after=5, background_on_queued_work=True)
+
+        assert capability.auto_background_after == 5
+        assert capability.background_on_queued_work is True

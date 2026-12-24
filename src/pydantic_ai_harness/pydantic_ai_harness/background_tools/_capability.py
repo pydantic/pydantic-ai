@@ -1183,9 +1183,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                         if any(pending.priority == 'asap' for pending in list(queue)):
                             _move_when_ready(entry)
 
-                    move_if_queued()
-                    # `enqueue` may be called from another thread.
+                    # `enqueue` may be called from another thread. Watched before checking, so content queued in
+                    # between isn't missed.
                     stack.enter_context(queue.watch_append(lambda: loop.call_soon_threadsafe(move_if_queued)))
+                    move_if_queued()
                 yield
         finally:
             if timer is not None:
