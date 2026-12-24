@@ -165,6 +165,7 @@ class _RecordCounted(FunctionModel):
     def __init__(self, function: Recorder, *, count_fails: bool = False, model_name: str | None = None) -> None:
         super().__init__(function, model_name=model_name)
         self.count_fails = count_fails
+        self.counted_settings: list[ModelSettings | None] = []
 
     async def count_tokens(
         self,
@@ -172,6 +173,7 @@ class _RecordCounted(FunctionModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> RequestUsage:
+        self.counted_settings.append(model_settings)
         last = messages[-1].parts[-1]
         if not (isinstance(last, UserPromptPart) and '<compaction>' in str(last.content)):
             return RequestUsage(input_tokens=10)
@@ -1137,6 +1139,27 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             assert headers == {'X-Route': 'eu'}
         else:
             assert headers == {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
+
+    async def test_counting_ahead_of_the_record_gets_the_settings_capabilities_resolve(self):
+        recorder = Recorder()
+        model = _RecordCounted(recorder)
+        agent = Agent(
+            model,
+            deps_type=type(None),
+            capabilities=[_GatewayCredential(), InContextCompaction()],
+            model_settings={'extra_headers': {'X-Route': 'eu'}},
+        )
+
+        await agent.run(
+            'next',
+            message_history=history(),
+            compact=True,
+            usage_limits=UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True),
+        )
+
+        # The record, then the run's own request.
+        headers = {'X-Route': 'eu', 'Authorization': 'Bearer tenant-token'}
+        assert [(settings or {}).get('extra_headers') for settings in model.counted_settings] == [headers, headers]
 
     async def test_a_record_request_under_a_counted_token_limit_is_sent(self):
         recorder = Recorder()

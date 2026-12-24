@@ -442,9 +442,10 @@ async def _counted_over_limit(
     parameters: ModelRequestParameters,
 ) -> UsageLimitExceeded | None:
     """The limit *sent*'s counted input tokens exceed, for this request or added to the run's usage, or `None`."""
+    sent_settings = await _sent_settings(ctx, model, settings)
     # The request sent afterwards warns about settings the model ignores, so counting doesn't warn again, as in core.
     with suppress_unsupported_setting_warnings():
-        counted = await model.count_tokens(sent, settings, parameters)
+        counted = await model.count_tokens(sent, sent_settings, parameters)
     # Priced as core prices a request it counts: output tokens don't exist yet, so this is a lower bound, which only
     # catches a request whose input alone puts the run over its cost limit.
     price = best_effort_price(

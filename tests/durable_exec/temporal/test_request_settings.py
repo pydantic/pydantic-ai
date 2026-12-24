@@ -17,7 +17,7 @@ from typing import Any, cast
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -48,6 +48,7 @@ if sys.version_info >= (3, 14):  # pragma: lax no cover
     )
 
 with workflow.unsafe.imports_passed_through():
+    from .._request_settings import COUNTED, CountingCompactingModel, compactable_history
     from ._shared import BASE_ACTIVITY_CONFIG, TASK_QUEUE
 
 pytestmark = [pytest.mark.xdist_group(name='temporal-request-settings')]
@@ -180,6 +181,65 @@ async def test_resolved_settings_are_sent_but_never_recorded(client: Client):
     ).replay_workflow(history)
     assert replay.replay_failure is None
     assert _sent_settings == []
+
+
+_sent_by_kind: list[tuple[str, ModelSettings | None]] = []
+
+_counting_compacting_agent = Agent(
+    CountingCompactingModel(_sent_by_kind),
+    name='count_and_compact_settings',
+    deps_type=str,
+    capabilities=[TenantCredentials(), NativeCompaction(), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class CountAndCompactSettingsWorkflow:
+    @workflow.run
+    async def run(self, tenant: str) -> str:
+        result = await _counting_compacting_agent.run(
+            'go',
+            deps=tenant,
+            message_history=compactable_history(),
+            model_settings={'extra_headers': {'X-Request-Id': 'r1'}},
+            compact=True,
+            usage_limits=COUNTED,
+        )
+        return result.output
+
+
+async def test_token_counts_and_native_compactions_are_sent_resolved_settings(client: Client):
+    """The activities that count and compact add the credential like the request's, and the history never holds it."""
+    _sent_by_kind.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[CountAndCompactSettingsWorkflow],
+        plugins=[AgentPlugin(_counting_compacting_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            CountAndCompactSettingsWorkflow.run,
+            args=['acme'],
+            id=f'{CountAndCompactSettingsWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+
+    sent: ModelSettings = {'extra_headers': {'X-Request-Id': 'r1', 'Authorization': f'Bearer {SECRET}'}}
+    assert _sent_by_kind == [('compact_messages', sent), ('count_tokens', sent), ('request', sent)]
+    assert SECRET not in _recorded_payloads(history)
+
+    _sent_by_kind.clear()
+    replay = await Replayer(
+        workflows=[CountAndCompactSettingsWorkflow],
+        plugins=[AgentPlugin(_counting_compacting_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+        data_converter=pydantic_data_converter,
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _sent_by_kind == []
 
 
 async def test_legacy_temporal_agent_sends_resolved_settings_without_recording_them(client: Client):

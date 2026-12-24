@@ -978,6 +978,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # after the run stopped using it. The SDK's `compact` method has no `tools` argument.
         has_computer_call_output = any(item.get('type') == 'computer_call_output' for item in openai_messages)
         computer_tool_body = {'tools': [{'type': 'computer'}]} if has_computer_call_output else None
+        extra_headers, _ = self._build_request_options(model_settings)
 
         try:
             with map_decode_errors(self.model_name):
@@ -986,6 +987,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     model=self.model_name,
                     instructions=instructions,
                     previous_response_id=previous_response_id or OMIT,
+                    extra_headers=extra_headers,
                     extra_body=computer_tool_body,
                 )
         except APIStatusError as e:  # pragma: lax no cover

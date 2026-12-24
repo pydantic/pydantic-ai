@@ -17,8 +17,18 @@ import httpx2
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Instrumentation, WrapperCapability
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RunContext,
+    TextPart,
+    ToolCallPart,
+    ToolOutput,
+    UsageLimits,
+)
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, NativeCompaction, WrapperCapability
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -29,10 +39,12 @@ from .conftest import RequestCapture, try_import
 with try_import() as imports_successful:
     from logfire.testing import CaptureLogfire
 
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai or logfire not installed')
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic, openai or logfire not installed')
 
 SECRET = 's3cret-acme'
 _SECRETS = {'acme': f'Bearer {SECRET}'}
@@ -117,6 +129,91 @@ async def test_resolved_headers_reach_the_request_but_not_the_run(
     (headers,) = request_capture.headers
     assert headers.get_list('authorization') == [f'Bearer {SECRET}']
     assert headers['x-request-id'] == 'r1'
+    assert seen == [settings]
+    assert SECRET not in json.dumps(capfire.exporter.exported_spans_as_dict(), default=str)
+
+
+def _openai_responses(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path.endswith('/input_tokens'):
+        return httpx2.Response(200, json={'object': 'response.input_tokens', 'input_tokens': 5})
+    if request.url.path.endswith('/compact'):
+        item: dict[str, Any] = {'id': 'cmp_1', 'type': 'compaction', 'encrypted_content': 'opaque'}
+        response: dict[str, Any] = {'id': 'c', 'object': 'response.compaction'}
+    else:
+        content: list[dict[str, Any]] = [{'type': 'output_text', 'text': 'done', 'annotations': []}]
+        item = {'id': 'm', 'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': content}
+        response = {'id': 'r', 'object': 'response', 'model': 'gpt-5', 'status': 'completed'}
+        response |= {'parallel_tool_calls': True, 'tool_choice': 'auto', 'tools': []}
+    usage = {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2}
+    usage |= {'input_tokens_details': {'cached_tokens': 0}, 'output_tokens_details': {'reasoning_tokens': 0}}
+    return httpx2.Response(200, json={**response, 'created_at': 0, 'output': [item], 'usage': usage})
+
+
+def _anthropic_messages(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path.endswith('/count_tokens'):
+        return httpx2.Response(200, json={'input_tokens': 5})
+    compacting = 'compaction' in json.loads(request.content)
+    content = (
+        {'type': 'compaction', 'content': 'a summary', 'signature': 's'}
+        if compacting
+        else {'type': 'text', 'text': 'done'}
+    )
+    return httpx2.Response(
+        200,
+        json={
+            'id': 'm',
+            'type': 'message',
+            'role': 'assistant',
+            'model': 'claude-haiku-5-5',
+            'content': [content],
+            'stop_reason': 'compaction' if compacting else 'end_turn',
+            'usage': {'input_tokens': 1, 'output_tokens': 1},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ('provider', 'paths'),
+    [
+        ('openai', ['/v1/responses/compact', '/v1/responses/input_tokens', '/v1/responses']),
+        ('anthropic', ['/v1/messages', '/v1/messages/count_tokens', '/v1/messages']),
+    ],
+)
+async def test_resolved_headers_reach_the_token_count_and_native_compaction(
+    allow_model_requests: None,
+    request_capture: RequestCapture,
+    capfire: CaptureLogfire,
+    provider: str,
+    paths: list[str],
+) -> None:
+    """The requests that compact the history and count its tokens get the header like the request they come before."""
+    if provider == 'openai':
+        client = request_capture.http_client(transport=httpx2.MockTransport(_openai_responses))
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='key', http_client=client))
+    else:
+        client = request_capture.http_client(transport=httpx2.MockTransport(_anthropic_messages))
+        model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='key', http_client=client))
+    seen: list[object] = []
+    agent = Agent(
+        model,
+        deps_type=str,
+        capabilities=[TenantCredentials(), RecordedSettings(seen), NativeCompaction(), Instrumentation()],
+    )
+    settings: ModelSettings = {'max_tokens': 1000, 'extra_headers': {'X-Request-Id': 'r1'}}
+
+    result = await agent.run(
+        'go',
+        deps='acme',
+        message_history=[ModelRequest.user_text_prompt('hi'), ModelResponse(parts=[TextPart('hello')])],
+        model_settings=settings,
+        compact=True,
+        usage_limits=UsageLimits(input_tokens_limit=100, count_tokens_before_request=True),
+    )
+
+    assert result.output == 'done'
+    assert request_capture.paths == paths
+    assert [headers.get_list('authorization') for headers in request_capture.headers] == [[f'Bearer {SECRET}']] * 3
+    assert [headers['x-request-id'] for headers in request_capture.headers] == ['r1'] * 3
     assert seen == [settings]
     assert SECRET not in json.dumps(capfire.exporter.exported_spans_as_dict(), default=str)
 
