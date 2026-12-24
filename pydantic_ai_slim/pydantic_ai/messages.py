@@ -81,8 +81,11 @@ from ._framing import (
 )
 from ._instrumentation import serialize_any, tool_result_otel_value
 from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type, media_type_for_file_name
-from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
-from ._uuid import uuid7
+from ._utils import (
+    generate_tool_call_id as _generate_tool_call_id,
+    new_record_id as _new_record_id,
+    now_utc as _now_utc,
+)
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from .format_prompt import format_as_xml
@@ -6028,8 +6031,12 @@ class CapabilityPart:
     timestamp: datetime = field(default_factory=_now_utc)
     """When the part was created."""
 
-    record_id: str = field(default_factory=lambda: str(uuid7()))
-    """A unique id for this record, generated once and stored with it. Never sent to the model."""
+    record_id: str = field(default_factory=_new_record_id)
+    """A unique id for this record, generated once and stored with it. Never sent to the model.
+
+    A UUIDv7, except for a part created in durable execution code on an engine that makes it replay-stable, such as
+    [Hatchet](../durable_execution/hatchet.md): a replay then creates the part with the same id.
+    """
 
     origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
     """The [`run_id`][pydantic_ai.messages.ModelRequest.run_id] of the run that recorded the part, once a compaction has

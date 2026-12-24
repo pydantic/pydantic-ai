@@ -69,6 +69,7 @@ from pydantic_graph.exceptions import UnsupportedEventLoopError
 from pydantic_graph.util import get_callable_name
 
 from ._json_schema_keywords import iter_subschemas
+from ._uuid import uuid7
 from .exceptions import UserError
 
 AbstractSpan = AbstractSpan
@@ -784,6 +785,31 @@ def override_now_utc(clock: Callable[[], datetime]) -> Generator[None]:
         yield
     finally:
         _now_utc_clock.reset(token)
+
+
+_record_id_source: ContextVar[Callable[[], str] | None] = ContextVar('pydantic_ai.record_id_source', default=None)
+"""A replay-stable `record_id` source a durable engine installs for `new_record_id`, or `None` for UUIDv7s."""
+
+
+def new_record_id() -> str:
+    """A new `CapabilityPart.record_id`: a UUIDv7, or one from the source a durable execution engine installed."""
+    if (source := _record_id_source.get()) is not None:
+        return source()
+    return str(uuid7())
+
+
+@contextmanager
+def override_record_ids(source: Callable[[], str]) -> Generator[None]:
+    """Make `new_record_id` draw from `source` in this context, so a durable engine's replays create the same ids.
+
+    The `record_id` counterpart of `override_now_utc`, for durable execution engines whose replay checks what a
+    durable unit is called with: see `pydantic_ai.durable_exec._record_ids`.
+    """
+    token = _record_id_source.set(source)
+    try:
+        yield
+    finally:
+        _record_id_source.reset(token)
 
 
 def fill_run_metadata(message: _messages.ModelMessage, *, run_id: str | None, conversation_id: str | None) -> None:

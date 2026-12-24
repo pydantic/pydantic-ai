@@ -11,6 +11,7 @@ import dataclasses
 import json
 import queue
 import re
+import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -75,6 +76,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.messages import DataCapabilityPart, OperatorSource
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -875,6 +877,37 @@ def _build_capability_operation(hatchet: Hatchet) -> Scenario:
     return _scenario(hatchet, agent, durability, calls)
 
 
+@dataclass(kw_only=True)
+class _NotePart(DataCapabilityPart[str], namespace='test_hatchet', name='note', tag='note'):
+    """A capability part that durable task code creates."""
+
+
+def _build_record_ids(hatchet: Hatchet) -> Scenario:
+    """A capability that creates capability parts in durable task code and hands them to its durable operation.
+
+    The operation's task input carries the parts with their `record_id`s, as a custom `serialize_run_context` that
+    carries `messages` would carry them into every task's input.
+    """
+    calls: list[str] = []
+
+    class Noting(AbstractCapability[Any]):
+        id = 'noting'
+
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            notes = [_NotePart(content=content, source=OperatorSource()) for content in ('first', 'second')]
+            calls.append(' '.join(note.record_id for note in notes))
+            await self.keep(ctx, [ModelRequest(parts=notes)])
+
+        @durable_operation('keep')
+        async def keep(self, ctx: RunContext[Any], history: list[ModelMessage]) -> None:
+            kept = [part.record_id for message in history for part in message.parts if isinstance(part, _NotePart)]
+            calls.append(' '.join(['kept', *kept]))
+
+    durability = HatchetDurability[Any](hatchet)
+    agent = Agent(TestModel(), name='record_ids', capabilities=[Noting(), durability])
+    return _scenario(hatchet, agent, durability, calls)
+
+
 def _rerouted(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('from the rerouted model')])
 
@@ -1337,6 +1370,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'mcp_app': _build_mcp_app(hatchet),
         'workspace': _build_workspace(hatchet, workspace_dir),
         'capability_operation': _build_capability_operation(hatchet),
+        'record_ids': _build_record_ids(hatchet),
         'reroute': _build_reroute(hatchet, 'reroute', 'rerouted'),
         'reroute_to_instance': _build_reroute(
             hatchet, 'reroute_to_instance', FunctionModel(_rerouted, model_name='instance')
@@ -2419,6 +2453,40 @@ async def test_tools_of_capability_without_id_replay(app: App):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     assert outputs['pydantic_ai_test_anonymous_capability'] == first == {'output': '{"note":"noted"}'}
     assert scenario.calls == ['note']
+
+
+async def test_replay_recreates_capability_parts_with_their_record_ids(app: App):
+    """A replay gives the capability parts durable task code creates the `record_id`s it gave them the first time.
+
+    A durable operation's argument carries the parts into its child task's input, which Hatchet compares with the
+    recorded one on replay, so a part with a new `record_id` would fail the replay with a `NonDeterminismError`.
+    Not a VCR test: it pins what Hatchet compares on replay; the model is a `TestModel`.
+    """
+    scenario = app.scenarios['record_ids']
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    created, kept = scenario.calls
+    record_ids = created.split()
+    assert kept == f'kept {created}'
+    # Distinct, sorted in the order they were created, and shaped like the UUIDv7s parts get outside durable task code.
+    assert len(set(record_ids)) == 2
+    assert record_ids == sorted(record_ids)
+    assert [uuid.UUID(record_id).version for record_id in record_ids] == [7, 7]
+
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    await app.hatchet.runs.aio_reset_durable_task(
+        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+    assert outputs['pydantic_ai_test_record_ids'] == first == {'output': 'success (no tool calls)'}
+    # The replay created the parts with the same `record_id`s, and got the durable operation's recorded result back
+    # rather than running it again.
+    assert scenario.calls == [created, kept, created]
 
 
 async def test_dynamic_toolset_tools_replay(app: App):
