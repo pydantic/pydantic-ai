@@ -145,7 +145,7 @@ def _reporting_undecodable_replies() -> Generator[None]:
     after which the SDK fails later on an attribute of `None`. grpc only logs the decode error, not the message, so
     this logs what arrived, for the test's captured log to show the cause the next time it happens.
     """
-    deserialize = grpc._common.deserialize  # pyright: ignore[reportPrivateUsage]
+    deserialize = grpc._common.deserialize
 
     def deserialize_or_report(serialized_message: bytes, deserializer: Callable[[bytes], Any] | None) -> Any:
         message = deserialize(serialized_message, deserializer)
@@ -163,7 +163,7 @@ def _reporting_undecodable_replies() -> Generator[None]:
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         # Both the sync channel and `grpc.aio` look the function up on the module at each call.
-        monkeypatch.setattr(grpc._common, 'deserialize', deserialize_or_report)  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(grpc._common, 'deserialize', deserialize_or_report)
         yield
 
 
