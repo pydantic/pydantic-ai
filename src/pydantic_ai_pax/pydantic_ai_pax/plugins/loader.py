@@ -52,6 +52,7 @@ from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import (
     _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
+    BackgroundWork,
     ComposerAnswerer,
     Conversation,
     ConversationChanged,
@@ -128,6 +129,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
 )
 from pydantic_ai_pax.plugins.sign_in import SignInMethod
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
+from pydantic_ai_pax.runtime.prompt_plugins import PromptPlugins, saved_prompt_plugins
 from pydantic_ai_pax.runtime.server_failures import ServerFailures
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.ui import telemetry
@@ -321,6 +323,7 @@ class SessionPlugins(Generic[DepsT]):
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
+        expand_model: Callable[[str], Awaitable[Sequence[str]]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
@@ -378,6 +381,7 @@ class SessionPlugins(Generic[DepsT]):
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
+        self._expand_model = expand_model
         self._model_settings = model_settings
         self._composer = composer
         self._settings_overrides: dict[str, dict[str, JsonValue]] = {
@@ -406,6 +410,7 @@ class SessionPlugins(Generic[DepsT]):
             tuple[list[AgentCapability[DepsT]], list[AbstractCapability[DepsT]], CombinedCapability[DepsT] | None],
         ] = {}
         self._loads = PluginLoads[DepsT]()
+        self._prompt_plugins = PromptPlugins[DepsT]([])
         # A per-step capability keeps load_capability available even when the last group is disabled.
         self._keep_loader = DynamicCapability[DepsT](lambda ctx: None, per_run_step=True)
         # The mode a plugin being loaded again keeps, so an unchanged reload leaves the prefix as it was.
@@ -457,6 +462,7 @@ class SessionPlugins(Generic[DepsT]):
             default_model=default_model,
             default_model_name=default_model_name,
             resolve_model=resolve_model,
+            expand_model=expand_model,
             model_settings=model_settings,
             composer=composer,
             append_to_draft=append_to_draft,
@@ -616,6 +622,13 @@ class SessionPlugins(Generic[DepsT]):
             bound.append(self._keep_loader)
         return bound
 
+    def prompt_plugins(self) -> PromptPlugins[DepsT]:
+        """Saves with each request which plugins are bound outside a deferred group, for a later resume or fork."""
+        names = sorted(self._loaded.keys() - self._deferred)
+        if names != self._prompt_plugins.names:
+            self._prompt_plugins = PromptPlugins[DepsT](names)
+        return self._prompt_plugins
+
     def _occupied_ids(self, active: list[tuple[str, AgentCapability[DepsT]]]) -> set[str]:
         ids: set[str] = set()
         own = agent_capabilities(self._session_start().agent) or ()
@@ -665,14 +678,14 @@ class SessionPlugins(Generic[DepsT]):
         self._deferred.clear()
         if self._conversation is not None and self._conversation.messages:
             self._deferred.update(self._process.store.deferred_plugins(self._conversation.conversation_id))
-            self._deferred.update(name for name in self._loaded if self._loaded_in_history(name))
+            self._deferred.update(name for name in self._loaded if self._joined_later(name))
 
     def _note_mode(self, name: str) -> None:
-        """Defer `name` if it joins a conversation that began, or a resumed one whose history records its load."""
+        """Defer `name` if it joins a conversation that began, or a resumed one whose prompt was built without it."""
         carried = self._carried.pop(name, None)
         if carried is None:
             if self._starting:
-                carried = name in self._deferred or self._loaded_in_history(name)
+                carried = name in self._deferred or self._joined_later(name)
             else:
                 carried = self._conversation_begun()
                 if carried and self._conversation is not None:
@@ -686,8 +699,12 @@ class SessionPlugins(Generic[DepsT]):
         """Whether a request may already have gone out, so a change to the prefix would move the cached prompt."""
         return self.in_turn or (self._conversation is not None and bool(self._conversation.messages))
 
-    def _loaded_in_history(self, name: str) -> bool:
-        return not {group_id(name), _former_group_id(name)}.isdisjoint(self._recorded_loads())
+    def _joined_later(self, name: str) -> bool:
+        """Whether the history records `name`'s load, or requests sent without it; one that says neither counts it in."""
+        if not {group_id(name), _former_group_id(name)}.isdisjoint(self._recorded_loads()):
+            return True
+        sent = saved_prompt_plugins(self._conversation.messages) if self._conversation is not None else None
+        return sent is not None and name not in sent
 
     def _recorded_loads(self) -> Generator[str]:
         if self._conversation is not None:
@@ -791,6 +808,16 @@ class SessionPlugins(Generic[DepsT]):
         """Appended to the status row, in load order."""
         return [segment for loaded in self._loaded.values() for segment in loaded.status_segments]
 
+    def background_work(self) -> list[BackgroundWork]:
+        """What plugins have running or scheduled now, in load order; a plugin that raises lists nothing."""
+        found: list[BackgroundWork] = []
+        for name, loaded in self._loaded.items():
+            try:
+                found += loaded.plugin.background_work()
+            except Exception:
+                _LOGGER.exception('Plugin %s failed to list its background work', name)
+        return found
+
     def spinners(self) -> list[Spinner]:
         """Plugin spinners, in load order, so a later plugin wins a name collision."""
         return [spinner for loaded in self._loaded.values() for spinner in loaded.spinners]
@@ -833,7 +860,7 @@ class SessionPlugins(Generic[DepsT]):
 
     @contextmanager
     def starting(self) -> Generator[None]:
-        """Load plugins as at startup: in the prompt, unless a resumed conversation's history records their load."""
+        """Load plugins as at startup: in the prompt, unless a resumed conversation's was built without them."""
         self._restore_modes()
         self._starting = True
         try:
@@ -1045,6 +1072,7 @@ class SessionPlugins(Generic[DepsT]):
             if process
             else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
+            expand_model=(lambda name: here().expand_model(name)) if process else self._expand_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,

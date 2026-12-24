@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, Protocol, runtime_checkable
 
 from pydantic import AliasChoices, Field, GetPydanticSchema
 from pydantic_core import core_schema
@@ -74,9 +74,17 @@ class BackgroundShellJob(Protocol):
         ...
 
 
+@runtime_checkable
+class StoppableShellJob(BackgroundShellJob, Protocol):
+    """A background shell job a host can stop, as every job `Shell` starts is."""
+
+    async def kill(self) -> None:
+        """Stop the job's processes: `SIGTERM`, then `SIGKILL` for those that outlive a short grace period."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class ShellJobHandle:
-    """The `BackgroundShellJob` `Shell` hands a watcher; not exported."""
+    """The `StoppableShellJob` `Shell` hands a watcher; not exported."""
 
     job_id: str
     command: str
@@ -88,12 +96,16 @@ class ShellJobHandle:
     status_path: str
     _status: Callable[[], Awaitable[tuple[bool, int | None]]] = field(repr=False, compare=False)
     _is_alive: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
+    _kill: Callable[[], Awaitable[None]] = field(repr=False, compare=False)
 
     async def status(self) -> tuple[bool, int | None]:
         return await self._status()
 
     async def is_alive(self) -> bool:
         return await self._is_alive()
+
+    async def kill(self) -> None:
+        await self._kill()
 
 
 _JOB_HANDLE_SCHEMA = GetPydanticSchema(

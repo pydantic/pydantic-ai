@@ -1724,9 +1724,18 @@ class _AsksReplayPatch(AbstractCapability[None]):
             self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
 
 
+async def _answer_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Async, so the run calls it on the event loop.
+
+    A sync function runs on an AnyIO worker thread, whose work item keeps the attempt's copied context until the
+    thread gets round to dropping it. That's after the run has its result, so it can outlast the run (#19288).
+    """
+    return ModelResponse(parts=[TextPart('done')])
+
+
 def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
     return Agent(
-        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]), model_name='fn'),
+        FunctionModel(_answer_done, model_name='fn'),
         name='patched',
         deps_type=type(None),
         capabilities=[capability, AbsurdDurability()],

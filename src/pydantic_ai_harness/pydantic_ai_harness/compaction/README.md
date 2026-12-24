@@ -605,7 +605,8 @@ handler after `InContextCompaction` for what it leaves to the next one, such as 
 `'context_overflow'`.
 
 The summary goes in a request-side `CompactionPart`, sent as historical context, and the quotes
-follow it as unverified data in `<compaction_quote>` tags. Under tool output the request no longer
+follow it as unverified data in `<compaction_quote>` tags. The part sets `own_model=True`, so its
+`source` records that the conversation's own model wrote it; its authority stays `'none'`. Under tool output the request no longer
 forces a tool call, which Anthropic counts as a cache miss on the history; native and prompted
 output are dropped. The compacted history is the standing system prompt, the `CompactionPart`,
 pinned parts and the turn being answered: the summary carries the first user message.
@@ -1139,6 +1140,11 @@ preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, 
 server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
 nothing. Of the `claude_agent_*` settings, only `claude_agent_config_dir` is inherited:
 `claude_agent_inherit_mcp_servers` and `claude_agent_keep_transcripts` are not.
+
+A summary on the run's model also turns off provider-side continuation and provider-native tools set
+on the model itself, such as `openai_conversation_id` and `openai_native_tools`; set them in
+`model_settings` to turn them back on. The model's own `extra_body` is
+still sent.
 
 `model_settings` merges over the inherited settings and the summary model's defaults without
 mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the

@@ -631,6 +631,50 @@ def snapshot_references(conn: sqlite3.Connection, seqs: list[int]) -> dict[int, 
     return _resolve_deltas(conn, 'SELECT value FROM json_each(?)', (json.dumps(seqs),), read)
 
 
+def _shared_prefix(parent: list[str], child: list[str]) -> int:
+    """How many leading messages `parent` and `child` reference in common, by SHA-256."""
+    shared = 0
+    for left, right in zip(parent, child):
+        if left != right:
+            break
+        shared += 1
+    return shared
+
+
+def _rewrite_run_deltas(conn: sqlite3.Connection, run_id: str) -> int:
+    """Rewrite `run_id`'s full-reference snapshots as deltas of the next one sharing a prefix; how many it did.
+
+    Reproduces the layout `_share_prefix` leaves when a run is saved incrementally, for rows a build that
+    predates deltas wrote whole: each snapshot but the newest becomes a delta of its immediate successor,
+    keeping references only for the messages the successor doesn't share. The newest `complete` one keeps
+    them all, marked as a delta so the next `complete` save trims it, as `_share_prefix` would. A
+    snapshot already stored as a delta, or one sharing no prefix with its successor (after a mid-run
+    compaction, say), is left as it is. The full histories are read once, before any row changes, so the
+    shared prefixes don't depend on the rewrite order.
+    """
+    snapshots = conn.execute('SELECT seq, state, base_seq FROM snapshots WHERE run_id = ? ORDER BY seq', (run_id,))
+    rows = snapshots.fetchall()
+    seqs = [seq for seq, _, _ in rows]
+    # Empty when the run was pruned since it was found.
+    keep = {*seqs[-1:], *[seq for seq, state, _ in rows if state == 'complete'][-1:]}
+    histories = snapshot_references(conn, seqs)
+    rewritten = 0
+    for index, (seq, _state, base_seq) in enumerate(rows[:-1]):
+        if base_seq is not None:
+            continue
+        successor = seqs[index + 1]
+        shared = _shared_prefix(histories.get(seq, []), histories.get(successor, []))
+        if not shared:
+            continue
+        conn.execute('UPDATE snapshots SET base_seq = ?, prefix_len = ? WHERE seq = ?', (successor, shared, seq))
+        if seq in keep:
+            # Marked as a delta but whole, as `_share_prefix` leaves it, so the next `complete` save trims it.
+            continue
+        conn.execute('DELETE FROM snapshot_message_refs WHERE snapshot_seq = ? AND position < ?', (seq, shared))
+        rewritten += 1
+    return rewritten
+
+
 def _referenced_instructions(conn: sqlite3.Connection, seqs_sql: str, params: tuple[object, ...]) -> dict[str, str]:
     """Distinct stored `instructions` referenced by the snapshots in `seqs_sql`, by SHA-256."""
     return {
@@ -2004,6 +2048,42 @@ class SqliteStepStore:
                     ).fetchone()
                 ) is not None and _compact_message(conn, sha256, inline[0]):
                     compacted += 1
+        return compacted
+
+    async def compact_snapshot_deltas(self) -> int:
+        """Rewrite a run's earlier full-reference snapshots as deltas of later ones; return how many it rewrote.
+
+        Each message's content is stored once, but earlier releases wrote a reference row for the whole
+        history of every snapshot, so a run with N snapshots kept about N times its history in references.
+        `SqliteStepStore` now stores each earlier snapshot of a run as a delta of the next one that shares a
+        prefix, keeping references only for the messages they don't share (see `_share_prefix`), so a run's
+        references grow with its history rather than with snapshots times history. Snapshots written before
+        deltas keep their full references until the run is pruned; this rewrites them into the same deltas.
+
+        Each run is rewritten in its own short transaction, so other writers keep going, and a run already
+        stored as deltas is left as it is. The newest snapshot and the newest `complete` one keep every
+        reference, so a build that predates deltas still resumes from them through `latest_snapshot`, and
+        deleting a snapshot others are deltas of hands them its references by trigger. SQLite keeps the freed
+        space until `VACUUM`.
+        """
+        return await anyio.to_thread.run_sync(self._sync_compact_snapshot_deltas)
+
+    def _sync_compact_snapshot_deltas(self) -> int:
+        compacted = 0
+        # `None` until the first run is found, so a run whose ID is empty isn't skipped.
+        run_id: str | None = None
+        next_sql = (
+            'SELECT run_id FROM snapshots s WHERE (?1 IS NULL OR run_id > ?1) AND base_seq IS NULL '
+            'AND seq <> (SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id) '
+            'ORDER BY run_id LIMIT 1'
+        )
+        with self._connect() as conn:
+            # Found outside the write transaction, so scanning for runs doesn't hold up other writers.
+            while (row := conn.execute(next_sql, (run_id,)).fetchone()) is not None:
+                found: str = row[0]
+                run_id = found
+                with _atomically(conn, store_owned=self._connection is None, begin='BEGIN IMMEDIATE'):
+                    compacted += _rewrite_run_deltas(conn, found)
         return compacted
 
     async def latest_snapshot(self, *, run_id: str, include_interrupted: bool = False) -> ContinuableSnapshot | None:

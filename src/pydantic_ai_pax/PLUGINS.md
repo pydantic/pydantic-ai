@@ -212,7 +212,8 @@ a notice, instead of failing to load `mcp`.
 ### Project servers and trust
 
 A repository can commit either or both of these project files. Each is found by
-looking in the session's directory, then each parent up to the git root:
+looking in the session's directory, then each parent up to the git root (outside a
+Git repository, only in the session's directory):
 
 | Path | Shape |
 | --- | --- |
@@ -280,13 +281,13 @@ field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
 in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
 `.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
-up to the repository root, Pax uses the session
-folder's trust level, even when a `/workspace` conversation runs in a sandbox.
-Outside a Git repository, a file Pax finds in a parent
-folder is also capped by that folder's own trust decision. Trusting a subfolder
-doesn't extend trust to its parents. If you omit `authority`, the server gets the
-maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
-run; it doesn't raise the cap. A server that asks for more than its folder allows
+up to the repository root, or in the session folder alone outside a Git repository,
+Pax uses the session folder's trust level, even when a `/workspace` conversation runs
+in a sandbox. A project file never gets more trust than its own folder's: with your
+home folder under Git, its file gets `"none"` in a session below it, since trust is
+never kept for your home folder. If you omit `authority`, the server gets the maximum
+its folder allows. Accepting a file with `/mcp trust accept` lets its servers run; it
+doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
 
@@ -599,7 +600,7 @@ The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) b
 `Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
 `list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
 timers survive between turns within the active conversation, the status row shows the pending timer
-count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
+count, `/timers [cancel <id|all>]` inspects or cancels them, Ctrl+X after Esc stops them with the other background work, and firing while idle calls `host.wake()`
 to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
 `/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
 timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
@@ -1421,10 +1422,12 @@ capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `pax_pl
 loads from code on the next prompt: its instructions are appended to the conversation. Capability
 ids that start with `pax_plugin_` are reserved for these groups. On
 `--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
-conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
-this conversation was closed, Pax has no record of its load here. Resuming can then add its
-instructions to the standing prompt and change the cached prefix. The same applies to a fork whose
-history ends before the load. Reloading it appends what changed; disabling it appends a withdrawal
+conversation's plugin modes in the same settings database. Each request also saves, in its
+message's metadata, which plugins its instructions were built with. A plugin enabled elsewhere while
+this conversation was closed isn't among them, so resuming appends it too, as does a fork whose
+history ends before the load. A history without that record, from an older Pax or just
+compacted down to a summary, takes every plugin loaded at its next request into the instructions,
+which can change the cached prefix once. Reloading it appends what changed; disabling it appends a withdrawal
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,
 declaring a class authority below operator, or overriding any hook stays bound as before, since a
@@ -1660,10 +1663,16 @@ covering this conversation (including messages dropped by compaction) and every 
 saved session, whatever its repository, through harness `SqliteIndexedHistorySource`'s FTS5 index in
 `sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
-short resumes; until this process's build finishes, search scans this conversation and the sessions in
-the same repository and its verified worktrees (or the exact directory outside Git) as before,
-loading runs newest first for at most 30 seconds and ranking what it loaded, with the result
-saying older messages were not searched (`HistoryMatches(total_messages=None)`).
+short resumes. Before competing for that lock, each session's process warms the index for its own
+repository (the newest sessions `RepoHistorySource` selects, for any model), so repository recall is
+served from the index for those conversations, and the current one, once that scoped pass finishes,
+while the full build of every other repository's sessions goes on (in this process or another holding the
+lock). A search reaching past the repository, and the whole repository until its scoped pass finishes,
+scans this conversation and the sessions in the same repository and its verified worktrees (or the exact
+directory outside Git) as before, loading runs newest first for at most 30 seconds and ranking what it
+loaded, with the result saying older messages were not searched (`HistoryMatches(total_messages=None)`).
+An empty repository stays scoped to the current conversation rather than becoming a whole-store search,
+and a scoped warm-up that is cancelled or fails leaves its repository scanning until a later build warms it.
 Sessions with no step records (imports that were never continued) are only reached by that scan.
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
@@ -1886,7 +1895,10 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
-and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds
+and a provider error falls back to the summary. With `summarization` and `in_context` on (off by default, tagged
+`compaction-in-context`), harness `InContextCompaction` comes just before the summary in the automatic chain, so the
+conversation's model writes the record from its own cached request; `/compact` leaves it out, so a focus still
+reaches the summary. With `search_history` on and saved sessions, it also binds
 harness `ConversationSearch(<session step store's search index>, scope='conversation')`, which indexes the
 current conversation's changed runs on each search, so the model can search what compaction dropped from the
 current conversation only; it starts no build of every conversation's index, which only `coder`'s search needs.
@@ -3914,7 +3926,7 @@ What does not apply under `pax acp`:
   `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
   stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
   calls, with `approvals` masked so held writes and commands always reach the ACP client
-- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `get_spinners()`,
+- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `background_work()`, `get_spinners()`,
   `get_side_panels()`, `get_logins()`, `settings_menu()`, and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`,
   `on_history_replaced`, `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`,
