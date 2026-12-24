@@ -142,12 +142,19 @@ class ModelCooldowns:
 
 @dataclass(init=False)
 class CooldownModel(WrapperModel):
-    """One model of a chain or pool, recording its quota cooldown as `name`: the run knows only the chain's name."""
+    """One model of a chain or pool, recording its quota cooldown as `name`: the run knows only the chain's name.
+
+    While the cooldown lasts, requests fail without being sent, so a chain moves on to its next model.
+    """
 
     def __init__(self, wrapped: Model | str, *, name: str, cooldowns: ModelCooldowns) -> None:
         super().__init__(wrapped)
         self._name = name
         self._cooldowns = cooldowns
+
+    def _refuse_in_cooldown(self) -> None:
+        if (left := self._cooldowns.remaining(self._name)) is not None:
+            raise ModelQuotaExceededError(self._name, 'quota exhausted', retry_after=left)
 
     async def request(
         self,
@@ -155,6 +162,7 @@ class CooldownModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
+        self._refuse_in_cooldown()
         try:
             return await super().request(messages, model_settings, model_request_parameters)
         except ModelQuotaExceededError as exc:
@@ -169,6 +177,7 @@ class CooldownModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
+        self._refuse_in_cooldown()
         try:
             async with super().request_stream(
                 messages, model_settings, model_request_parameters, run_context

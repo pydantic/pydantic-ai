@@ -41,7 +41,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
 from pydantic_ai_pax.models import compatible, key_profiles, openrouter
 from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.connections import save_token_connection
-from pydantic_ai_pax.models.resolver import ModelResolver, model_has_credentials
+from pydantic_ai_pax.models.resolver import ModelResolver, fallback_model, model_has_credentials
 from pydantic_ai_pax.plugins import ModelProvider, NoSettings, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.model_cooldowns import CooldownModel, ModelCooldowns
@@ -1176,6 +1176,7 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
         store.save_chain(name=name.removeprefix('chain:'), models=members)
     resets = {'a:x': 600, 'b:y': 1200}
     resolved: list[str] = []
+    asked: list[str] = []
 
     async def resolve(name: str) -> Model:
         resolved.append(name)
@@ -1184,6 +1185,7 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
             return ModelQuotaExceededError('x', 'usage limit', body={'resets_in_seconds': resets[name]})
 
         def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            asked.append(name)
             raise exhausted()
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1256,10 +1258,18 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
     assert resolved == ['a:x']
     assert (cooldowns.remaining('a:x'), cooldowns.remaining('b:y')) == (600.0, 500.0)
 
-    # A request that doesn't stream records its cooldown too.
-    with pytest.raises(ModelQuotaExceededError):
-        await Agent(CooldownModel(await resolve('b:y'), name='b:y', cooldowns=cooldowns)).run('go')
+    # A request that doesn't stream records its cooldown too, and a run's later requests skip the exhausted model.
+    now[0] += 500
+    asked.clear()
+    first = CooldownModel(await resolve('b:y'), name='b:y', cooldowns=cooldowns)
+    agent = Agent(fallback_model(first, TestModel()))
+    agent.tool_plain(name='step')(lambda: 'ok')
+    await agent.run('go')
+    assert asked == ['b:y']
     assert cooldowns.remaining('b:y') == 1200.0
+    with pytest.raises(ModelQuotaExceededError) as refused:
+        await Agent(first).run('go')
+    assert (asked, refused.value.retry_after) == (['b:y'], 1200.0)
 
 
 class _AcmeModelPlugin(Plugin[NoSettings, object]):
