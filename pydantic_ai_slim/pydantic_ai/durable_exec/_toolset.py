@@ -750,12 +750,13 @@ def carrying_unit_side_effects() -> Generator[UnitSideEffects]:
 def _failed_unit_payload(effects: UnitSideEffects) -> Any | None:
     """`effects` as a JSON value, so they survive an engine pickling the error or sending it to another process.
 
-    `None` when an event can't be dumped as JSON, such as one with a field holding an arbitrary object: the body's own
-    error is raised unchanged, without them, rather than replaced by the serialization error.
+    `None` when they can't be dumped as JSON, such as an event with a field holding an arbitrary object or a value that
+    refers to itself: the body's own error is raised unchanged, without them, rather than replaced by the dump's error.
     """
     try:
         return JSON_CODEC.dump(UnitSideEffects, effects)
-    except PydanticSerializationError:
+    except Exception:
+        # Whatever the dump raises, including a field serializer's own error, the body's error wins.
         return None
 
 

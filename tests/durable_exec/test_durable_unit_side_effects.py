@@ -591,12 +591,19 @@ class _OpaqueProgress(CustomEvent, name='durable_unit_opaque_progress'):
     payload: Any
 
 
-def test_error_with_side_effects_that_arent_json_keeps_its_own_type():
+def _circular() -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    value['self'] = value
+    return value
+
+
+@pytest.mark.parametrize('payload', [object(), _circular()], ids=['arbitrary-object', 'circular'])
+def test_error_with_side_effects_that_arent_json_keeps_its_own_type(payload: Any):
     """A body's error stays the error it raised when what it emitted can't be carried as JSON, without them."""
 
     def fail() -> None:
         with carrying_unit_side_effects() as effects:
-            effects.emitted.append(_OpaqueProgress(payload=object()))
+            effects.emitted.append(_OpaqueProgress(payload=payload))
             raise RuntimeError('failed')
 
     with pytest.raises(RuntimeError, match='failed') as raised:
