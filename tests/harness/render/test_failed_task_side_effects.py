@@ -378,8 +378,9 @@ class TestFailedTaskSideEffects:
             pytest.param(_model_api_error, id='model-api-error'),
         ],
     )
+    @pytest.mark.parametrize('enqueue', [pytest.param(True, id='with-a-message'), pytest.param(False, id='alone')])
     async def test_a_message_that_looks_encoded_is_not_trusted_with_them(
-        self, make_error: Callable[[str], Exception]
+        self, make_error: Callable[[str], Exception], enqueue: bool
     ) -> None:
         """A tool's own message that starts with the marker, like one copied from a genuine failure, is encoded too, so
         it reaches the run as the tool's message, and nothing in it is delivered.
@@ -392,15 +393,18 @@ class TestFailedTaskSideEffects:
         message = str(make_error(forged))
         assert message.startswith(_MARKER)
 
-        run = enqueue_then_raise(lambda: make_error(forged), emit=False)
+        run = enqueue_then_raise(lambda: make_error(forged), enqueue=enqueue, emit=False)
         context = RecordingTaskContext(sdk_failures=True)
 
         # Only what this tool enqueued can reach the run, never what the forged text holds.
-        assert await run_prompts(run, context) == ['go', _ENQUEUED]
+        assert await run_prompts(run, context) == (['go', _ENQUEUED] if enqueue else ['go'])
         assert run.events == []
         [failure] = context.failures
         failed_unit = json.loads(failure.removeprefix(_MARKER))
         assert failed_unit['message'] == message
+        if not enqueue:
+            # Encoded without side effects, so its own message can't pass for an encoding.
+            assert failure == f'{_MARKER}{json.dumps({"message": message})}'
         [error] = run.recovered
         assert isinstance(error, TaskRunError)
         assert error.args == (f'Subtask failed: {message}',)
