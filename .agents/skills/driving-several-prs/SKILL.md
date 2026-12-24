@@ -27,6 +27,7 @@ Each topic below has one owner. Cite the owner in a dispatch; do not copy its te
 | taking over an existing PR | [`adopt-pr`](../adopt-pr/SKILL.md) |
 | out-of-scope findings and maintainer routing | [`file-followup-issue`](../file-followup-issue/SKILL.md) |
 | scope, reproduce-and-confirm, and narrowest-fix rules | root [`AGENTS.md`](../../../AGENTS.md) → "Requirements of all contributions" |
+| bundling related small items before a PR's first push | [`pr-agent.md`](pr-agent.md) → "Bundle related small items"; [`decisions.md`](decisions.md) → "Scope: fold, split or stop" |
 
 ## Reference files
 
