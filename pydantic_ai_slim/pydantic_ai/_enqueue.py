@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, SupportsIndex, TypeAl
 from pydantic import Discriminator, Field
 
 from ._appended_messages import append_to_history
-from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike
+from ._capability_parts import demote_operator_lookalike_state, operator_voice_lookalike, system_prompt_as_instruction
 from ._capability_state import CapabilityStateWrite, StateCopies
 from ._framing import resembles_frame
 from ._utils import fill_run_metadata, is_str_dict, stable_capability_id
@@ -45,7 +45,6 @@ from .messages import (
     ModelResponsePart,
     ModelSettingsDeltaPart,
     OperatorSource,
-    OperatorText,
     PendingMessagePlacement,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
@@ -59,7 +58,6 @@ from .messages import (
     ToolSearchReturnPart,
     UserPromptPart,
     _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
-    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _is_unsourced,  # pyright: ignore[reportPrivateUsage]
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_text,  # pyright: ignore[reportPrivateUsage]
@@ -277,13 +275,9 @@ def within_ceiling(part: ModelRequestPart, capability_id: str, ceiling: Authorit
         case CapabilityPart() | RetryPromptPart():  # pyright: ignore[reportDeprecated]
             return part
         case SystemPromptPart():
-            return _CapabilityInstructionPart(
-                content=OperatorText(part.content),
-                source=source,
-                scope=part.scope,
-                metadata=part.metadata,
-                timestamp=part.timestamp,
-            )
+            # One a capability with less authority still built keeps its own source: lowering never raises.
+            lowest = part.source if _lower_authority(part.source.authority, ceiling) != ceiling else source
+            return system_prompt_as_instruction(part, lowest)
         case UserPromptPart():
             if ceiling == 'none':
                 return _CapabilityContentPart(content=part.content, source=source, timestamp=part.timestamp)
@@ -1633,24 +1627,33 @@ def emptied_standing_statements(
     `context_id` and the function that refills it among them, so a capability at any authority may put it back.
 
     Only such a copy counts: one with empty `content`, in `standing`, that says the same as a received
-    appended statement, compared before the hook ran, but for its `content`. New or changed text, a statement without
-    a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything else is.
+    appended statement, compared before the hook ran, but for its `content` and its `source`. New or changed text, a
+    statement without a `context_id`, or one the hook emptied in place, which is the run's own, is held as anything
+    else is.
+
+    The copy takes the received statement's `source` back: building it in the capability's code below `'operator'`
+    stamped it as the capability's (see `SystemPromptPart.source`), but it says nothing of its own.
     """
     received = [
         said
         for item in snapshot.received
         if isinstance(said := snapshot.said[id(item)], SystemPromptPart) and said.context_id is not None
     ]
-    return [part for part in standing if _empties_one_of(part, received, snapshot)]
+    emptied: list[SystemPromptPart] = []
+    for part in standing:
+        if (said := _emptied_from(part, received, snapshot)) is not None:
+            part.source = said.source
+            emptied.append(part)
+    return emptied
 
 
-def _empties_one_of(part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot) -> bool:
-    """Whether `part` is a new copy of one of the `received` statements, as the hook received it, with no text."""
-    return (
-        part.content == ''
-        and id(part) not in snapshot.said
-        and any(says_the_same(part, replace(said, content='')) for said in received)
-    )
+def _emptied_from(
+    part: SystemPromptPart, received: Sequence[SystemPromptPart], snapshot: MessagesSnapshot
+) -> SystemPromptPart | None:
+    """The one of the `received` statements, as the hook received it, that `part` is a new copy of with no text."""
+    if part.content != '' or id(part) in snapshot.said:
+        return None
+    return next((said for said in received if says_the_same(part, replace(said, content='', source=part.source))), None)
 
 
 def _is_legacy_discovery(part: object) -> TypeGuard[ToolReturnPart[Any, Any]]:

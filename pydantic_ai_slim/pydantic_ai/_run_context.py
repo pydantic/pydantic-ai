@@ -15,13 +15,19 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
 from contextvars import ContextVar, Token
 from copy import copy
 from dataclasses import field, replace
 from datetime import datetime
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Protocol, TypeAlias, overload
 
 import anyio
 from opentelemetry.trace import NoOpTracer, Tracer
@@ -32,6 +38,7 @@ from pydantic_ai._instrumentation import DEFAULT_INSTRUMENTATION_VERSION
 from . import _utils, messages as _messages
 from ._appended_messages import AppendedMessages
 from ._cancel import current_run_clock
+from ._capability_code import UnownedCapabilityId, capability_code, operator_scope, running_capability
 from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._context_size import context_tokens
@@ -66,7 +73,7 @@ _DurableOperationDispatch = Callable[
 if TYPE_CHECKING:
     from ._cancel import RunCancellation
     from .agent import Agent
-    from .capabilities.abstract import AbstractCapability
+    from .capabilities.abstract import AbstractCapability, _CapabilityHook  # pyright: ignore[reportPrivateUsage]
     from .durable_exec._base import BaseDurabilityCapability
     from .durable_exec._toolset import RunHeldToolset
     from .in_flight import InFlightRegistry
@@ -87,6 +94,8 @@ RunContextAgentDepsT = TypeVar('RunContextAgentDepsT', default=object, covariant
 CustomEventT = TypeVar('CustomEventT', bound=_messages.CustomEvent)
 CapabilityEventT = TypeVar('CapabilityEventT', bound=_messages.CapabilityEvent)
 _EnteredT = TypeVar('_EnteredT')
+_HandlerP = ParamSpec('_HandlerP')
+_HandlerT = TypeVar('_HandlerT')
 
 
 class OutputSubmitter(Protocol):
@@ -1507,6 +1516,19 @@ class RunContext(Generic[RunContextAgentDepsT]):
             return tool_capability_id
         return None
 
+    def _held_ceiling(self, hook: _CapabilityHook | None = None) -> tuple[str, _messages.Authority] | None:
+        """The capability this context is attributed to and its authority, when that's below `'operator'`.
+
+        See `capability_ceiling`; the capability is named by its run id.
+        """
+        capability = self._own_capability()
+        # The authority first: it's `'operator'` for most capabilities, which then need no run id.
+        if capability is None or capability._effective_authority == 'operator':  # pyright: ignore[reportPrivateUsage]
+            return None
+        registry = self._capability_registry()
+        capability_id = next((run_id for run_id, cap in registry.items() if cap is capability), capability.id)
+        return capability_ceiling(capability, capability_id, hook)
+
     def _capability_registry(self) -> dict[str, AbstractCapability[Any]]:
         """The run's `capabilities`, or none in a durable unit's context, which doesn't carry the registry.
 
@@ -2395,7 +2417,9 @@ def run_step_scope(run_context: RunContext[Any] | None, context_values: ContextV
     )
     entered = [(var, _value_before(var), var.set(value)) for var, value in values]
     try:
-        yield
+        # A run's steps are the framework's code, also in a run a capability's tool or hook started.
+        with operator_scope():
+            yield
     finally:
         # Only where the context still holds this run's values: not in another `Context` the step was closed in.
         if (run_values := RUN_STEP_VALUES_VAR.get()) is not None and run_values is context_values:
@@ -2430,6 +2454,48 @@ def _restore_context_var(var: ContextVar[Any], before: Any, token: Token[Any]) -
         # default can't be unset, so it keeps the step's.
         if before is not _NO_VALUE:
             var.set(before)
+
+
+def capability_ceiling(
+    capability: AbstractCapability[Any], capability_id: str | None, hook: _CapabilityHook | None = None
+) -> tuple[str, _messages.Authority] | None:
+    """`capability`, named `capability_id` or else by its class, with its authority, when that's below `'operator'`.
+
+    `None` for a capability at `'operator'`, and, for its hook `hook`, for an app-facing callback capability such as
+    `Hooks`, whose functions are the application's own, unless a wrapper around it overrides `hook` with code of its
+    own.
+    """
+    if hook is not None and capability._runs_app_callbacks(hook):  # pyright: ignore[reportPrivateUsage]
+        return None
+    ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+    if ceiling == 'operator':
+        return None
+    # Without an id, its class names it: not a stable key, so it owns no conversation (see `UnownedCapabilityId`).
+    return capability_id or UnownedCapabilityId(type(capability).__name__), ceiling
+
+
+def running_capability_code(ctx: RunContext[Any], hook: _CapabilityHook | None = None) -> AbstractContextManager[None]:
+    """Run what's inside as the code of the capability `ctx` is attributed to: its hook `hook`, or other code it runs.
+
+    Below `'operator'`, a `SystemPromptPart` built inside, or in a task started inside, carries the capability's id and
+    authority as its `source` (see `_capability_code`). Anywhere else, what's inside runs as the operator's code. When
+    the operator's code is already running, as it is in a run whose capabilities are all at `'operator'`, there's
+    nothing to switch, so nothing is entered.
+    """
+    held = ctx._held_ceiling(hook)  # pyright: ignore[reportPrivateUsage]
+    if held is None and running_capability() is None:
+        return nullcontext()
+    return capability_code(held)
+
+
+def in_operator_scope(handler: Callable[_HandlerP, Awaitable[_HandlerT]]) -> Callable[_HandlerP, Awaitable[_HandlerT]]:
+    """`handler`, which a capability's `wrap_*` hook calls, run as the framework's code rather than the capability's."""
+
+    async def call(*args: _HandlerP.args, **kwargs: _HandlerP.kwargs) -> _HandlerT:
+        with operator_scope():
+            return await handler(*args, **kwargs)
+
+    return call
 
 
 @asynccontextmanager

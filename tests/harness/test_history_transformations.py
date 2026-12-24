@@ -732,6 +732,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         [
             'pydantic_ai._capability_parts.render_capability_parts',
             'pydantic_ai._capability_parts.render_capability_parts_for_live_channel',
+            'pydantic_ai._capability_parts.system_prompts_below_operator_as_data',
             # Another provider's native tool parts as function tool calls and returns, rendered for one request; the
             # stored history keeps the parts.
             'pydantic_ai._native_tool_history.native_tool_parts_as_tool_calls',

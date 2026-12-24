@@ -29,7 +29,9 @@ from pydantic_ai.messages import (
     InstructionDeltaPart,
     ModelRequestAttempt,
     ModelResponse,
+    OperatorSource,
     RunInstructionSource,
+    SystemPromptPart,
     TextContent,
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
@@ -378,7 +380,8 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
 
     One independent check per field: an object can have several of them unset at once.
     """
-    unset: set[str] = set()
+    # First, while `obj` is still `object`: the checks below narrow it.
+    unset: set[str] = _unset_newer_request_part_fields(obj)
     if isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart) and obj.ui_visibility is None:
         # A set stamp stays in the key, since the model task's cached response carries it.
         unset.add('ui_visibility')
@@ -394,13 +397,24 @@ def _unset_newer_fields(obj: object) -> frozenset[str]:
         unset.add('pricing_provider')
     if isinstance(obj, ToolDefinition):
         unset |= _unset_newer_tool_definition_fields(obj)
+    return frozenset(unset)
+
+
+def _unset_newer_request_part_fields(obj: object) -> set[str]:
+    """The fields of `_unset_newer_fields` that only a request part, or a capability part's compaction policy, has."""
     if isinstance(obj, ToolReturnPart) and obj.answered_by is None:
-        unset.add('answered_by')
-    if isinstance(obj, CapabilityPart | CompactionSurvival):
-        unset |= _unset_compaction_survival_fields(obj)
+        return {'answered_by'}
+    if isinstance(obj, SystemPromptPart) and isinstance(obj.source, OperatorSource):
+        # A lowered system prompt's stays in the key: it's sent as framed data rather than as a system message.
+        return {'source'}
+    if isinstance(obj, CompactionSurvival):
+        return _unset_compaction_survival_fields(obj)
+    if not isinstance(obj, CapabilityPart):
+        return set()
+    unset = _unset_compaction_survival_fields(obj)
     if isinstance(obj, _CapabilityInstructionPart):
         unset |= _unset_lowered_system_prompt_fields(obj)
-    return frozenset(unset)
+    return unset
 
 
 def _unset_compaction_survival_fields(obj: CapabilityPart | CompactionSurvival) -> set[str]:

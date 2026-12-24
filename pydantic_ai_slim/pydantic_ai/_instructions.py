@@ -15,7 +15,7 @@ from pydantic_ai._deferred_capabilities import (
     catalog_lists,
     hashed_catalog_entry_capability_id,
 )
-from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._run_context import AgentDepsT, RunContext, running_capability_code
 from pydantic_ai._utils import dataclasses_no_defaults_repr, is_str_dict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -258,14 +258,7 @@ async def resolve_sourced_instructions_and_removals(
             _add_instruction_part(context, instruction, sourced.id)
         elif isinstance(instruction, str):
             _add_instruction_text(context, instruction, sourced.id)
-        elif (
-            part := await resolve_instruction_function(
-                sourced,
-                instruction,
-                # What a capability's instruction function enqueues is held to that capability's authority.
-                run_context if sourced.owner is None else run_context._attributed_to(sourced.owner),  # pyright: ignore[reportPrivateUsage]
-            )
-        ) is not None:
+        elif (part := await _resolve_owned_instruction_function(sourced, instruction, run_context)) is not None:
             if part.id is not None and part.on_change != 'append' and not part.content:
                 removed.add(part.id)
                 continue
@@ -275,6 +268,22 @@ async def resolve_sourced_instructions_and_removals(
                 context.parts.append(part)
     _flush_instruction_group(context)
     return context.parts, frozenset(removed)
+
+
+async def _resolve_owned_instruction_function(
+    sourced: SourcedInstruction[AgentDepsT],
+    instruction: InstructionFunc[AgentDepsT] | TemplateStr[AgentDepsT],
+    run_context: RunContext[AgentDepsT],
+) -> InstructionPart | None:
+    """`resolve_instruction_function`, run as the code of the capability that contributed the function, if any.
+
+    What a capability's instruction function enqueues, or a system prompt it builds, is held to its authority.
+    """
+    if sourced.owner is None:
+        return await resolve_instruction_function(sourced, instruction, run_context)
+    attributed = run_context._attributed_to(sourced.owner)  # pyright: ignore[reportPrivateUsage]
+    with running_capability_code(attributed):
+        return await resolve_instruction_function(sourced, instruction, attributed)
 
 
 @dataclass

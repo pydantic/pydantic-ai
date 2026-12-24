@@ -13,10 +13,11 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Final, Literal, assert_never
+from typing import Final, Literal, TypeGuard, assert_never
 
 from typing_extensions import TypedDict
 
+from ._capability_code import owns_no_conversation
 from ._file_input import InlinesTextFile, text_file_content
 from ._framing import (
     _NOTE_IDENTIFIER,  # pyright: ignore[reportPrivateUsage]
@@ -67,6 +68,7 @@ from .messages import (
     UserSource,
     WorkspaceSource,
     _CapabilityContentPart,  # pyright: ignore[reportPrivateUsage]
+    _CapabilityInstructionPart,  # pyright: ignore[reportPrivateUsage]
     _CapabilityInstructionsPart,  # pyright: ignore[reportPrivateUsage]
     _context_element,  # pyright: ignore[reportPrivateUsage]
     _ConversationSummaryPart,  # pyright: ignore[reportPrivateUsage]
@@ -84,6 +86,76 @@ def has_capability_parts(messages: Sequence[ModelMessage]) -> bool:
     return any(_has_capability_parts(message) for message in messages)
 
 
+def system_prompt_as_instruction(part: SystemPromptPart, source: CapabilityPartSource) -> _CapabilityInstructionPart:
+    """`part`, a system prompt below `'operator'`, as the instruction part from `source` it reaches the model as.
+
+    That renders as framed data at `source`'s authority, never as a system message. What it keeps of `part` is its text,
+    `scope`, `metadata` and timestamp; its `context_id`, which would let it replace the application's own context,
+    doesn't survive.
+    """
+    return _CapabilityInstructionPart(
+        # Safe for text the operator didn't write: the source is below operator authority, so it renders as data.
+        content=OperatorText(part.content),
+        source=source,
+        scope=part.scope,
+        metadata=part.metadata,
+        timestamp=part.timestamp,
+    )
+
+
+def is_lowered_system_prompt_part(
+    part: ModelRequestPart, owner: tuple[str, Authority] | None = None
+) -> TypeGuard[SystemPromptPart]:
+    """Whether `part` is a `SystemPromptPart` below `'operator'` that isn't its conversation's own system prompt.
+
+    In a conversation the capability `owner` holds with a model of its own (see `conversation_owner`), a system prompt
+    that capability built is the conversation's system prompt. One a capability with no `id` built is no conversation's
+    own, even where the owner's `id` is the name it was stamped with (see `UnownedCapabilityId`).
+    """
+    if not isinstance(part, SystemPromptPart) or part.source.authority == 'operator':
+        return False
+    source = part.source
+    return owner is None or not (
+        isinstance(source, CapabilitySource)
+        and source.capability_id == owner[0]
+        and not owns_no_conversation(source.capability_id)
+    )
+
+
+def _as_data(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> ModelRequestPart:
+    if is_lowered_system_prompt_part(part, owner):
+        return system_prompt_as_instruction(part, part.source)
+    return part
+
+
+def system_prompts_below_operator_as_data(
+    messages: Sequence[ModelMessage], owner: tuple[str, Authority] | None = None
+) -> list[ModelMessage]:
+    """`messages` with each `SystemPromptPart` below `'operator'` as the instruction part it stands for.
+
+    That's a `SystemPromptPart` a capability below `'operator'` built (see `SystemPromptPart.source`), whichever way it
+    reached the history: it renders by the rules for a downgraded instruction part at that authority, framed data on
+    the user channel behind a note naming the capability, as one that capability enqueues does, request scope included.
+    The backstop behind the checks on each way a capability adds to the history, so a way added later can't put such a
+    part in the application's voice. A pure function of the stored parts and `owner`, so the same history renders the
+    same bytes in the same conversation. `Model.prepare_messages` applies it first, and so does a realtime session to
+    what it seeds and sends.
+
+    A part the capability `owner` built stays a system prompt: `owner` holds this conversation with a model of its own,
+    so its own system prompt is the conversation's (see `conversation_owner`).
+    """
+    if not any(
+        isinstance(m, ModelRequest) and any(is_lowered_system_prompt_part(part, owner) for part in m.parts)
+        for m in messages
+    ):
+        # The same list when nothing changes, so `prepare_messages` still returns the history it was given then.
+        return messages if isinstance(messages, list) else list(messages)
+    return [
+        replace(m, parts=[_as_data(part, owner) for part in m.parts]) if isinstance(m, ModelRequest) else m
+        for m in messages
+    ]
+
+
 def effective_authority(part: ModelRequestPart) -> Authority:
     """The [authority][pydantic_ai.messages.Authority] `part` reaches the model with.
 
@@ -93,7 +165,8 @@ def effective_authority(part: ModelRequestPart) -> Authority:
     - A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]: the lower of its source's and the one its kind asks
       for. An instruction kind asks for `'operator'`, a data kind for `'none'`, and a
       [`StatePart`][pydantic_ai.messages.StatePart] for `'operator'`. It only ever downgrades.
-    - Any other part: its `source`'s authority. A system prompt and the framework's records of the run's state are the
+    - Any other part: its `source`'s authority. A system prompt is the operator's unless a capability below `'operator'`
+      built it, when its stored source is that capability's, the framework's records of the run's state are the
       operator's, a user prompt and the user's speech the user's, and tool output, retry feedback and a compaction
       summary have none, except `'no_output'` feedback whose text is one the agent loop writes, which is the
       framework's own and `'operator'`.
@@ -683,7 +756,11 @@ def render_capability_parts_for_live_channel(messages: list[ModelMessage]) -> li
     spelling the lookalike check reads as one (`neutralize_lookalike_frames`). The stored parts are left as they are.
 
     TODO(#12507): give the live channel lookalike notes instead, and send these bodies as written.
+
+    A `SystemPromptPart` below `'operator'` goes as the downgraded instruction part it stands for, as in
+    `Model.prepare_messages` (`system_prompts_below_operator_as_data`).
     """
+    messages = system_prompts_below_operator_as_data(messages)
     if not has_capability_parts(messages):
         return messages
     return render_capability_parts(
@@ -933,20 +1010,31 @@ def _without(text: str, removed: Sequence[str]) -> str:
     return text
 
 
-def lowered_text_in_system_voice(authored: Sequence[ModelMessage], rendered: Sequence[ModelMessage]) -> list[str]:
+def _is_operators_text(part: ModelRequestPart, owner: tuple[str, Authority] | None) -> bool:
+    """Whether `part`'s text may go out as a system message: the application's, or the `owner`'s system prompt."""
+    if isinstance(part, SystemPromptPart) and not is_lowered_system_prompt_part(part, owner):
+        return True
+    return effective_authority(part) == 'operator'
+
+
+def lowered_text_in_system_voice(
+    authored: Sequence[ModelMessage], rendered: Sequence[ModelMessage], owner: tuple[str, Authority] | None = None
+) -> list[str]:
     """Where text below `'operator'` in `authored` reaches the model as a system message in `rendered`.
 
     `rendered` is `authored` as `prepare_messages` has it before wrapping mid-conversation system messages in
     `<system>` blocks, where every system message is still a `SystemPromptPart`. Text the application wrote at
     `'operator'` is taken out of each first: the application may quote anything in its own words. What's left is the
     framework's own text, which must not hold any text below `'operator'` of at least `LOWERED_TEXT_MIN_LENGTH`
-    characters: a request part's below `'operator'`, or the model's own text or thinking in a response.
+    characters: a request part's below `'operator'`, or the model's own text or thinking in a response. In a
+    conversation the capability `owner` holds, the system prompts it built are the conversation's own, as the
+    application's are (see `system_prompts_below_operator_as_data`).
     """
     operator: list[str] = []
     lowered: list[str] = []
     for part in _request_parts(authored):
         texts = [text.strip() for text in _authored_texts(part) if text.strip()]
-        (operator if effective_authority(part) == 'operator' else lowered).extend(texts)
+        (operator if _is_operators_text(part, owner) else lowered).extend(texts)
     lowered.extend(
         part.content.strip()
         for message in authored

@@ -280,6 +280,53 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         # The record request counts as a request of the run, like a summary's.
         assert result.usage.requests == 2
 
+    async def test_a_lowered_compaction_sends_the_applications_prefix_as_it_is(self):
+        """At `'none'`, the record request it re-prepares in its own code keeps the application's voice and prefix.
+
+        The history it sends is the one `prepare_messages` rendered for the conversation, so the parts that rendering
+        built, such as the `<system>` text a mid-conversation system prompt becomes on a model without inline system
+        prompts, are sent as they are, not framed as its data.
+        """
+        # In the conversation's prefix, which the record request sends, ahead of the turn being answered.
+        messages = [
+            *history(),
+            ModelRequest(parts=[SystemPromptPart('Operator note mid-conversation.'), UserPromptPart('Again.')]),
+            ModelResponse(parts=[TextPart('Still FL123.')]),
+        ]
+        profile = ModelProfile(supports_inline_system_prompts=False)
+        sent_by_authority: dict[str, list[ModelMessage]] = {}
+        for lowered in (False, True):
+            recorder = Recorder()
+            compaction = InContextCompaction()
+            agent = Agent(
+                FunctionModel(recorder, profile=profile),
+                tools=[search],
+                capabilities=[compaction.with_authority('none') if lowered else compaction],
+            )
+            await agent.run('Book it.', message_history=messages, compact=True)
+            [(sent, _)] = recorder.compactions
+            sent_by_authority['none' if lowered else 'operator'] = sent
+
+        def rendered(sent: list[ModelMessage]) -> list[tuple[str, str]]:
+            return [
+                (type(part).__name__, str(getattr(part, 'content', '')))
+                for message in sent
+                for part in message.parts
+                if not (isinstance(part, UserPromptPart) and '<compaction>' in str(part.content))
+            ]
+
+        lowered_sent = sent_by_authority['none']
+        texts = [text for _, text in rendered(lowered_sent)]
+        operator_note = [text for text in texts if 'Operator note mid-conversation.' in text]
+        assert operator_note
+        assert not any('<pyai:data' in text for text in operator_note)
+        assert 'Again.' in texts
+        standing = lowered_sent[0].parts[0]
+        assert isinstance(standing, SystemPromptPart)
+        assert standing.content == 'Be brief.'
+        # The conversation's prefix renders as it does at `'operator'`, so the provider's prompt cache still holds.
+        assert rendered(lowered_sent[:-1]) == rendered(sent_by_authority['operator'][:-1])
+
     async def test_keeps_the_tool_call_being_answered(self):
         recorder = Recorder(record='<quote source="user">never closed <summary>Searched.</summary>')
         agent = Agent(FunctionModel(recorder), tools=[search], capabilities=[InContextCompaction()])
