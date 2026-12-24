@@ -773,7 +773,9 @@ def _loaded_instruction_changes(
     return changes, restored
 
 
-def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: list[ModelMessage]) -> list[ModelMessage]:
+def restate_loaded_instructions(
+    original: Sequence[ModelMessage], compacted: list[ModelMessage], *, host_only: Collection[str] = ()
+) -> list[ModelMessage]:
     """State again in `compacted` the loaded capabilities' instructions a compaction of `original` dropped.
 
     A load the compaction recorded again, or kept without the statement after it, is stated with the text the
@@ -786,11 +788,13 @@ def restate_loaded_instructions(original: Sequence[ModelMessage], compacted: lis
     can forge, so a load it alone states is left to the next request, which resolves the capability's instructions.
     A load whose instructions an instruction change in `compacted` states, a withdrawal included, is left as the
     compaction left it. Only those decide it: a legacy load result's `instructions` in `compacted` is ignored here.
+    A `load_capability` exchange for a capability in `host_only`, one only application code can load, isn't a load
+    (see `LoadExchanges`), so its block isn't stated again.
     """
-    before = LoadedInstructionValues.of(original)
+    before = LoadedInstructionValues.of(original, host_only=host_only)
     before_values = before.values
     trusted = set(before.stated_in_history)
-    after = LoadedInstructionValues()
+    after = LoadedInstructionValues(_loads=LoadExchanges(host_only=host_only))
     holders: dict[str, int] = {}
     for index, part in loaded_window_parts(compacted):
         if after.tracks(part):

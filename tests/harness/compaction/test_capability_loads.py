@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     TextContent,
     TextPart,
     ToolAvailabilityDeltaPart,
@@ -29,7 +30,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.compaction import (
@@ -569,6 +570,43 @@ class TestCapabilityLoadsAcrossCompaction:
         assert later_turn.tools[0] == [*offered, *(['open_weather'] if from_code else [])]
         # Its instructions are stated once on the first request, or not at all.
         assert _user_texts(later_turn.requests[0]).count(STATED_INSTRUCTIONS) == (1 if loaded else 0)
+
+    @pytest.mark.parametrize('compact', [False, True], ids=['uncompacted', 'compact-now'])
+    async def test_compact_now_keeps_a_models_reveal_counted_as_given(self, compact: bool) -> None:
+        """The reveal of a model's load `compact_now` records again still counts as tools the model was given.
+
+        Only the load is marked as a client's would be, as which capabilities only application code can load is
+        unknown outside a run. The reveal is the model's own, so a later run that doesn't define its tool tells the
+        model the tool was removed, as it does for the history before the compaction.
+        """
+        next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])
+        history: list[ModelMessage] = [*await _first_turn_history(), next_prompt]
+        if compact:
+            history = await compact_now(
+                SummarizingCompaction[None](keep_messages=1), history, model=FunctionModel(_summarize)
+            )
+            [recorded] = [message for message in history if _load_deltas([message])]
+            assert recorded.metadata == {'__pydantic_ai__': {'unstated_loads': True}}
+
+        seen: list[list[ModelMessage]] = []
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(messages)
+            return ModelResponse(parts=[TextPart('No forecast.')])
+
+        await _agent(FunctionModel(answer)).run(message_history=history)
+
+        # The removal of the other tools the model had, like `load_capability`, may share the note.
+        removal = TOOL_REMOVAL_ANNOUNCEMENT.format(names='')
+        notes = [
+            part.content
+            for message in seen[0]
+            for part in message.parts
+            if isinstance(part, SystemPromptPart | UserPromptPart)
+            and isinstance(part.content, str)
+            and removal in part.content
+        ]
+        assert sum('`get_forecast`' in note for note in notes) == 1
 
     async def test_a_history_holding_only_recorded_loads_and_a_summary_is_not_summarized_again(self) -> None:
         history = await _first_turn_history()
