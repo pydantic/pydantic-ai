@@ -21,7 +21,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, NewType, Optional, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, NewType, Optional, Protocol, TypeVar, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -1227,11 +1227,54 @@ class ProtocolContextReturningCustomModelRequestOperation(CustomModelRequestOper
     """A custom operation annotated as returning a protocol the request context satisfies."""
 
     @durable_operation('rewrite_request')
-    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]  # a protocol is wider than the base return
         self, ctx: RunContext[Any], request: ModelRequestContext
     ) -> RequestContextLike:
         request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
         return request
+
+
+GenericContextVar = TypeVar('GenericContextVar', covariant=True)
+
+
+class GenericRequestContext(ModelRequestContext, Generic[ContextTypeVar]):
+    """A generic subclass of `ModelRequestContext` used as a declared return annotation."""
+
+
+class GenericRequestContextLike(Protocol[GenericContextVar]):
+    """A generic protocol the request context satisfies structurally."""
+
+    messages: list[ModelMessage]
+
+
+class GenericSubclassContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a subscripted generic `ModelRequestContext` subclass."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> GenericRequestContext[int]:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request  # pyright: ignore[reportReturnType]  # returns the base context it was given
+
+
+class GenericProtocolContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a subscripted generic protocol the context satisfies."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]  # a protocol is wider than the base return
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> GenericRequestContextLike[int]:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class LiteralReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning a `Literal`, rejected at bind time."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> Literal['replacement']:
+        return 'replacement'  # pragma: no cover
 
 
 class DictReturningCustomModelRequestOperation(CustomModelRequestOperation):
@@ -3205,6 +3248,8 @@ async def test_decorated_model_request_hook_sees_the_model_before_capabilities_w
         SubclassContextReturningCustomModelRequestOperation,
         NewTypeContextReturningCustomModelRequestOperation,
         ProtocolContextReturningCustomModelRequestOperation,
+        GenericSubclassContextReturningCustomModelRequestOperation,
+        GenericProtocolContextReturningCustomModelRequestOperation,
     ],
 )
 async def test_custom_model_request_operation_round_trips_request_only_projection(
@@ -3249,6 +3294,14 @@ async def test_custom_model_request_operation_round_trips_request_only_projectio
             snapshot(
                 "Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its return is annotated as <class 'NoneType'>. Return the request context, modified in place or copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return another value, take the fields the operation needs, such as `messages`, instead of the whole `ModelRequestContext`."
             ),
+        ),
+        pytest.param(
+            LiteralReturningCustomModelRequestOperation,
+            f"Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its "
+            f'return is annotated as {Literal["replacement"]!r}. Return the request context, modified in place or '
+            'copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return '
+            'another value, take the fields the operation needs, such as `messages`, instead of the whole '
+            '`ModelRequestContext`.',
         ),
         pytest.param(
             GenericDictReturningCustomModelRequestOperation,

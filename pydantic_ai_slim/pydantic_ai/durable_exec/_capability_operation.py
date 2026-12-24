@@ -22,6 +22,7 @@ from typing import (
 )
 from weakref import WeakKeyDictionary
 
+from typing_extensions import is_protocol
 from typing_inspection import typing_objects
 from typing_inspection.introspection import is_union_origin
 
@@ -772,25 +773,33 @@ def _accepts_model_request_context_return(annotation: object, seen_aliases: froz
     if isinstance(annotation, (str, ForwardRef, TypeVar)):
         return True
     if typing_objects.is_newtype(annotation):
-        return _accepts_model_request_context_return(cast(object, annotation.__supertype__), seen_aliases)
-    if isinstance(annotation, type):
-        # A protocol's structural members can't be checked against the context, so it admits it, like
-        # the other annotations this function cannot decide.
-        return issubclass(annotation, ModelRequestContext) or (
-            getattr(cast(object, annotation), '_is_protocol', False) is True
-        )
-    alias = get_origin(annotation) or annotation
-    if typing_objects.is_typealiastype(alias):
-        if id(alias) in seen_aliases:
-            return True
-        try:
-            value = alias.__value__
-        except Exception:
-            return True
-        return _accepts_model_request_context_return(value, seen_aliases | {id(alias)})
-    return is_union_origin(get_origin(annotation)) and any(
-        _accepts_model_request_context_return(arg, seen_aliases) for arg in get_args(annotation)
-    )
+        return _accepts_model_request_context_return(annotation.__supertype__, seen_aliases)
+    origin: Any = get_origin(annotation) or annotation
+    if typing_objects.is_typealiastype(origin):
+        value = _resolve_alias(origin, seen_aliases)
+        return value is None or _accepts_model_request_context_return(value, seen_aliases | {id(origin)})
+    if is_union_origin(origin):
+        return any(_accepts_model_request_context_return(arg, seen_aliases) for arg in get_args(annotation))
+    return _origin_admits_model_request_context(origin)
+
+
+def _resolve_alias(alias: Any, seen_aliases: frozenset[int]) -> object | None:
+    """The value of a type alias, or `None` when it is circular or its value cannot be read."""
+    if id(alias) in seen_aliases:
+        return None
+    try:
+        return alias.__value__
+    except Exception:
+        return None
+
+
+def _origin_admits_model_request_context(origin: Any) -> bool:
+    # A protocol's structural members can't be checked against the context, so it admits it, like the other
+    # annotations `_accepts_model_request_context_return` cannot decide.
+    if not isinstance(origin, type):
+        return False
+    origin_type: type[Any] = origin
+    return issubclass(origin_type, ModelRequestContext) or is_protocol(origin_type)
 
 
 def _declaration(
