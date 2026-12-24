@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import html
 import re
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import KW_ONLY, dataclass, replace
-from itertools import islice
+from itertools import groupby, islice
 from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
@@ -580,8 +581,54 @@ def _without_part_lookalikes(part: ModelRequestPart, tool_returns: bool) -> Mode
         content = part.content
     else:
         return part
-    escaped = _escaped(content)
+    escaped = _escaped_content(content)
     return part if escaped is content else replace(part, content=escaped)
+
+
+def _escaped_content(content: object) -> object:
+    """*content* escaped, with the adjacent text items of a top-level list read as one text.
+
+    An adapter sends those as consecutive text, which the model reads joined, so a tag split across them is a tag.
+    A nested list is sent as JSON, with punctuation between its items.
+    """
+    if not isinstance(content, list | tuple):
+        return _escaped(content)
+    sequence = cast('list[object] | tuple[object, ...]', content)
+    items: list[object] = []
+    for is_text, group in groupby(sequence, key=lambda item: isinstance(item, str | TextContent | CachePoint)):
+        run = list(group)
+        items.extend(_escaped_adjacent_text(run) if is_text else [_escaped(item, 1) for item in run])
+    if all(new is old for new, old in zip(items, sequence)):
+        return content
+    return items if isinstance(content, list) else tuple(items)
+
+
+def _escaped_adjacent_text(items: list[object]) -> list[object]:
+    """*items*, text sent one after another, with each tag's `<` in their joined text escaped in the item holding it."""
+    texts = [_item_text(item) for item in items]
+    openers = [match.start() for match in _RECORD_TAG_OPENERS.finditer(''.join(texts))]
+    escaped: list[object] = []
+    offset = 0
+    for item, text in zip(items, texts):
+        end = offset + len(text)
+        cuts = [position - offset for position in openers[bisect_left(openers, offset) : bisect_left(openers, end)]]
+        escaped.append(_with_escaped_openers(item, text, cuts) if cuts else item)
+        offset = end
+    return escaped
+
+
+def _item_text(item: object) -> str:
+    """The text *item* sends: a cache point sends none, so the text on either side of it joins up."""
+    if isinstance(item, TextContent):
+        return item.content
+    return item if isinstance(item, str) else ''
+
+
+def _with_escaped_openers(item: object, text: str, cuts: list[int]) -> object:
+    """*item* with its *text*'s `<` at each of *cuts* escaped."""
+    starts = [0, *(cut + 1 for cut in cuts)]
+    new = '&lt;'.join(text[start:stop] for start, stop in zip(starts, [*cuts, len(text)]))
+    return replace(item, content=new) if isinstance(item, TextContent) else new
 
 
 _MAX_DEPTH = 64
