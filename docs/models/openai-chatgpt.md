@@ -125,6 +125,13 @@ With `id_token_hint`, the sign-in fails if the user completes it with a differen
 
 A provider checks plan usage before every request and keeps refusing credentials without it, so after a new sign-in, give the new credentials to a new provider.
 
+## Prompt caching
+
+For HTTP Responses requests, Pydantic AI derives a stable `session-id` header from the conversation ID
+to help ChatGPT reuse cached input across turns. An explicit `session-id` takes precedence.
+This leaves `openai_prompt_cache_key` unchanged. To disable the automatic header, set
+`profile=OpenAIModelProfile(openai_responses_use_session_id=False)` on `OpenAIResponsesModel`.
+
 ## Errors
 
 A sign-in the token endpoint rejects, or whose ID token fails validation, raises [`CredentialsRefreshError`][pydantic_ai.providers.openai_chatgpt.CredentialsRefreshError]. Start the sign-in again with a new flow, passing `client_id=flow.client_id`: the failed flow keeps the client id issued for it, so the retry reuses that registration instead of creating another. A sign-in that completes for a different account than `id_token_hint` names raises [`UserError`][pydantic_ai.exceptions.UserError], and its credentials are discarded.

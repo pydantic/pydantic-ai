@@ -28,6 +28,10 @@ def openai_chatgpt_model_profile(model_name: str) -> ModelProfile:
                 'top_p',
             ),
             openai_system_prompt_role='developer',
+            # ChatGPT uses the Responses session-id header for cache affinity. See the wire comparison in
+            # https://github.com/pydantic/pydantic-ai/issues/19868 and the Codex client's responses_session_id:
+            # https://github.com/openai/codex/blob/52baeae2e1fde193e0f879f33ba5c5e39d385686/codex-rs/core/src/client.rs
+            openai_responses_use_session_id=True,
             openai_responses_requires_streaming=True,
             openai_responses_requires_store_false=True,
             openai_supports_input_token_counting=False,

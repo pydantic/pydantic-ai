@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Callable
 from functools import partial
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
+from uuid import UUID
 
 import httpx2
 import pytest
@@ -22,7 +23,8 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import infer_model
+from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.models import ModelRequestParameters, infer_model
 from pydantic_ai.providers import infer_provider_class
 from tests._ports import reserve_loopback_port
 
@@ -33,7 +35,8 @@ from .oauth_helpers import get_callback, make_jwt
 with try_import() as imports_successful:
     from openai import AsyncOpenAI
 
-    from pydantic_ai.models.openai import OpenAIResponsesModel
+    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers._oauth_provider import post_token_request
     from pydantic_ai.providers.openai_chatgpt import (
         CredentialsPersistenceError,
@@ -664,6 +667,7 @@ def _completed(response_id: str, output: list[dict[str, Any]]) -> bytes:
 async def test_agent_run_uses_the_plan_usage_dialect(allow_model_requests: None):
     """A tool round trip streams with `store=false`, sends instructions as developer messages, and drops
     the generic settings the route rejects."""
+    sessions: list[str] = []
     bodies: list[dict[str, Any]] = []
     responses = [
         _completed(
@@ -695,6 +699,7 @@ async def test_agent_run_uses_the_plan_usage_dialect(allow_model_requests: None)
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.headers['authorization'] == 'Bearer access-1'
+        sessions.append(request.headers['session-id'])
         bodies.append(json.loads(request.content))
         return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=responses[len(bodies) - 1])
 
@@ -710,6 +715,9 @@ async def test_agent_run_uses_the_plan_usage_dialect(allow_model_requests: None)
         result = await agent.run('Moo once.', model_settings={'temperature': 0.5, 'max_tokens': 100, 'top_p': 0.5})
 
     assert result.output == 'Moo!'
+    assert len(sessions) == 2
+    assert sessions[0] == sessions[1]
+    assert all('prompt_cache_key' not in body for body in bodies)
     dialect = [
         {
             'stream': body['stream'],
@@ -741,3 +749,56 @@ async def test_agent_run_uses_the_plan_usage_dialect(allow_model_requests: None)
             }
         )
     )
+
+
+async def test_chatgpt_session_affinity(allow_model_requests: None):
+    """A shared provider keeps sessions separate and respects explicit headers and body keys."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        output: list[dict[str, Any]] = [
+            {
+                'type': 'message',
+                'id': 'msg_1',
+                'role': 'assistant',
+                'status': 'completed',
+                'content': [{'type': 'output_text', 'text': 'OK', 'annotations': []}],
+            }
+        ]
+        return httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=_completed('resp_1', output))
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        provider = OpenAIChatGPTProvider(credentials=make_credentials(), http_client=client)
+        model = OpenAIResponsesModel('gpt-6.1-sol', provider=provider)
+        headers = {'X-Test': 'kept'}
+        for conversation_id in ('one', 'two', 'one', '☃\r\n', None):
+            message = ModelRequest(parts=[UserPromptPart('Hi')], conversation_id=conversation_id)
+            await model.request([message], {'extra_headers': headers}, ModelRequestParameters())
+
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart('Hi')], conversation_id='one')],
+            OpenAIResponsesModelSettings(extra_headers={'Session-ID': 'explicit'}, openai_prompt_cache_key='body'),
+            ModelRequestParameters(),
+        )
+
+        disabled = OpenAIResponsesModel(
+            'gpt-6.1-sol', provider=provider, profile=OpenAIModelProfile(openai_responses_use_session_id=False)
+        )
+        await Agent(disabled).run('Hi')
+        custom = OpenAIChatGPTProvider(
+            openai_client=provider.client.with_options(default_headers={'Session-ID': 'from-client'})
+        )
+        await Agent(OpenAIResponsesModel('gpt-6.1-sol', provider=custom)).run('Hi')
+
+    assert headers == {'X-Test': 'kept'}
+    assert all(r.headers['x-test'] == 'kept' for r in requests[:5])
+    first, second, again, unsafe, missing, explicit, opted_out, client_default = requests
+    assert first.headers['session-id'] == again.headers['session-id']
+    assert first.headers['session-id'] != second.headers['session-id']
+    assert str(UUID(unsafe.headers['session-id'])) == unsafe.headers['session-id']
+    assert 'session-id' not in missing.headers
+    assert 'session-id' not in opted_out.headers
+    assert client_default.headers.get_list('session-id') == ['from-client']
+    assert explicit.headers.get_list('session-id') == ['explicit']
+    assert json.loads(explicit.content)['prompt_cache_key'] == 'body'

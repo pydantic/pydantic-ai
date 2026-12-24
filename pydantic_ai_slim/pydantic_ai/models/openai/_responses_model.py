@@ -14,6 +14,7 @@ from functools import cached_property
 from random import random
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
+from uuid import NAMESPACE_URL, uuid5
 
 import anyio
 from httpx2 import URL as HTTPX2URL, Timeout as HTTPX2Timeout
@@ -2106,6 +2107,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 given_settings,
                 model_request_parameters,
             )
+
+        if self.profile.get('openai_responses_use_session_id'):
+            conversation_id = next((m.conversation_id for m in reversed(messages) if m.conversation_id), None)
+            if conversation_id and all(
+                name.lower() != 'session-id' for name in (*extra_headers, *self.client.default_headers)
+            ):
+                # Conversation IDs can contain arbitrary text, including invalid header characters.
+                extra_headers['session-id'] = str(uuid5(NAMESPACE_URL, f'pydantic-ai:session:{conversation_id}'))
 
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')

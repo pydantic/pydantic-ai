@@ -722,6 +722,9 @@ class OpenAIModelProfile(ModelProfile, total=False):
     `profile=` or in a provider subclass's `model_profile`.
     """
 
+    openai_responses_use_session_id: bool
+    """Whether to derive an HTTP `session-id` from the conversation for cache affinity. Default: `False`."""
+
     openai_responses_requires_streaming: bool
     """Whether the Responses endpoint serves streaming responses only. Default: `False`.
 

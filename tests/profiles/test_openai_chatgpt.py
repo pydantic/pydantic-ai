@@ -22,6 +22,7 @@ pytestmark = [
 DIALECT = {
     'openai_unsupported_model_settings': ('max_tokens', 'service_tier', 'temperature', 'top_p'),
     'openai_system_prompt_role': 'developer',
+    'openai_responses_use_session_id': True,
     'openai_responses_requires_streaming': True,
     'openai_responses_requires_store_false': True,
     'openai_supports_input_token_counting': False,
@@ -47,5 +48,6 @@ def test_chatgpt_provider_layers_the_dialect_over_the_first_party_profile():
     assert {key: value for key, value in chatgpt.items() if key not in DIALECT} == {
         key: value for key, value in openai.items() if key not in DIALECT
     }
+    assert 'openai_responses_use_session_id' not in openai
     # Tools added mid-conversation travel as `additional_tools` items, which the route accepts.
     assert chatgpt['tool_addition_mode'] == 'with_definitions'
