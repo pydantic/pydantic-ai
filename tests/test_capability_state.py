@@ -14,7 +14,7 @@ import warnings
 from copy import copy
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
-from typing import Any, ClassVar, assert_type
+from typing import ClassVar, assert_type
 
 import anyio
 import anyio.lowlevel
@@ -942,8 +942,8 @@ class Trail(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         self.seen.append((f'after {call.tool_name}', list(self.steps(ctx))))
         return result
 

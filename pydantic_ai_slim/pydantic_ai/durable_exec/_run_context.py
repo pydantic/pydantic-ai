@@ -216,7 +216,8 @@ class DurableRunContext(RunContext[AgentDepsT]):
         self.__dict__['_tool_call_state'] = _unit_tool_call_state(
             self.__dict__['_tool_call_state'],
             layers=self.__dict__.pop(_MANAGED_LAYERS_2_84, None),
-            in_tool_call=self.__dict__.get('tool_call_id') is not None,
+            # A subclass's payload may leave the id out, which doesn't say the unit isn't a tool call.
+            in_tool_call=self.__dict__.get('tool_call_id', '') is not None,
         )
         # `dataclasses.replace` rebuilds a context from its instance fields, so only the carried
         # fields (plus the dispatch snapshots) are listed: a copy made inside the unit keeps them.

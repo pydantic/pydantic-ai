@@ -1388,6 +1388,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Reuse the returned context across calls that belong to one test run. Copies made with
         [`attributed_to`][pydantic_ai.tools.RunContext.attributed_to] share its state. This doesn't run
         activation or teardown hooks. An agent run already supplies its own state.
+
+        State with `scope='tool_call'` acts as a single tool call's on the returned context, whichever hooks you call
+        with it. To test that a second call starts fresh, run an agent that makes two.
         """
         if self._run_state is not None:
             raise UserError('This context already has capability state. Use a hand-built `RunContext` instead.')

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from copy import copy
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import anyio
 import pytest
@@ -182,8 +182,8 @@ class Limits(AbstractCapability[None]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         self.reports.append((call.tool_name, list(self.limits(ctx))))
         return result
 

@@ -1839,6 +1839,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('one per risk question; each answers the approval requests the ones before it left'),
         build=lambda _: ApprovalReviewer(TestModel(), question='Is this safe?'),
     ),
+    'CarriedLayers': CapabilityCase(
+        Anonymous('never registered: it only names the state `Permissions` carries into durable units')
+    ),
     'Permissions': CapabilityCase(
         Anonymous('each mode holds the calls it asks about, so stacked ones ask when any of them would'),
         calls=CALLS['Permissions'],

@@ -380,7 +380,7 @@ class RequestCounter(AbstractCapability[Any]):
 ```
 
 - Without `ClassVar`, declaring it raises `UserError`: state must never become a field, constructor parameter or agent-spec key.
-- `scope='run'` (default) lasts until the run ends, through `after_run` and `wrap_run`; it survives the capability being unloaded and reloaded, so keep limits and budgets there. `scope='activation'` is dropped after `on_deactivate` returns (which can still read it), so a reload starts fresh.
+- `scope='run'` (default) lasts until the run ends, through `after_run` and `wrap_run`; it survives the capability being unloaded and reloaded, so keep limits and budgets there. `scope='activation'` is dropped after `on_deactivate` returns (which can still read it), so a reload starts fresh. `scope='tool_call'` hands a tool something its hooks work out for that call, such as limits: it requires `tool_access='copy'`, each call (including one a tool makes itself) starts fresh, the tool and its durable unit get a copy, nothing is written back, and reading it outside a tool call raises `UserError`.
 - A `for_run()` copy and the instance it was made from share the value, so a toolset built on the construction-time instance reads the run's state.
 - Don't read or change state inside `for_run()` itself: it emits a `PydanticAIDeprecationWarning` (a `UserError` from the next major version), because the run can copy the instance `for_run()` returns (merging same-`id` capabilities, say) and the copy the hooks run on wouldn't see it. Set state up in `before_run` or `on_activate`, and keep values `for_run()` computes as fields on the instance it returns.
 - Pick `tool_access=` by who touches the state, so the capability works under every durable execution engine:

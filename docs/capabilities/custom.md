@@ -2453,6 +2453,60 @@ A durable unit that isn't a tool call or a capability durable operation can't re
 
 To hand a tool something a hook works out for that call, such as the limits it should run under, declare the state with `scope='tool_call'` and `tool_access='copy'`, which this scope requires. Each call starts from a fresh value, which its hooks share, so parallel calls never conflict. The tool gets a copy of what the hooks set, also inside a durable unit, and what it changes there is dropped rather than written back. A durable unit's input, and a Prefect task's cache key, include the value only when a hook changed it from what the factory creates. Reading the state outside a tool call, such as in `before_run`, raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
+```python {title="capability_state_tool_call.py"}
+from typing import Any, ClassVar
+
+from pydantic_ai import Agent, RunContext, ToolCallPart, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState
+
+seen: list[tuple[str, list[str]]] = []
+
+
+class Limits(AbstractCapability[Any]):
+    limits: ClassVar[CapabilityState[list[str]]] = CapabilityState(
+        list[str], scope='tool_call', tool_access='copy'
+    )
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.limits(ctx).append('read-only')
+        return args
+
+    async def after_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        result: Any,
+    ) -> Any:
+        seen.append(('hook', self.limits(ctx)))
+        return result
+
+
+limits = Limits()
+agent = Agent('test', capabilities=[limits])
+
+
+@agent.tool
+def open_file(ctx: RunContext[None]) -> str:
+    limits.limits(ctx).append('changed by the tool')  # dropped when the tool returns
+    seen.append(('tool', limits.limits(ctx)))
+    return 'Opened.'
+
+
+agent.run_sync('Open the file.')
+print(seen)
+#> [('tool', ['read-only', 'changed by the tool']), ('hook', ['read-only'])]
+```
+
 #### Nested tool calls
 
 A tool can make tool calls of its own through `ctx.tool_manager`, as a sandbox's `run_code` tool does. Such a nested call runs inside the outer call, so its hooks read and change `tool_access='copy'` state on the outer call's copy, and what they change is written back, or recorded in the outer call's durable unit, with the outer call's own changes. When the outer call runs in a durable unit in the run's own process, such as a DBOS step or a Prefect task, the nested call's hooks read and change `tool_access='refuse'` state on the run's value, so a hook that counts tool calls counts nested ones too. Unlike the rest of the hooks' state, that change isn't recorded: when the engine returns the outer unit's recorded result without running it again, the nested call's hooks don't run, and the change isn't made again. The nested tool's own code is still refused such state when it runs in a durable unit of its own.

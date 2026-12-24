@@ -1441,7 +1441,9 @@ def call_layers(ctx: RunContext[Any]) -> list[CarriedLayer] | None:
     try:
         return _CALL_LAYERS.layers(ctx) or None
     except UserError:
-        # Not a tool call of a run, such as an application calling the toolset itself, so no hook set any.
+        # Only a context built by hand, such as by an application calling the toolset itself, has no layers to lose.
+        if isinstance(ctx, DurableRunContext) or ctx.tool_manager is not None:
+            raise
         return None
 
 
