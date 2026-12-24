@@ -514,10 +514,12 @@ class IndexedHistorySource:
         """
         if self._scope is None:
             return None
-        repo_ids = await self._scope()
-        if not self._index.scope_warmed(repo_ids):
-            return None
         current = None if self._conversation_id is None else self._conversation_id()
+        repo_ids = await self._scope()
+        # Once its first turn is saved, the current conversation is a repository session the warm-up never indexed;
+        # the scoped search refreshes its changed runs anyway, so it doesn't count against the warm-up.
+        if not self._index.scope_warmed(repo_ids - {current}):
+            return None
         return repo_ids if current is None else repo_ids | {current}
 
 

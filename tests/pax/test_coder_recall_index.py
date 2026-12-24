@@ -938,6 +938,55 @@ async def test_the_scoped_search_joins_the_current_conversation_outside_the_repo
     await index.stop(_OWNER)
 
 
+async def test_the_current_conversation_saved_after_the_warm_up_keeps_recall_on_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recall stays on the index once the current conversation's first turn is saved in the repository.
+
+    That turn makes it a repository session the warm-up never indexed. Recall must not go back to scanning until
+    the next warm-up, which waits for the full build when this process holds the lock.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    index = search_index(steps)
+    assert index is not None
+
+    real = index.source.search
+    release, warmed = anyio.Event(), anyio.Event()
+
+    async def gated(query: str, **kwargs: object) -> object:
+        if _is_full_build(kwargs):
+            await release.wait()
+        result = await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        if kwargs.get('conversation_ids') is not None:
+            warmed.set()
+        return result
+
+    monkeypatch.setattr(index.source, 'search', gated)
+    scope = _scope(catalog, repo)
+    index.start(_OWNER, scope=scope)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await warmed.wait()
+    assert not index.ready
+
+    # The session's first turn is saved in the repository after the warm-up.
+    await _save(store, steps, 'current', repo)
+    assert await scope() == {'here', 'current'}
+    assert not index.scope_warmed(await scope())
+
+    source = IndexedHistorySource(index, _NeverScanned(), scope=scope, conversation_id=lambda: 'current')
+    served = _match_ids(await source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0))
+    assert served == ['current', 'here']
+
+    release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    await index.stop(_OWNER)
+
+
 async def test_the_coder_session_warms_the_repository_and_recall_uses_the_index_for_its_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
