@@ -12,7 +12,7 @@ with try_import() as imports_successful:
     import grpc._common
     from google.protobuf import struct_pb2
 
-    from .hatchet_worker import _reporting_undecodable_replies
+    from .hatchet_worker import reporting_undecodable_replies
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed')
 
@@ -24,7 +24,7 @@ def test_an_undecodable_reply_is_logged_with_its_bytes(caplog: pytest.LogCapture
     parse, as no recorded exchange with the engine has produced a corrupt reply.
     """
     valid = struct_pb2.Value(string_value='ok').SerializeToString()
-    with _reporting_undecodable_replies(), caplog.at_level(logging.ERROR):
+    with reporting_undecodable_replies(), caplog.at_level(logging.ERROR):
         # Looked up inside, as grpc does at each call, to get the wrapped function.
         deserialize = grpc._common.deserialize
         assert deserialize(valid, struct_pb2.Value.FromString) == struct_pb2.Value(string_value='ok')

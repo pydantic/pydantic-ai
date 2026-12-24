@@ -123,7 +123,7 @@ def embedded_hatchet_worker(
     try:
         # real-wait: waits for the Hatchet worker thread to start its action listener before the first test runs
         assert listener_started.wait(READINESS_WAIT_TIMEOUT), f'Hatchet worker did not start: {worker.status}'
-        with _reporting_undecodable_replies():
+        with reporting_undecodable_replies():
             yield app
     finally:
         _stop_worker(worker, thread)
@@ -138,7 +138,7 @@ def embedded_hatchet_worker(
 
 
 @contextmanager
-def _reporting_undecodable_replies() -> Generator[None]:
+def reporting_undecodable_replies() -> Generator[None]:
     """Log the bytes of a gRPC reply the client can't decode, which grpc turns into `None` for the SDK to fail on.
 
     The embedded engine's replies have occasionally failed to decode with "Wire format was corrupt" (#19876, #20139),
