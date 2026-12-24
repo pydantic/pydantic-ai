@@ -4066,3 +4066,32 @@ async def test_fallback_model_request_span_withholds_the_id_of_a_data_part_from_
     ]
     assert [part['capability_id'] for part in reports] == ['[REDACTED]', 'research']
     assert 'docs.example' not in str(chat['attributes'])
+
+
+async def test_standalone_instrumented_model_withholds_every_part_capability_id(capfire: CaptureLogfire):
+    """A standalone `InstrumentedModel` doesn't know a run's capabilities, so it withholds every part's id.
+
+    That includes an id the application chose, as nothing says it wasn't derived from an MCP server's URL. Unit test
+    because it checks the span's message attributes, which no provider request carries.
+    """
+    model = InstrumentedModel(MyModel(), InstrumentationSettings())
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                StatePart(key='stock', content='4 left', source=UserSource(), capability_id='warehouse'),
+                _ReportPart(content='Done.', source=ModelSource('research agent'), capability_id='docs.example'),
+            ]
+        )
+    ]
+
+    await model.request(messages, model_settings=None, model_request_parameters=ModelRequestParameters())
+
+    [chat] = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    ids = [
+        part['capability_id']
+        for message in chat['attributes']['gen_ai.input.messages']
+        for part in message['parts']
+        if 'capability_id' in part
+    ]
+    assert ids == ['[REDACTED]', '[REDACTED]']
+    assert 'warehouse' not in str(chat['attributes']) and 'docs.example' not in str(chat['attributes'])
