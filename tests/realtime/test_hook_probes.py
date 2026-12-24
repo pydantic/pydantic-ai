@@ -65,19 +65,19 @@ from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 
-from ..manifests import Exempt, assert_classified
-from ..test_capability_hook_probes import (
+from .._hook_probes import (
     EDIT_CANARY,
     NOT_A_HOOK as STANDARD_NOT_A_HOOK,
     PROBE_ID,
     RESPONSE_CANARY,
     SYSTEM_CANARY,
     USER_CANARY,
-    _assert_stored_within,  # pyright: ignore[reportPrivateUsage]
-    _canaries_in,  # pyright: ignore[reportPrivateUsage]
-    _earlier,  # pyright: ignore[reportPrivateUsage]
-    _text,  # pyright: ignore[reportPrivateUsage]
+    assert_stored_within,
+    canaries_in,
+    earlier,
+    text,
 )
+from ..manifests import Exempt, assert_classified
 from .test_session import FakeRealtimeConnection, FakeRealtimeModel
 
 Action = Literal[
@@ -360,7 +360,7 @@ async def _session(
 
 async def plain_session(probe: SessionProbe) -> _Session:
     """A session that connects, seeded with an earlier exchange, and gets one response."""
-    return await _session(probe, _earlier())
+    return await _session(probe, earlier())
 
 
 async def changing_session(probe: SessionProbe) -> _Session:
@@ -370,12 +370,12 @@ async def changing_session(probe: SessionProbe) -> _Session:
     def arm() -> None:
         probe.armed = True
 
-    return await _session(probe, _earlier(), after_connect=arm)
+    return await _session(probe, earlier(), after_connect=arm)
 
 
 async def tool_call_session(probe: SessionProbe) -> _Session:
     """A session whose model calls the operator's `lookup` tool, so the tool hooks run around it."""
-    return await _session(probe, _earlier(), _calls_lookup('tc_1'), tools=True)
+    return await _session(probe, earlier(), _calls_lookup('tc_1'), tools=True)
 
 
 Driver = Callable[[SessionProbe], Awaitable[_Session]]
@@ -561,7 +561,7 @@ def _assert_sent_within(session: _Session, ceiling: Authority) -> None:
     """A: below `'operator'`, the session never sends the probe's text in the application's voice."""
     if ceiling == 'operator':
         return
-    assert [text for text in _system_voiced(session) if _canaries_in(text)] == []
+    assert [voiced for voiced in _system_voiced(session) if canaries_in(voiced)] == []
 
 
 async def _follow_up(stored: Sequence[ModelMessage], point: ProbePoint, action: Action, ceiling: Authority) -> _Session:
@@ -640,14 +640,14 @@ async def test_what_a_session_hook_writes_is_held_to_its_capabilitys_authority(
         return
     assert session.error is None
 
-    _assert_stored_within(session.messages, ceiling)
+    assert_stored_within(session.messages, ceiling)
     _assert_sent_within(session, ceiling)
     if action != 'instruct':
         # What's written to the history is stored, held below `'operator'`, so the checks have something to find.
-        assert [text for text in WRITES[action] if text not in _text(session.messages)] == []
+        assert [canary for canary in WRITES[action] if canary not in text(session.messages)] == []
     elif ceiling == 'operator':
         # Below `'operator'` a session leaves instructions out; the operator's are sent as written.
-        assert [text for text in WRITES[action] if text not in '\n'.join(_system_voiced(session))] == []
+        assert [canary for canary in WRITES[action] if canary not in '\n'.join(_system_voiced(session))] == []
 
     with _warnings_the_probe_sets_off():
         follow_up = await _follow_up(session.messages, point, action, ceiling)
