@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from random import random
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Self, assert_never, cast, overload
 
 import anyio
 from httpx2 import URL as HTTPX2URL, Timeout as HTTPX2Timeout
@@ -1288,13 +1288,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Process a non-streamed response, and prepare a message to return."""
         response = check_json_response(self.model_name, response)
         if error := response.error:
-            failure = response_error(
-                self.model_name, error.code, error.message, error_type=response_error_type(error), in_stream=False
-            )
-            if (failed_usage := self._map_usage(response)).has_values():
-                # The provider billed for the failed response, so carry its usage on the error, like a failed stream.
-                carry_partial_response(failure, ModelResponse(parts=[], usage=failed_usage))
-            raise failure
+            self._raise_response_failure(response, error)
         timestamp = _now_utc()
         items = self._map_output_items(response, model_settings, model_request_parameters, timestamp)
         refusal_text = response_refusal(response)
@@ -1353,6 +1347,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             state=state,
             provider_details=provider_details or None,
         )
+
+    def _raise_response_failure(self, response: responses.Response, error: responses.ResponseError) -> NoReturn:
+        """Raise the error for a failed response, carrying the usage the provider billed for it."""
+        failure = response_error(
+            self.model_name, error.code, error.message, error_type=response_error_type(error), in_stream=False
+        )
+        if (failed_usage := self._map_usage(response)).has_values():
+            # The provider billed for the failed response, so carry its usage on the error, like a failed stream.
+            carry_partial_response(failure, ModelResponse(parts=[], usage=failed_usage))
+        raise failure
 
     def _map_usage(self, response: responses.Response) -> usage.RequestUsage:
         """Map a response's usage.
