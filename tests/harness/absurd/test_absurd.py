@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
@@ -1924,13 +1925,11 @@ def _who_holds(obj: object) -> str:  # pragma: no cover
     """What keeps `obj` alive, as chains of referrers up to three levels deep, for a failure message.
 
     `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
-    (#19288), and doesn't fail when repeated on its own, so the failure says what held it.
+    (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
+    objects that existed before each test (`tests/gc_isolation.py`), which hides them from `gc.get_referrers()`, so
+    they're unfrozen for the walk: the holder may well be one of them.
     """
-    import inspect
-    import sys
-
-    own = sys._getframe()  # pyright: ignore[reportPrivateUsage]
-    skipped: set[int] = {id(own)}
+    skipped: set[int] = set()
     lines: list[str] = []
 
     def describe(ref: object) -> str:
@@ -1949,7 +1948,13 @@ def _who_holds(obj: object) -> str:  # pragma: no cover
                 skipped.add(id(ref))
                 walk(ref, depth - 1, indent + '  ')
 
-    walk(obj, 3, '')
+    gc.unfreeze()
+    try:
+        walk(obj, 3, '')
+    finally:
+        # Frozen again, so teardown's collection doesn't reach earlier tests' garbage. This test's own objects are
+        # frozen with them, which only matters for a test that has already failed.
+        gc.freeze()
     return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
 
 
