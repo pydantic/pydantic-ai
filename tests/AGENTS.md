@@ -340,6 +340,7 @@ To see it locally on Linux, set `GITHUB_STEP_SUMMARY` to a scratch file.
   - A higher-scoped parametrized fixture finishes its old value in the next test's setup, so that test is blamed for it if the value is in no cycle. One in a cycle is reported as described next.
   - An object in a cycle that's still referenced when its test ends, such as one a module-scoped fixture holds, is collected after the last test if it's dropped later. It's reported on stderr as `Leaked by a test, and dropped after it ended`, without failing anything or naming a test. Until then it keeps whatever it holds, so close resources explicitly in higher-scoped fixtures.
   - A leak finalized in an `xfail` test's teardown is reported as `xfail`, not as an error.
+- After that last collection, a `pytest-xdist` worker freezes the whole heap, so that the collections pytest and the interpreter run as it exits don't walk it while the controller waits. An object that only becomes cyclic garbage after that, such as one a `pytest_sessionfinish` hook drops, isn't finalized if it was created earlier.
 
 ## Restarting from any point
 
