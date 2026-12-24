@@ -728,6 +728,8 @@ print(current.text)
 
 _(This example is complete, it can be run "as is")_
 
+A capability that sizes a value to a budget, such as a memory snapshot within a token limit, can count what the framework adds around it with [`frame_overhead()`][pydantic_ai.messages.StatePart.frame_overhead]: the frame and its line breaks below `'operator'` authority, or the `<pyai:context>` element and its sentence at `'operator'`. It measures a full statement, the longest form. To measure it before the value is known, build the part with its key and source and a placeholder value, with a line break in it for a multi-line value.
+
 ### State your own code decides
 
 `authority='operator'` sends the value in the application's voice, as a [changed instruction](../agent.md#appending-instruction-changes) is: a system message where the model supports one mid-conversation. Use it only for values your code decides, never for anything a user or a tool controls:
