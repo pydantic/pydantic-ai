@@ -3397,7 +3397,7 @@ with `native` set to `false`, the chain above runs instead.
 #### In-context compaction
 
 With `in_context` set to `true`, automatic compaction next asks the model running the conversation for the summary
-itself, with harness [`InContextCompaction`](../../../docs/harness/compaction.md): the request is the conversation's
+itself, with harness [`InContextCompaction`](../../../docs/harness/compaction.md#incontextcompaction-the-conversations-model-compacts-in-place): the request is the conversation's
 own history and settings plus one message asking for a record, so on a warm prompt cache only that message and the
 record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping the turn
 being answered. It's cheaper only while the cache is warm, and it ignores `summarization_model`. When the record
