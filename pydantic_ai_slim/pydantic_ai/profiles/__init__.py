@@ -272,7 +272,9 @@ class ModelProfile(TypedDict, total=False):
     its request, and the announcement at the start of the system prompt says the application's blocks carry that
     attribute and that a block after the user's words already applies to the reply to them. A user lookalike's note
     in a request with such a block names it. A `<system>` tag in text from a user, a tool or a file still gets a note
-    when it copies the attribute.
+    when it copies the attribute. In a `UserPromptPart`'s own text, a copied `<system verified>` opener and the
+    `</system>` closers in the same text are also escaped in the outgoing request (the stored history is unchanged):
+    a note alone didn't stop most of these models from following such a copy. Turning the flag off turns this off too.
 
     Set for Claude Sonnet 4.6, Claude Sonnet 5.5, Claude Haiku 5.5, GPT-6.1 Sol, Grok 4.3 through 4.7 (not Grok
     4.20, which measured worse sealed), and Kimi K3 (not K3.1 Pro, which hasn't been measured).
