@@ -46,7 +46,7 @@ with try_import() as imports_successful:
     from mypy_boto3_bedrock_runtime import BedrockRuntimeClient
 
     from pydantic_ai.embeddings.bedrock import BedrockEmbeddingModel
-    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.models.bedrock import BedrockConverseModel, _thread_limiter  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.bedrock import BedrockProvider
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='bedrock not installed')
@@ -553,7 +553,6 @@ async def test_thread_limiter_size(default_threads: int, max_pool_connections: i
     """A dedicated limiter of the pool size exists only when the default limiter is at least 40 and below the pool.
 
     Not a VCR test: it reads the private sizing helper at limiter sizes no recording exercises."""
-    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
 
     client = cast(Any, _MeetingBedrockClient(max_pool_connections, parties=1))
     with _default_thread_tokens(default_threads):
@@ -565,7 +564,6 @@ def test_thread_limiter_is_per_client_and_cached():
     """The same client on one event loop keeps one limiter; a different client gets its own.
 
     Not a VCR test: it reads the private sizing helper, which no recording reaches."""
-    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
 
     first = cast(Any, _MeetingBedrockClient(100, parties=1))
     second = cast(Any, _MeetingBedrockClient(100, parties=1))
@@ -584,7 +582,6 @@ def test_thread_limiter_is_per_event_loop():
     """Each event loop gets its own limiter for the same client.
 
     Not a VCR test: it reads the private sizing helper, which no recording reaches."""
-    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
 
     client = cast(Any, _MeetingBedrockClient(100, parties=1))
     limiters: list[object] = []
@@ -603,7 +600,6 @@ async def test_thread_limiter_created_after_default_is_raised():
 
     Not a VCR test: it reads the private sizing helper, which no recording reaches.
     """
-    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
 
     client = cast(Any, _MeetingBedrockClient(100, parties=1))
     with _default_thread_tokens(10):
