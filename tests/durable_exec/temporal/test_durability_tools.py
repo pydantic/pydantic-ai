@@ -3302,8 +3302,6 @@ async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_wh
         )
     )
     replay = await Replayer(
-        workflows=[EnqueueThenRaiseWorkflow],
-        plugins=[AgentPlugin(enqueue_then_raise_agent)],
-        workflow_runner=UnsandboxedWorkflowRunner(),
+        workflows=[EnqueueThenRaiseWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
     ).replay_workflow(await handle.fetch_history())
     assert replay.replay_failure is None

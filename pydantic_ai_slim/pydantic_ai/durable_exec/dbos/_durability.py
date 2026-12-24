@@ -16,7 +16,7 @@ from weakref import WeakKeyDictionary
 import anyio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
-from dbos._dbos import _get_dbos_instance  # pyright: ignore[reportPrivateUsage]
+from dbos import _dbos as dbos_internals  # pyright: ignore[reportPrivateUsage]
 from dbos._error import (
     DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,
@@ -758,7 +758,8 @@ def _pickles_recorded_errors() -> bool:
 
     A custom serializer, such as DBOS's portable JSON one, records only the error's message, name, code and data.
     """
-    serializer = getattr(_get_dbos_instance(), '_serializer', None)
+    # Read without `_get_dbos_instance()`, which DBOS may drop: a missing instance or serializer means the default.
+    serializer = getattr(getattr(dbos_internals, '_dbos_global_instance', None), '_serializer', None)
     return serializer is None or isinstance(serializer, DefaultSerializer)
 
 

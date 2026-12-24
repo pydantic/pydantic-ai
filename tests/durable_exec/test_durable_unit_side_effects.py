@@ -364,14 +364,15 @@ async def test_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_
     journal: dict[tuple[str, int], object] = {}
     tool_runs: list[str] = []
 
-    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
-        return ModelResponse(parts=[TextPart('looked up')])
+            yield {0: DeltaToolCall(name='look_up', json_args='{}', tool_call_id='call-1')}
+            return
+        yield 'looked up'
 
     def build(*durability: JournalDurability) -> Agent[None, str]:
         agent = Agent(
-            FunctionModel(model),
+            FunctionModel(stream_function=stream_model),
             name='enqueue_then_raise',
             deps_type=type(None),
             capabilities=[Hooks[None](tool_execute_error=_recovered), *durability],
