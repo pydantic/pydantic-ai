@@ -5379,7 +5379,7 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
         ),
         (
             ContentFilterError('blocked'),
-            'Content filtered by ',
+            'Content filtered by function:function::failing_child.',
             'rephrase the prompt',
         ),
         (
