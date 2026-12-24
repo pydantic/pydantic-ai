@@ -3854,7 +3854,7 @@ class _AttachmentPart(DataCapabilityPart, namespace='test_instrumented', name='a
 
 
 @dataclass
-class _Researcher(AbstractCapability[Any]):
+class _Researcher(AbstractCapability[object]):
     """A capability the run has, so the parts recorded under its id keep it."""
 
 
@@ -3863,12 +3863,13 @@ def test_otel_parts_record_their_provenance(include_content: bool):
     """Each part records where it came from, so a reader of `pydantic_ai.all_messages` can rebuild it as it was stored.
 
     The keys are ids, names and flags, so they're recorded without content too, except a state key, which can be a
-    path, a source's author, which can name an agent the model created, and a compaction part's metadata keys. Unit
-    test because it checks each part's OTel rendering, which no provider request carries.
+    path, a source's author, which can name an agent the model created, and a compaction part's provider name and
+    metadata keys, which a client can set. Unit test because it checks each part's OTel rendering, which no provider
+    request carries.
     """
     settings = InstrumentationSettings(include_content=include_content)
 
-    def text(content: str) -> dict[str, Any]:
+    def text(content: str) -> dict[str, str]:
         return {'type': 'text', 'content': content} if include_content else {'type': 'text'}
 
     def author(name: str) -> dict[str, str]:
@@ -3962,15 +3963,22 @@ def test_otel_parts_record_their_provenance(include_content: bool):
         }
     ]
     assert 'SECRET-metadata' not in repr(truncation.otel_message_parts(settings))
-    native = CompactionPart('Summary.', id='c1', provider_name='anthropic')
-    assert native.otel_message_parts(settings) == [
-        {
-            **text('Summary.'),
-            'compaction_kind': 'summary',
-            'compaction_provider_name': 'anthropic',
-            'compaction_has_provider_data': True,
-        }
-    ]
+    # Any of `provider_name`, `id` and `provider_details` alone is provider data.
+    provider = {'compaction_provider_name': 'anthropic'} if include_content else {}
+    for native, recorded in [
+        (CompactionPart('Summary.', id='c1', provider_name='anthropic'), provider),
+        (CompactionPart('Summary.', provider_name='anthropic'), provider),
+        (CompactionPart('Summary.', id='c1'), {}),
+        (CompactionPart('Summary.', provider_details={'encrypted_content': 'x'}), {}),
+    ]:
+        assert native.otel_message_parts(settings) == [
+            {
+                **text('Summary.'),
+                'compaction_kind': 'summary',
+                **recorded,
+                'compaction_has_provider_data': True,
+            }
+        ]
 
 
 async def test_run_span_withholds_the_id_of_a_data_part_from_a_capability_the_run_lacks(capfire: CaptureLogfire):
