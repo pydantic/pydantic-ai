@@ -47,6 +47,7 @@ __all__ = ('HostWorkspaceBackend', 'host_realpath')
 _MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 """Ceiling on the combined stdout and stderr a single command may produce."""
 
+_READ_CHUNK_BYTES = 1024 * 1024
 _OUTPUT_DRAIN_GRACE = 2.0
 """How long to keep reading a command's pipes after the direct child has exited."""
 
@@ -353,7 +354,7 @@ class HostWorkspaceBackend(
     async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
         return await self._read(path, offset, length)
 
-    async def _read(self, path: str, offset: int = 0, length: int = -1) -> bytes:
+    async def _read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         def read() -> bytes:
             self._ensure_alive()
             fd = self._open_for_read(self._path(path))
@@ -365,8 +366,14 @@ class HostWorkspaceBackend(
                 if not stat_module.S_ISREG(mode):
                     raise OSError(f'not a regular file: {path!r}')
                 with open(fd, 'rb', closefd=False) as file:
+                    if length is None:
+                        return file.read()
                     file.seek(offset)
-                    return file.read(length)
+                    data = bytearray()
+                    # `read(n)` reserves `n` bytes up front, so ask for no more than a chunk.
+                    while chunk := file.read(min(_READ_CHUNK_BYTES, length - len(data))):
+                        data += chunk
+                    return bytes(data)
             finally:
                 os.close(fd)
 

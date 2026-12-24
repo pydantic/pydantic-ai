@@ -229,6 +229,8 @@ class SupportsReadRange(Protocol):
     async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
         """Read at most `length` bytes from `offset`, however large the file is or becomes meanwhile.
 
+        `length` can be far larger than the file, so don't reserve that much memory up front.
+
         Return fewer only at the end of the file, and `b''` from an `offset` past it. Errors are as for
         [`SupportsFilesystem.read_bytes`][pydantic_ai.workspaces.SupportsFilesystem.read_bytes].
         `Workspace.read_range` has checked that `offset` isn't negative and `length` is positive.
