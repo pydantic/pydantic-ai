@@ -688,7 +688,7 @@ class Tasks:
         self._row_models: dict[str, str] = {}
         """The model each running task's start row names, so a resumed task never shows an earlier run's."""
         self._failures: dict[tuple[str, str | None, str, str], FailureGroup] = {}
-        """The last row of each classified failure, by conversation, parent task, outcome and reason."""
+        """The row of each classified failure that later ones can still join, by conversation, parent task, outcome and reason."""
         self._failure_lock = anyio.Lock()
         """Held while a failure's rows print, so one arriving meanwhile can join them."""
         self._prompts: dict[str, asyncio.Task[Exception | None]] = {}
@@ -1049,6 +1049,7 @@ class Tasks:
         )
         if row is None or record is None or not isinstance(event, DelegationFinishedEvent) or not event.error_summary:
             return row
+        self._failures = {key: group for key, group in self._failures.items() if group.can_change}
         group = self._failures[_failure_key(record, event)] = FailureGroup(
             row=row.plain,
             reason=error_summary_line(terminal_text(event.error_summary)),

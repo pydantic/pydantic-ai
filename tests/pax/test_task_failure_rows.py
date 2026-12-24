@@ -36,7 +36,8 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.rendering.history import render_history
-from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer
+from pydantic_ai_pax.ui.rendering.rendering import StreamRenderer, render_markdown
+from pydantic_ai_pax.ui.rendering.task_reports import TaskReports
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_tasks import task_texts
@@ -245,7 +246,7 @@ async def test_a_failure_row_that_can_no_longer_change_is_followed_by_a_new_one(
 
 
 def report(
-    task_id: str, *, outcome: DelegationOutcome = 'failed', output: str = 'Out of quota.\nDetails'
+    task_id: str, *, outcome: DelegationOutcome = 'failed', output: str = 'Out of quota.\nDetails: raw'
 ) -> TaskOutputPart:
     return DelegationTask(
         id=task_id * 32,
@@ -262,8 +263,9 @@ async def test_identical_failure_reports_read_together_share_a_row_in_a_resumed_
     console, surface = live_console()
     renderer = StreamRenderer(console, stop_loading=lambda: None, smooth=False)
     messages: list[ModelMessage] = [
-        ModelRequest(parts=[report('1'), report('2')]),
-        ModelRequest(parts=[report('3'), report('4', output='Timed out.')]),
+        ModelRequest(parts=[report('1'), report('4', output='Timed out.')]),
+        ModelRequest(parts=[report('2', output='Out of quota.\nDetails: other'), report('3')]),
+        ModelRequest(parts=[report('a', output='Invalid:\nname'), report('b', output='Invalid:\nage')]),
         ModelResponse(parts=[ToolCallPart('look', {})]),
         ModelRequest(parts=[report('5', output='Timed out.')]),
         ModelRequest(parts=[UserPromptPart('again'), report('6', output='Timed out.')]),
@@ -274,8 +276,31 @@ async def test_identical_failure_reports_read_together_share_a_row_in_a_resumed_
     assert [row for row in transcript_rows(surface) if '·' in row] == [
         '● 3 sub-agents · failed: Out of quota. · ctrl+o to expand',
         '● worker [44444444] · failed: Timed out.',
+        '● worker [aaaaaaaa] · failed: Invalid: name · ctrl+o to expand',
+        '● worker [bbbbbbbb] · failed: Invalid: age · ctrl+o to expand',
         '● worker [55555555] · failed: Timed out.',
         '● worker [66666666] · failed: Timed out.',
         '● worker [77777777] · done: Same',
         '● worker [88888888] · done: Same',
     ]
+
+
+async def test_a_row_the_transcript_dropped_or_printed_is_followed_by_a_new_one() -> None:
+    console, surface = live_console()
+    surface.transcript.max_chars = 110
+    failures = Failures(console)
+    await failures.fail()
+    console.print('x' * 80)
+    await failures.fail()
+    assert transcript_rows(surface)[-1] == '  └ failed: Out of quota. · 1s · /tasks to inspect'
+
+    console, surface = live_console()
+    surface.transcript.max_chars = 110
+    reports = TaskReports()
+    reports.print(console, report('1'), render_markdown=render_markdown)
+    console.print('x' * 80)
+    reports.print(console, report('2'), render_markdown=render_markdown)
+    assert transcript_rows(surface)[-1].startswith('● worker [22222222] · failed: Out of quota.')
+    surface.transcript.mark_printed()
+    reports.print(console, report('3'), render_markdown=render_markdown)
+    assert transcript_rows(surface)[-1].startswith('● worker [33333333] · failed: Out of quota.')

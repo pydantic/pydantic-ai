@@ -44,20 +44,22 @@ class FailureGroup:
         self._block.extend('\n')
         self._block.invalidate()
 
+    @property
+    def can_change(self) -> bool:
+        """Whether the row is shown where a change to it still shows."""
+        return (
+            self._block is not None and self._surface is not None and self._surface.transcript.is_unprinted(self._block)
+        )
+
     def add(self, console: Console, member: str) -> bool:
         """Count another failure in the shown row; `False` when that row can no longer change."""
-        block, surface = self._block, self._surface
-        if (
-            block is None
-            or surface is None
-            or console.file is not surface
-            or not surface.transcript.is_unprinted(block)
-        ):
+        if self._block is None or console.file is not self._surface or not self.can_change:
             return False
         self._members.append(member)
-        block.expanded = partial(self._render, expanded=True)
-        block.invalidate(extra_chars=sum(map(len, self._members)))
-        return True
+        self._block.expanded = partial(self._render, expanded=True)
+        self._block.invalidate(extra_chars=sum(map(len, self._members)))
+        # Growing can take the transcript past its limit, which drops its oldest rows.
+        return self.can_change
 
     def _text(self, *, expanded: bool) -> Text:
         style = theme.color(theme.WARNING)

@@ -66,12 +66,12 @@ class _Report:
     def reason(self) -> str:
         return self.body.partition('\n')[0]
 
-    def same_failure(self, other: _Report) -> bool:
-        return (
-            self.outcome not in ('done', 'cancelled')
-            and bool(self.reason)
-            and (self.outcome, self.reason) == (other.outcome, other.reason)
-        )
+    @property
+    def failure(self) -> tuple[str, str] | None:
+        """What identical failures have in common, less a classified error's raw details; `None` for other reports."""
+        if self.outcome in ('done', 'cancelled') or not self.body:
+            return None
+        return self.outcome, self.body.partition('\nDetails: ')[0]
 
 
 def _dot_role(outcome: str) -> str:
@@ -152,11 +152,12 @@ class TaskReports:
     """
 
     def __init__(self) -> None:
-        self._open: tuple[MarkdownBlock, list[_Report], PromptSurface] | None = None
+        self._open: dict[tuple[str, str], tuple[MarkdownBlock, list[_Report], PromptSurface]] = {}
+        """The rows later reports can still join, by `_Report.failure`."""
 
     def close(self) -> None:
         """Give later reports a row of their own, as once the model replies to the ones shown."""
-        self._open = None
+        self._open.clear()
 
     def print(self, console: Console, part: TaskOutputPart, *, render_markdown: _RenderMarkdown) -> None:
         """Show `part` as a collapsible block on `PromptSurface`, or a summary line otherwise."""
@@ -173,12 +174,14 @@ class TaskReports:
             console.print(_header_line([report], width=console.width, interactive=False, expanded=False))
             console.print()
             return
-        if self._open is not None:
-            block, reports, shown_on = self._open
-            if shown_on is surface and report.same_failure(reports[0]) and surface.transcript.is_unprinted(block):
+        if report.failure is not None and (shared := self._open.get(report.failure)) is not None:
+            block, reports, shown_on = shared
+            if shown_on is surface and surface.transcript.is_unprinted(block):
                 reports.append(report)
                 block.invalidate(extra_chars=sum(len(shown.body) for shown in reports))
-                return
+                # Growing can take the transcript past its limit, which drops its oldest rows.
+                if surface.transcript.is_unprinted(block):
+                    return
         reports = [report]
         render = partial(
             _render_reports, reports=reports, colors=color_system(console), render_markdown=render_markdown
@@ -190,4 +193,5 @@ class TaskReports:
         )
         block.extend('\n')
         block.invalidate(extra_chars=len(body))
-        self._open = (block, reports, surface)
+        if report.failure is not None:
+            self._open[report.failure] = block, reports, surface
