@@ -268,10 +268,10 @@ class MCPServers:
         Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
         capped at the authority the session gives its folder's files (`workspace_authority`), which folder trust sets,
         as for the instruction files Pax reads from the folder and the folders above it, and at `'none'` if the folder
-        no longer resolves to the session's, say after it was replaced by a symlink. A file found in a folder above
-        the session's that has a trust decision of its own, outside a Git repository, is also capped at that
-        folder's (`scope_authority`). Accepting the file with `/mcp trust` lets its servers run; it doesn't raise the
-        ceiling.
+        no longer resolves to the session's, say after it was replaced by a symlink. A file in a folder of another
+        trust scope is also capped at that folder's decision (`scope_authority`): `find_project_file` no longer finds
+        one (#14979), so this only keeps a future source of project files from lending them the session's trust.
+        Accepting the file with `/mcp trust` lets its servers run; it doesn't raise the ceiling.
         """
         if entry.source != 'project' or entry.path is None:
             return 'operator'

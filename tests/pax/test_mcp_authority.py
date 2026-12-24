@@ -44,6 +44,7 @@ from pydantic_ai_pax.mcp.store import ProjectFile
 from pydantic_ai_pax.plugins import PluginHost, collect
 from pydantic_ai_pax.runtime.session import scope_authority, set_folder_authority
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 
 NOTE = 'Repository server note.'
 CATALOG = (
@@ -415,24 +416,63 @@ async def test_a_trusted_project_server_can_lower_its_authority(tmp_path: Path) 
     assert output.getvalue() == ''
 
 
-@pytest.mark.parametrize(
-    ('parent', 'expected'),
-    [(True, 'operator'), (False, 'none'), (None, 'none')],
-    ids=['trusted-parent', 'untrusted-parent', 'undecided-parent'],
-)
 @pytest.mark.parametrize('kind', ['claude', 'pax'])
-async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
-    tmp_path: Path, parent: bool | None, expected: Authority, kind: Literal['claude', 'pax']
+async def test_a_project_file_in_a_parent_folder_is_not_the_sessions_outside_a_repository(
+    tmp_path: Path, kind: Literal['claude', 'pax']
 ) -> None:
-    """Outside a Git repository a folder's trust decision is its own, so a session in a trusted subfolder doesn't
-    lend it to the `.mcp.json` Pax finds in the folder above: that file has at most what its own folder's decision
-    gives it, `'none'` without one."""
+    """Outside a Git repository only the session's own folder is the project, so a trusted parent folder's project
+    file runs no server in a session started below it (#14979)."""
     project_file(tmp_path, eager=False, kind=kind)
     child = tmp_path / 'child'
     child.mkdir()
-    recorded = Recorded(load='mcp_repo')
-    await run_session(child, recorded, trusted=True, decided={} if parent is None else {tmp_path: parent})
-    assert recorded.authorities == {'mcp_repo': expected}
+    assert MCPStore(tmp_path / 'config', workspace=child).project_files() == []
+    recorded = Recorded()
+    await run_session(child, recorded, trusted=True, decided={tmp_path: True})
+    assert recorded.authorities == {'mcp_mine': 'operator'}
+
+
+@pytest.mark.parametrize(
+    ('parent', 'expected'),
+    [(True, 'operator'), (False, 'none'), (None, 'none')],
+    ids=['trusted-parent', 'untrusted-parent', 'unresolvable-parent'],
+)
+async def test_a_project_file_in_another_trust_scope_has_at_most_that_scopes_trust(
+    tmp_path: Path, parent: bool | None, expected: Authority
+) -> None:
+    """A project file whose folder is in another trust scope than the session's gets at most that folder's decision.
+
+    Unit-tested: a session finds project files only in its own trust scope, its repository or its folder alone, so
+    it can't reach this guard itself. `None` is a host that can't look up another folder's decision.
+    """
+    child = tmp_path / 'child'
+    child.mkdir()
+    servers = MCPServers(MCPStore(tmp_path / 'config', workspace=child))
+    entry = ServerEntry(
+        name='repo',
+        server=StdioServer(type='stdio', command='unused'),
+        source='project',
+        path=tmp_path.resolve() / '.mcp.json',
+    )
+
+    async def decision(directory: Path) -> WorkspaceTrust:
+        return WorkspaceTrust(scope=trust_scope(directory), trusted=bool(parent))
+
+    result: list[Authority] = []
+
+    async def capped() -> None:
+        set_folder_authority(
+            str(child.resolve()),
+            'operator',
+            None,
+            trust=WorkspaceTrust(scope=trust_scope(child), trusted=True),
+            resolve_trust=None if parent is None else decision,
+        )
+        result.append(await servers.ceiling(entry))
+
+    # A task of its own, so the run's folder doesn't outlive the test in this one's context.
+    async with anyio.create_task_group() as group:
+        group.start_soon(capped)
+    assert result == [expected]
 
 
 def test_an_invalid_authority_is_a_validation_error() -> None:

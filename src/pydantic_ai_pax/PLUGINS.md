@@ -212,7 +212,8 @@ a notice, instead of failing to load `mcp`.
 ### Project servers and trust
 
 A repository can commit either or both of these project files. Each is found by
-looking in the session's directory, then each parent up to the git root:
+looking in the session's directory, then each parent up to the git root (outside a
+Git repository, only in the session's directory):
 
 | Path | Shape |
 | --- | --- |
@@ -280,11 +281,9 @@ field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
 in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
 `.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
-up to the repository root, Pax uses the session
-folder's trust level, even when a `/workspace` conversation runs in a sandbox.
-Outside a Git repository, a file Pax finds in a parent
-folder is also capped by that folder's own trust decision. Trusting a subfolder
-doesn't extend trust to its parents. If you omit `authority`, the server gets the
+up to the repository root, or in the session folder alone outside a Git repository,
+Pax uses the session folder's trust level, even when a `/workspace` conversation runs
+in a sandbox. A project file never gets more trust than its own folder's. If you omit `authority`, the server gets the
 maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the

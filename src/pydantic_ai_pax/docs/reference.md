@@ -786,7 +786,8 @@ directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. When both `.pax/settings.json` and
 `.clai/settings.json` exist in the same folder, `.pax/settings.json` wins and
 `.clai/settings.json` is ignored rather than merged. Nothing is loaded from above the
-repository.
+repository. Outside a Git repository, only the launch directory is checked, so a file in a
+parent folder such as your home directory doesn't apply.
 
 ```json
 {
