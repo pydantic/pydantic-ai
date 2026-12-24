@@ -15,18 +15,10 @@ from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness import HarnessDeprecationWarning
-from pydantic_ai_harness.peers import (
-    InMemoryPeerNetwork,
-    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
-    Peers,
-    PeerSender,
-    SqlitePeerNetwork,
-    read_peer_message,
-)
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers, PeerSender, SqlitePeerNetwork, read_peer_message
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
-    LEGACY_WRAPPER_NOUNS,
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
@@ -170,6 +162,43 @@ async def test_control_flow_suspension_preserves_inbox_claim_while_terminal_erro
     assert next_batch.claim_token is not None
     assert [m.text for m in next_batch.messages] == ['held']
     await err_net.endpoint('bob').release('next-run', claim_token=next_batch.claim_token)
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_copy_loaded_mid_run_keeps_its_claim_through_an_eviction() -> None:
+    """`on_deactivate` leaves a mid-run copy's claim held when the engine evicts the run by cancelling it.
+
+    Core doesn't deactivate on an engine's suspension error, but it does on the `CancelledError` an engine that
+    doesn't keep tasks across waits evicts a run with, which `Peers` can't tell from a terminal cancellation.
+    """
+    net = InMemoryPeerNetwork()
+    await net.deliver(sender=PeerSender(id='a', handle='a'), recipient='bob', text='held', idempotency_key='k1')
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if not any(isinstance(message, ModelResponse) for message in messages):
+            yield {0: DeltaToolCall(name='load_capability', json_args='{"id":"peers"}', tool_call_id='load')}
+            return
+        # The request after the load claimed the mailbox before reaching the model.
+        started.set()
+        await never.wait()
+        yield 'unreachable'  # pragma: no cover
+
+    # Receive-only, as the eviction test below: the claim is what's under test.
+    peers = Peers(net, address='bob', tools=(), defer_loading=True, description='Receive messages.')
+    agent = Agent(
+        FunctionModel(stream_function=stream), name='bob', capabilities=[peers, _HatchetLikeEvictingDurability()]
+    )
+    task = asyncio.create_task(agent.run('go', run_id='run-evicted'))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    blocked = await net.endpoint('bob').take('other-run', read_key='1')
+    assert list(blocked.messages) == [] and blocked.claim_token is None
+    assert [m.text for m in await net.list_pending('bob')] == ['held']
 
 
 async def _cancel_mid_request(
@@ -351,38 +380,8 @@ async def test_suspended_claim_exceeding_claim_ttl_fences_resumed_worker(
     assert await net.list_pending('bob') == []
 
 
-async def test_legacy_connection_refuses_durable_execution() -> None:
-    net = InMemoryPeerNetwork()
-    with pytest.warns(HarnessDeprecationWarning):
-        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
-        conn = net.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
-        legacy_cap = Peers(conn, inbox=inbox)  # pyright: ignore[reportDeprecated]
-    with pytest.raises(UserError, match='Deprecated `PeerConnection`/`PeerInbox` is not supported under durable'):
-        Agent(
-            FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('ok')])),
-            name='alice',
-            capabilities=[legacy_cap, RecordingDurability()],
-        )
-
-
 @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
-def test_legacy_durable_wrappers_refuse_legacy_connection_and_accept_network(wrapper: LegacyDurableWrapper) -> None:
-    net = InMemoryPeerNetwork()
-    with pytest.warns(HarnessDeprecationWarning):
-        inbox = LocalPeerInbox()  # pyright: ignore[reportDeprecated]
-        conn = net.join(handle='alice', inbox=inbox)  # pyright: ignore[reportDeprecated]
-        legacy_cap = Peers(conn, inbox=inbox)  # pyright: ignore[reportDeprecated]
-    legacy_agent = Agent(TestModel(), name=f'peers_legacy_{wrapper}', capabilities=[legacy_cap])
-    engine, _, _ = LEGACY_WRAPPER_NOUNS[wrapper]
-    with pytest.raises(
-        UserError,
-        match=(
-            f'`Peers` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
-            'wrap an agent that uses it: Deprecated `PeerConnection`/`PeerInbox` is not supported under durable'
-        ),
-    ):
-        wrap_in_legacy_durable_agent(wrapper, legacy_agent)
-
+def test_legacy_durable_wrappers_accept_a_peer_network(wrapper: LegacyDurableWrapper) -> None:
     network_agent = Agent(
         TestModel(), name=f'peers_network_{wrapper}_{uuid.uuid4().hex}', capabilities=[Peers(InMemoryPeerNetwork())]
     )
@@ -424,6 +423,7 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 
     dbos_db = tmp_path / 'dbos.sqlite'
     peers_db = tmp_path / 'peers.sqlite'
@@ -452,8 +452,7 @@ async def test_peers_with_dbos_durability_multi_tenant(tmp_path: Path) -> None:
         return _peer_texts(res.all_messages())
 
     cfg: DBOSConfig = {'name': 'test_peers_dbos', 'system_database_url': f'sqlite:///{dbos_db}'}
-    DBOS(config=cfg)
-    DBOS.launch()
+    launch_dbos(cfg)
     try:
         with SetWorkflowID(f'wf-peers-acme-{uuid.uuid4().hex}'):
             r1 = await run_tenant('acme', 'c1')

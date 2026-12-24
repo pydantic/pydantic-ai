@@ -205,7 +205,9 @@ out of the catalog, the instructions and every tool definition, but:
   user's `SKILL.md`. A conversation lists a skill once, again when its listing
   changes, and again after a compaction drops it.
 - `load_skill` adds the skill's instructions to the conversation right after its
-  result, framed the same way, rather than returning them as tool output.
+  result, framed the same way, rather than returning them as tool output. A
+  compaction keeps the latest copy of each loaded skill's instructions, as it
+  keeps a skill loaded with `load_capability`.
 
 Realtime sessions don't call `before_model_request`, so they warn instead of
 adding these listings to the conversation. The model can still call `list_skills`.

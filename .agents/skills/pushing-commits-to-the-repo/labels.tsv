@@ -131,6 +131,7 @@ p:2-high	Signal 7-8: plan for this week.
 p:3-mid	Signal 4-6: normal backlog.
 p:4-low	Signal 0-3: low, probably unplanned.
 package upgrades
+parked:needs-new-approach	A fix PR was closed after repeated regressions; the issue lists constraints a new approach must meet
 parked:no-user-report	Real, found by the team, fix scoped or ready; held until a user reports it
 partner: Vstorm
 performance

@@ -103,7 +103,6 @@ from pydantic_ai_harness._monty_exec import (
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
 from pydantic_ai_harness._mount_guard import requires_read_only_mounts
-from pydantic_ai_harness._warn import renamed_selector
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -936,7 +935,9 @@ class RunCodeExecution:
     nested_returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
     # Nested `ToolReturn.content` never enters the sandbox; it reaches the model on the `run_code` return.
     # Each call reserves its slot when it starts, so concurrent calls keep call order, as core does.
-    user_content: dict[str, NestedCallSegment | None] = field(default_factory=dict[str, NestedCallSegment | None])
+    user_content: dict[str, tuple[NestedCallSegment, ...] | None] = field(
+        default_factory=dict[str, tuple[NestedCallSegment, ...] | None]
+    )
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
     nested_errors: dict[str, Exception] = field(default_factory=dict[str, Exception])
@@ -1041,7 +1042,9 @@ class RunCodeExecution:
 
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment is not None])
+            content=NestedCallContent(
+                [segment for segments in self.user_content.values() for segment in segments or ()]
+            )
             or None,
             metadata={
                 'code_mode': True,
@@ -1300,9 +1303,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     )
     """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`."""
 
-    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
-    """Deprecated: renamed to `tools`."""
-
     dynamic_catalog: bool = False
     """Move the sandboxed-tool catalog out of `run_code.description` and into instructions.
 
@@ -1311,7 +1311,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     When `True`, the description keeps only the static base prose and the catalog is
     surfaced as a dynamic [`InstructionPart`][pydantic_ai.messages.InstructionPart] via
     [`get_instructions`][pydantic_ai_harness.code_mode.CodeModeToolset.get_instructions],
-    with the id `toolset:code_mode:catalog` and `on_change='append'`, so a change to it is
+    with the id `toolset:code_mode:catalog` (or `toolset:<id>:catalog` when `capability` is a
+    `CodeMode` with another `id`) and `on_change='append'`, so a change to it is
     appended to the conversation instead of rewriting the instructions. Deferred tools the
     selector sandboxes are then kept off the wire until they're revealed, and from then on are
     callable only inside `run_code`, so a discovery doesn't change the request's tools either.
@@ -1336,7 +1337,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     """The run's `CodeMode` instance, when this toolset was built by one.
 
     `run_code` is attributed to it the way a capability's own toolset tools are, so capability
-    events emitted from inside the sandbox dispatch carry the right owner.
+    events emitted from inside the sandbox dispatch carry the right owner. Its `id`, when set, also
+    keys the catalog block (see [`id`][pydantic_ai_harness.code_mode.CodeModeToolset.id]).
     """
 
     speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
@@ -1366,10 +1368,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     _host_modules_note: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_selector = (
-            renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
-            None,
-        )
         modules = self.external_modules or {}
         check_external_modules(modules)
         self._module_functions = module_functions(modules)
@@ -1377,8 +1375,15 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     @property
     def id(self) -> str | None:
-        """`'code_mode'` with `dynamic_catalog`, which qualifies the catalog block into `toolset:code_mode:catalog`, else `None`."""
-        return _CODE_MODE_TOOLSET_ID if self.dynamic_catalog else None
+        """The id that qualifies the catalog block with `dynamic_catalog`, else `None`.
+
+        `'code_mode'`, so the block is `toolset:code_mode:catalog`, unless `capability` has an `id` of its
+        own, as a second `CodeMode` on the agent needs: then that `id`, so the two catalogs don't collide.
+        """
+        if not self.dynamic_catalog:
+            return None
+        capability_id = None if self.capability is None else self.capability.id
+        return capability_id or _CODE_MODE_TOOLSET_ID
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Return a fresh toolset instance with isolated REPL state for this agent run."""
@@ -1481,7 +1486,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Surface the tool catalog as a dynamic instruction when `dynamic_catalog` is set.
 
         The catalog is stashed by `get_tools` earlier in the same step. It's named `'catalog'`,
-        which this toolset's id qualifies into `toolset:code_mode:catalog`, and uses
+        which this toolset's id qualifies into `toolset:code_mode:catalog` by default, and uses
         `on_change='append'`, so a discovery appends the updated catalog to the message history
         instead of rewriting the instructions. It's returned even while empty, which renders as
         nothing, so the run's first instructions already hold it and the first function to appear

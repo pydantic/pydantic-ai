@@ -13,7 +13,7 @@ import queue
 import re
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
@@ -43,6 +43,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
@@ -276,6 +277,7 @@ class App:
     run_after_run_failing: Standalone[Prompt, dict[str, str]]
     unserializable: Scenario
     late_stream_failure: Scenario
+    fallback: Scenario
     retrying: Scenario
     cancelling: StreamScenario
     parallel: StreamScenario
@@ -394,6 +396,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         run_after_run_failing=run_after_run_failing,
         unserializable=_build_unserializable(hatchet),
         late_stream_failure=_build_late_stream_failure(hatchet),
+        fallback=_build_fallback(hatchet),
         retrying=_build_retrying(hatchet),
         cancelling=_build_cancelling(hatchet),
         parallel=_build_parallel(hatchet),
@@ -423,6 +426,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *after_run_durability.workflows,
         *app.unserializable.workflows,
         *app.late_stream_failure.workflows,
+        *app.fallback.workflows,
         *app.retrying.workflows,
         *app.cancelling.workflows,
         *app.parallel.workflows,
@@ -539,6 +543,50 @@ def _build_late_stream_failure(hatchet: Hatchet) -> Scenario:
         return {'output': output, 'requests': usage.requests, 'output_tokens': usage.output_tokens}
 
     return Scenario(run=run, calls=backup_streamed, workflows=[run, *durability.workflows])
+
+
+def _build_fallback(hatchet: Hatchet) -> Scenario:
+    """A model that always fails, with a `ModelFallback` to a backup model that calls a tool, then answers.
+
+    The backup's first response records the primary's failed attempt, and the next model request task's input carries
+    it in the message history.
+    """
+    calls: list[str] = []
+
+    def unavailable(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('primary')
+        raise ModelHTTPError(status_code=503, model_name='primary', body='unavailable')
+
+    def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('backup')
+        if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('look_up', {})])
+
+    durability = HatchetDurability[Any](hatchet, models={'backup': FunctionModel(backup, model_name='backup')})
+    agent = Agent(
+        FunctionModel(unavailable, model_name='primary'),
+        name='fallback',
+        capabilities=[ModelFallback('backup'), durability],
+    )
+
+    @agent.tool_plain
+    async def look_up() -> str:
+        calls.append('look_up')
+        return 'found'
+
+    @hatchet.durable_task(name='pydantic_ai_test_fallback', input_validator=Prompt, idempotency=one_run_per_prompt())
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        result = await agent.run(input.prompt)
+        failed_attempts = [
+            (attempt.model_name, attempt.timestamp.isoformat(), attempt.duration.total_seconds())
+            for message in result.all_messages()
+            if isinstance(message, ModelResponse)
+            for attempt in message.failed_attempts or []
+        ]
+        return {'output': result.output, 'failed_attempts': failed_attempts}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
 
 
 def _build_retrying(hatchet: Hatchet) -> Scenario:
@@ -1459,6 +1507,37 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
 
     assert replayed == first
     assert (app.calls.model_requests, app.calls.tools) == (requests, tools)
+
+
+async def test_fallback_run_recovers_with_its_failed_attempts(app: App):
+    """A run that fell back from a failing model replays the failed attempts as they were recorded.
+
+    Each failed attempt keeps the timing its model request task measured, so the next model request task gets the
+    same input on replay, rather than one with the attempt timed again, which Hatchet rejects as nondeterministic.
+    Not a VCR test: it pins what Hatchet records and replays; the models are `FunctionModel`s.
+    """
+    scenario = app.fallback
+    ref = await _trigger(scenario)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert first['output'] == 'done'
+    # The primary failed for each of the two model requests, and the backup answered both.
+    assert [model_name for model_name, _, _ in first['failed_attempts']] == ['primary', 'primary']
+    assert scenario.calls == ['primary', 'backup', 'look_up', 'primary', 'backup']
+
+    details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await durable_event_log(app.hatchet, task_run.external_id)
+    # Branch from after the last task, so the durable task runs again and replays every one.
+    after_last = max(entry.node_id for entry in log) + 1
+    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
+
+    assert outputs['pydantic_ai_test_fallback'] == first
+    # Every model request and tool call was replayed, not run again.
+    assert scenario.calls == ['primary', 'backup', 'look_up', 'primary', 'backup']
 
 
 async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
@@ -2704,6 +2783,28 @@ def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutpu
     assert rebuilt is not None
     assert streamed_before_failing(rebuilt) == streamed
     assert resolved_output_mode(rebuilt) == output_mode
+
+
+def test_model_error_keeps_its_attempt_timing():
+    """A model error crosses the task with the timing of the request it ended, which the run records on the attempt.
+
+    A unit test: `test_fallback_run_recovers_with_its_failed_attempts` shows a replay needs it, and an error a task
+    encoded before the timing was carried, which no run of this version can produce, still rebuilds without it.
+    """
+    timing = AttemptTiming(datetime(2026, 12, 23, 12, 0, tzinfo=UTC), timedelta(milliseconds=250))
+    error = ModelHTTPError(status_code=503, model_name='primary', body='unavailable')
+    mark_attempt_timing(error, timing)
+    message = _model_error_message(error)
+    rebuilt = _rebuild_error(TaskRunError(message, 'NonRetryableError', '', None))
+    assert rebuilt is not None
+    assert attempt_timing(rebuilt) == timing
+
+    prefix, _, encoded = message.partition(':')
+    payload = json.loads(encoded)
+    del payload['payload']['attempt_timing']
+    older = _rebuild_error(TaskRunError(f'{prefix}:{json.dumps(payload)}', 'NonRetryableError', '', None))
+    assert isinstance(older, ModelHTTPError)
+    assert attempt_timing(older) is None
 
 
 def test_operation_unknown_to_this_version_has_no_summary_metadata():

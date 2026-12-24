@@ -4,6 +4,7 @@ import ast
 import asyncio
 import dataclasses
 import importlib.util
+import inspect
 import json
 import logging
 import mimetypes
@@ -13,7 +14,7 @@ import secrets
 import sys
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -24,6 +25,7 @@ from time import monotonic
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast, overload
 
+import anyio.pytest_plugin as _anyio_pytest_plugin
 import httpx
 import httpx2
 import pydantic_core
@@ -43,7 +45,6 @@ from pydantic_ai import (
     BinaryContent,
     BinaryImage,
     DeferredToolRequests,
-    DeprecatedModelWarning,
     Embedder,
     ImageGenerator,
     Transcriber,
@@ -84,12 +85,25 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 
-from . import cassette_hooks, cost_guards, gc_isolation, io_reinit_probe, span_schema
+from . import (
+    cassette_hooks,
+    cost_guards,
+    gc_isolation,
+    import_writer_probe,
+    io_reinit_probe,
+    main_module_guard,
+    session_telemetry,
+    span_schema,
+)
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
 from ._timeouts import READINESS_WAIT_TIMEOUT
 from .cassette_utils import check_cache_prefix_stability
-from .function_model_prefix import RequestRecorder, check_function_model_prefix_stability, patch_models
+from .function_model_prefix import (
+    check_function_model_prefix_stability,
+    install_session_recorder,
+    record_requests,
+)
 
 # `logfire` builds its JSON schema lookup table on first use with a lazy `import pandas`
 # (`logfire/_internal/json_schema.py`), and importing pandas reads timezone data from disk. When
@@ -124,9 +138,17 @@ T = TypeVar('T')
 # the `--package` matrix cells for other members do not do.
 collect_ignore = [
     directory
-    for directory, package in (('harness', 'pydantic_ai_harness'), ('pax', 'pydantic_ai_pax'))
+    for directory, package in (
+        ('harness', 'pydantic_ai_harness'),
+        ('pax', 'pydantic_ai_pax'),
+        ('test_examples.py', 'pydantic_ai_examples'),
+    )
     if importlib.util.find_spec(package) is None
 ]
+if not (Path(__file__).parent / 'ui_roundtrip' / 'node_modules').is_dir() and not os.environ.get(
+    'UI_ROUNDTRIP_REQUIRED'
+):  # pragma: no branch
+    collect_ignore.append('ui_roundtrip')
 
 __all__ = (
     'IsDatetime',
@@ -154,11 +176,20 @@ pydantic_ai.models.ALLOW_MODEL_REQUESTS = False
 _test_started_at = monotonic()
 """When the running test's setup began, as a `monotonic()` reading. `IsNow` allows for the time since then."""
 
+_session_event_loop: asyncio.AbstractEventLoop | None = None
+"""Session event loop from `event_loop`; re-installed before each test after anyio's runner clears it."""
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup() -> None:
     global _test_started_at
     _test_started_at = monotonic()
+    # AnyIO's asyncio `TestRunner` closes its `asyncio.Runner` when the last async lease ends, which
+    # calls `asyncio.set_event_loop(None)` and wipes the session loop for subsequent plain sync tests.
+    if (
+        _session_event_loop is not None and _anyio_pytest_plugin._current_runner is None  # pyright: ignore[reportPrivateUsage]
+    ):
+        asyncio.set_event_loop(_session_event_loop)
 
 
 os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
@@ -167,12 +198,37 @@ os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
 # for a missing module is a broken install: fail it instead.
 os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
+_SHARD_IGNORED_KEY = pytest.StashKey[frozenset[Path]]()
+
+
+def _load_shard_ignored_paths(rootpath: Path, ignore_file: str | None) -> frozenset[Path]:
+    if not ignore_file:
+        return frozenset()
+    lines = Path(ignore_file).read_text(encoding='utf-8').splitlines()
+    return frozenset(Path(os.path.abspath(rootpath / stripped)) for line in lines if (stripped := line.strip()))
+
+
+def _configure_shard_ignore(config: pytest.Config) -> None:
+    config.stash[_SHARD_IGNORED_KEY] = _load_shard_ignored_paths(
+        config.rootpath, config.getoption('--shard-ignore-file')
+    )
+
+
+def _configure_deprecated_model_warning_filters(config: pytest.Config) -> None:
+    for line in deprecated_model_warning_filters(config.getoption('record_mode', default=None)):
+        config.addinivalue_line('filterwarnings', line)
+
 
 def pytest_configure(config: pytest.Config) -> None:
+    _configure_shard_ignore(config)
+    _configure_deprecated_model_warning_filters(config)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
+    config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
+    config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
+    config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -186,6 +242,14 @@ def pytest_configure(config: pytest.Config) -> None:
         'realtime_ws_unsent_heartbeat(reason): a replay may end before its final recorded `pong` or idle-audio frame '
         'goes out; reason required',
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Ignore other shards' modules in O(1) instead of pytest's per-file O(N) `--ignore` scan."""
+    if collection_path in config.stash[_SHARD_IGNORED_KEY]:
+        return True
+    return None
 
 
 @pytest.hookimpl(trylast=True)
@@ -234,6 +298,7 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.util.types import AttributeValue
     from pluggy import Result
+    from pytest_examples import EvalExample
 
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.xai import XaiProvider
@@ -1076,10 +1141,15 @@ def instrumented() -> Instrumented:
 
 @pytest.fixture(scope='session', autouse=True)
 def event_loop() -> Iterator[None]:
+    global _session_event_loop
     new_loop = asyncio.new_event_loop()
+    _session_event_loop = new_loop
     asyncio.set_event_loop(new_loop)
-    yield
-    new_loop.close()
+    try:
+        yield
+    finally:
+        _session_event_loop = None
+        new_loop.close()
 
 
 class UndrivableEventLoop(asyncio.AbstractEventLoop):
@@ -1267,27 +1337,25 @@ DEPRECATED_MODELS_IN_RECORDINGS: tuple[str, ...] = (
 """Models the suite's recordings and mocks use, which their providers have since deprecated.
 
 Grouped by the provider's announcement, each group with its retirement date and the issue tracking the move of its
-tests to a current model. See `ignore_deprecated_models_in_recordings`.
+tests to a current model. See `deprecated_model_warning_filters`.
 """
 
 
-def ignore_deprecated_models_in_recordings(record_mode: str | None) -> None:
-    """Ignore the deprecation warnings for `DEPRECATED_MODELS_IN_RECORDINGS`, unless the run records cassettes.
+def deprecated_model_warning_filters(record_mode: str | None) -> tuple[str, ...]:
+    """Pytest `filterwarnings` lines that ignore deprecation warnings for `DEPRECATED_MODELS_IN_RECORDINGS` during playback.
 
     Replaying an existing recording against one of these models is fine, but recording a new one must fail, so a test
     moves to a current model before it's re-recorded. That covers Pydantic AI's `DeprecatedModelWarning` and the
     `anthropic` SDK's own `DeprecationWarning` for the models in its table, which pytest shows.
     """
     if record_mode not in (None, 'none'):
-        return
-    model_ids = '|'.join(map(re.escape, DEPRECATED_MODELS_IN_RECORDINGS))
-    warnings.filterwarnings('ignore', f"Model '[^']*:(?:{model_ids})' is deprecated", DeprecatedModelWarning)
-    warnings.filterwarnings('ignore', f"The model '(?:{model_ids})' is deprecated", DeprecationWarning)
-
-
-@pytest.fixture(autouse=True)
-def replay_deprecated_models(request: pytest.FixtureRequest) -> None:
-    ignore_deprecated_models_in_recordings(request.config.getoption('record_mode'))
+        return ()
+    # Escape `:` so neither the separator nor model IDs containing colons split pytest's colon-delimited `filterwarnings` lines.
+    joined = '|'.join(re.escape(model_id).replace(':', r'\x3a') for model_id in DEPRECATED_MODELS_IN_RECORDINGS)
+    return (
+        f"ignore:Model '[^']*\\x3a({joined})' is deprecated:pydantic_ai.DeprecatedModelWarning",
+        f"ignore:The model '({joined})' is deprecated:DeprecationWarning",
+    )
 
 
 def drop_root_log_handlers_on_closed_streams() -> None:
@@ -1307,6 +1375,17 @@ def drop_root_log_handlers_on_closed_streams() -> None:
 def no_root_log_handlers_on_closed_streams() -> Iterator[None]:
     yield
     drop_root_log_handlers_on_closed_streams()
+
+
+@pytest.fixture
+def eval_example(eval_example: EvalExample, monkeypatch: pytest.MonkeyPatch) -> EvalExample:
+    """pytest-examples' `eval_example`, with `sys.modules['__main__']` put back once the test ends.
+
+    Running an example installs it as a `__main__` module built from a spec named `__main__` and leaves it there, which
+    from Python 3.14 changes the program name argparse prints in every later test in the worker (#19805).
+    """
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    return eval_example
 
 
 @pytest.fixture
@@ -1337,13 +1416,29 @@ try:
     from opentelemetry import context as otel_context
     from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-    logfire.DEFAULT_LOGFIRE_INSTANCE.config.ignore_no_config = True
+    _logfire_config = logfire.DEFAULT_LOGFIRE_INSTANCE.config
+    _logfire_config.ignore_no_config = True
+    _last_shutdown_logfire_state: tuple[object, ...] | None = None
 
     _httpx_instrumentor = HTTPXClientInstrumentor()
 
+    def _logfire_provider_state() -> tuple[object, ...]:
+        return (
+            _logfire_config._tracer_provider.provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._logger_provider.provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._meter_provider.provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._variable_provider,  # pyright: ignore[reportPrivateUsage]
+            _logfire_config._otlp_forwarding,  # pyright: ignore[reportPrivateUsage]
+        )
+
     @pytest.fixture(autouse=True)
     def fresh_logfire():
-        logfire.shutdown(flush=False)
+        global _last_shutdown_logfire_state
+        if _logfire_config._initialized:  # pyright: ignore[reportPrivateUsage]
+            state = _logfire_provider_state()
+            if state != _last_shutdown_logfire_state:
+                logfire.shutdown(flush=False)
+                _last_shutdown_logfire_state = state
         # `test_examples.py` runs doc snippets that call the process-global `logfire.instrument_httpx()`,
         # which patches httpx via OTel and is never torn down. Reset it so it can't leak request spans
         # into other tests sharing the xdist worker (e.g. stray `POST` spans in `tests/durable_exec/temporal` snapshots).
@@ -1354,14 +1449,18 @@ try:
         # later test in the worker. A leaked *non-sampled* span is the nasty case: parent-based
         # sampling then marks all descendant spans unsampled and exporters silently drop them
         # (seen as `context_subtree()` returning an empty tree in `tests/evals/test_otel.py`).
-        # The detach below resets the context to its pre-test snapshot, so no leaked `attach`
-        # outlives its test. (The clean context itself only shields sync test bodies: async bodies
-        # run in anyio's runner task, whose context is copied before this fixture attaches.)
-        token = otel_context.attach(otel_context.Context())
+        # Skip `attach`/`detach` on the common empty-to-empty path while still shielding and resetting
+        # whenever a pre-existing or leaked context is present. Note that attaching a fresh context
+        # here only shields sync test bodies: async bodies run in `anyio`'s runner task, whose
+        # context was copied before this fixture attaches.
+        token = otel_context.attach(otel_context.Context()) if otel_context.get_current() else None
         try:
             yield
         finally:
-            otel_context.detach(token)
+            if token is not None:
+                otel_context.detach(token)
+            elif otel_context.get_current():
+                otel_context.attach(otel_context.Context())
 
 except ImportError:
     pass
@@ -1383,7 +1482,6 @@ def prefect_test_server() -> Iterator[None]:
         PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED,
         temporary_settings,
     )
-    from prefect.testing.utilities import prefect_test_harness
 
     # The task-run recorder is a background writer against the same sqlite file the flows write to.
     # Prefect PRAGMAs a 60s `busy_timeout` onto every connection, and under CI contention the
@@ -1408,8 +1506,49 @@ def prefect_test_server() -> Iterator[None]:
         # for the 15-25s uvicorn takes to bind it. A server another worker starts meanwhile, such as a
         # Temporal dev server, can be handed it and answer the harness's health check, failing its setup.
         monkeypatch.setattr(prefect.testing.utilities, '_find_available_port', reserve_loopback_port)
-        with prefect_test_harness(server_startup_timeout=120):
+        with _started_prefect_harness():
             yield
+
+
+_PREFECT_HARNESS_ATTEMPTS = 3
+
+
+@contextmanager
+def _started_prefect_harness() -> Generator[None]:
+    """`prefect_test_harness`, started again on a new port when its server exited before it could serve.
+
+    `reserve_loopback_port` keeps the harness's port from another `bind(0)`, but a server that binds it explicitly
+    with `SO_REUSEADDR`, as uvicorn and Go's `net.Listen` do, can still take it before uvicorn binds it. uvicorn then
+    exits on the bind error, and the harness polls the other server until its startup timeout, failing every Prefect
+    test in the worker (#19810). A server process still running when the harness gives up is slow, not displaced,
+    so that failure is raised as it is.
+    """
+    from prefect.server.api.server import SubprocessASGIServer
+    from prefect.testing.utilities import prefect_test_harness
+
+    instances = SubprocessASGIServer._instances  # pyright: ignore[reportPrivateUsage]
+    default_server = instances.get(None)
+    with ExitStack() as stack:
+        # The last attempt either breaks or raises, so the loop never runs out.
+        for attempt in range(1, _PREFECT_HARNESS_ATTEMPTS + 1):  # pragma: no branch
+            try:
+                stack.enter_context(prefect_test_harness(server_startup_timeout=120))
+            except Exception:
+                server = instances.get(None)
+                process = None if server is None or server is default_server else server.server_process
+                if process is None or process.poll() is None or attempt == _PREFECT_HARNESS_ATTEMPTS:
+                    raise
+                assert server is not None
+                server.stop()
+                # The harness registers its server as the default before starting it, and only restores the previous
+                # default once its body ends, which a failed start never reaches.
+                if default_server is None:
+                    instances.pop(None, None)
+                else:
+                    instances[None] = default_server
+            else:
+                break
+        yield
 
 
 def raise_if_exception(e: Any) -> None:
@@ -1441,6 +1580,11 @@ def pytest_addoption(parser: Any) -> None:
         '--strict-vcr-cassette-usage',
         action='store_true',
         help='Fail when a loaded VCR cassette has no interactions played, not only when playback leaves a stale tail.',
+    )
+    parser.addoption(
+        '--shard-ignore-file',
+        default=None,
+        help='Path to a newline-delimited list of repo-relative paths to ignore during sharded collection.',
     )
 
 
@@ -1511,18 +1655,31 @@ def fail_cache_prefix_violations(request: pytest.FixtureRequest, vcr: Cassette |
     check_cache_prefix_stability(request.node, vcr)
 
 
-@pytest.fixture(autouse=True)
-def fail_function_model_prefix_violations(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[None]:
-    """Check the prompt-cache prefix of `FunctionModel` and `TestModel` conversations, which no cassette records."""
-    if request.node.get_closest_marker('benchmark') is not None:
-        # Recording copies every request inside the code a benchmark measures.
+@pytest.fixture(scope='session', autouse=True)
+def _install_function_model_recorder(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Patch `FunctionModel`, `TestModel`, and `ReplayModel` once per worker session."""
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false' or all(
+        item.get_closest_marker('benchmark') is not None for item in request.session.items
+    ):
         yield
         return
-    recorder = RequestRecorder()
-    patch_models(monkeypatch, recorder)
-    yield
+    with install_session_recorder():
+        yield
+
+
+@pytest.fixture(autouse=True)
+def fail_function_model_prefix_violations(
+    request: pytest.FixtureRequest, _install_function_model_recorder: None
+) -> Iterator[None]:
+    """Check the prompt-cache prefix of `FunctionModel` and `TestModel` conversations, which no cassette records."""
+    if os.getenv('FUNCTION_MODEL_PREFIX_CHECK') == 'false' or request.node.get_closest_marker('benchmark') is not None:
+        # Recording copies every request inside the code a benchmark measures, and redundant CI legs skip repeating it.
+        yield
+        return
+    with record_requests() as recorder:
+        yield
+    if not recorder.requests:
+        return
     setup_report = getattr(request.node, 'rep_setup', None)
     call_report = getattr(request.node, 'rep_call', None)
     if any(
@@ -1667,62 +1824,134 @@ async def request_capture(anyio_backend: str) -> AsyncIterator[RequestCapture]:
 
 _HttpClient: TypeAlias = 'httpx.AsyncClient | httpx2.AsyncClient'
 _HttpClientCache: TypeAlias = 'dict[tuple[str, str], _HttpClient]'
+_ORIGINAL_HTTPX_FACTORY = pydantic_ai.models.create_async_http_client
+_ORIGINAL_HTTPX2_FACTORY = pydantic_ai._http.create_async_httpx2_client
+_active_httpx_cache: _HttpClientCache | None = None
 
 
-@pytest.fixture(autouse=True)
-def track_httpx_clients(monkeypatch: pytest.MonkeyPatch) -> Iterator[_HttpClientCache]:
-    """Monkeypatch the HTTP client factories in all loaded modules and track created clients.
+def _make_httpx_dispatcher(
+    family: str, factory: Callable[..., _HttpClient], expected: type[_HttpClient]
+) -> Callable[..., _HttpClient]:
+    def dispatch(**kwargs: Any) -> _HttpClient:
+        cache = _active_httpx_cache
+        if cache is None:  # pragma: lax no cover
+            return factory(**kwargs)
+        # `repr`, because `Timeout` and `Limits` arguments compare by value but aren't hashable.
+        key = (family, repr(sorted(kwargs.items())))
+        if key not in cache or cache[key].is_closed:
+            cache[key] = factory(**kwargs)
+        client = cache[key]
+        assert isinstance(client, expected)
+        return client
 
-    Within a single test, calls with the same arguments reuse the same client. On teardown, all clients are closed — no process-global state leaks.
+    return dispatch
 
-    This is a sync fixture so it applies to both sync and async tests. For async tests, the
-    companion `close_httpx_clients` fixture handles async cleanup first.
+
+_CACHED_HTTPX_DISPATCHER = _make_httpx_dispatcher('httpx', _ORIGINAL_HTTPX_FACTORY, httpx.AsyncClient)
+_CACHED_HTTPX2_DISPATCHER = _make_httpx_dispatcher('httpx2', _ORIGINAL_HTTPX2_FACTORY, httpx2.AsyncClient)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _install_httpx_client_tracker() -> Iterator[None]:
+    """Patch the HTTP client factories once per worker session so `track_httpx_clients` stays O(1) per test.
+
+    Patching the canonical modules (`pydantic_ai.models`, `pydantic_ai._http`) and every already-loaded
+    importer ensures modules imported lazily inside later tests also bind the dispatchers automatically.
     """
-    cache: _HttpClientCache = {}
-    original_httpx = pydantic_ai.models.create_async_http_client
-    original_httpx2 = pydantic_ai._http.create_async_httpx2_client
-
-    def make_cached(
-        family: str, factory: Callable[..., _HttpClient], expected: type[_HttpClient]
-    ) -> Callable[..., _HttpClient]:
-        def cached_per_test(**kwargs: Any) -> _HttpClient:
-            # `repr`, because `Timeout` and `Limits` arguments compare by value but aren't hashable.
-            key = (family, repr(sorted(kwargs.items())))
-            if key not in cache or cache[key].is_closed:
-                cache[key] = factory(**kwargs)
-            client = cache[key]
-            assert isinstance(client, expected)
-            return client
-
-        return cached_per_test
-
-    cached_per_test = make_cached('httpx', original_httpx, httpx.AsyncClient)
-    cached_httpx2_per_test = make_cached('httpx2', original_httpx2, httpx2.AsyncClient)
-
+    patched: list[tuple[ModuleType, str, Callable[..., Any]]] = []
     for mod in list(sys.modules.values()):
         # Read the module's own namespace via `__dict__` rather than `getattr`: some
         # modules (e.g. `transformers` submodules) define a lazy PEP 562 `__getattr__`
         # that imports submodules on attribute access, and probing every loaded module
         # with `getattr` would trigger those unrelated (and possibly failing) imports.
         mod_dict: dict[str, object] = getattr(mod, '__dict__', None) or {}
-        if mod_dict.get('create_async_http_client', None) is original_httpx:
-            monkeypatch.setattr(mod, 'create_async_http_client', cached_per_test)
-        if mod_dict.get('create_async_httpx2_client', None) is original_httpx2:
-            monkeypatch.setattr(mod, 'create_async_httpx2_client', cached_httpx2_per_test)
-
-    yield cache
-
-    unclosed = [c for c in cache.values() if not c.is_closed]
-    if unclosed:  # pragma: no cover
-
-        async def _close_all() -> None:
-            for client in unclosed:
-                await client.aclose()
-
-        asyncio.run(_close_all())
+        if mod_dict.get('create_async_http_client', None) is _ORIGINAL_HTTPX_FACTORY:
+            setattr(mod, 'create_async_http_client', _CACHED_HTTPX_DISPATCHER)
+            patched.append((mod, 'create_async_http_client', _ORIGINAL_HTTPX_FACTORY))
+        if mod_dict.get('create_async_httpx2_client', None) is _ORIGINAL_HTTPX2_FACTORY:
+            setattr(mod, 'create_async_httpx2_client', _CACHED_HTTPX2_DISPATCHER)
+            patched.append((mod, 'create_async_httpx2_client', _ORIGINAL_HTTPX2_FACTORY))
+    try:
+        yield
+    finally:
+        for mod, attr, original in patched:
+            setattr(mod, attr, original)
 
 
 @pytest.fixture(autouse=True)
+def track_httpx_clients(_install_httpx_client_tracker: None) -> Iterator[_HttpClientCache]:
+    """Track created HTTP clients for the current test and close any unclosed ones on teardown.
+
+    Within a single test, calls with the same arguments reuse the same client. On teardown, all clients are closed — no process-global state leaks.
+
+    This is a sync fixture so it applies to both sync and async tests. For async tests, the
+    companion `close_httpx_clients` fixture handles async cleanup first.
+    """
+    global _active_httpx_cache
+    cache: _HttpClientCache = {}
+    previous = _active_httpx_cache
+    _active_httpx_cache = cache
+    try:
+        yield cache
+    finally:
+        _active_httpx_cache = previous
+        unclosed = [c for c in cache.values() if not c.is_closed]
+        if unclosed:
+
+            async def _close_all() -> None:
+                for client in unclosed:
+                    await client.aclose()
+
+            # Use a temporary loop without calling `asyncio.run()`, which clears the thread's
+            # current event loop via `asyncio.set_event_loop(None)` and breaks the session `event_loop`.
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(_close_all())
+            finally:
+                loop.close()
+
+
+def _item_uses_anyio(item: pytest.Function) -> bool:
+    if 'anyio_backend' in item.fixturenames:
+        return True
+    name2defs = item._fixtureinfo.name2fixturedefs  # pyright: ignore[reportPrivateUsage]
+    return any(
+        bool(defs) and (inspect.iscoroutinefunction(defs[-1].func) or inspect.isasyncgenfunction(defs[-1].func))
+        for name in item.fixturenames
+        if (defs := name2defs.get(name)) is not None
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Attach `close_httpx_clients` only to tests that run under `anyio`.
+
+    Making `close_httpx_clients` an unconditional autouse async fixture forces every plain sync test
+    to enter and exit an `anyio` event-loop runner on setup and teardown. Sync tests close any tracked
+    clients in `track_httpx_clients`'s teardown instead.
+    """
+    for item in items:
+        if not isinstance(item, pytest.Function) or 'close_httpx_clients' in item.fixturenames:
+            continue
+        if not _item_uses_anyio(item):
+            continue
+        fixture_manager = item.session._fixturemanager  # pyright: ignore[reportPrivateUsage]
+        name2defs = item._fixtureinfo.name2fixturedefs  # pyright: ignore[reportPrivateUsage]
+        for fixture_name in ('close_httpx_clients', 'anyio_backend'):
+            if fixture_name not in name2defs:
+                defs = fixture_manager.getfixturedefs(fixture_name, item)
+                if defs is not None:  # pragma: no branch
+                    name2defs[fixture_name] = defs
+        # Insert right after `track_httpx_clients` (matching its former autouse position in this module) so
+        # `_finalize_this_tests_garbage` still tears down last and tracked clients stay open while the
+        # test's own async fixtures tear down.
+        insert_at = item.fixturenames.index('track_httpx_clients') + 1
+        item.fixturenames.insert(insert_at, 'close_httpx_clients')
+        if 'anyio_backend' not in item.fixturenames:
+            item.fixturenames.insert(insert_at, 'anyio_backend')
+
+
+@pytest.fixture
 async def close_httpx_clients(anyio_backend: str, track_httpx_clients: _HttpClientCache) -> AsyncIterator[None]:
     """Close tracked HTTP clients after async tests."""
     yield

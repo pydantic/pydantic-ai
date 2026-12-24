@@ -36,8 +36,7 @@ from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, Read
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._summarizer_instrumentation import summarizer_instrumentation
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
-from pydantic_ai_harness._usage import limits_before_parent_request
-from pydantic_ai_harness._warn import renamed_selector
+from pydantic_ai_harness._usage import limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, is_inside_dir, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -235,9 +234,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     tools: ToolSelector[AgentDepsT] = 'all'
     """Which tools this capability touches. Non-matching tools always pass through."""
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     over_tokens: bool = False
     """Measure band thresholds in estimated tokens instead of characters."""
 
@@ -287,10 +283,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('ToolOutputLimits', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         self._store = self.store if self.store is not None else WorkspaceOverflowStore()
         self._bands = self._prepare_bands(self.bands)
         self._per_tool = {name: self._prepare_bands(bands) for name, bands in self.per_tool.items()}
@@ -812,11 +804,15 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             capabilities=summarizer_instrumentation(ctx),
         )
         with second_model_prompt():
-            run = await agent.run(
-                prompt,
-                conversation_id=ctx.conversation_id,
-                usage=ctx.usage,
-                usage_limits=limits_before_parent_request(ctx.usage_limits),
+            run = await run_with_count_tokens_fallback(
+                lambda limits: agent.run(
+                    prompt,
+                    conversation_id=ctx.conversation_id,
+                    usage=ctx.usage,
+                    usage_limits=limits,
+                ),
+                limits_before_parent_request(ctx.usage_limits),
+                ctx.usage,
             )
         return run.output.strip()
 

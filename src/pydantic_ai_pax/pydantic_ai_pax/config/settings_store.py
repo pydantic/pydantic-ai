@@ -180,7 +180,7 @@ class StoredAccount:
     label: str | None = None
     """A name the user gave it; the profile is shown when there is none."""
     plugin_login: str | None = None
-    """The plugin `/login` name that signed it in, such as `claude`; `None` when Pax keeps its credentials."""
+    """The plugin `/login` name that signed it in, such as `claude`, or `claude-agent`; `None` when Pax keeps its credentials."""
 
 
 def _approved_key(path: Path, scope: str | None) -> str:

@@ -84,7 +84,8 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
   root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
   outside `root` (every file, with `root=None`). It follows symlinks, retries relative paths (Chrome resolves them
   against its host process's directory) and paths holding a NUL, and counts a network path as outside without
-  resolving it, since that would contact its server.
+  resolving it, since that would contact its server. For the same reason it stops at a Windows symlink to a network
+  share, and counts the file behind it as outside.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
@@ -335,6 +336,9 @@ at construction, and so is wrapping the agent in a deprecated wrapper agent such
 cannot survive activity replay or a worker restart.
 
 ## Session reuse
+
+For how `'run'` and `'agent'` compare with the other browser capabilities, see
+[session scopes](../browser_use/README.md#session-reuse).
 
 `session_scope` controls how long a Chrome lives:
 
