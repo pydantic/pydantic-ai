@@ -12,7 +12,7 @@ from itertools import groupby, islice
 from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
-from pydantic_ai._genai_prices import best_effort_price
+from pydantic_ai._genai_prices import best_effort_price, fill_response_cost
 from pydantic_ai._request_settings import sent_request_settings
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_reservations import RequestReservation
@@ -42,7 +42,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.usage import RequestUsage, UsageLimits
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._usage import request_step_usage_limits
 from pydantic_ai_harness.compaction._handler import (
     current_standing,
@@ -471,12 +471,10 @@ def _count_unused(ctx: RunContext[AgentDepsT], response: ModelResponse) -> None:
     """Count the tokens of a record request whose record isn't used in the run, priced if the response wasn't.
 
     No `CompactionResult` carries them, so they're counted here, and checked against the run's usage limits.
+    Priced as core prices a response: a response that omitted usage keeps only a cost known without token counts.
     """
-    usage: RequestUsage = response.usage
-    if usage.cost is None:
-        with suppress(LookupError, ValueError):
-            usage.cost = response.cost().total_price
-    ctx.usage.incr(usage)
+    fill_response_cost(response)
+    ctx.usage.incr(response.usage)
     # An agent run always has usage limits.
     if ctx.usage_limits is not None:  # pragma: no branch
         ctx.usage_limits.check_tokens(ctx.usage)
