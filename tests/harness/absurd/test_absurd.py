@@ -2000,6 +2000,51 @@ async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> N
         pytest.fail(_who_holds(attempt))
 
 
+@pytest.mark.parametrize('model_function', ['sync', 'async'])
+async def test_diagnostic_19288_a_slow_worker_thread_holds_the_attempt(  # pragma: no cover
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, model_function: str
+) -> None:
+    """Diagnostic for #19288, removed before merge: stall AnyIO's worker between reporting a result and dropping it."""
+    import queue
+    import threading
+
+    release = threading.Event()
+    task_done = queue.Queue.task_done
+
+    def stalled_task_done(self: queue.Queue[Any]) -> None:
+        if threading.current_thread().name == 'AnyIO worker thread':
+            release.wait(30)
+        task_done(self)
+
+    monkeypatch.setattr(queue.Queue, 'task_done', stalled_task_done)
+
+    def sync_done(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    answers: list[bool] = []
+    agent = Agent(
+        FunctionModel(sync_done if model_function == 'sync' else _answer_done, model_name='fn'),
+        name='patched',
+        deps_type=type(None),
+        capabilities=[_AsksReplayPatch(answers=answers), AbsurdDurability()],
+    )
+
+    async def ask_in_an_attempt() -> weakref.ref[AsyncTaskContext]:
+        async with running_task_context(absurd, 'patched') as ctx:
+            await agent.run('go')
+            return weakref.ref(ctx)
+
+    try:
+        attempt = await ask_in_an_attempt()
+        await asyncio.sleep(0)
+        gc.collect()
+        alive = attempt() is not None
+    finally:
+        release.set()
+    assert answers == [True]
+    assert alive == (model_function == 'sync'), _who_holds(attempt) if alive else 'freed'
+
+
 async def test_replay_patch_recording_that_failed_fails_the_attempt(
     absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch
 ) -> None:
