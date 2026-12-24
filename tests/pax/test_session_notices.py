@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolReturnPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
@@ -103,6 +103,29 @@ async def test_a_model_switch_is_told_once_and_saved(store: SqliteSessionStore) 
     assert _notices(session.messages) == expected
     assert models.sent().count(expected[0]) == 1
     assert _notices((await store.get(conversation_id=session.conversation_id)).messages) == expected
+
+
+async def test_a_turn_with_several_requests_is_told_once() -> None:
+    async def reply(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if isinstance(messages[-1].parts[-1], ToolReturnPart):
+            yield 'ok'
+        else:
+            yield {0: DeltaToolCall(name='look', json_args='{}')}
+
+    agent = Agent(FunctionModel(stream_function=reply), deps_type=type(None))
+
+    @agent.tool_plain
+    def look() -> str:
+        return 'seen'
+
+    session = Session(agent, deps=None)
+    session.resolve_model = lambda name: FunctionModel(stream_function=reply, model_name=name)
+    session.model = A
+    await session.prompt('one')
+    session.model = B
+    result = await session.prompt('two')
+    assert _notices(session.messages) == [_switched(f'`{A}`', f'`{B}`')]
+    assert result.usage.requests == 2
 
 
 async def test_a_switch_after_the_first_turn_failed_is_told(store: SqliteSessionStore) -> None:

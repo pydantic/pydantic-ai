@@ -53,7 +53,7 @@ from pydantic_ai_pax.runtime import forks as forks_module
 from pydantic_ai_pax.runtime.forks import USAGE, ForkRecord, Forks, parse_fork_args
 from pydantic_ai_pax.runtime.rewind import ForkPoint, fork_points
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.runtime.session_notices import NewProcessPart
+from pydantic_ai_pax.runtime.session_notices import MODEL, PROCESS, NewProcessPart
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
@@ -164,6 +164,7 @@ async def test_fork_copies_history_and_reports(tmp_path: Path) -> None:
     assert record.session_id != shell.session.summary.id
     forked = (await shell.process.conversations.get(conversation_id=record.session_id)).messages
     assert len(forked) > len(before)
+    assert forked[-2].metadata == {MODEL: '', PROCESS: shell.process.id}
     assert not any(isinstance(part, NewProcessPart) for message in forked for part in message.parts)
     text = output.getvalue()
     assert 'FORK #1 RESPONSE' in text
