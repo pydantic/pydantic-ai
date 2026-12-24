@@ -2478,10 +2478,12 @@ class TestMultiTenantCallables:
 
         # Parallel first calls resolve once; deferred run keeps generic egress notice across requests.
         seen_context_parts: list[list[str]] = []
+        seen_instructions: list[str | None] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if 'browser_cdp' not in {t.name for t in info.function_tools}:
                 return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            seen_instructions.append(info.instructions)
             seen_context_parts.append(
                 [
                     p.content
@@ -2517,7 +2519,9 @@ class TestMultiTenantCallables:
         assert res is not None and res.output == 'done'
         assert (dir_calls, policy_calls, len(chrome.launches)) == (1, 1, 1)
         assert any('determined by the per-run egress policy' in t for t in seen_context_parts[0])
-        assert any('determined by the per-run egress policy' in t for t in seen_context_parts[1])
+        assert seen_context_parts[1] == seen_context_parts[0]
+        assert all('example.com' not in t for t in seen_context_parts[1])
+        assert seen_instructions[1] == seen_instructions[0] and 'example.com' not in (seen_instructions[1] or '')
 
         # Deferred `browser_drive` resolves callables before checking navigation URL (refused without launch).
         drive_calls = 0
