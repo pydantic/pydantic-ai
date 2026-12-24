@@ -98,7 +98,6 @@ def test_parallel_contexts_get_their_ids_in_any_order():
     assert same_reading[0] != same_reading[1]
 
 
-
 async def test_a_statement_the_framework_makes_draws_its_record_id_from_the_source():
     """A statement the framework records for a capability's `get_state()` gets its `record_id` as a new part does.
 
