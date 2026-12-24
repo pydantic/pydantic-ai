@@ -6,10 +6,12 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 from aws_durable_execution_sdk_python import exceptions as sdk_exceptions
 from aws_durable_execution_sdk_python.retries import RetryDecision
+from aws_durable_execution_sdk_python.serdes import JsonSerDes, SerDes
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks, ProcessEventStream, ValidatedToolArgs
@@ -50,7 +52,9 @@ class EnqueueThenRaise:
     """The errors the step's configured retry strategy decided on."""
 
 
-def enqueue_then_raise(make_error: Callable[[], Exception], *, message: str = _ENQUEUED) -> EnqueueThenRaise:
+def enqueue_then_raise(
+    make_error: Callable[[], Exception], *, message: str = _ENQUEUED, serdes: SerDes[Any] | None = None
+) -> EnqueueThenRaise:
     """An agent whose `act` tool enqueues `message` and emits an event, then raises `make_error()`.
 
     A hook recovers the error, and the step's retry strategy doesn't retry it.
@@ -95,7 +99,7 @@ def enqueue_then_raise(make_error: Callable[[], Exception], *, message: str = _E
         capabilities=[
             Hooks[None](tool_execute_error=recover),
             ProcessEventStream(observe),
-            AWSLambdaDurability(step_config={'retry_strategy': never_retry}),
+            AWSLambdaDurability(step_config={'retry_strategy': never_retry, 'serdes': serdes}),
         ],
     )
 
@@ -182,6 +186,24 @@ class TestFailedStepSideEffects:
 
         assert run_prompts(run, ctx) == ['go']
         assert run.events == []
+        [failed] = ctx.failed
+        assert failed.error_object is not None
+        assert (failed.error_object.type, failed.error_object.data) == ('RuntimeError', None)
+        [error] = run.recovered
+        assert isinstance(error, StepError)
+        assert (error.error_type, error.data) == ('RuntimeError', None)
+
+    def test_a_step_with_its_own_serdes_drops_them(self) -> None:
+        """Under a configured `serdes`, which may encrypt what a step records, they aren't checkpointed in the clear.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's own error round trip.
+        """
+        from aws_durable_execution_sdk_python.exceptions import StepError
+
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'), serdes=JsonSerDes())
+        ctx = FakeDurableContext(sdk_failures=True)
+
+        assert run_prompts(run, ctx) == ['go']
         [failed] = ctx.failed
         assert failed.error_object is not None
         assert (failed.error_object.type, failed.error_object.data) == ('RuntimeError', None)

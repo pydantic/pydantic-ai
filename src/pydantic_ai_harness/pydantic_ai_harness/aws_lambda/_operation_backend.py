@@ -6,7 +6,7 @@ import math
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import fields, replace
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 
 from aws_durable_execution_sdk_python import exceptions as sdk_exceptions
 from aws_durable_execution_sdk_python.concurrency.models import BatchResult
@@ -16,6 +16,7 @@ from aws_durable_execution_sdk_python.lambda_service import ErrorObject
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import SerDes, SerDesContext
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from pydantic_ai.durable_exec import (
     DurableOperationId,
@@ -153,8 +154,11 @@ async def _run_unit_step(
     fallbacks and the handler see the original error's type, never the harness class.
     """
     step_config = _looking_through_failed_units(_not_retrying_non_retryable(config, is_non_retryable))
+    # The SDK checkpoints an error's data as is, without the step's `serdes`, which may encrypt what it records: under
+    # one, a failed step drops them rather than checkpoint them in the clear.
+    carry = _KEEPS_ERROR_DATA and _serdes(config) is None
     try:
-        return await bridge.run_step(name, functools.partial(_raising_failed_unit, body), step_config)
+        return await bridge.run_step(name, functools.partial(_raising_failed_unit, body, carry=carry), step_config)
     except DurableOperationError as error:
         if not _KEEPS_ERROR_DATA or (failed_unit := _failed_unit_in(error)) is None:
             raise
@@ -215,13 +219,13 @@ _FAILED_UNIT_ERROR_TYPE = f'{_FailedUnitError.__module__}.{_FailedUnitError.__qu
 """The error type the SDK checkpoints a `_FailedUnitError` with, its qualified name like any other error's."""
 
 
-async def _raising_failed_unit(body: Callable[[], Awaitable[object]]) -> object:
-    with _failed_unit_side_effects_in_data():
+async def _raising_failed_unit(body: Callable[[], Awaitable[object]], *, carry: bool) -> object:
+    with _failed_unit_side_effects_in_data(carry=carry):
         return await body()
 
 
 @contextmanager
-def _failed_unit_side_effects_in_data() -> Generator[None]:
+def _failed_unit_side_effects_in_data(*, carry: bool) -> Generator[None]:
     """Raise a step body's error that carries what the body enqueued and emitted as a `_FailedUnitError`.
 
     What it carried is taken off every error, so an enclosing unit the error goes on to end doesn't carry it too.
@@ -232,7 +236,7 @@ def _failed_unit_side_effects_in_data() -> Generator[None]:
         yield
     except Exception as error:
         side_effects = failed_unit_side_effects(error)
-        if side_effects is None or not _KEEPS_ERROR_DATA or _decided_by_type(error):
+        if side_effects is None or not carry or _decided_by_type(error):
             raise
         failed_unit: _FailedUnit = {'type': _recorded_error_type(error), 'side_effects': side_effects}
         # `json.dumps` without an indent writes a single line.

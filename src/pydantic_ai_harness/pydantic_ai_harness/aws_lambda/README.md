@@ -439,7 +439,8 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   checkpoints them in its error's data like a step result, and fails with a `StepError` that keeps
   the original error's type, on the first invocation and on resume alike. An error the run decides
   on by its type, such as a model error or one a retry can't fix, fails its step without them, and
-  so do side effects that encode to more than 32 KiB of JSON, or any on SDK versions before 2.0.
+  so do side effects that encode to more than 32 KiB of JSON, those of a step with its own `serdes`,
+  which the SDK doesn't apply to an error's data, or any on SDK versions before 2.0.
 - **`ctx.in_flight` raises throughout a durable execution**, in handler-level code and in steps alike.
   Lambda runs tool calls sequentially and records steps in the order they run, so work can't run
   alongside the run. See
