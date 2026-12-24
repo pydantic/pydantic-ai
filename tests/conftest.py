@@ -185,8 +185,24 @@ os.environ.setdefault('HF_HUB_DISABLE_PROGRESS_BARS', '1')
 # for a missing module is a broken install: fail it instead.
 os.environ.setdefault('PYDANTIC_AI_REQUIRE_CONFORMANCE_EXTRAS', '1')
 
+_SHARD_IGNORED_KEY = pytest.StashKey[frozenset[Path]]()
+
+
+def _load_shard_ignored_paths(rootpath: Path, ignore_file: str | None) -> frozenset[Path]:
+    if not ignore_file:
+        return frozenset()
+    lines = Path(ignore_file).read_text(encoding='utf-8').splitlines()
+    return frozenset(Path(os.path.abspath(rootpath / stripped)) for line in lines if (stripped := line.strip()))
+
+
+def _configure_shard_ignore(config: pytest.Config) -> None:
+    config.stash[_SHARD_IGNORED_KEY] = _load_shard_ignored_paths(
+        config.rootpath, config.getoption('--shard-ignore-file')
+    )
+
 
 def pytest_configure(config: pytest.Config) -> None:
+    _configure_shard_ignore(config)
     config.pluginmanager.register(cost_guards, cost_guards.PLUGIN_NAME)
     config.pluginmanager.register(gc_isolation, gc_isolation.PLUGIN_NAME)
     config.pluginmanager.register(main_module_guard, main_module_guard.PLUGIN_NAME)
@@ -206,6 +222,14 @@ def pytest_configure(config: pytest.Config) -> None:
         'realtime_ws_unsent_heartbeat(reason): a replay may end before its final recorded `pong` or idle-audio frame '
         'goes out; reason required',
     )
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Ignore other shards' modules in O(1) instead of pytest's per-file O(N) `--ignore` scan."""
+    if collection_path in config.stash[_SHARD_IGNORED_KEY]:
+        return True
+    return None
 
 
 @pytest.hookimpl(trylast=True)
@@ -1543,6 +1567,11 @@ def pytest_addoption(parser: Any) -> None:
         '--strict-vcr-cassette-usage',
         action='store_true',
         help='Fail when a loaded VCR cassette has no interactions played, not only when playback leaves a stale tail.',
+    )
+    parser.addoption(
+        '--shard-ignore-file',
+        default=None,
+        help='Path to a newline-delimited list of repo-relative paths to ignore during sharded collection.',
     )
 
 
