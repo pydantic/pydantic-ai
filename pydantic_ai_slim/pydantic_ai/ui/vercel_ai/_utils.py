@@ -127,6 +127,7 @@ def dump_provider_metadata(
     *,
     part_kind: str | None = None,
     part_tool_kind: ToolPartKind | None = None,
+    part_tool_name: str | None = None,
     **kwargs: ProviderDetailsDelta | ForceDownloadMode | str | list[Any] | None,
 ) -> dict[str, Any] | None:
     """Dump provider metadata from keyword arguments.
@@ -137,6 +138,8 @@ def dump_provider_metadata(
             needs.
         part_tool_kind: The `tool_kind` of that part, when it has one, which sets the tool search keys replay needs.
             Named apart from the dumped `tool_kind` keyword below, which rides in the metadata itself.
+        part_tool_name: The `tool_name` of that part, when it has one, which also identifies a tool search part
+            stored without a `tool_kind`.
         **kwargs: The keyword arguments to dump. `provider_details` keeps only the keys replay needs.
 
     Returns:
@@ -160,7 +163,9 @@ def dump_provider_metadata(
         # concrete dict only once applied to its part) is not a dict, so it drops here as it does in JSON
         # serialization, where `_serialize_provider_details_delta` emits it as `null`.
         kwargs['provider_details'] = (
-            _replayed_provider_details(part_kind, details, tool_kind=part_tool_kind) if is_str_dict(details) else None
+            _replayed_provider_details(part_kind, details, tool_kind=part_tool_kind, tool_name=part_tool_name)
+            if is_str_dict(details)
+            else None
         )
     filtered = {k: v for k, v in kwargs.items() if v is not None}
     if wrapper_key:
@@ -226,7 +231,7 @@ def dump_text_metadata(
 
     The UI text part loads back as one text part, so it keeps the first part's fields, as merged text always has, with
     every part's citations, with their anchors moved onto the merged text. The provider name comes from a part with
-    citations when the first part has none, since replay only sends back citations from the provider that produced them.
+    citations when the first part has none, so the merged part keeps the provider name its citations came from.
     `canonical_system_for` gives the `canonical_system` of the response the parts are in that applies to that provider.
     """
     first = parts[0]

@@ -9933,13 +9933,16 @@ _REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
         }
     ),
 }
-"""Part `provider_details` keys, by `part_kind`, that a request builder reads besides `_KEPT_PART_DETAILS_KEYS`.
+"""Part `provider_details` keys, by `part_kind`, that continuing the conversation reads besides `_KEPT_PART_DETAILS_KEYS`.
 
 They name provider state or repeat what the provider said, so `sanitize_messages` doesn't take them from a client.
 The UI adapters do send them, so a server that reloads a history it dumped sends the model the request it would have
-sent before the dump. Every key a model reads from a response part's `provider_details` to build a request is here,
-in `_KEPT_PART_DETAILS_KEYS`, in `_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS` for a tool search part, or sent whole with
-a Google Interactions native step or a `CompactionPart`: add a key in the change that makes a model read it.
+sent before the dump, and a computer call reloads with the `confirmation` its runner reads. Every key a model reads
+from a response part's `provider_details` to build a request is here, in `_KEPT_PART_DETAILS_KEYS`, in
+`_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS` for a tool search part, or sent whole with a Google Interactions native
+step or a `CompactionPart`, with one deliberate exception: a text part's raw `citations`, which the UI adapters drop
+even though Anthropic and OpenAI Responses read them to build a request, since the typed citations still reach the
+client. Add a key in the change that makes a model read it.
 """
 
 _TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
@@ -9950,7 +9953,8 @@ _TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
 }
 """Tool search parts' `provider_details` keys, by `part_kind`, that a request builder reads for a tool search call.
 
-Kept only when the part's `tool_kind` is `'tool-search'`, so another native tool call does not carry them.
+Kept only for a tool search part, recognized by its `tool_kind` `'tool-search'` or, for a stored part without one,
+its `tool_name` `'tool_search'`, so another native tool call does not carry them.
 """
 
 _PartWithProviderStateT = TypeVar(
@@ -9980,9 +9984,13 @@ def _kept_provider_details(
 
 
 def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
-    part_kind: str | None, details: dict[str, Any] | None, *, tool_kind: ToolPartKind | None = None
+    part_kind: str | None,
+    details: dict[str, Any] | None,
+    *,
+    tool_kind: ToolPartKind | None = None,
+    tool_name: str | None = None,
 ) -> dict[str, Any] | None:
-    """A response part's `details` as a UI adapter sends them to the client: only the keys a request builder reads.
+    """A response part's `details` as a UI adapter sends them to the client: only the keys continuing the conversation reads.
 
     Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`, plus the tool search keys
     for a tool search part. The rest, such as a provider's raw citations, stay on the server.
@@ -9994,7 +10002,9 @@ def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
     ):
         return details
     replayed = _REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset())
-    if tool_kind == 'tool-search':
+    # A stored native `tool_search` call may carry no `tool_kind`; the model mappers still replay it as a tool
+    # search by `tool_name`, so its keys stay here too.
+    if tool_kind == 'tool-search' or tool_name == 'tool_search':
         replayed = replayed | _TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset())
     return _kept_provider_details(details, replayed)
 

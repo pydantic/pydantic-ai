@@ -883,8 +883,8 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         - `NativeToolCallPart.id`, `.provider_details` are lost (only `.provider_name` survives
           via the prefixed tool call ID).
         - `NativeToolReturnPart.provider_details` is lost.
-        - A `ThinkingPart`'s and a `FilePart`'s `provider_details` keep only the keys a provider needs
-          to continue its response, such as Gemini's `thought_signature`; the rest, which can hold retrieval
+        - A `ThinkingPart`'s and a `FilePart`'s `provider_details` keep only the keys needed
+          to continue the conversation, such as Gemini's `thought_signature`; the rest, which can hold retrieval
           or citation data, never reach the client. A `CompactionPart`'s go whole, since replay needs its
           `signature` and `encrypted_content`.
         - `tool_kind` is lost when `ag_ui_version < '0.1.11'` (before its `encrypted_value` carrier

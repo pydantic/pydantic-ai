@@ -354,6 +354,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             provider_metadata=dump_provider_metadata(
                 part_kind=part.part_kind,
                 part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 tool_kind=part.tool_kind,
                 provider_name=part.provider_name,
@@ -405,6 +406,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             provider_metadata=dump_provider_metadata(
                 part_kind=part.part_kind,
                 part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -428,6 +430,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             provider_metadata=dump_provider_metadata(
                 part_kind=part.part_kind,
                 part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -481,6 +484,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
             provider_metadata=dump_provider_metadata(
                 part_kind=part.part_kind,
                 part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,

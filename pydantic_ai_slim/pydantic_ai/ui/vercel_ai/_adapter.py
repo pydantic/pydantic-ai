@@ -956,6 +956,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 wrapper_key=None,
                 part_kind=part.part_kind,
                 part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -966,6 +967,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                 wrapper_key=None,
                 part_kind=builtin_return.part_kind,
                 part_tool_kind=builtin_return.tool_kind,
+                part_tool_name=builtin_return.tool_name,
                 provider_name=builtin_return.provider_name,
                 provider_details=builtin_return.provider_details,
                 tool_kind=builtin_return.tool_kind,
@@ -1014,6 +1016,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             call_provider_metadata = dump_provider_metadata(
                 part_kind=part.part_kind,
                 part_tool_kind=part.tool_kind,
+                part_tool_name=part.tool_name,
                 id=part.id,
                 provider_name=part.provider_name,
                 provider_details=part.provider_details,
@@ -1064,6 +1067,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         call_provider_metadata = dump_provider_metadata(
             part_kind=part.part_kind,
             part_tool_kind=part.tool_kind,
+            part_tool_name=part.tool_name,
             id=part.id,
             provider_name=part.provider_name,
             provider_details=part.provider_details,
@@ -1196,7 +1200,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         Consecutive `TextPart`s come back as one, with the first part's `id` and `provider_details` and all of
         their citations, anchored in the merged text.
 
-        A part's `provider_details` keep only the keys a provider needs to continue its response, such as
+        A part's `provider_details` keep only the keys needed to continue the conversation, such as
         Gemini's `thought_signature`; the rest, which can hold retrieval or citation data, never reach the client.
         A provider's raw `provider_details['citations']` is among what is dropped. A `CompactionPart`'s go whole,
         since replay needs its `signature` and `encrypted_content`.

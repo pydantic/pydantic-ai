@@ -19189,6 +19189,43 @@ def test_dump_load_drops_tool_search_keys_on_a_non_search_native_call():
     assert ret.provider_details == {'status': 'success'}
 
 
+def test_dump_load_keeps_tool_search_keys_on_a_tool_search_call_without_tool_kind():
+    """A native `tool_search` call stored without a `tool_kind` still replays as a tool search, so its keys stay.
+
+    The model mappers dispatch on `tool_name`, not `tool_kind`, for a native tool search call.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('q')]),
+        ModelResponse(
+            parts=[
+                NativeToolCallPart(
+                    'tool_search',
+                    {'queries': ['w']},
+                    tool_call_id='srv_1',
+                    provider_name='anthropic',
+                    provider_details={
+                        'strategy': 'regex',
+                        'extra_input': {'limit': 3},
+                        'call_id': 'call_x',
+                        'status': 'completed',
+                        _UNREAD_KEY: _UNREAD_VALUE,
+                    },
+                )
+            ]
+        ),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    found = next(part for message in reloaded for part in message.parts if isinstance(part, NativeToolCallPart))
+    assert found.provider_details == {
+        'strategy': 'regex',
+        'extra_input': {'limit': 3},
+        'call_id': 'call_x',
+        'status': 'completed',
+    }
+
+
 async def test_event_stream_keeps_only_replayed_keys_of_thinking_provider_details():
     """The stream's thinking chunks carry the keys replay reads and drop the rest, as `dump_messages` does.
 

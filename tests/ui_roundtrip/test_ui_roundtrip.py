@@ -911,23 +911,23 @@ SCENARIOS = [
         setup=_get_weather,
         gaps={
             **_gaps(
-                '`sanitize_messages` drops the native tool parts the Vercel adapter loads back from a client-held '
-                'history, so the Anthropic wire request loses the seed native pair that server-held history sends',
+                '`sanitize_messages` drops the native tool parts the adapters load back from a client-held '
+                'history, so the wire request loses the seed native pair that server-held history sends',
                 ('wire', 'dump', 'vercel', 'anthropic'),
                 ('wire', 'stream', 'vercel', 'anthropic'),
                 ('wire', 'dump', 'vercel', 'openai'),
                 ('wire', 'stream', 'vercel', 'openai'),
-            ),
-            **_gaps(
-                "a part's `provider_details` keys no request builder reads are not sent to the client, and "
-                '`@ag-ui/client` leaves `activity` messages out of every request it sends, so the file and native '
-                'parts themselves never come back; server-held history keeps them whole',
-                ('load', 'dump', 'agui'),
-                ('load', 'stream', 'agui'),
                 ('wire', 'dump', 'agui', 'anthropic'),
                 ('wire', 'stream', 'agui', 'anthropic'),
                 ('wire', 'dump', 'agui', 'openai'),
                 ('wire', 'stream', 'agui', 'openai'),
+            ),
+            **_gaps(
+                "a part's `provider_details` keys continuing the conversation reads are the only ones sent to the "
+                'client, and `@ag-ui/client` leaves `activity` messages out of every request it sends, so the file '
+                'part itself never comes back; server-held history keeps it whole',
+                ('load', 'dump', 'agui'),
+                ('load', 'stream', 'agui'),
             ),
         },
         # Thinking, file and native parts carrying both keys replay reads and keys nothing reads: the read keys
