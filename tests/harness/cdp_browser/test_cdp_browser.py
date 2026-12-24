@@ -215,7 +215,15 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert chrome.preferences == [{'net': {'network_prediction_options': 2}}]
+        assert chrome.preferences == [
+            {
+                'net': {'network_prediction_options': 2},
+                'policy': {
+                    'url_blocklist': ['*'],
+                    'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+                },
+            }
+        ]
 
     async def test_devtools_skips_a_proxy_from_the_environment(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -1555,7 +1563,8 @@ class TestCDPBrowserProfile:
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
-        assert f'--user-data-dir={profile}' in args and {'--disable-extensions', '--disable-quic'} <= set(args)
+        kept = {'--disable-extensions', '--disable-quic', '--profile-directory=Default'}
+        assert f'--user-data-dir={profile}' in args and kept <= set(args)
         assert args.index('--window-size=1280,900') > args.index(
             '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
         )
@@ -1642,6 +1651,10 @@ class TestCDPBrowserProfile:
             'profile': {'content_settings': {}},
             'protocol_handler': {},
             'net': {'network_prediction_options': 2},
+            'policy': {
+                'url_blocklist': ['*'],
+                'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+            },
         }
         assert sorted(path.name for path in (profile / 'Default').iterdir()) == [
             'Cookies',

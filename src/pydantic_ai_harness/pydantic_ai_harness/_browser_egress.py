@@ -213,6 +213,22 @@ def request_kind(resource_type: str, *, is_navigation: bool, top_level: bool) ->
     return 'subresource'
 
 
+DESKTOP_APP_BLOCK: dict[str, object] = {
+    'policy': {
+        'url_blocklist': ['*'],
+        'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+    }
+}
+"""Chrome profile preferences that refuse links to desktop apps, such as `mailto:`, and `file:` and `view-source:` pages.
+
+Chrome has no launch switch for this. These are the preferences behind its `URLBlocklist` and `URLAllowlist` enterprise
+policies, which it also reads from a profile's own `Preferences` file. The wildcard leaves Chrome's own `chrome://`
+pages open. Verified 2026-12-24 against Chromium 159. `test_a_page_opens_no_desktop_app` in
+`tests/harness/playwright/test_playwright_chromium.py` checks it with a window, and `scripts/cdp_browser_smoke.py`, run by
+hand, with `CDPBrowser`'s `--headless=new`. An administrator's policy for one of the two lists replaces only that list.
+"""
+
+
 @dataclass(frozen=True)
 class EgressRequest:
     """One request the browser is about to make, as the policy sees it.
