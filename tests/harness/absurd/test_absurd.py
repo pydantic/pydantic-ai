@@ -1922,13 +1922,13 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
 
 
 def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
-    """What keeps the object `alive` points at alive, as chains of referrers three levels deep, for a failure message.
+    """What keeps the object `alive` points at alive, as chains of referrers six levels deep, for a failure message.
 
     `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
     (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
     objects that existed before each test (`tests/gc_isolation.py`), and `gc.get_referrers()` doesn't see frozen
-    objects, so only holders created during this test are reported. When there are none, the message says the holder
-    predates the test, which is still a lead.
+    objects, so only holders created during this test are reported. Six levels reach past the containers a context
+    variable's value sits in (HAMT node, HAMT, `Context`) to the `Task` or `Handle` that holds them.
     """
     skipped: set[int] = set()
     lines: list[str] = []
@@ -1949,18 +1949,23 @@ def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
         for ref in referrers:
             if id(ref) in skipped or (inspect.isframe(ref) and ref.f_code.co_name in {'walk', '_who_holds'}):
                 continue
+            if len(lines) == 200:
+                # Deep enough to reach a `Task` behind a context, so bounded in breadth instead.
+                lines.append(f'{indent}...')
+                return
             lines.append(f'{indent}{describe(ref)}')
             if depth > 1:
                 skipped.add(id(ref))
                 walk(ref, depth - 1, indent + '  ')
 
     # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
-    if (target := alive()) is not None:
-        walk(target, 3, '')
+    if (target := alive()) is None:
+        return "The attempt's task context was freed after the check, so it was released late rather than leaked"
+    walk(target, 6, '')
     if not lines:
         return (
-            "The attempt's task context is still alive, with no holder created by this test; it predates the test "
-            'and is frozen by tests/gc_isolation.py (see #19288)'
+            "The attempt's task context is still alive, with no referrer visible to `gc.get_referrers()`: its holder "
+            'was created before this test and is frozen by tests/gc_isolation.py, or is not tracked by gc (see #19288)'
         )
     return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
 
