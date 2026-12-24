@@ -334,7 +334,8 @@ jobs:
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
     # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
-    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum. Those runs included the steps that
+    # `workflow-checks` now runs.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -461,7 +462,6 @@ jobs:
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
-      # Runs in this job because it needs the whole workspace installed.
       - name: Check public API compatibility with the latest release
         env:
           GH_TOKEN: ${{ github.token }}
