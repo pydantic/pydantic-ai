@@ -403,10 +403,9 @@ class TestToolOutputLimitsOnWindows:
         assert await store.read(workspace, 'run/call.0') == b'old'
         assert await store.read(workspace, str(new)) == b'new'
 
-    async def test_a_directory_another_account_owns_below_the_metadata_directory_is_refused(
-        self, tmp_path: Path
-    ) -> None:
-        directory = tmp_path / '.pydantic-ai-harness' / 'tool-output'
+    @pytest.mark.parametrize('owned', ['.pydantic-ai-harness', '.pydantic-ai-harness/tool-output'])
+    async def test_a_directory_another_account_owns_is_refused(self, tmp_path: Path, owned: str) -> None:
+        directory = tmp_path / owned
         directory.mkdir(parents=True)
         subprocess.run(['icacls', str(directory), '/setowner', '*S-1-5-19'], check=True, capture_output=True)
         with pytest.raises(PermissionError, match='not owned by the current user'):
