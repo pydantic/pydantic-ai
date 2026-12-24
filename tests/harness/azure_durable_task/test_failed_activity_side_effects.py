@@ -23,7 +23,6 @@ from ...conftest import try_import
 with try_import() as imports_successful:
     from durabletask import task
     from durabletask.serialization import JsonDataConverter
-    from google.protobuf import struct_pb2
 
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 
@@ -271,20 +270,8 @@ class TestFailedActivitySideEffects:
         assert failed.properties is None
         recovered_task_failure(run)
 
-    @pytest.mark.parametrize(
-        'tamper',
-        [
-            pytest.param(lambda value: struct_pb2.Value(string_value='not json'), id='not-json'),
-            pytest.param(lambda value: struct_pb2.Value(string_value='{"enqueued": "nope"}'), id='wrong-shape'),
-            pytest.param(lambda value: struct_pb2.Value(number_value=1.0), id='not-a-string'),
-            pytest.param(
-                lambda value: struct_pb2.Value(string_value=value.string_value + ' ' * 40_000), id='over-the-limit'
-            ),
-        ],
-    )
-    def test_a_malformed_property_carries_nothing(
-        self, durable_worker: InMemoryWorker, tamper: Callable[[struct_pb2.Value], struct_pb2.Value]
-    ) -> None:
+    @pytest.mark.parametrize('malformed', ['not-json', 'wrong-shape', 'not-a-string', 'over-the-limit'])
+    def test_a_malformed_property_carries_nothing(self, durable_worker: InMemoryWorker, malformed: str) -> None:
         """A property this worker wouldn't have recorded, such as another worker's, is dropped without an error.
 
         Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
@@ -292,7 +279,14 @@ class TestFailedActivitySideEffects:
 
         def tamper_failure(name: str, details: pb.TaskFailureDetails) -> None:
             value = details.properties[_PROPERTY]
-            details.properties[_PROPERTY].CopyFrom(tamper(value))
+            if malformed == 'not-json':
+                value.string_value = 'not json'
+            elif malformed == 'wrong-shape':
+                value.string_value = '{"enqueued": "nope"}'
+            elif malformed == 'not-a-string':
+                value.number_value = 1.0
+            else:
+                value.string_value += ' ' * 40_000
 
         durable_worker.tamper_failure = tamper_failure
         run = enqueue_then_raise(lambda: RuntimeError('flaky'))
