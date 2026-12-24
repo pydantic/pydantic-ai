@@ -4564,11 +4564,19 @@ def _rendered_statement_text(part: StatePart) -> str:
     ],
 )
 def test_state_frame_overhead_is_what_a_full_statement_adds_around_the_value(part: StatePart) -> None:
+    """`frame_overhead()` matches the text core renders around the value, at each authority.
+
+    Not a VCR test: it compares the measurement with core's own rendering, which no model request is needed for.
+    """
     value = part.content if isinstance(part.content, str) else part.content.content
     assert part.frame_overhead() == len(_rendered_statement_text(part)) - len(value)
 
 
 def test_state_frame_overhead_counts_the_key_and_the_line_breaks_of_a_multi_line_value() -> None:
+    """The overhead below `'operator'` is the tags with the key, plus a line break on each side of a multi-line value.
+
+    Not a VCR test: it pins arithmetic on a part, which no model request is needed for.
+    """
     tags = len('<pyai:data kind="pydantic_ai.state" key="ui">') + len('</pyai:data>')
     assert StatePart(key='ui', content='One line.').frame_overhead() == tags
     assert StatePart(key='ui', content='Line one.\nLine two.').frame_overhead() == tags + 2
