@@ -267,6 +267,26 @@ needs Douwe's review only when it adds new public API.
 Regenerate it with `uv run python scripts/durable_exec_contract.py --write` and commit the diff.
 Read the diff: a new entry is a new dependency an engine took on core.
 
+### Ambient state a unit needs
+
+Core keeps some of what code is allowed to do in context variables rather than on `RunContext`. One is the voice a
+capability's code speaks in: which capability's code is running (`running_capability`) and whose conversation a
+request belongs to (`conversation_owner`), both in `_capability_code.py`. A unit that runs in the dispatching code's
+own context, as on Prefect, DBOS, Absurd, AWS Lambda and pgtask, has them already. A unit that runs on a worker, as a
+Temporal activity does, starts without them. So `DurableRunContext.serialize_run_context` carries them as
+`_capability_voice` (see `capability_voice`), read where the unit is dispatched. Every scope a unit's body runs in
+restores them with `carried_capability_voice`: the shared `_durable_run_context_scope`, and Temporal's
+`activity_run_context` and `TemporalDurability._tool_run_context_scope`, which tool activities use instead of the
+shared scope. An engine override of a unit scope has to restore them too.
+
+Follow the same pattern for other ambient state a unit has to run with:
+- Carry it only when it's set, so other payloads don't change.
+- Restore it only from the run context the dispatching side serialized, never from anything a unit returns.
+- Let a payload without it behave as before, since an older worker can dispatch a unit to a newer one during a rolling
+  upgrade.
+
+Adding it to a payload adds no durable unit, so no replay patch is needed.
+
 `tests/durable_exec/test_workflow_side_determinism.py` fails when a module in its workflow-side set
 directly calls a clock, a random source, a sleep, a thread, a task-completion wait, an environment
 read or I/O that its `_DENYLIST` names. Prefer the replay-safe alternative the durability capability

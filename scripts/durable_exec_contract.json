@@ -137,6 +137,33 @@
       ]
     }
   },
+  "pydantic_ai_slim/pydantic_ai/_capability_code.py": {
+    "capability_voice": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>"
+      ]
+    },
+    "carried_capability_voice": {
+      "engines": [
+        "durable_exec",
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_run_context.py::<module>"
+      ]
+    }
+  },
   "pydantic_ai_slim/pydantic_ai/_capability_state.py": {
     "CapabilityState": {
       "engines": [
@@ -5978,10 +6005,12 @@
         "durable_exec"
       ],
       "kinds": [
-        "annotation_only"
+        "annotation_only",
+        "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._enqueue_attribution"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._enqueue_attribution",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
     "BaseToolCallPart": {
@@ -6016,17 +6045,6 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
-      ]
-    },
-    "BaseToolReturnPart.ui_visibility": {
-      "engines": [
-        "prefect"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
       ]
     },
     "BinaryContent": {
@@ -6209,6 +6227,17 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_compaction_survival_fields"
+      ]
+    },
+    "CapabilityPart.source": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "CapabilitySource": {
@@ -6841,6 +6870,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_agent.py::TemporalAgent._call_event_stream_handler_activity"
       ]
     },
+    "OperatorSource": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
+      ]
+    },
     "OutputToolCallEvent.event_kind": {
       "engines": [
         "temporal"
@@ -7037,6 +7077,28 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_tool_return_with_raw_content"
+      ]
+    },
+    "SystemPromptPart": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
+      ]
+    },
+    "SystemPromptPart.source": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "TextContent": {
@@ -7263,7 +7325,18 @@
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_fields"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
+      ]
+    },
+    "ToolReturnPart.source": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_unset_newer_request_part_fields"
       ]
     },
     "ToolsetInstructionSource": {

@@ -26,6 +26,7 @@ from pydantic_ai._instructions import (
     normalize_instructions,
     sourced_instruction,
 )
+from pydantic_ai._run_context import running_capability_code
 from pydantic_ai._telemetry import RESERVED_NAMESPACE_ROOTS
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import ModelRetry, UserError
@@ -402,6 +403,47 @@ _HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCal
 """A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
 its authority."""
 
+_CapabilityHook: TypeAlias = (
+    _ModelRequestHook
+    | Literal[
+        'before_run',
+        'after_run',
+        'wrap_run',
+        'on_run_error',
+        'on_activate',
+        'on_deactivate',
+        'before_node_run',
+        'after_node_run',
+        'wrap_node_run',
+        'on_node_run_error',
+        'on_event',
+        'compact_history',
+        'prepare_output_tools',
+        'before_tool_validate',
+        'after_tool_validate',
+        'wrap_tool_validate',
+        'on_tool_validate_error',
+        'before_tool_execute',
+        'after_tool_execute',
+        'wrap_tool_execute',
+        'on_tool_execute_error',
+        'before_output_validate',
+        'after_output_validate',
+        'wrap_output_validate',
+        'on_output_validate_error',
+        'before_output_process',
+        'after_output_process',
+        'wrap_output_process',
+        'on_output_process_error',
+        'handle_deferred_tool_calls',
+        'get_state',
+        'get_workspace',
+        'resolve_model_id',
+        'resolve_model_settings',
+    ]
+)
+"""The methods core calls as a capability's own code, which `running_capability_code` marks as running."""
+
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:
     """The capability running `hook` with `cap_ctx` and its authority, when that's below `'operator'`.
@@ -409,14 +451,7 @@ def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Au
     `None` for a capability at `'operator'`, and for an app-facing callback capability such as `Hooks`, whose
     functions are the application's own, unless a wrapper around it overrides `hook` with code of its own.
     """
-    capability = cap_ctx._capability  # pyright: ignore[reportPrivateUsage]
-    if capability is None or capability._runs_app_callbacks(hook):  # pyright: ignore[reportPrivateUsage]
-        return None
-    ceiling = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
-    if ceiling == 'operator':
-        return None
-    capability_id = cap_ctx._calling_capability_id() or type(capability).__name__  # pyright: ignore[reportPrivateUsage]
-    return capability_id, ceiling
+    return cap_ctx._held_ceiling(hook)  # pyright: ignore[reportPrivateUsage]
 
 
 async def _process_history_held(
@@ -429,9 +464,11 @@ async def _process_history_held(
     """
     held = _held_to_ceiling(ctx, 'process_history')
     if held is None:
-        return await capability.process_history(ctx, messages)
+        with running_capability_code(ctx, 'process_history'):
+            return await capability.process_history(ctx, messages)
     snapshot = snapshot_messages(messages)
-    processed = await capability.process_history(ctx, messages)
+    with running_capability_code(ctx, 'process_history'):
+        processed = await capability.process_history(ctx, messages)
     hold_added_messages(processed, snapshot, *held)
     return processed
 
@@ -602,7 +639,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         return False
 
-    def _runs_app_callbacks(self, hook: _HeldHook) -> bool:
+    def _runs_app_callbacks(self, hook: _CapabilityHook) -> bool:
         """Whether this capability's `hook` runs only the application's own functions, as `Hooks` does.
 
         Those aren't held to the capability's authority. A wrapper's own override of `hook` is the wrapper's code.
@@ -907,7 +944,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         scope = request.capabilities
         serves = scope is None or request.fallback or _serves_compaction_for(self, scope)
-        return await self.compact_history(ctx, request) if serves else None
+        with running_capability_code(ctx, 'compact_history'):
+            return await self.compact_history(ctx, request) if serves else None
 
     def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether a `handle_deferred_tool_calls` hook can run in this run: one is overridden and, if deferred, loaded.
@@ -1149,8 +1187,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         `for_run` gets a context attributed to this capability, so what it enqueues is held to the same authority. With
         `attribute=False` it gets `ctx` as given, for a capability whose code runs as the wrapper the run knows it by.
         """
-        with refusing_state_in_for_run(ctx._run_state):  # pyright: ignore[reportPrivateUsage]
-            resolved = await self.for_run(ctx._attributed_to(self) if attribute else ctx)  # pyright: ignore[reportPrivateUsage]
+        attributed = ctx._attributed_to(self) if attribute else ctx  # pyright: ignore[reportPrivateUsage]
+        state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        with refusing_state_in_for_run(state), running_capability_code(attributed):
+            resolved = await self.for_run(attributed)
         kept = self._keep_authority(resolved)
         if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
             # The instance the agent was built with, which a toolset it built may hold, reads the copy's state.
@@ -1307,7 +1347,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """
         if type(self).get_state is AbstractCapability.get_state or not self._states_now(ctx):
             return []
-        state = await _utils.await_maybe(self.get_state(_state_context(ctx, self)))
+        state_ctx = _state_context(ctx, self)
+        with running_capability_code(state_ctx, 'get_state'):
+            state = await _utils.await_maybe(self.get_state(state_ctx))
         return [_StateSource(self, state or {}, self._effective_authority)]
 
     def _states_now(self, ctx: RunContext[AgentDepsT]) -> bool:

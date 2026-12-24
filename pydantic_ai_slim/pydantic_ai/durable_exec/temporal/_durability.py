@@ -16,6 +16,7 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 
 from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
+from pydantic_ai._capability_code import carried_capability_voice
 from pydantic_ai._durable_replay import replay_scope
 from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, await_maybe
@@ -547,6 +548,10 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         try:
             with ExitStack() as stack:
                 stack.enter_context(tool_function_scope())
+                # The tool runs with the voice of the code that dispatched it, as `_durable_run_context_scope` gives
+                # the other units: a lowered capability's tool runs as that capability's code (see
+                # `carried_capability_voice`). Restored with `set` too, so it's safe where the call runs workflow-side.
+                stack.enter_context(carried_capability_voice(ctx.__dict__.get('_capability_voice')))
                 if ctx.deadline is not None:
                     # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
                     # run's deadline from the serialized context instead.

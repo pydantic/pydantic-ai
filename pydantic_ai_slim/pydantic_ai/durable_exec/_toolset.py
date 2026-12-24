@@ -52,6 +52,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     _USER_CONTENT_TYPES,  # pyright: ignore[reportPrivateUsage]
+    Authority,
     InstructionPart,
     ToolReturn,
     ToolReturnContent,
@@ -851,6 +852,13 @@ async def revalidate_function_call(
     return ToolsetCallToolParams(params.name, tool_args=args, ctx=params.ctx, tool=tool)
 
 
+CapabilityVoice: TypeAlias = tuple[tuple[str, Authority] | None, tuple[str, Authority] | None]
+"""The capability whose code dispatched a durable unit and the one whose conversation its run is, by id and authority.
+
+See `capability_voice` in `_capability_code.py`.
+"""
+
+
 @dataclass
 class DispatchSnapshots:
     """The dispatch-time snapshots a reconstructed durable run context carries outside `RunContext`'s fields.
@@ -870,6 +878,7 @@ class DispatchSnapshots:
     _tool_names_by_kind: dict[str, str] = field(repr=False)
     _model_call_args: dict[str, Any] = field(repr=False)
     _tool_capability_id: str | None = field(repr=False)
+    _capability_voice: CapabilityVoice = field(repr=False)
 
 
 class CompactionRequestGuard(CompactionRequests):

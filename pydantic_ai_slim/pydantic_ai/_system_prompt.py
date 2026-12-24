@@ -8,6 +8,7 @@ from typing import Any, Generic, TypeAlias, cast
 from typing_extensions import TypeVar
 
 from . import _utils
+from ._capability_code import operator_scope
 from ._run_context import AgentDepsT, RunContext
 from .messages import ModelMessage, ModelRequest, ModelRequestPart, SystemPromptPart
 
@@ -61,16 +62,22 @@ async def resolve_system_prompts(
     Dynamic runners produce parts with `dynamic_ref` set so they can be re-evaluated on
     subsequent turns by the standard agent graph path. Non-dynamic runners are evaluated
     once and stored with their static content; empty results are skipped.
+
+    They're the agent's own system prompts, so they're the operator's whoever asks for them, such as a capability's
+    hook calling [`system_prompt_parts`][pydantic_ai.agent.AbstractAgent.system_prompt_parts].
     """
-    parts: list[SystemPromptPart] = [SystemPromptPart(p) for p in static_prompts]
-    for runner in runners:
-        prompt = await runner.run(run_context)
-        if runner.dynamic:
-            parts.append(
-                SystemPromptPart(prompt or '', dynamic_ref=runner.function.__qualname__, context_id=runner.context_id)
-            )
-        elif prompt:
-            parts.append(SystemPromptPart(prompt))
+    with operator_scope():
+        parts: list[SystemPromptPart] = [SystemPromptPart(p) for p in static_prompts]
+        for runner in runners:
+            prompt = await runner.run(run_context)
+            if runner.dynamic:
+                parts.append(
+                    SystemPromptPart(
+                        prompt or '', dynamic_ref=runner.function.__qualname__, context_id=runner.context_id
+                    )
+                )
+            elif prompt:
+                parts.append(SystemPromptPart(prompt))
     return parts
 
 
@@ -94,6 +101,18 @@ async def reevaluate_dynamic_system_prompts(
     # Only proceed if there's at least one dynamic runner.
     if not dynamic_runners:
         return []
+    # The agent's own system prompts, so the operator's whoever asks for them, as in `resolve_system_prompts`.
+    with operator_scope():
+        return await _reevaluate_dynamic_system_prompts(messages, dynamic_runners, run_context, append=append)
+
+
+async def _reevaluate_dynamic_system_prompts(
+    messages: list[ModelMessage],
+    dynamic_runners: Mapping[str, SystemPromptRunner[AgentDepsT]],
+    run_context: RunContext[AgentDepsT],
+    *,
+    append: bool,
+) -> list[SystemPromptPart]:
     latest: dict[str, SystemPromptPart] = {}
     for index, msg in enumerate(messages):
         if isinstance(msg, ModelRequest):

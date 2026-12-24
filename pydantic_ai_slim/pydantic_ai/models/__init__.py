@@ -65,6 +65,7 @@ from typing_inspection.introspection import get_literal_values
 
 from .. import _utils
 from .._canonical_system import accepts_stateless_artifact
+from .._capability_code import conversation_owner, operator_scope_in_own_conversation
 from .._capability_parts import (
     SUMMARY_AUTHOR,
     FramedKinds,
@@ -75,6 +76,7 @@ from .._capability_parts import (
     record_lookalikes,
     render_capability_part,
     render_capability_parts,
+    system_prompts_below_operator_as_data,
 )
 from .._deferred_capabilities import capability_unload_notes, unloaded_reveals
 from .._file_input import (
@@ -334,6 +336,22 @@ def _within_request_download_budget(method: Callable[_P, Awaitable[_R]]) -> Call
             return await method(*args, **kwargs)
 
     return budgeted
+
+
+def _as_operator(method: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Wrap `method` so the parts it builds are the operator's, whatever capability's code is running.
+
+    For the renderers `prepare_messages` runs: the system-voice text they build is the framework's own, also when a
+    capability's code below `'operator'` sends the request itself. That request stays the capability's own
+    conversation (see `conversation_owner`).
+    """
+
+    @wraps(method)
+    def as_operator(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with operator_scope_in_own_conversation():
+            return method(*args, **kwargs)
+
+    return as_operator
 
 
 ModelContextDepsT = TypeVar('ModelContextDepsT')
@@ -1028,7 +1046,7 @@ def _check_lowered_text_out_of_system_voice(authored: list[ModelMessage], render
     """Raise if text below `'operator'` in `authored` is in a system message in `rendered`, when the check is on."""
     if not _check_system_voice:
         return
-    if found := lowered_text_in_system_voice(authored, rendered):
+    if found := lowered_text_in_system_voice(authored, rendered, conversation_owner()):
         raise _SystemVoiceLeak('\n'.join(found))
 
 
@@ -2480,6 +2498,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return break_special_tokens(formatted)
         return formatted
 
+    @_as_operator
     def prepare_messages(
         self,
         messages: list[ModelMessage],
@@ -2529,6 +2548,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         channel, behind its note (a compaction summary's note comes after it instead). They're rendered in the
         lookalike pass, from the part's own fields, so an override that runs before calling this sees the typed parts,
         and the result holds none.
+
+        Renders a `SystemPromptPart` whose [`source`][pydantic_ai.messages.SystemPromptPart.source] is below
+        `'operator'`, one a capability below `'operator'` built, as that capability's downgraded instruction part:
+        framed data on the user channel behind a note naming it, not a system message, whichever way it reached the
+        history. The exception is a conversation that capability holds with a model of its own, through an agent run
+        its code starts or a request it makes, where a system prompt it built goes out as that conversation's system
+        prompt.
 
         Renders [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s as
         `SystemPromptPart`s for this model's delivery path, dropping deltas from before the latest
@@ -2582,6 +2608,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         messages = self._without_carried_thinking(messages)
         authored_history = messages
+        # Ahead of every pass that reads system prompts, so one below `'operator'` is an instruction part to them all,
+        # except, in a conversation a capability holds with a model of its own, the system prompts it built.
+        messages = system_prompts_below_operator_as_data(messages, conversation_owner())
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):

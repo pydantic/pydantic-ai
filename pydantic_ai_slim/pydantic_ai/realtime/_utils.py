@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal, assert_never, overload
 import anyio
 
 from .. import _model_errors
-from .._capability_parts import render_capability_parts_for_live_channel
+from .._capability_parts import render_capability_parts_for_live_channel, system_prompts_below_operator_as_data
 from .._framing import SYSTEM_TAG, frame
 from .._instrumentation import get_instructions
 from .._state_parts import drop_rewritten_state
@@ -88,7 +88,8 @@ def session_instructions(messages: Sequence[ModelMessage], model_request_paramet
     Both are rendered as a standard model renders them: append-mode blocks and appending dynamic system
     prompts as tagged `<pyai:context>` elements, so the changes a session delivers later can name them.
     """
-    standing = _standing_system_prompt(messages)
+    # One below `'operator'` is a capability's downgraded instruction part, never part of the standing prompt.
+    standing = _standing_system_prompt(system_prompts_below_operator_as_data(messages))
     if any(part.context_id is not None for part in standing):
         (opening,) = _render_system_prompt_contexts(
             [ModelRequest(parts=[*standing])],
@@ -154,6 +155,8 @@ def wrap_seeded_system_prompts(messages: Sequence[ModelMessage]) -> list[ModelMe
     has been answered is left out: what `Model.prepare_messages` does for a model without inline or
     request-scoped system prompts.
     """
+    # One below `'operator'` is a capability's downgraded instruction part, rendered as data, as in `prepare_messages`.
+    messages = system_prompts_below_operator_as_data(messages)
     # Counted on the history as authored, as `prepare_messages` does: dropping a leading request-scoped
     # prompt mustn't promote the system prompt after it into the standing one `session_instructions` skips.
     standing_prompt_count = len(_standing_system_prompt(messages))
@@ -173,6 +176,8 @@ def replay_recorded_system_prompts_in_place(messages: Sequence[ModelMessage]) ->
     with. Its replay keeps the instructions it opened with and leaves the standing prompt to them, so a prompt taken
     for it would be lost; as `<system>`-tagged text it is replayed where it was sent, as a later one is.
     """
+    # One below `'operator'` is a capability's downgraded instruction part, which the seeders render as data.
+    messages = system_prompts_below_operator_as_data(messages)
     index = next((i for i, message in enumerate(messages) if isinstance(message, ModelRequest)), None)
     if index is None:
         return messages
