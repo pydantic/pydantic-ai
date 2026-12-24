@@ -508,9 +508,14 @@ def _with_id(capability: AbstractCapability[DepsT], id: str | None) -> AbstractC
 
 def _unset_id_breaks(capability: AbstractCapability[DepsT]) -> list[str]:
     breaks: list[str] = []
-    unset = _with_id(capability, None)
-    if unset is None:
-        breaks.append('its `__init__` takes no `id`, so `id=None` cannot be set')
+    try:
+        unset = _with_id(capability, None)
+    except UserError as error:
+        unset = None
+        breaks.append(f'it refuses `id=None`: {error}')
+    else:
+        if unset is None:
+            breaks.append('its `__init__` takes no `id`, so `id=None` cannot be set')
     for label, built in (('its defaults', capability), ('`id=None`', unset)):
         if built is None:
             continue
