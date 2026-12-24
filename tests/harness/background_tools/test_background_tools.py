@@ -5617,7 +5617,6 @@ class TestRunningCalls:
         assert calls.live() == ()
 
 
-
 def _parts(messages: Sequence[ModelMessage]) -> list[str]:
     """Each part of a history as `<type>:<tool name or content>`, so a test can read its shape."""
     return [
@@ -5739,15 +5738,15 @@ class TestAutoBackground:
             ]
         )
 
-    async def test_content_queued_before_a_call_starts_moves_it_right_away(self) -> None:
+    async def test_content_queued_before_a_call_starts_moves_it_once_it_runs(self) -> None:
         release = asyncio.Event()
         requests = 0
 
         @dataclass
         class QueuesANote(AbstractCapability[None]):
-            async def before_tool_execute(
-                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
-            ) -> dict[str, Any]:
+            async def after_tool_validate(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any
+            ) -> Any:
                 ctx.enqueue('A note queued before the call ran.')
                 return args
 
@@ -5774,6 +5773,88 @@ class TestAutoBackground:
         [delivered] = _results(result.all_messages())
         assert delivered.content == 'build-value'
         assert 'UserPromptPart:A note queued before the call ran.' in _parts(result.all_messages())
+
+    async def test_content_for_when_the_agent_is_idle_does_not_move_a_call(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('build', {}, tool_call_id='call_build')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(background_on_queued_work=True)])
+
+        @agent.tool
+        async def build(ctx: RunContext[None]) -> str:
+            ctx.enqueue('Read this when you are done.', priority='when_idle')
+            await asyncio.sleep(0)
+            return 'build-value'
+
+        result = await agent.run('go')
+
+        assert _results(result.all_messages()) == []
+        assert 'ToolReturnPart:build-value' in _parts(result.all_messages())
+
+    async def test_a_call_awaiting_approval_is_not_moved(self) -> None:
+        tool_ran = False
+
+        class ApprovalGate(AbstractCapability[None]):
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+            ) -> dict[str, Any]:
+                # The threshold passes while the hook runs, before the tool body starts.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                raise ApprovalRequired()
+
+        agent = Agent(
+            _model_calling('guarded', tool_call_id='call_guarded'),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[ApprovalGate(), BackgroundTools(auto_background_after=0)],
+        )
+
+        @agent.tool_plain
+        async def guarded() -> str:
+            nonlocal tool_ran  # pragma: no cover
+            tool_ran = True  # pragma: no cover
+            return 'should-not-run'  # pragma: no cover
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['call_guarded']
+        assert tool_ran is False
+
+    async def test_a_call_moved_automatically_is_detached_with_on_complete(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        settled = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            settled.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        release = asyncio.Event()
+
+        agent = Agent(
+            _model_calling('slow', tool_call_id='call_slow'),
+            capabilities=[BackgroundTools(calls=calls, auto_background_after=0)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            await release.wait()
+            return 'slow-value'
+
+        with no_leaked_tasks():
+            result = await agent.run('go')
+            # The run ended while the call kept running.
+            assert completions == []
+            release.set()
+            await asyncio.wait_for(settled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await calls.aclose()
+
+        assert _ack_seen(result.all_messages())
+        [completion] = completions
+        assert (completion.call_id, completion.outcome, completion.part.content) == ('call_slow', 'ok', 'slow-value')
 
     def test_combined_instances_take_the_earliest_threshold(self) -> None:
         combined = BackgroundTools.combine(

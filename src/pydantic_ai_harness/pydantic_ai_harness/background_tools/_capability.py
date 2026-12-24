@@ -559,6 +559,8 @@ class _TrackedCall:
     host_cancelled: bool = False
     cancel_work: Callable[[], None] | None = None
     cancel_reason: str | None = None
+    move_when_ready: bool = False
+    """Whether `BackgroundTools` moves the call on its own as soon as the tool body starts."""
 
     def snapshot(self) -> RunningCall:
         return RunningCall(
@@ -603,11 +605,32 @@ class _CallRegistry:
     def mark_ready(self, run_id: str | None, call_id: str | None) -> None:
         if (entry := self.unready.pop((run_id, call_id), None)) is not None:
             entry.ready = True
+            if entry.move_when_ready:
+                _move(entry)
 
     def discard(self, entry: _TrackedCall) -> None:
         self.entries.pop(entry.invocation, None)
         if self.unready.get(key := (entry.run_id, entry.call_id)) is entry:
             del self.unready[key]
+
+
+def _move(entry: _TrackedCall) -> None:
+    """Move a running call to the background, as `RunningCalls.background` does."""
+    if not entry.backgrounded and not entry.scoped.task.done():
+        entry.backgrounded = True
+        entry.request.set()
+
+
+def _move_when_ready(entry: _TrackedCall) -> None:
+    """Move `entry` now if the tool body has started, or as soon as it does.
+
+    Core runs approval checks and `before_tool_execute` hooks inside the tracked call, so one that isn't ready yet can
+    still be deferred for approval, which must happen in the foreground.
+    """
+    if entry.ready:
+        _move(entry)
+    else:
+        entry.move_when_ready = True
 
 
 def _registry(calls: RunningCalls) -> _CallRegistry:
@@ -829,7 +852,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     The model gets the same started message as for a call that ran in the background from the start, and the
     result when the call finishes. Applies to every call that can move to the background mid-execution (not
     output tools, sequential tools or runs, realtime sessions, durable runs, or calls code mode's `run_code` makes),
-    except tools with `metadata={'background': False}`. Off by default.
+    except tools with `metadata={'background': False}`, and only once its approval checks and `before_tool_execute`
+    hooks have passed. Off by default.
+
+    When instances sharing an `id` are combined, the smallest threshold applies.
     """
 
     background_on_queued_work: bool = field(default=False, kw_only=True)
@@ -837,8 +863,12 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
 
     Queued content, such as a user message sent while the call runs or what `ctx.enqueue()` added, is only
     delivered at the next model request, which waits for the call. Moving the call to the background lets the
-    model address that content while the call keeps running. Applies to the same calls as
-    `auto_background_after`. Off by default.
+    model address that content while the call keeps running. Content queued with `priority='when_idle'` doesn't
+    count, since it waits until the agent would otherwise stop, and neither does a capability load. Content a call
+    enqueues itself does, so such a call moves itself. Applies to the same calls as `auto_background_after`. Off by
+    default.
+
+    When instances sharing an `id` are combined, it's on if any of them turns it on.
     """
 
     id: str | None = 'background_tools'
@@ -955,7 +985,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         return self._realtime_uncalled_hooks_overriding(BackgroundTools)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> BackgroundTools[AgentDepsT]:
-        return replace(self)
+        per_run = replace(self)
+        # Shared with the instance whose wrapper toolset marks calls ready.
+        per_run._auto_calls = self._auto_calls
+        return per_run
 
     async def _background_mode(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition
@@ -983,6 +1016,8 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         wrapped: AbstractToolset[AgentDepsT] = PreparedToolset(toolset, self._prepare_tools)
         if self.calls is not None:
             return _ReadyMarkingToolset(wrapped, calls=self.calls)
+        if self.auto_background_after is not None or self.background_on_queued_work:
+            return _ReadyMarkingToolset(wrapped, calls=self._auto_calls)
         return wrapped
 
     async def _prepare_tools(
@@ -1132,24 +1167,21 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
             yield
             return
         loop = asyncio.get_running_loop()
-
-        def move() -> None:
-            # Like `RunningCalls.background`, without waiting for the call to be marked ready: core has already run
-            # its approval checks and `before_tool_execute` hooks when `wrap_tool_execute` tracks it.
-            if not entry.backgrounded and not entry.scoped.task.done():
-                entry.backgrounded = True
-                entry.request.set()
-
-        timer = None if self.auto_background_after is None else loop.call_later(self.auto_background_after, move)
+        after = self.auto_background_after
+        timer = None if after is None else loop.call_later(after, _move_when_ready, entry)
         try:
             with ExitStack() as stack:
                 if self.background_on_queued_work:
                     queue = run_queue(ctx)
-                    if queue:
-                        move()
-                    else:
-                        # `enqueue` may be called from another thread.
-                        stack.enter_context(queue.watch_append(lambda: loop.call_soon_threadsafe(move)))
+
+                    def move_if_queued() -> None:
+                        # Only content for the next request: `when_idle` content waits until the agent would stop.
+                        if any(pending.priority == 'asap' for pending in list(queue)):
+                            _move_when_ready(entry)
+
+                    move_if_queued()
+                    # `enqueue` may be called from another thread.
+                    stack.enter_context(queue.watch_append(lambda: loop.call_soon_threadsafe(move_if_queued)))
                 yield
         finally:
             if timer is not None:

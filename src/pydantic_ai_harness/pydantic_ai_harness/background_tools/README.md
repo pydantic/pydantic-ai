@@ -225,9 +225,11 @@ agent = Agent(
 )
 ```
 
-Both are off by default, and apply to the same calls `calls.background()` can move. A tool with
-`metadata={'background': False}` is never moved. Both work with `calls=...`: with `RunningCalls(on_complete=...)`, a
-call moved automatically is detached like a call you moved.
+Both are off by default, and apply to the same calls `calls.background()` can move, once their approval checks and
+`before_tool_execute` hooks have passed. A tool with `metadata={'background': False}` is never moved. Content queued
+with `priority='when_idle'` doesn't move a call, since it waits until the agent would otherwise stop, but content a
+call enqueues itself does. Both work with `calls=...`: with `RunningCalls(on_complete=...)`, a call moved
+automatically is detached like a call you moved.
 
 ## What happens during a run
 
