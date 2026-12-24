@@ -613,7 +613,7 @@ def _is_full_build(kwargs: dict[str, object]) -> bool:
 
 
 def _match_ids(matches: Sequence[HistoryMatch]) -> list[str]:
-    return sorted(match.conversation_id for match in matches)
+    return sorted(match.conversation_id for match in matches if match.conversation_id is not None)
 
 
 class _NeverScanned:
@@ -972,7 +972,7 @@ async def test_the_coder_session_warms_the_repository_and_recall_uses_the_index_
     scanned = False
     real_scan = coder_recall._scan  # pyright: ignore[reportPrivateUsage]
 
-    async def tracking_scan(
+    async def tracking_scan(  # pragma: no cover -- recall served from the index never scans.
         source: HistorySource,
         query: str,
         *,
