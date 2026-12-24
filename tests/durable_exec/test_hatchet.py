@@ -2918,16 +2918,6 @@ def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
             )
         return ModelResponse(parts=[TextPart('done')])
 
-    async def stream_both(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        # The event observer makes the run's model requests streamed.
-        if len(messages) == 1:
-            yield {
-                0: DeltaToolCall(name='first', json_args='{}', tool_call_id='call-first'),
-                1: DeltaToolCall(name='second', json_args='{}', tool_call_id='call-second'),
-            }
-            return
-        yield 'done'
-
     async def recover(
         ctx: RunContext[None],
         *,
@@ -2946,7 +2936,7 @@ def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
 
     durability = HatchetDurability[None](hatchet)
     agent = Agent(
-        FunctionModel(call_both, stream_function=stream_both),
+        FunctionModel(call_both),
         name='enqueue_then_raise',
         deps_type=type(None),
         capabilities=[hooks, durability],
