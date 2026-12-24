@@ -488,6 +488,7 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
     home, terminal = desk.home, desk.terminal
     owner = home.tasks.owner
     reported: list[str] = []
+    checked_again = anyio.Event()
 
     async def body() -> None:
         b = await desk.live.new(directory=desk.folder('b'))
@@ -498,6 +499,8 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
             if conversation_id != b.conversation.conversation_id:
                 return False
             reported.append(conversation_id)
+            if len(reported) > 1:
+                checked_again.set()
             return len(reported) == 1
 
         def pick(browser: SessionBrowser) -> str:
@@ -507,7 +510,9 @@ async def test_the_resume_browser_shows_a_live_session_and_wakes_it_for_its_repo
         monkeypatch.setattr(owner, 'reports', reports)
         home.send_input('/resume')
         await until(desk.live, lambda: terminal.shown is other and home.idle)
-        await until(desk.live, lambda: len(reported) > 1 and other.idle)
+        # A check that finds no report changes nothing, so `live` announces nothing and `until` would miss it.
+        await checked_again.wait()
+        await until(desk.live, lambda: other.idle)
         b.send_input('/exit')
 
     assert await desk.run(body) == 'exit'
