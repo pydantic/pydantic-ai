@@ -132,7 +132,7 @@ async def test_a_statement_the_framework_makes_draws_its_record_id_from_the_sour
 
 
 async def test_a_withdrawal_the_framework_makes_draws_its_record_id_from_the_source():
-    """A key a capability stops stating is withdrawn with a `record_id` drawn as a new part's, which a replay repeats."""
+    """A key a capability stops stating is withdrawn with a `record_id` drawn as a new part's, as a replay repeats."""
     stating = {'note': True}
 
     @dataclass
