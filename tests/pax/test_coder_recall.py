@@ -952,6 +952,8 @@ class _SlowSession:
                     scope.cancel()
                     # Without abandoning the load, `run_history` would wait here until the session was read.
                     await read_done.wait()
+                    # Nor does the cancelled read hold one of the event loop's worker threads while the load goes on.
+                    assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
             finally:
                 # Released either way, so a read still waiting for the load ends rather than holding the test.
                 self.release.set()

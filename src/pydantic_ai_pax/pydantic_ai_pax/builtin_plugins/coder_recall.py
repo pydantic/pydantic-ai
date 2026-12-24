@@ -5,9 +5,11 @@ Every saved session through the step store's search index, and this repository's
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -271,9 +273,7 @@ class RepoHistorySource:
             # for that load rather than starting another.
             load = self._saved_loads[entry.id] = (key, _start_load(self._sessions, entry.id))
         try:
-            # Waited for in a worker thread a cancel abandons, so the scan's time limit isn't held up by one large
-            # session: the store waits for its own thread to read it, and decoding is CPU work no cancel interrupts.
-            messages = await to_thread.run_sync(load[1].result, abandon_on_cancel=True)
+            messages = await _load_result(load[1])
         except LookupError:
             self._forget_load(entry.id, load)
             return []
@@ -400,6 +400,25 @@ def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[M
 
     threading.Thread(target=load, name='pax-recall-load', daemon=True).start()
     return loaded
+
+
+async def _load_result(loaded: Future[list[ModelMessage]]) -> list[ModelMessage]:
+    """The messages `loaded` loads, waited for on this event loop rather than in a worker thread.
+
+    So a cancel ends the wait at once, and a scan that runs out of time leaves only the load's own thread behind: a
+    read waiting in a worker thread would hold one of the event loop's shared worker threads until the load finished.
+    """
+    if not loaded.done():
+        loop = asyncio.get_running_loop()
+        finished = asyncio.Event()
+
+        def wake(_: Future[list[ModelMessage]]) -> None:
+            with suppress(RuntimeError):  # The event loop closed while the session loaded, so nothing waits for it.
+                loop.call_soon_threadsafe(finished.set)
+
+        loaded.add_done_callback(wake)
+        await finished.wait()
+    return loaded.result()
 
 
 def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:
