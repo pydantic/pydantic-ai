@@ -171,7 +171,7 @@ SECRETS = {
     'compaction_summary': 'SENTINEL-compaction-summary',
     'compaction_metadata_key': 'SENTINEL-compaction-metadata-key',
     'compaction_metadata_value': 'SENTINEL-compaction-metadata-value',
-    'state_key': 'SENTINEL-state-key',
+    'state_key': 'SENTINEL-key-of-state',
     'unowned_capability_id': 'SENTINEL-unowned-capability-id',
     'content_capability_id': 'SENTINEL-content-capability-id',
     'capability_description': 'SENTINEL-capability-description',
