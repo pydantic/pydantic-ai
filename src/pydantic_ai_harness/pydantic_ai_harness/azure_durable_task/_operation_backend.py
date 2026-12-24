@@ -297,10 +297,10 @@ a tool that enqueued a file, fails the activity without them, as a body whose si
 """
 
 _DECIDED_BY_TYPE = (RetryModelRequest, ModelAPIError)
-"""The errors an activity fails with without what their body enqueued and emitted, with those `is_non_retryable`.
+"""The errors an activity fails with without what their body enqueued and emitted.
 
-The retry policy and the run decide on them by their class: a request for another model attempt, a model error, and an
-error a retry can't fix, which `_recorded_failure` records rather than failing the activity with.
+The retry policy and the run decide on them by their class: a request for another model attempt and a model error. An
+error a retry can't fix doesn't fail the activity at all, as `_recorded_failure` records it as the activity's result.
 """
 
 _FAILED_UNIT_PROPERTY_ATTRIBUTE = '_pydantic_ai_harness_failed_unit_property'
@@ -315,7 +315,7 @@ def _carry_failed_unit_side_effects(error: Exception, side_effects: object | Non
     (`_DECIDED_BY_TYPE`), or side effects whose encoding is over the limit, fail the activity without them.
     """
     error.__dict__.pop(_FAILED_UNIT_PROPERTY_ATTRIBUTE, None)
-    if side_effects is None or isinstance(error, _DECIDED_BY_TYPE) or is_non_retryable(error):
+    if side_effects is None or isinstance(error, _DECIDED_BY_TYPE):
         return
     # `json.dumps` without an indent writes a single line.
     encoded = json.dumps(side_effects)

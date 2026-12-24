@@ -14,7 +14,6 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, CustomEvent, RunContext
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
-from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -28,10 +27,6 @@ with try_import() as imports_successful:
     from google.protobuf import struct_pb2
 
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
-    from pydantic_ai_harness.azure_durable_task._operation_backend import (
-        _carry_failed_unit_side_effects,  # pyright: ignore[reportPrivateUsage]
-        _FailedUnitPropertiesProvider,  # pyright: ignore[reportPrivateUsage]
-    )
 
     from .sdk import pb, ph
     from .worker import InMemoryWorker, agent_orchestrator, completed, registered_agent, run_agent
@@ -39,6 +34,9 @@ with try_import() as imports_successful:
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='durabletask not installed')
 
 _ENQUEUED = 'The workspace was slow.'
+
+_PROPERTY = '_pydantic_ai_failed_unit_side_effects'
+"""The exception property of an activity's failure details that carries what its tool enqueued and emitted."""
 
 
 @dataclass(kw_only=True)
@@ -143,7 +141,7 @@ def property_paths(details: task.FailureDetails | None) -> list[list[str]]:
 
 def without_the_property(details: task.FailureDetails | None) -> bool:
     """Whether neither `details` nor any of its inner failures has the side effects property."""
-    return all(FAILED_UNIT_SIDE_EFFECTS_KEY not in names for names in property_paths(details))
+    return all(_PROPERTY not in names for names in property_paths(details))
 
 
 def recovered_task_failure(run: EnqueueThenRaise) -> task.TaskFailedError:
@@ -170,7 +168,7 @@ class TestFailedActivitySideEffects:
 
         [failed] = failed_activities(durable_worker)
         assert failed.properties is not None
-        encoded = failed.properties[FAILED_UNIT_SIDE_EFFECTS_KEY]
+        encoded = failed.properties[_PROPERTY]
         assert isinstance(encoded, str)
         side_effects = json.loads(encoded)
         assert [message['content'] for message in side_effects['enqueued']] == [_ENQUEUED]
@@ -185,47 +183,55 @@ class TestFailedActivitySideEffects:
             assert [type(item) for item in detail['nested']['ids']] == [int, int]
 
     @pytest.mark.parametrize(
-        'error',
+        'make_error',
         [
-            pytest.param(RetryModelRequest(), id='retry-model-request'),
-            pytest.param(ModelAPIError('primary', 'unavailable'), id='model-api-error'),
-            pytest.param(WorkspaceTimeoutError('slow'), id='non-retryable'),
+            pytest.param(RetryModelRequest, id='retry-model-request'),
+            pytest.param(lambda: ModelAPIError('primary', 'unavailable'), id='model-api-error'),
+            pytest.param(lambda: WorkspaceTimeoutError('slow'), id='non-retryable'),
         ],
     )
-    def test_an_error_decided_on_by_its_class_carries_nothing(self, error: Exception) -> None:
-        """An activity error the retry policy and the run decide on by its class fails without what it carried."""
-        provider = _FailedUnitPropertiesProvider(None, logging.getLogger(__name__))
-        _carry_failed_unit_side_effects(error, {'enqueued': [], 'emitted': []})
-        assert provider.get_exception_properties(error) is None
+    def test_an_error_decided_on_by_its_class_drops_them(
+        self, durable_worker: InMemoryWorker, make_error: Callable[[], Exception]
+    ) -> None:
+        """An error the retry policy and the run decide on by its class ends its activity as before, without what the
+        tool enqueued and emitted.
 
-    def test_any_other_error_carries_them(self) -> None:
-        """The control for the test above: another error's failure details get the property."""
+        An error a retry can't fix completes its activity with the error, and any other fails it without the property.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
+        """
+        error_class = type(make_error())
+        run = enqueue_then_raise(make_error)
+        with registered_agent(durable_worker, run.agent):
+            assert user_prompts(durable_worker, run) == ['go']
+        for failed in failed_activities(durable_worker):
+            assert without_the_property(failed)
+        assert run.recovered
+        for error in run.recovered:
+            if isinstance(error, task.TaskFailedError):
+                assert error.details.is_caused_by(error_class)
+                assert without_the_property(error.details)
+            else:
+                assert isinstance(error, error_class)
+
+    def test_a_configured_provider_without_properties_keeps_them(self) -> None:
+        """A configured provider that has no properties for the error leaves the side effects property alone.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
+        """
 
         class NoProperties:
             def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
                 return None
 
-        provider = _FailedUnitPropertiesProvider(NoProperties(), logging.getLogger(__name__))
-        error = RuntimeError('flaky')
-        assert provider.get_exception_properties(error) is None
-        _carry_failed_unit_side_effects(error, {'enqueued': [], 'emitted': []})
-        assert provider.get_exception_properties(error) == {
-            FAILED_UNIT_SIDE_EFFECTS_KEY: '{"enqueued": [], "emitted": []}'
-        }
-        # A later failure of the same error object without side effects carries nothing.
-        _carry_failed_unit_side_effects(error, None)
-        assert provider.get_exception_properties(error) is None
-
-    def test_a_non_retryable_tool_error_drops_them(self, durable_worker: InMemoryWorker) -> None:
-        """An error a retry can't fix completes its activity with the error, as before, without them.
-
-        Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
-        """
-        run = enqueue_then_raise(lambda: WorkspaceTimeoutError('slow'))
-        with registered_agent(durable_worker, run.agent):
-            assert user_prompts(durable_worker, run) == ['go']
-        assert failed_activities(durable_worker) == []
-        assert run.recovered
+        worker = InMemoryWorker(exception_properties_provider=NoProperties())
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'))
+        with registered_agent(worker, run.agent):
+            assert user_prompts(worker, run) == ['go', _ENQUEUED]
+        [failed] = failed_activities(worker)
+        assert failed.properties is not None
+        assert list(failed.properties) == [_PROPERTY]
+        assert not recovered_task_failure(run).details.properties
 
     def test_side_effects_over_the_limit_are_dropped(self, durable_worker: InMemoryWorker) -> None:
         """An activity whose side effects encode to more than 32 KiB fails with the tool's error, without them.
@@ -259,15 +265,15 @@ class TestFailedActivitySideEffects:
         """
 
         def tamper_failure(name: str, details: pb.TaskFailureDetails) -> None:
-            value = details.properties[FAILED_UNIT_SIDE_EFFECTS_KEY]
-            details.properties[FAILED_UNIT_SIDE_EFFECTS_KEY].CopyFrom(tamper(value))
+            value = details.properties[_PROPERTY]
+            details.properties[_PROPERTY].CopyFrom(tamper(value))
 
         durable_worker.tamper_failure = tamper_failure
         run = enqueue_then_raise(lambda: RuntimeError('flaky'))
         with registered_agent(durable_worker, run.agent):
             assert user_prompts(durable_worker, run) == ['go']
         [failed] = failed_activities(durable_worker)
-        assert failed.properties is not None and FAILED_UNIT_SIDE_EFFECTS_KEY in failed.properties
+        assert failed.properties is not None and _PROPERTY in failed.properties
         # Taken off the error all the same.
         recovered_task_failure(run)
 
@@ -281,9 +287,9 @@ class TestFailedActivitySideEffects:
             def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
                 return {
                     'tenant': 'acme',
-                    FAILED_UNIT_SIDE_EFFECTS_KEY: 'forged',
-                    'inner': {FAILED_UNIT_SIDE_EFFECTS_KEY: 'forged', 'kept': 'yes'},
-                    'items': [{FAILED_UNIT_SIDE_EFFECTS_KEY: 'forged'}],
+                    _PROPERTY: 'forged',
+                    'inner': {_PROPERTY: 'forged', 'kept': 'yes'},
+                    'items': [{_PROPERTY: 'forged'}],
                 }
 
         configured = TenantProperties()
@@ -292,7 +298,7 @@ class TestFailedActivitySideEffects:
         other = enqueue_then_raise(lambda: RuntimeError('flaky'), name='other')
         with registered_agent(worker, run.agent):
             installed = worker._exception_properties_provider  # pyright: ignore[reportPrivateUsage]
-            assert isinstance(installed, _FailedUnitPropertiesProvider)
+            assert installed is not configured
             # Agents registered on one worker share the provider, which stays until the last of them exits.
             with registered_agent(worker, other.agent):
                 assert worker._exception_properties_provider is installed  # pyright: ignore[reportPrivateUsage]
@@ -302,12 +308,12 @@ class TestFailedActivitySideEffects:
 
         [failed] = failed_activities(worker)
         assert failed.properties is not None
-        assert {key: value for key, value in failed.properties.items() if key != FAILED_UNIT_SIDE_EFFECTS_KEY} == {
+        assert {key: value for key, value in failed.properties.items() if key != _PROPERTY} == {
             'tenant': 'acme',
             'inner': {'kept': 'yes'},
             'items': [{}],
         }
-        assert json.loads(failed.properties[FAILED_UNIT_SIDE_EFFECTS_KEY])['enqueued'][0]['content'] == _ENQUEUED
+        assert json.loads(failed.properties[_PROPERTY])['enqueued'][0]['content'] == _ENQUEUED
         # The recovered error keeps the configured provider's properties, without the side effects property.
         assert recovered_task_failure(run).details.properties == {
             'tenant': 'acme',
@@ -342,7 +348,7 @@ class TestFailedActivitySideEffects:
             assert user_prompts(worker, run) == ['go', _ENQUEUED]
         [failed] = failed_activities(worker)
         assert failed.properties is not None
-        assert list(failed.properties) == [FAILED_UNIT_SIDE_EFFECTS_KEY]
+        assert list(failed.properties) == [_PROPERTY]
         assert 'ExceptionPropertiesProvider failed while processing' in caplog.text
 
     def test_a_failed_sub_orchestration_does_not_pass_them_on(self, durable_worker: InMemoryWorker) -> None:
@@ -376,7 +382,7 @@ class TestFailedActivitySideEffects:
         [failing_id] = [key for key, record in durable_worker.instances.items() if record.name == 'failing_workflow']
         # The activity's own failure details have the property, so a leak would show.
         [activity_failure] = failed_activities(durable_worker, failing_id)
-        assert property_paths(activity_failure) == [[FAILED_UNIT_SIDE_EFFECTS_KEY]]
+        assert property_paths(activity_failure) == [[_PROPERTY]]
         child_failure = durable_worker.instances[failing_id].failure
         assert child_failure is not None
         assert without_the_property(child_failure)
