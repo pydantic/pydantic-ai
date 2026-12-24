@@ -47,13 +47,15 @@ class Support:
     """How a durable engine runs a case's calls or a scenario: one cell of its support table.
 
     - `supported`: the suite runs it under the engine and checks what the engine records and recovers.
-    - `limited`: the same, and `check` asserts the limit, which `reason` documents.
+    - `limited`: the same, and `check` asserts the limit, which `reason` documents. It owns the count of the run's
+      model requests, for a run that records them differently by design.
     - `refused`: the engine raises a [`UserError`][pydantic_ai.exceptions.UserError] matching the `match` regex
       before the refused operation records a result: its unit, if it runs in one, is in `EngineRun.failed`, with no
       result in `EngineRun.units`. The record it leaves recovers unaffected, though it may hold the operation's
       inputs and the failure.
     - `broken`: the engine runs it and gets it wrong. `match` is a regex of the symptom and `issue` tracks the bug.
-      The suite checks the symptom still shows, so the cell fails, saying to update it, once the bug is fixed.
+      The suite checks the symptom still shows, so the cell fails, saying to update it, once the bug is fixed. The
+      cell's other checks still apply: a failure `match` doesn't explain fails the cell.
     - `untested`: no suite runs it under the engine yet. Only the generated docs table uses it: a suite fails a cell
       declared `untested`.
     """
@@ -63,7 +65,7 @@ class Support:
     """Why the cell isn't `supported`: the caveat the docs show. Required unless `supported`."""
     match: str | None = None
     """A regex of what the engine raises (`refused`) or of the symptom (`broken`), searched for in each way the run
-    breaks the suite's checks. Required for those levels, and only for them."""
+    breaks the suite's checks, which for `broken` it must all match. Required for those levels, and only for them."""
     check: Callable[[EngineRun], None] | None = None
     """Asserts the limit on the first run. Required for `limited`, and only for it."""
     issue: int | None = None
@@ -115,3 +117,16 @@ def ran_in_foreground(run: EngineRun) -> None:
     The engine runs tool calls one at a time, so `BackgroundTools` runs the call in the foreground.
     """
     assert run.output == INLINE_ANSWER, f'the call ran in the background, or failed: {run.output!r}'
+
+
+def fell_back(step: str, fallback: str) -> Callable[[EngineRun], None]:
+    """The `limited` check of an engine that records the fallback model's request as a unit of its own, `fallback`.
+
+    The step model's first request fails, so the fallback's unit replaces one of the step model's `step` units.
+    """
+
+    def check(run: EngineRun) -> None:
+        recorded = run.units.count(step), run.units.count(fallback)
+        assert recorded == (1, 1), f'the run recorded {recorded[0]} `{step}` and {recorded[1]} `{fallback}` units'
+
+    return check

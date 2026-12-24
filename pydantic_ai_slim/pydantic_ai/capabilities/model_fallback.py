@@ -44,6 +44,13 @@ if TYPE_CHECKING:
 
 __all__ = ('ModelFallback',)
 
+_STREAMED_JUDGING_PATCH = 'pydantic_ai:model_fallback_judges_streamed_responses'
+"""Patch ID marking durable histories in which `ModelFallback`'s response handlers judge a streamed response.
+
+A streamed response they reject is followed by another attempt in a durable unit that a history recorded while
+`ModelFallback` accepted streamed responses as is doesn't have, so a run recorded before replays without it.
+"""
+
 
 def _is_transient(error: BaseException) -> bool:
     """Whether `error` is one that waiting may fix, as `RetryOnModelErrors` treats it by default."""
@@ -205,8 +212,9 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
                 instead of starting each request step from the model selected for it. The agent records
                 the model that answered as the response's `model_id`, and the attempts that failed before
                 it as `failed_attempts`, so this also holds for a later run continuing that history. Only a
-                fallback makes the conversation sticky: an answer from a candidate chosen for its run, with
-                no attempt failing before it, doesn't. It only replaces the agent's default model: a model passed to
+                fallback makes the conversation sticky: an answer from a candidate chosen for its run doesn't,
+                whether it came on the first attempt or after attempts of `kind='retry'`, like those
+                `RetryOnModelErrors` makes. It only replaces the agent's default model: a model passed to
                 `run(model=...)` or `override(model=...)`, or selected by another capability, such as
                 `SelectModel`, is still attempted first. If the sticky candidate fails, the chain moves on
                 to the models after it, then the step's own model and the models before it.
@@ -412,12 +420,10 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
             return response
-        if (
-            request_context.streaming
-            and ctx.in_durable_context
-            and (durability := ctx._durability) is not None  # pyright: ignore[reportPrivateUsage]
-            and not await durability._model_fallback_judges_streamed_responses()  # pyright: ignore[reportPrivateUsage]
-        ):
+        # Imported when asked: the module loads `durable_exec`, which the benchmark classifier doesn't track.
+        from pydantic_ai.durable_exec._patches import replay_patched
+
+        if request_context.streaming and not await replay_patched(ctx, _STREAMED_JUDGING_PATCH):
             # A durable run recorded while streamed responses were accepted as is replays that way.
             self._chain.rejected_responses.pop()
             self._chain.warn_if_streamed_responses_unjudged()
@@ -637,7 +643,9 @@ def _fallen_back_to(messages: Sequence[ModelMessage]) -> str | None:
 
     That's the `model_id` of the latest responses, as long as one of them was reached by falling back, as the
     attempts that failed before it record. Answers from a model chosen for its run, like with `run(model=...)`, with
-    no attempt failing before them, don't make the conversation stick to it.
+    no attempt failing before them, don't make the conversation stick to it. Neither does an answer from a model that
+    failed and then answered on a retry of its own, which `RetryOnModelErrors` records as a `'retry'` attempt: the
+    conversation never moved on to another model, so there is nothing to stick to.
     """
     model_id: str | None = None
     for message in reversed(messages):
@@ -647,7 +655,7 @@ def _fallen_back_to(messages: Sequence[ModelMessage]) -> str | None:
             model_id = message.model_id
         if message.model_id is None or message.model_id != model_id:
             return None
-        if message.failed_attempts:
+        if any(attempt.kind == 'fallback' for attempt in message.failed_attempts or []):
             return model_id
     return None
 

@@ -236,7 +236,7 @@ jobs:
               head = pull.head.sha;
             }
             const gates = ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
-                           'Gate: review findings dispositioned'];
+                           'Gate: review findings dispositioned', 'Gate: dependency cooldown exemption approved'];
             // Set before the first POST: a POST that fails partway must still let the cleanup step run.
             core.setOutput('head', head);
             core.setOutput('gates', JSON.stringify(gates));

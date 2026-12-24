@@ -14,15 +14,22 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakKeyDictionary
 
 import anyio
-from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
+from dbos import (
+    DBOS,
+    SetWorkflowID,
+    SetWorkflowTimeout,
+    _dbos as dbos_internals,  # pyright: ignore[reportPrivateUsage]
+)
 from dbos._context import DBOSContext, get_local_dbos_context
 from dbos._error import (
+    DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,
 )
+from dbos._serialization import DefaultSerializer
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
-from pydantic_ai._enqueue import unit_bodies_run_here
+from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
 from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
@@ -30,7 +37,6 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
-    MODEL_FALLBACK_STREAMED_JUDGING_PATCH,
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
     BaseDurabilityCapability,
@@ -45,6 +51,7 @@ from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
+    failed_unit_side_effects,
     guarding_run_context,
     holds_tool_instance_defaults,
     is_tool_return,
@@ -77,6 +84,7 @@ from ._function_toolset import (
     patch_taken,
     patch_wrapped_capability_operations,
     patched_replay_stable_workspace_token,
+    refuses_calls_to_withdrawn_tools,
     refuses_output_while_pending,
     rolls_up_child_workflow_usage,
 )
@@ -140,6 +148,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     # can't be supported without changing durable history: a step is registered once per name, and
     # DBOS tool-call step names deliberately carry no tool name (every tool in a toolset shares one
     # step), so per-tool config would be first-tool-wins.
+
+    # A step's error is raised in the workflow's process, and DBOS's default serializer pickles the one it records,
+    # attributes included, so a recovery raises it with what the step enqueued and emitted too (see
+    # `_failed_unit_side_effects` for other serializers).
+    _delivers_failed_unit_side_effects = True
 
     def __init__(
         self,
@@ -321,6 +334,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             # finds that step at this position, so it takes the same branch.
             return False
 
+    async def _refuses_calls_to_withdrawn_tools(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return not self.in_durable_context or await refuses_calls_to_withdrawn_tools()
+
     async def _refuses_output_while_pending(self, ctx: RunContext[AgentDepsT]) -> bool:
         return not self.in_durable_context or await refuses_output_while_pending(in_tool=ctx.tool_call_id is not None)
 
@@ -459,10 +475,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 ),
                 ctx.deps,
             )
-            payload = await _call_child_workflow(
-                call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
-            )
             # The child workflow rebuilds its run context, so its tool delivered no events live here.
+            async with self._delivering_failed_unit_side_effects(ctx, run_here=set()):
+                payload = await _call_child_workflow(
+                    call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
+                )
             return await self._recorded_tool_result(payload, ctx, run_here=set())
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
@@ -546,12 +563,20 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 return
         await super()._dispatch_event_stream_event(ctx, event)
 
-    async def _model_fallback_judges_streamed_responses(self) -> bool:
-        # Probed once per workflow execution, as the other patches are, and only once a rejection asks.
-        return await patch_taken(MODEL_FALLBACK_STREAMED_JUDGING_PATCH)
-
     def _rolls_up_child_workflow_usage(self) -> bool:
         return rolls_up_child_workflow_usage()
+
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        # A step that used up its retries raises DBOS's own error, with each attempt's: the last one is the step's
+        # outcome, and the earlier attempts' side effects are dropped with them, as a retried attempt's are.
+        if isinstance(error, DBOSMaxStepRetriesExceeded) and error.errors:
+            error = error.errors[-1]
+        if not _pickles_recorded_errors():
+            # Another serializer records an error by its message, name, code and data only, so a recovery would
+            # raise it without them: drop them on the first run too, as before.
+            failed_unit_side_effects(error)
+            return None
+        return super()._failed_unit_side_effects(error)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         # Probed here, before the run installs its dispatchers, as `_dispatches_wrapped_capability_operations_in_run`
@@ -676,7 +701,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
         # unit re-applies them as a step's would.
         with unit_bodies_run_here() as run_here:
-            payload = await run(record)
+            # Queued and emitted as the tool's own call would have, not as this capability.
+            async with self._delivering_failed_unit_side_effects(replace(ctx, _capability=None), run_here):
+                payload = await run(record)
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
@@ -728,6 +755,16 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
 
 _child_workflow_config_adapter = TypeAdapter(ChildWorkflowConfig)
+
+
+def _pickles_recorded_errors() -> bool:
+    """Whether DBOS records a step's or a child workflow's error with its default serializer, which keeps its attributes.
+
+    A custom serializer, such as DBOS's portable JSON one, records only the error's message, name, code and data.
+    """
+    # Read without `_get_dbos_instance()`, which DBOS may drop: a missing instance or serializer means the default.
+    serializer = getattr(getattr(dbos_internals, '_dbos_global_instance', None), '_serializer', None)
+    return serializer is None or isinstance(serializer, DefaultSerializer)
 
 
 def _child_workflow_config(tool: ToolsetTool[Any] | None, name: str) -> ChildWorkflowConfig | Literal[False]:

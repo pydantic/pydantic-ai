@@ -6,7 +6,8 @@ without the marker, or every later step would move one position along.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 
 import pytest
@@ -16,15 +17,18 @@ from aws_durable_execution_sdk_python.lambda_service import Operation as SDKOper
 from aws_durable_execution_sdk_python.state import CheckpointedResult
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback
+from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import AgentStreamEvent, ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
+from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .conftest import FakeDurableContext
 
 MARKER = 'pydantic_ai:patch:tests:replay_patch'
+MARKER_FALLBACK = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
 
 
 @dataclass
@@ -195,3 +199,58 @@ def test_the_sdk_attributes_the_patch_relies_on() -> None:
     assert callable(getattr(DurableContext, '_peek_next_checkpoint', None))
     assert 'operation' in {f.name for f in fields(CheckpointedResult)}
     assert 'name' in {f.name for f in fields(SDKOperation)}
+
+
+async def _drain_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
+    monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """Only an execution with the patch marker falls back from a streamed response `ModelFallback` rejected.
+
+    An execution recorded while `ModelFallback` accepted streamed responses as is has a later step behind its first
+    model request, so the code after the upgrade must accept the response too, with the warning it gave then. An
+    execution with nothing recorded after the response takes the patch. Faking `replay_patched` off
+    stands in for the code before the upgrade, which never asked it.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=always_announce, model_name='announcing'),
+        name='fallback',
+        deps_type=type(None),
+        capabilities=[
+            ModelFallback('answering', fallback_on=is_announcement),
+            AWSLambdaDurability(
+                event_stream_handler=_drain_events,
+                models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+            ),
+        ],
+    )
+    expected = ANSWER if started_with_patch else ANNOUNCEMENT
+    unjudged = nullcontext() if started_with_patch else pytest.warns(UserWarning, match='are not applied')
+
+    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+        return False
+
+    async def two_runs() -> list[str]:
+        # The second run records a step after the first's model request, where a replay of an execution that
+        # accepted the response finds it when it asks, as a tool call or a later request would be.
+        return [(await agent.run('go')).output, (await agent.run('go')).output]
+
+    first = FakeDurableContext()
+    with monkeypatch.context() as first_run, unjudged:
+        if not started_with_patch:
+            first_run.setattr(patches, 'replay_patched', before_the_patch)
+        assert run_durable(two_runs, context=first) == [expected, expected]
+    assert (MARKER_FALLBACK in first.step_names) == started_with_patch
+
+    resumed = FakeDurableContext(journal=first.operations)
+    with unjudged:
+        assert run_durable(two_runs, context=resumed) == [expected, expected]
+    assert resumed.invoked == []
+    assert resumed.step_names == first.step_names

@@ -45,7 +45,7 @@ from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import check_realtime_durability, set_current_run_context
+from .._run_context import ContextValues, check_realtime_durability, run_step_scope, set_current_run_context
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
@@ -423,7 +423,8 @@ class _FinalResultCut:
     capability can keep the cut for a run its engine recorded while `run_stream()` ended there.
 
     Neither does an output tool call's while `'drain'` work runs or content is queued for the model: the run goes on
-    to the tool calls, which refuse that output, as in `run()`.
+    to the tool calls, which refuse that output, as in `run()`. Nor does a text output's while content is queued: the
+    run goes on to end there, and its end-of-run drain sends the content in another model request, as in `run()`.
     """
 
     capability: AbstractCapability[Any]
@@ -432,22 +433,32 @@ class _FinalResultCut:
 
     async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
         started_part: _messages.ModelResponsePart | None = None
-        async for event in stream:
-            yield event
-            if isinstance(event, _messages.PartStartEvent):
-                started_part = event.part
-            elif isinstance(event, _messages.FinalResultEvent):
-                # A deferred tool call is the only tool call part whose `FinalResultEvent` names no tool.
-                if (
-                    event.tool_name is None
-                    and isinstance(started_part, _messages.ToolCallPart)
-                    and await self._defers_to_handlers()
-                ):
-                    continue
-                if event.tool_name is not None and await self._output_waits_for_pending():
-                    continue
-                self.final_result_event = event
-                break
+        stream_events = aiter(stream)
+        # Closed on the way out, also when the stream is cut at the final result, rather than whenever it's garbage
+        # collected.
+        try:
+            async for event in stream_events:
+                yield event
+                if isinstance(event, _messages.PartStartEvent):
+                    started_part = event.part
+                elif isinstance(event, _messages.FinalResultEvent):
+                    if await self._goes_on_past(event, started_part):
+                        continue
+                    self.final_result_event = event
+                    break
+        finally:
+            await _utils.aclose_if_supported(stream_events)
+
+    async def _goes_on_past(
+        self, event: _messages.FinalResultEvent, started_part: _messages.ModelResponsePart | None
+    ) -> bool:
+        """Whether the run goes on past the final result `event` rather than cutting the stream there."""
+        if event.tool_name is not None:
+            return await self._output_waits_for_pending()
+        # A deferred tool call is the only tool call part whose `FinalResultEvent` names no tool.
+        if isinstance(started_part, _messages.ToolCallPart):
+            return await self._defers_to_handlers()
+        return await self._text_waits_for_queued()
 
     async def _output_waits_for_pending(self) -> bool:
         ctx = self.run_context
@@ -457,6 +468,17 @@ class _FinalResultCut:
         # A durable engine that recorded this run committing the streamed output replays it that way, as the tool
         # calls would accept it (`pending_output`).
         return await self.capability._refuses_output_while_pending(ctx)  # pyright: ignore[reportPrivateUsage]
+
+    async def _text_waits_for_queued(self) -> bool:
+        # Only content queued already: what's queued once the text is committed stays queued (see
+        # `_complete_streamed_run`), as does what `'drain'` work queues while the run waits for it to end.
+        if not self.run_context.pending_messages:
+            return False
+        from ..durable_exec._base import RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH
+        from ..durable_exec._patches import replay_patched
+
+        # A durable engine that recorded this run committing the streamed text replays it that way.
+        return await replay_patched(self.run_context, RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH)
 
     async def _defers_to_handlers(self) -> bool:
         capability, ctx = self.capability, self.run_context
@@ -522,6 +544,17 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
     @property
     def root_capability(self) -> CombinedCapability[AgentDepsT]:
         """The root capability of the agent, containing all registered capabilities."""
+        raise NotImplementedError
+
+    @property
+    def effective_root_capability(self) -> CombinedCapability[AgentDepsT]:
+        """The root capability a run started here would use.
+
+        This is the tree of the innermost [`override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override]
+        active in this context, or [`root_capability`][pydantic_ai.agent.AbstractAgent.root_capability] when none is.
+        It doesn't include capabilities passed to a single run, which are read from its
+        [`RunContext`][pydantic_ai.tools.RunContext].
+        """
         raise NotImplementedError
 
     def _overridden(self) -> bool:
@@ -803,7 +836,10 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             # events a capability's `wrap_run_event_stream` yields.
                             async with n.stream(agent_run.ctx) as stream:
                                 await self._hand_events_to(
-                                    _handler, _agent_graph.build_run_context(agent_run.ctx), stream
+                                    _handler,
+                                    _agent_graph.build_run_context(agent_run.ctx),
+                                    stream,
+                                    agent_run.ctx.deps.step_context_values,
                                 )
                         return await agent_run._advance_graph(n)  # pyright: ignore[reportPrivateUsage]
 
@@ -1341,7 +1377,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 compact=compact,
                 spec=spec,
             ) as agent_run,
-            agent_run._deliver_rejection_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
+            agent_run._deliver_settled_events_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
         ):
             # Handle wrap_run short-circuit: result is already available
             if agent_run.result is not None:
@@ -1362,8 +1398,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 # happens before any model call, avoiding double execution.
                 run_ctx = _agent_graph.build_run_context(graph_ctx)
                 cap = graph_ctx.deps.root_capability
-                # Hooks run while the consumer drives the stream, so bind the run's user around each one.
-                with _run_user.bind_user_id(run_ctx.user_id):
+                # Hooks run while the consumer drives the stream, so bind the run's user, and make the run's context
+                # current, around each one.
+                with (
+                    _run_user.bind_user_id(run_ctx.user_id),
+                    run_step_scope(run_ctx, graph_ctx.deps.step_context_values),
+                ):
                     node = await cap.before_node_run(run_ctx, node=node)
 
                 if self.is_model_request_node(node):
@@ -1377,7 +1417,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         cut = _FinalResultCut(cap, run_ctx)
                         truncated = cut.events(stream)
                         # Drains after the handler (same as the `run()` path) so the response is fully built.
-                        await self._hand_events_to(event_stream_handler, run_ctx, truncated)
+                        await self._hand_events_to(
+                            event_stream_handler, run_ctx, truncated, graph_ctx.deps.step_context_values
+                        )
 
                         if cut.final_result_event is not None:
                             final_result = FinalResult(
@@ -1415,7 +1457,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     async with node.stream(agent_run.ctx) as stream:
                         # Drains after the handler, same as the `ModelRequestNode` branch above, so the
                         # capability chain `node.stream()` wrapped around the node's events finalizes here.
-                        await self._hand_events_to(event_stream_handler, run_ctx, stream)
+                        await self._hand_events_to(
+                            event_stream_handler, run_ctx, stream, graph_ctx.deps.step_context_values
+                        )
 
                 # Advance through the documented streaming exception: `before_node_run` already
                 # fired above, so `wrap_node_run` encloses graph advancement only, followed by the
@@ -2112,7 +2156,9 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             capabilities: The capabilities to use instead of the agent's configured capabilities. When set,
                 these replace (not merge with) the agent's existing capabilities. To add to the existing
                 set, include them explicitly:
-                `agent.override(capabilities=[*agent.root_capability.capabilities, extra])`.
+                `agent.override(capabilities=[*agent.effective_root_capability.capabilities, extra])`.
+                Build the list from `effective_root_capability` rather than `root_capability`, so a nested
+                override keeps the capabilities and hooks of the override it sits inside.
                 On an agent with a durability capability, build the list this way: a list without the bound
                 durability capability raises a `UserError`, and inside a durable workflow or flow, the
                 capabilities the list adds follow the rules for capabilities passed to a run.
@@ -2327,13 +2373,15 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         handler: EventStreamHandler[Any] | None,
         run_ctx: RunContext[Any],
         events: AsyncIterable[_messages.AgentStreamEvent],
+        context_values: ContextValues,
     ) -> None:
         """Hand a node's events to `handler`, if any, then drain whatever it left unconsumed.
 
         The drain lets the node finish through any stream wrappers. Cancellation paths interrupt the handler and do not
-        reach it. Both run with the run's `user_id` bound, released before control returns to the consumer.
+        reach it. Both run with the run's `user_id` bound and `run_ctx` and `context_values` current, as a step of the
+        run (see `run_step_scope`), released before control returns to the consumer.
         """
-        with _run_user.bind_user_id(run_ctx.user_id):
+        with _run_user.bind_user_id(run_ctx.user_id), run_step_scope(run_ctx, context_values):
             if handler is not None:
                 await handler(run_ctx, events)
             async for _ in events:
@@ -2367,8 +2415,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # A response the provider is still working on ended the run as `PendingModelResponse`,
         # so its tool calls aren't complete and don't run.
         pending = isinstance(final_result.output, PendingModelResponse)
-        # The consumer drives this, so the tool calls it processes, validation included, are bound to the run's user.
-        with _run_user.bind_user_id(graph_ctx.state.user_id):
+        # The consumer drives this, so the tool calls it processes, validation included, are bound to the run's user,
+        # with the run's context current.
+        with (
+            _run_user.bind_user_id(graph_ctx.state.user_id),
+            run_step_scope(_agent_graph.build_run_context(graph_ctx), graph_ctx.deps.step_context_values),
+        ):
             async for _event in _agent_graph.process_tool_calls(
                 tool_manager=graph_ctx.deps.tool_manager,
                 tool_calls=[] if pending else stream.response.tool_calls,
@@ -2392,13 +2444,15 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         # Like `next()`, but events emitted as the run ends also reach `event_stream_handler`.
         # Content queued at a deferred pause is recorded as the run ends, after `messages`
         # was copied, so it's carried over even if a handler fails on its event. Any other
-        # end leaves `messages` as copied.
+        # end leaves `messages` as copied. The caller already has the output, so the run ends
+        # here, and content queued since the stream committed it stays queued.
         recorded_from = len(graph_ctx.state.message_history)
         try:
             await agent_run._run_node_with_hooks(  # pyright: ignore[reportPrivateUsage]
                 _agent_graph.SetFinalResult(final_result),
                 agent_run._stream_and_advance,  # pyright: ignore[reportPrivateUsage]
                 event_stream_handler,
+                can_continue=False,
             )
         finally:
             messages.extend(_recorded_at_pause(final_result.output, graph_ctx.state.message_history[recorded_from:]))
@@ -2734,6 +2788,8 @@ class _RealtimeSessionResolution(Generic[AgentDepsT]):
         default_factory=dict[str, '_system_prompt.SystemPromptRunner[AgentDepsT]']
     )
     """The dynamic system prompts registered with `on_change='append'`, by `dynamic_ref`, re-evaluated mid-session."""
+    context_values: ContextValues = ()
+    """What the session's `wrap_run` and `before_run` set, applied again around each of its steps."""
 
 
 def _accepts_message_history(answer_webrtc_offer: Callable[..., Any]) -> bool:

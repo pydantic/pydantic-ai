@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Self
@@ -40,9 +42,11 @@ from pydantic_ai.capabilities import (
     Capability,
     DurableTraits,
     DynamicCapability,
+    ModelFallback,
     Toolset,
     durable_operation,
 )
+from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
@@ -75,6 +79,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
+from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
 from .._background_job import BackgroundJobModel
 from .._replay_divergence_cases import FALLBACK_CODE, falling_back_toolset, lookup_agents, run_code_model
@@ -1759,6 +1764,65 @@ async def test_replay_patch_answers_from_a_recorded_marker(
     assert 'pydantic_ai:patch:tests:replay_patch#2' not in stored
 
 
+async def _drain_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """Only a task with the patch marker falls back from a streamed response `ModelFallback` rejected.
+
+    A task recorded while `ModelFallback` accepted streamed responses as is has a later checkpoint behind its
+    first model request, so the code after the upgrade must accept the response too, with the warning it gave then,
+    and its replay must find no second attempt. A task with nothing recorded after the response takes the patch.
+    Faking `replay_patched` off stands in for the code before the upgrade, which never asked it.
+    """
+    agent = Agent(
+        FunctionModel(stream_function=always_announce, model_name='announcing'),
+        name='fallback',
+        deps_type=type(None),
+        capabilities=[
+            ModelFallback('answering', fallback_on=is_announcement),
+            AbsurdDurability(
+                event_stream_handler=_drain_events,
+                models={'answering': FunctionModel(stream_function=answer, model_name='answering')},
+            ),
+        ],
+    )
+    expected = ANSWER if started_with_patch else ANNOUNCEMENT
+    marker = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
+    unjudged = nullcontext() if started_with_patch else pytest.warns(UserWarning, match='are not applied')
+
+    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+        return False
+
+    async def two_runs() -> list[str]:
+        # The second run checkpoints a step after the first's model request, where a replay of a task that
+        # accepted the response finds it when it asks, as a tool call or a later request would be.
+        return [(await agent.run('go')).output, (await agent.run('go')).output]
+
+    async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
+        with monkeypatch.context() as first_run:
+            if not started_with_patch:
+                first_run.setattr(patches, 'replay_patched', before_the_patch)
+            with unjudged:
+                assert await two_runs() == [expected, expected]
+    recorded = await checkpoints(absurd, ctx.task_id)
+    assert (marker in recorded) == started_with_patch
+
+    async with reenter_running_task(absurd, ctx.task_id):
+        with unjudged:
+            assert await two_runs() == [expected, expected]
+    stored = await checkpoints(absurd, ctx.task_id)
+    assert list(stored)[: len(recorded)] == list(recorded)
+    assert stored[marker] is started_with_patch
+
+
 async def test_replay_patch_answer_is_shared_by_the_runs_in_an_attempt(absurd: AsyncAbsurd) -> None:
     """The first run to ask records the answer; later runs in the same attempt get it without another step."""
     answers: list[bool] = []
@@ -1857,6 +1921,56 @@ async def test_replay_patch_asked_concurrently_records_one_marker(absurd: AsyncA
     ]
 
 
+def _who_holds(alive: weakref.ref[AsyncTaskContext]) -> str:  # pragma: no cover
+    """What keeps the object `alive` points at alive, as chains of referrers six levels deep, for a failure message.
+
+    `test_replay_patch_answer_lets_the_attempt_go` fails now and then with the attempt's task context still alive
+    (#19288), and doesn't fail when repeated on its own, so the failure says what held it. The suite freezes the
+    objects that existed before each test (`tests/gc_isolation.py`), and `gc.get_referrers()` doesn't see frozen
+    objects, so only holders created during this test are reported. Six levels reach past the containers a context
+    variable's value sits in (HAMT node, HAMT, `Context`) to the `Task` or `Handle` that holds them.
+    """
+    skipped: set[int] = set()
+    lines: list[str] = []
+
+    def describe(ref: object) -> str:
+        if inspect.isframe(ref):
+            return f'frame {ref.f_code.co_qualname} ({ref.f_code.co_filename}:{ref.f_lineno})'
+        try:
+            text = repr(ref)[:160]
+        except Exception as error:
+            # One bad `__repr__` mustn't replace the report with an unrelated traceback.
+            text = f'<repr failed: {error!r}>'
+        return f'{type(ref).__qualname__}: {text}'
+
+    def walk(target: object, depth: int, indent: str) -> None:
+        referrers = gc.get_referrers(target)
+        skipped.add(id(referrers))
+        for ref in referrers:
+            if id(ref) in skipped or (inspect.isframe(ref) and ref.f_code.co_name in {'walk', '_who_holds'}):
+                continue
+            if len(lines) >= 200:
+                # Deep enough to reach a `Task` behind a context, so bounded in breadth instead.
+                return
+            lines.append(f'{indent}{describe(ref)}')
+            if depth > 1:
+                skipped.add(id(ref))
+                walk(ref, depth - 1, indent + '  ')
+
+    # Dereferenced here rather than by the caller, so the test's own frame isn't one of the holders reported.
+    if (target := alive()) is None:
+        return "The attempt's task context was freed after the check, so it was released late rather than leaked"
+    walk(target, 6, '')
+    if len(lines) >= 200:
+        lines.append('... (cut at 200 referrers)')
+    if not lines:
+        return (
+            "The attempt's task context is still alive, with no referrer visible to `gc.get_referrers()`: its holder "
+            'was created before this test and is frozen by tests/gc_isolation.py, or is not tracked by gc (see #19288)'
+        )
+    return "The attempt's task context is still alive, held by:\n" + '\n'.join(lines)
+
+
 async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> None:
     """Once recorded, the answer replaces the recording, which would keep the attempt's task context alive."""
     answers: list[bool] = []
@@ -1871,7 +1985,8 @@ async def test_replay_patch_answer_lets_the_attempt_go(absurd: AsyncAbsurd) -> N
     await asyncio.sleep(0)
     gc.collect()
     assert answers == [True]
-    assert attempt() is None
+    if attempt() is not None:  # pragma: no cover
+        pytest.fail(_who_holds(attempt))
 
 
 async def test_replay_patch_recording_that_failed_fails_the_attempt(
