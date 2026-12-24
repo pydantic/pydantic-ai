@@ -405,8 +405,8 @@ _ToolHook: TypeAlias = Literal[
     'on_tool_execute_error',
 ]
 _HeldHook: TypeAlias = _ModelRequestHook | _RunHook | _OutputHook | _DeferredCallHook | _ToolHook
-"""A hook in which what a capability below `'operator'` adds to the run's history, or the retry it asks for, is held to
-its authority."""
+"""A hook in which what a capability below `'operator'` adds to the run's history, the retry it asks for, or the
+`ToolReturn.content` it returns for a tool's call, is held to its authority."""
 
 
 def _held_to_ceiling(cap_ctx: RunContext[Any], hook: _HeldHook) -> tuple[str, Authority] | None:

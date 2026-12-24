@@ -217,8 +217,9 @@ class NestedCallContent(list[_messages.UserContent]):
     that tool, and then to the calling tool's.
 
     The capabilities travel on this object only. Content that replaces it, such as `list(content)` or a hook's
-    `replace(result, content=[...])`, is held to the calling tool's capability alone. Content edited in place is held to
-    every capability that contributed to it. Equality compares the items, not their capabilities.
+    `replace(result, content=[...])`, is held to the calling tool's capability alone, and to the hook's own authority
+    when the hook's capability is at `'none'`. Content edited in place is held to every capability that contributed to
+    it. Equality compares the items, not their capabilities.
     """
 
     segments: tuple[NestedCallSegment, ...]
