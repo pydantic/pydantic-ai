@@ -487,6 +487,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
     # The inner segment stream owns each segment's `async with request_stream(...)`; keep it
     # separately because the outer cancel-guard's `async for` does not forward `aclose()`.
     _segment_stream: _utils.PeekableAsyncStream[ModelResponseStreamEvent] | None = field(default=None, init=False)
+    # The `request_timeout` deadline's pull between the two, when there is one, closed with them for the same reason.
+    _deadline_events: AsyncIterator[ModelResponseStreamEvent] | None = field(default=None, init=False)
     # The first segment's sub-stream and the exit stack that closes it, when `prime()` opened it ahead
     # of iteration. Taken over by the first `_open_segment`, or closed by `aclose()` if iteration never starts.
     _primed_segment: tuple[AsyncExitStack, StreamedResponse] | None = field(default=None, init=False)
@@ -551,7 +553,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # The `request_timeout` deadline covers opening each segment, the waits between segments, and reading
             # each segment's events; the `first_event_timeout` one, all of that until the first event.
             if self._request_deadline is not None:
-                events = self._request_deadline.iterate(events)
+                events = self._deadline_events = self._request_deadline.iterate(events)
             self._event_iterator = self._iterator_with_cancel_guard(events)
         return self._event_iterator
 
@@ -1086,6 +1088,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
                 await self._segment_stream.aclose()
         if self._event_iterator is not None:
             await _utils.aclose_if_supported(self._event_iterator)
+        if self._deadline_events is not None:
+            await _utils.aclose_if_supported(self._deadline_events)
 
     @property
     def model_name(self) -> str:
