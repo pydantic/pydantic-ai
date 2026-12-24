@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, ClassVar, Literal, Self
 
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import (
     DataCapabilityPart,
     ModelMessage,
@@ -205,7 +204,7 @@ class Planning(AbstractCapability[AgentDepsT]):
             return
         if ctx.durability.runs_function_tools_inline or _parallel_execution_mode_ctx_var.get() == 'sequential':
             return
-        self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
+        self._sequential_plan_tools = await ctx.durability.replay_patched(_SEQUENTIAL_PLAN_TOOLS_PATCH)
         if not self._sequential_plan_tools:
             run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
             assert run_state is not None, 'a run has its capability state'

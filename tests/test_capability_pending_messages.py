@@ -1042,7 +1042,7 @@ async def test_run_stream_recorded_committing_a_text_output_with_content_queued_
         asked.append(patch_id)
         return False
 
-    monkeypatch.setattr(RunDurability, '_patched', patched)
+    monkeypatch.setattr(RunDurability, 'replay_patched', patched)
     agent, contexts, prompts_seen = _queued_before_or_while_text_streams_agent(while_streaming=False)
 
     async with agent.run_stream('Hello') as result:
@@ -4339,7 +4339,7 @@ async def test_a_run_recorded_redirecting_on_held_content_at_the_end_replays_tha
         return False
 
     history = await _failed_run_history()
-    monkeypatch.setattr(RunDurability, '_patched', patched)
+    monkeypatch.setattr(RunDurability, 'replay_patched', patched)
     calls = 0
 
     async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:

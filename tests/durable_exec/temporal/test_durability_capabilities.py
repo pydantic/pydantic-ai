@@ -56,7 +56,6 @@ from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ModelHTTPError,
     ModelUnavailableError,
@@ -2768,7 +2767,7 @@ class _AsksReplayPatch(AbstractCapability[None]):
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         if self.asks:
-            self.answers.append(('run', await replay_patched(ctx, _REPLAY_PATCH)))
+            self.answers.append(('run', await ctx.durability.replay_patched(_REPLAY_PATCH)))
 
 
 _asks_replay_patch = _AsksReplayPatch()
@@ -2790,7 +2789,7 @@ _replay_patch_agent = Agent(
 
 @_replay_patch_agent.tool
 async def ask_in_unit(ctx: RunContext[None]) -> str:
-    _asks_replay_patch.answers.append(('unit', await replay_patched(ctx, _REPLAY_PATCH)))
+    _asks_replay_patch.answers.append(('unit', await ctx.durability.replay_patched(_REPLAY_PATCH)))
     return 'asked'
 
 

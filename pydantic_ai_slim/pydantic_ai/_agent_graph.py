@@ -1484,9 +1484,8 @@ async def _compacted_size(
     ):
         return None
     from .durable_exec._base import COMPACTED_SIZE_PATCH
-    from .durable_exec._patches import replay_patched
 
-    if not await replay_patched(run_context, COMPACTED_SIZE_PATCH):
+    if not await run_context.durability.replay_patched(COMPACTED_SIZE_PATCH):
         return None
     return last, estimate_token_count(committed)
 
@@ -2721,9 +2720,9 @@ async def _replay_lowered_instruction_sources(
         return sources
     # Resolving the blocks a wrapper relays runs their toolsets' `get_instructions`, in durable units on some
     # engines, which a run recorded before the wrapper relayed them doesn't have.
-    from .durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH, replay_patched
+    from .durable_exec._patches import WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH
 
-    if await replay_patched(run_context, WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH):
+    if await run_context.durability.replay_patched(WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH):
         return sources
     return unrelayed
 

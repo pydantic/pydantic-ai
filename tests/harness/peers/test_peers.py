@@ -1358,7 +1358,7 @@ class TestPeers:
             asked.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         asked_before_the_first_request: list[str] = []
 
         async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1393,7 +1393,7 @@ class TestPeers:
         async def _patched(self: RunDurability, patch_id: str) -> bool:
             return patched
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         script = [ToolCallPart('load_capability', {'id': 'peers'}, tool_call_id='load')]
         if run_fails:
             script.append(ToolCallPart('fail', {}, tool_call_id='fail'))

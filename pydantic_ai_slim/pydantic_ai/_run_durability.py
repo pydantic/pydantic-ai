@@ -125,12 +125,18 @@ class RunDurability:
         """What the engine calls the code it records, like `'workflow'` or `'flow'`, for messages only."""
         return spec.durable_container_noun if (spec := self._spec) is not None else None
 
-    async def _patched(self, patch_id: str) -> bool:
-        """Whether this run takes the code path a change identified by `patch_id` introduced.
+    async def replay_patched(self, patch_id: str, /) -> bool:
+        """Whether this run takes the code path that the change identified by `patch_id` introduced.
 
-        `False` only for a run the engine recorded before the change, which must replay along its old path: see
-        `BaseDurabilityCapability._patched`. Outside a durable workflow or flow, and inside a durable unit, nothing
-        replays this code, so it's `True`.
+        For a change to what a durable run records, such as a durable unit added or removed. `False` only when the
+        engine replays a run it recorded before the change, which must keep its old path so its replay finds its
+        recorded results. Outside a durable workflow or flow, inside a durable unit, and on engines that can't tell
+        such a run apart, it's `True`.
+
+        An engine may record its answer, so the first call for a `patch_id` must come at the same point of the run
+        every time, and not race other durable units. Declare a patch that `for_run` asks about in
+        [`DurableTraits.replay_patches`][pydantic_ai.capabilities.DurableTraits.replay_patches]. Once released, never
+        reuse a `patch_id` for another change.
         """
         capability = self._capability
         if capability is None or not capability.in_durable_context or capability.in_durable_unit:

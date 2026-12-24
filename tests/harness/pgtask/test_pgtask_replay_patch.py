@@ -20,7 +20,6 @@ from pgtask import Task, get_current_task
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.pgtask import PGTaskDurability
@@ -45,7 +44,7 @@ class _AsksReplayPatch(AbstractCapability[None]):
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         if self.asks:
-            asked = [replay_patched(ctx, PATCH_ID) for _ in range(self.concurrent_asks)]
+            asked = [ctx.durability.replay_patched(PATCH_ID) for _ in range(self.concurrent_asks)]
             self.answers.extend(await asyncio.gather(*asked))
 
 
@@ -61,7 +60,7 @@ class _AsksInUnit(AbstractCapability[None]):
         assert durability is not None
         run_in_unit = await durability.dispatch_concurrent_unit(ctx, self.key)
         assert run_in_unit is not None
-        self.answers.append(await run_in_unit(partial(replay_patched, ctx, PATCH_ID)))
+        self.answers.append(await run_in_unit(partial(ctx.durability.replay_patched, PATCH_ID)))
 
 
 @dataclass

@@ -1878,7 +1878,7 @@ steer: decide\
             probes.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', patched)
         worker = Agent[object, str](TestModel(), name='worker')
         roster = SubAgents[object](agents=[SubAgent(worker)])
         traits = roster.durable_traits()
@@ -1908,7 +1908,7 @@ steer: decide\
             probes.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', patched)
         worker = Agent[object, str](TestModel(), name='worker')
         unlimited = SubAgents[object](agents=[SubAgent(worker)])
         team = SubAgents[object](agents=[SubAgent(worker, max_calls=1)], id='team')
@@ -1927,7 +1927,7 @@ steer: decide\
             probes.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', patched)
 
         @dataclass
         class PatchedSubAgents(SubAgents[object]):
@@ -1957,7 +1957,7 @@ steer: decide\
         async def old_run(self: RunDurability, patch_id: str) -> bool:
             return patch_id != patch
 
-        monkeypatch.setattr(RunDurability, '_patched', old_run)
+        monkeypatch.setattr(RunDurability, 'replay_patched', old_run)
 
         # Refused before it starts.
         def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
@@ -2017,7 +2017,7 @@ steer: decide\
         async def old_run(self: RunDurability, patch_id: str) -> bool:
             return patch_id != 'pydantic_ai_harness.sub_agents.refuse_over_budget_in_workflow'
 
-        monkeypatch.setattr(RunDurability, '_patched', old_run)
+        monkeypatch.setattr(RunDurability, 'replay_patched', old_run)
 
         def child(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             starts.append('worker')

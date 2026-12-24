@@ -1611,7 +1611,7 @@ class TestDeferredLoading:
         async def _unpatched(self: RunDurability, patch_id: str) -> bool:
             return False
 
-        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _unpatched)
         agent = Agent(
             _loading_model(tmp_path),
             capabilities=[LocalWorkspace(tmp_path, authority='none'), _deferred(tmp_path / 'store')],
@@ -1633,7 +1633,7 @@ class TestDeferredLoading:
             asked.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         asked_before_first_request: list[str] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

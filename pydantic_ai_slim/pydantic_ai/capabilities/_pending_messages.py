@@ -231,9 +231,8 @@ async def drain_pending_messages_at_end(
             return result
         if all_already_held(ctx, drained):
             from pydantic_ai.durable_exec._base import SKIP_ALREADY_HELD_AT_END_PATCH
-            from pydantic_ai.durable_exec._patches import replay_patched
 
-            if not await replay_patched(ctx, SKIP_ALREADY_HELD_AT_END_PATCH):
+            if not await ctx.durability.replay_patched(SKIP_ALREADY_HELD_AT_END_PATCH):
                 # A durable run recorded before this skip redirected with it, so its next recorded unit is that request.
                 return _redirect_with(ctx, drained)
         # What the history already held doesn't continue the run: drain again, until something does or the queue is

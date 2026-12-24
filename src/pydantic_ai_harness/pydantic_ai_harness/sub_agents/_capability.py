@@ -22,7 +22,6 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model, ModelRequestContext
 from pydantic_ai.settings import ModelSettings
@@ -614,7 +613,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         # Workers also reconstruct this copy. Only the workflow wrapper can read the run's counters.
         run = replace_no_init(self, _counted_toolset=None)
         if self._needs_replay_patch(ctx, _REFUSAL_PATCH):
-            run._refuse_in_workflow = await replay_patched(ctx, _REFUSAL_PATCH)
+            run._refuse_in_workflow = await ctx.durability.replay_patched(_REFUSAL_PATCH)
         if self.agent_folders is None:
             return run
         run._per_run = True

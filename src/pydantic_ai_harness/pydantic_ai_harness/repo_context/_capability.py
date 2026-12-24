@@ -15,7 +15,6 @@ from pydantic_ai._framing import resembles_frame
 from pydantic_ai._instructions import SourcedInstruction, append_on_change_by_default
 from pydantic_ai._utils import is_str_dict, replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, WrapperCapability, on_event
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     _AUTHORITY_RANK,  # pyright: ignore[reportPrivateUsage]
@@ -488,8 +487,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
         Asked once, at the same point of every run, before any traversal reads a nested file.
         """
-        state.by_authority = await replay_patched(ctx, _NESTED_AUTHORITY_PATCH)
-        if state.by_authority and await replay_patched(ctx, _GITMODULES_PATCH):
+        state.by_authority = await ctx.durability.replay_patched(_NESTED_AUTHORITY_PATCH)
+        if state.by_authority and await ctx.durability.replay_patched(_GITMODULES_PATCH):
             working_dir = await self._working_dir(state, ctx.workspace)
             state.recorded_submodules = await _read_gitmodules(ctx.workspace, working_dir)
 
@@ -504,7 +503,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         same point of every run as before. A run a durable engine recorded before this replays without it (see
         `_PREPARE_ON_ACTIVATE_PATCH`, which a deferred copy declares, so the run asks it as it starts).
         """
-        if not self._state(ctx).prepared and await replay_patched(ctx, _PREPARE_ON_ACTIVATE_PATCH):
+        if not self._state(ctx).prepared and await ctx.durability.replay_patched(_PREPARE_ON_ACTIVATE_PATCH):
             await self._prepare_run(ctx)
 
     async def _prepare_run(self, ctx: RunContext[AgentDepsT]) -> None:

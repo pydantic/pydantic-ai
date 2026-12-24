@@ -1126,7 +1126,7 @@ class _RecordedBeforeTheRelay:
             self.asked.append(patch_id)
             return False
 
-        monkeypatch.setattr(RunDurability, '_patched', patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', patched)
 
 
 async def test_a_run_recorded_before_the_relay_leaves_a_wrapped_containers_lowered_instructions_out(

@@ -24,7 +24,6 @@ from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -751,7 +750,7 @@ class Permissions(AbstractCapability[AgentDepsT]):
             tool_def.tool_kind not in _FILE_SYSTEM_KINDS
             or not isinstance(path, str)
             or not self._resolves_paths
-            or not await replay_patched(ctx, _RESOLVED_PATHS_PATCH)
+            or not await ctx.durability.replay_patched(_RESOLVED_PATHS_PATCH)
             or not await self._globs_path(ctx, tool_def)
             or (root := await working_dir(workspace)) is None
         ):
