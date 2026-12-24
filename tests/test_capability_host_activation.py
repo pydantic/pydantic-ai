@@ -1294,17 +1294,15 @@ class _ThreadAwareJournal(JournalDurability):
         return self._durable and not getattr(_application_thread, 'marked', False)
 
 
-def _refusal(action: Callable[[], bool]) -> str | None:
-    """The message of the `UserError` `action` raises, or `None` if it returned."""
-    try:
+def _refusal(action: Callable[[], bool]) -> str:
+    """The message of the `UserError` `action` raises."""
+    with pytest.raises(UserError) as error:
         action()
-    except UserError as error:
-        return str(error)
-    return None
+    return str(error.value)
 
 
-def _refusal_from_application_thread(action: Callable[[], bool]) -> str | None:
-    def marked() -> str | None:
+def _refusal_from_application_thread(action: Callable[[], bool]) -> str:
+    def marked() -> str:
         _application_thread.marked = True
         return _refusal(action)
 
@@ -1322,7 +1320,7 @@ async def test_a_durable_run_refuses_an_application_change_between_steps(method:
             assert not isinstance(node, End)
             node = await run.next(node)
         refusal = _refusal(lambda: change('guard'))
-        assert refusal is not None and 'durable run' in refusal and 'capability hook' in refusal
+        assert 'durable run' in refusal and 'capability hook' in refusal
         async for _ in run:
             pass
 
@@ -1334,7 +1332,7 @@ async def test_a_durable_run_refuses_an_application_change_between_steps(method:
 async def test_a_durable_run_refuses_an_application_change_from_another_thread(method: str) -> None:
     """A call from the application's thread while a step runs is outside the engine's context, and still refused."""
     holder: dict[str, AgentRun[None, str]] = {}
-    refusals: list[str | None] = []
+    refusals: list[str] = []
 
     def change_once(index: int) -> None:
         if index == 0:
@@ -1347,7 +1345,7 @@ async def test_a_durable_run_refuses_an_application_change_from_another_thread(m
         async for _ in run:
             pass
 
-    assert len(refusals) == 1 and refusals[0] is not None and 'durable run' in refusals[0]
+    assert len(refusals) == 1 and 'durable run' in refusals[0]
     assert _records(run.all_messages()) == []
     assert _returns(run.all_messages()) == {'c1': 'Worked.'}
 
@@ -1367,7 +1365,7 @@ async def test_a_deprecated_wrapper_run_in_its_container_refuses_an_application_
         async for _ in run:
             pass
 
-    assert all(refusal is not None and 'durable run' in refusal for refusal in refusals)
+    assert all('durable run' in refusal for refusal in refusals)
     assert _records(run.all_messages()) == []
 
 
