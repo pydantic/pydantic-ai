@@ -1198,8 +1198,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 individually (e.g. `retries={'tools': 3, 'output': 1}`). Defaults to 1 for both.
                 `output` is a global budget shared across all output-validation retries in a run,
                 including failed output-tool calls; on the tool path it also acts as the default per-tool
-                `max_retries`, and [`ToolOutput(max_retries=...)`][pydantic_ai.output.ToolOutput.max_retries]
-                adds a per-tool cap on top of the shared budget.
+                `max_retries`, overridable for an individual output tool by
+                [`ToolOutput(max_retries=...)`][pydantic_ai.output.ToolOutput.max_retries] above the budget
+                (its failures still count toward the shared counter).
                 Both budgets can be overridden per run via `agent.run(retries=...)` (and friends), passing
                 an `AgentRetries` dict (e.g. `retries={'tools': 3}`) for per-category control.
                 For model request retries, see the [transport retries](../retries.md#transport-retries) documentation.

@@ -133,9 +133,9 @@ class AgentRetries(TypedDict, total=False):
             is set.
         output: Maximum number of retries for output validation. This is a global
             per-run budget shared across text-path and output-tool failures; on the
-            tool path it also acts as the default per-tool `max_retries`, and
-            [`ToolOutput(max_retries=...)`][pydantic_ai.output.ToolOutput.max_retries]
-            adds a per-tool cap on top of the shared budget.
+            tool path it also acts as the default per-tool `max_retries`, overridable for an
+            individual tool by [`ToolOutput(max_retries=...)`][pydantic_ai.output.ToolOutput.max_retries]
+            above the budget (its failures still count toward the shared counter).
     """
 
     tools: int

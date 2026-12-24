@@ -57,7 +57,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 ### Retries
 
 - Exhausting a tool's retry budget raises `ToolRetriesExceeded`. Exhausting the run's output retry budget raises `OutputRetriesExceeded`. (#15863)
-- Per-tool retries live in `ToolManager` (`_check_max_retries`). The run-wide output budget lives in `GraphAgentState.output_retries_used` and is enforced by `consume_output_retry` on the text and empty-response paths. Counted output-tool failures share the run-wide output retry budget and are committed after response outputs settle so a valid sibling output can win; per-tool caps remain separately enforced by `ToolManager` (`_check_max_retries`).
+- Per-tool retries live in `ToolManager` (`_check_max_retries`). The run-wide output budget lives in `GraphAgentState.output_retries_used` and is enforced by `consume_output_retry` on the text and empty-response paths. Counted output-tool failures share the run-wide output retry budget and are committed after response outputs settle so a valid sibling output can win; an explicit `ToolOutput(max_retries=N)` above the budget skips that check for that tool only (its failures still count); per-tool caps remain separately enforced by `ToolManager` (`_check_max_retries`).
 
 ### Deferred tools and pauses
 

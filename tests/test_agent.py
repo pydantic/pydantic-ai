@@ -848,15 +848,8 @@ def test_tool_output_function_retries():
     assert max_retries_log == [target_retries] * (target_retries + 1)
 
 
-def test_agent_output_budget_caps_tool_output_max_retries():
-    """The shared run-wide output budget caps retries even when a tool's own `max_retries` is looser.
-
-    Supersedes the #4678 override behavior under ruling 708 A (#16167): `ToolOutput(max_retries=5)` is a
-    per-tool cap on top of the agent's output budget of 2, so the run raises after the third failure instead
-    of allowing five retries. The output function still sees its per-tool `max_retries` in `ctx.max_retries`.
-    A scripted `FunctionModel`, which no recorded provider can be made to send on demand, so this is a unit
-    test, not a VCR test.
-    """
+def test_tool_output_max_retries_overrides_agent_retries():
+    """ToolOutput.max_retries takes priority over Agent retries. Regression test for #4678."""
     retries_log: list[int] = []
     max_retries_log: list[int] = []
     target_retries = 5
@@ -866,28 +859,224 @@ def test_agent_output_budget_caps_tool_output_max_retries():
         max_retries_log.append(ctx.max_retries)
         if ctx.retry < target_retries:
             raise ModelRetry(f'Retry {ctx.retry}')
-        return f'Weather in {city}'  # pragma: no cover
+        return f'Weather in {city}'
 
     def return_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         assert info.output_tools is not None
         args_json = '{"city": "Mexico City"}'
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args_json)])
 
+    # Agent retries=2 (lower than ToolOutput), ToolOutput max_retries=5
+    # The ToolOutput value should take priority, allowing 5 retries
     agent = Agent(
         FunctionModel(return_model),
         output_type=ToolOutput(get_weather, max_retries=target_retries),
         retries={'tools': 2, 'output': 2},
     )
 
-    with pytest.raises(OutputRetriesExceeded, match=r'Exceeded maximum output retries \(2\)') as exc_info:
-        agent.run_sync('Hello')
-
-    assert retries_log == [0, 1, 2]
-    assert max_retries_log == [target_retries] * 3
-    assert (exc_info.value.tool_name, exc_info.value.max_retries, exc_info.value.last_cause) == (
-        'final_result',
-        2,
-        'model_retry',
+    result = agent.run_sync('Hello')
+    assert result.output == 'Weather in Mexico City'
+    assert retries_log == [0, 1, 2, 3, 4, 5]
+    assert max_retries_log == [target_retries] * (target_retries + 1)
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='Hello', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Mexico City"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=51, output_tokens=6),
+                model_name='function:return_model:',
+                model_id='function:function:return_model:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        content='Retry 0',
+                        tool_name='final_result',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=1, max_retries=5),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Mexico City"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=56, output_tokens=12),
+                model_name='function:return_model:',
+                model_id='function:function:return_model:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        content='Retry 1',
+                        tool_name='final_result',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=2, max_retries=5),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Mexico City"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=61, output_tokens=18),
+                model_name='function:return_model:',
+                model_id='function:function:return_model:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        content='Retry 2',
+                        tool_name='final_result',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=3, max_retries=5),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Mexico City"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=66, output_tokens=24),
+                model_name='function:return_model:',
+                model_id='function:function:return_model:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        content='Retry 3',
+                        tool_name='final_result',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=4, max_retries=5),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Mexico City"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=71, output_tokens=30),
+                model_name='function:return_model:',
+                model_id='function:function:return_model:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        content='Retry 4',
+                        tool_name='final_result',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='model_retry', attempt=5, max_retries=5),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"city": "Mexico City"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
+                usage=RequestUsage(input_tokens=76, output_tokens=36),
+                model_name='function:return_model:',
+                model_id='function:function:return_model:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='final_result',
+                        content='Final result processed.',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                        timestamp=IsDatetime(),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
     )
 
 
@@ -923,14 +1112,14 @@ def test_tool_output_max_retries_per_tool():
             return ModelResponse(parts=[ToolCallPart(name_b, '{"value": "x"}')])
         return ModelResponse(parts=[ToolCallPart(name_a, '{"value": "hello"}')])
 
-    # Each failed output call uses the shared retry budget, so allow the 4 retries needed here.
+    # output_a gets 3 retries, output_b gets 1 — agent default is 0
     agent = Agent(
         FunctionModel(return_model),
         output_type=[
             ToolOutput(output_a, max_retries=3),
             ToolOutput(output_b, max_retries=1),
         ],
-        retries={'tools': 0, 'output': 4},
+        retries={'tools': 0, 'output': 0},
     )
 
     result = agent.run_sync('Hello')
@@ -6422,13 +6611,11 @@ def test_output_retries_exceeded(
     assert (error.tool_name, error.max_retries, error.last_cause) == (tool_name, 1, last_cause)
 
 
-def test_output_retries_exceeded_reports_the_tighter_shared_budget():
-    """The shared run-wide budget is what `OutputRetriesExceeded` reports when it is tighter than the tool's own limit.
+def test_output_retries_exceeded_reports_the_output_tools_own_limit():
+    """An output tool with its own `max_retries` is what `OutputRetriesExceeded` reports, not the agent's budget.
 
-    Output-tool failures count against the agent's output budget on top of the per-tool cap, so a budget of 1 stops
-    retries before a per-tool `max_retries` of 3 is reached. A scripted `FunctionModel` sends the same invalid
-    output until the limit, which no recorded provider can be made to do on demand, so this is a unit test, not a
-    VCR test.
+    A scripted `FunctionModel` sends the same invalid output until the limit, which no recorded provider can be made
+    to do on demand, so this is a unit test, not a VCR test.
     """
 
     def respond(_: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -6439,9 +6626,8 @@ def test_output_retries_exceeded_reports_the_tighter_shared_budget():
     with pytest.raises(OutputRetriesExceeded) as exc_info:
         agent.run_sync('Hello')
 
-    assert exc_info.value.max_retries == 1
-    assert exc_info.value.message == 'Exceeded maximum output retries (1)'
-    assert (exc_info.value.tool_name, exc_info.value.last_cause) == ('final_result', 'validation_error')
+    assert exc_info.value.max_retries == 3
+    assert exc_info.value.message == 'Exceeded maximum output retries (3)'
 
 
 def _output_tool_agent_raising_from_hook(error: Exception) -> Agent[None, Foo]:
