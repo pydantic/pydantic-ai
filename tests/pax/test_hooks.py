@@ -26,9 +26,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.hooks import (
-    PIN_BYTES,
-    PIN_DEPTH,
-    PIN_ENTRIES,
     RESULT_CHARS,
     HookOutcome,
     HooksPlugin,
@@ -922,6 +919,13 @@ async def test_a_pinned_command_takes_a_folder_and_a_file_a_tool_call_fills(tmp_
     assert written == ['a'] and (repo / 'ran').exists()
 
 
+@pytest.fixture
+def small_pin_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    for limit, value in {'PIN_ENTRIES': 5, 'PIN_BYTES': 64, 'PIN_DEPTH': 2}.items():
+        monkeypatch.setattr(hooks_module, limit, value)
+
+
+@pytest.mark.usefixtures('small_pin_limits')
 @pytest.mark.parametrize('over', [0, 1], ids=['at-the-limit', 'past-it'])
 @pytest.mark.parametrize('limit', ['entries', 'bytes', 'script', 'depth'])
 async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(
@@ -932,16 +936,15 @@ async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(
     script.parent.mkdir()
     write_program(script, 'ran')
     if limit == 'entries':
-        for number in range(PIN_ENTRIES - 1 + over):
+        for number in range(hooks_module.PIN_ENTRIES - 1 + over):
             (script.parent / str(number)).touch()
     elif limit == 'bytes':
-        with (script.parent / 'large').open('wb') as large:
-            large.truncate(PIN_BYTES - script.stat().st_size + over)
+        (script.parent / 'large').write_bytes(bytes(hooks_module.PIN_BYTES - script.stat().st_size + over))
     elif limit == 'script':  # Two bytes over, the budget left for a sibling would be -1, which reads it whole.
-        script.write_text('touch ran\nexit\n'.ljust(PIN_BYTES + 2 * over, '\n'))
+        script.write_text('touch ran\nexit\n'.ljust(hooks_module.PIN_BYTES + 2 * over, '\n'))
         (script.parent / 'before').touch()
     else:
-        script.parent.joinpath(*['deeper'] * (PIN_DEPTH + over)).mkdir(parents=True)
+        script.parent.joinpath(*['deeper'] * (hooks_module.PIN_DEPTH + over)).mkdir(parents=True)
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
     output, read, scandir = io.StringIO(), hooks_module.read_regular_file, os.scandir
@@ -965,6 +968,7 @@ async def test_a_pinned_script_in_a_folder_past_the_limits_is_refused(
     assert list((hooks_module.state_dir() / 'hooks').iterdir()) == [], 'a partial copy is removed'
 
 
+@pytest.mark.usefixtures('small_pin_limits')
 async def test_a_pinned_script_emptied_after_its_check_still_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -973,8 +977,7 @@ async def test_a_pinned_script_emptied_after_its_check_still_counts(
     script = repo / 'scripts' / 'mark.sh'
     script.parent.mkdir()
     write_program(script, 'ran')
-    with (script.parent / 'large').open('wb') as large:
-        large.truncate(PIN_BYTES)
+    (script.parent / 'large').write_bytes(bytes(hooks_module.PIN_BYTES))
     store = SettingsStore(tmp_path / 'config.db')
     settings = await approve_project_table(store, repo)
     read = hooks_module.read_regular_file
