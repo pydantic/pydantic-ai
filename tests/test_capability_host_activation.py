@@ -549,6 +549,72 @@ async def test_a_run_recorded_before_resumed_calls_saw_before_run_loads_replays_
     assert _states_rules(model.seen[-1])
 
 
+@dataclass
+class _LoggingGuard(Guard):
+    """A `Guard` that logs when it's deactivated, into a log the tools of its agent write to too."""
+
+    log: list[str] = field(default_factory=list[str])
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.log.append('deactivate')
+
+
+@dataclass
+class _Unloader(AbstractCapability[None]):
+    """Unloads `guard` from `before_run` when `switch['off']`."""
+
+    switch: dict[str, bool] = field(default_factory=dict[str, bool])
+
+    async def before_run(self, ctx: RunContext[None]) -> None:
+        if self.switch.get('off'):
+            ctx.unload_capability('guard')
+
+
+@pytest.mark.parametrize('recorded_patched', [True, False])
+async def test_a_before_run_unload_ahead_of_resumed_calls_deactivates_only_in_patched_histories(
+    monkeypatch: pytest.MonkeyPatch, recorded_patched: bool
+) -> None:
+    """A durable run recorded before the patch recorded a `before_run` unload ahead of the resumed calls, still active.
+
+    So on `False` the call runs before the guard is deactivated, as it did then; on `True` it's deactivated first.
+    """
+    guard = _LoggingGuard(id='guard', description='Guards tool calls.', defer_loading=True)
+    guard.model_loadable = False
+    switch = {'on': True, 'off': False}
+    model = Model([[_call('delete', 'c1')]])
+    agent = Agent[None, str | DeferredToolRequests](
+        FunctionModel(model),
+        deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
+        capabilities=[guard, _Loader(switch=switch), _Unloader(switch=switch)],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        """Delete everything."""
+        guard.log.append('call')
+        return 'Deleted.'
+
+    paused = await agent.run('Delete it')
+    assert isinstance(paused.output, DeferredToolRequests)
+    asked: list[str] = []
+
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
+        asked.append(patch_id)
+        return recorded_patched
+
+    monkeypatch.setattr(RunDurability, '_patched', patched)
+    guard.log.clear()
+    switch.update(on=False, off=True)
+    result = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'c1': True})
+    )
+
+    assert 'pydantic_ai:resumed_calls_see_capability_changes' in asked
+    assert any('guard' in part.unloaded for part in _records(result.new_messages()))
+    assert _returns(result.new_messages()) == {'c1': 'Deleted.'}
+    assert guard.log[0] == ('deactivate' if recorded_patched else 'call')
+
 async def test_a_load_from_before_run_reaches_the_calls_of_a_resumed_pause() -> None:
     """A run that paused with one call answered and one deferred runs the deferred one again under the loaded guard."""
     guard = _guard()
