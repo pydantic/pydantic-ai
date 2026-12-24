@@ -1202,10 +1202,11 @@ jobs:
   # optional dependency -- so it gets its own job, split into shards, instead of sharing the
   # `test` job's timeout budget with the three much lighter install shapes.
   # Each shard spends about 2 minutes on setup and collection before its tests run, so more shards cost
-  # more runner time. The counts aim to keep every shard under 7 minutes, less than the slowest other
-  # jobs `coverage` waits for take: 3.11's legacy coverage tracer gets 14 shards, 3.14's sys.monitoring
-  # coverage gets 7 (also to keep peak memory below the 16 GB runner limit, #19821), 3.12, whose shards
-  # take longer than the other coverage-free versions', gets 7, and 3.13 and 3.15 get 6.
+  # more runner time. The counts aim to keep every shard under 7 minutes, so that the `coverage`
+  # job, which takes longer than that to get its other results, never waits for one: 3.11's legacy
+  # coverage tracer gets 14 shards, 3.14's sys.monitoring coverage gets 7 (also to keep peak memory
+  # below the 16 GB runner limit, #19821), 3.12, whose shards take longer than the other coverage-free
+  # versions', gets 7, and 3.13 and 3.15 get 6.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, using
   # 6 shards on 3.11 and 4 on every other version. Shard 1 also runs the tests in the
   # root of `tests/` that read the Harness source or its bundled skills, which such a change can
