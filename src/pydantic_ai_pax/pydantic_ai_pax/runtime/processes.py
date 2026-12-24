@@ -30,6 +30,26 @@ def absolute_program(
     return None
 
 
+def shadowing_program(
+    name: str, *, environ: Mapping[str, str] = os.environ, windows: bool = os.name == 'nt'
+) -> str | None:
+    """The executable a relative or empty `PATH` entry would run for `name` before any absolute entry does, else `None`.
+
+    POSIX `execvp` searches every `PATH` entry in order, including a relative or empty one such as `.`, so when a
+    program a relative or empty entry resolves comes before the first absolute entry that has it, that relative one
+    is what the OS runs. This returns it, so a caller that starts `name` by bare name can refuse instead of running
+    a program the working directory supplied. On Windows a bare name is found in the working directory first, which
+    `working_directory_program` already refuses, so this returns `None` there.
+    """
+    if windows:
+        return None
+    for directory in environ.get('PATH', '').split(os.pathsep):
+        candidate = os.path.join(directory or os.curdir, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return None if os.path.isabs(directory) else candidate
+    return None
+
+
 def taskkill_path() -> str:
     """Resolve `taskkill.exe` in the system directory, never through the working directory."""
     return ntpath.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'taskkill.exe')

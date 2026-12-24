@@ -85,6 +85,8 @@ Add `bwrap` arguments with `bwrap_args=`. They come after the defaults, includin
 
 A command's `env` reaches the sandbox through `bwrap`'s environment, not its command line, so `--clearenv` can't be combined with it: a command run with `env` raises `UserError` when `bwrap_args` includes `--clearenv`.
 
+By default the host's `bwrap` is found through its `PATH`, skipping relative entries and the working directory. Pass `bwrap=` an absolute path to pin a specific one instead; it is then used as given.
+
 ### Network
 
 By default, a seccomp filter, a kernel-level list of blocked system calls, stops commands from:

@@ -48,9 +48,15 @@ class BubblewrappedWorkspace(WrapperCapability[AgentDepsT]):
     bwrap_args: Sequence[str] = ()
     """Extra `bwrap` arguments, placed after the defaults so they can override them."""
 
+    bwrap: str = 'bwrap'
+    """The `bwrap` executable to run: a bare name resolved through the command host's `PATH`, skipping relative
+    entries and the working directory, or an absolute path used as given."""
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         backend = super().get_workspace(ctx, ref=ref)
         if backend is None:
             return None
         workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-        return BubblewrapWorkspace(workspace, network=self.allow_internet_access, bwrap_args=self.bwrap_args)
+        return BubblewrapWorkspace(
+            workspace, network=self.allow_internet_access, bwrap_args=self.bwrap_args, bwrap=self.bwrap
+        )
