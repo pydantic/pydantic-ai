@@ -5921,7 +5921,9 @@ class TestAutoBackground:
         assert combined.auto_background_after == 5
         assert combined.background_on_queued_work is False
 
-        combined = BackgroundTools.combine([BackgroundTools(), BackgroundTools(background_on_queued_work=True, tools=[])])
+        combined = BackgroundTools.combine(
+            [BackgroundTools(), BackgroundTools(background_on_queued_work=True, tools=[])]
+        )
 
         assert isinstance(combined, BackgroundTools)
         assert combined.auto_background_after is None
