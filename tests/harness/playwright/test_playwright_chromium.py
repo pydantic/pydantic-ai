@@ -479,7 +479,7 @@ async def test_a_page_opens_no_desktop_app(
         await toolset.execute_js(f'setTimeout(() => {{ {script} }}); 0')
         # real-wait: Chromium gives no signal that it will not open an app
         await asyncio.sleep(1)
-        # The browser is still usable, and holds only the session's tab.
+        # The browser is still usable.
         assert 'LOOPBACK-CONTENT' in str(await toolset.navigate(origin))
 
     assert not opened.exists()
