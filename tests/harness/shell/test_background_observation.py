@@ -478,6 +478,11 @@ class TestShellBackgroundEvents:
         ]
 
     async def test_watcher_stop_without_an_exit_code_drops_the_watch(self) -> None:
+        """`stop` gives no notice for a job without an exit code, and refuses one it can't kill.
+
+        Not a VCR test: fake jobs, with no provider exchange to record.
+        """
+
         async def status() -> tuple[bool, int | None]:
             return True, None
 
