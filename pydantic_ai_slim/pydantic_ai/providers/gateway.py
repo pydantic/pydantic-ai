@@ -158,8 +158,8 @@ def gateway_provider(
             gateway endpoint for the API format will be used.
         api_key: The API key to use for authentication. If not provided, the `PYDANTIC_AI_GATEWAY_API_KEY`
             environment variable is used, then `LOGFIRE_API_KEY`: Gateway keys are Logfire API keys, so one
-            Logfire key can serve both, if it has Gateway access. A key from `LOGFIRE_API_KEY` is only sent to
-            the Pydantic AI Gateway of its own region, so a custom `base_url` needs one of the others.
+            Logfire key can serve both, if it has Gateway access. A key from `LOGFIRE_API_KEY` is only used when
+            the configured base URL is the Gateway of its own region, so a custom `base_url` needs one of the others.
         base_url: The base URL to use for the Gateway. If not provided, the `PYDANTIC_AI_GATEWAY_BASE_URL`
             environment variable will be used if available. Otherwise, it is inferred from the API key's
             region, e.g. `https://gateway-us.pydantic.dev/proxy`.
@@ -483,7 +483,7 @@ def _logfire_api_key(base_url: str | None) -> str | None:
     if not api_key or os.getenv('LOGFIRE_BASE_URL'):
         return None
     has_region = _PYDANTIC_TOKEN_PATTERN.match(api_key) is not None
-    if base_url is None:
+    if not base_url:
         # Without a region the key can't name a Gateway, so it isn't a Gateway credential at all.
         return api_key if has_region else None
     if has_region and base_url.rstrip('/') == _infer_base_url(api_key):

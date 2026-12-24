@@ -1035,15 +1035,28 @@ def test_gateway_self_hosted_logfire_api_key_is_not_a_gateway_key(monkeypatch: p
         gateway_provider('openai')
 
 
-def test_gateway_logfire_api_key_with_its_own_region_base_url(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ('variables', 'base_url'),
+    [
+        pytest.param({}, 'https://gateway-us.pydantic.dev/proxy/', id='own-region-argument'),
+        pytest.param({'PYDANTIC_AI_GATEWAY_BASE_URL': ''}, None, id='empty-base-url-env'),
+    ],
+)
+def test_gateway_logfire_api_key_with_its_own_region_base_url(
+    monkeypatch: pytest.MonkeyPatch, variables: dict[str, str], base_url: str | None
+):
     """Setting the base URL to the key's own regional Gateway still uses `LOGFIRE_API_KEY`.
+
+    An empty base URL counts as unset, so the Gateway is inferred from the key's region as usual.
 
     Unit (not VCR): the claim is the base URL the provider is built with, which needs no request.
     """
     for name in _GATEWAY_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
-    provider = gateway_provider('openai', base_url='https://gateway-us.pydantic.dev/proxy/')
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    provider = gateway_provider('openai', base_url=base_url)
     assert provider.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
 
 
