@@ -1741,6 +1741,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             # A single inaccessible file should not hide matches in the rest of the tree.
             skipped.append(scope.relative(file.path, scope.bounds.cwd))
             return None
+        if len(raw) > _MAX_SEARCH_FILE_BYTES:
+            # A workspace that reports no size, as `FileEntry.size` allows, is only caught here, once it's read.
+            skipped.append(scope.relative(file.path, scope.bounds.cwd))
+            return None
         if is_binary(raw):
             return None
         return raw.decode('utf-8', errors='replace')
@@ -1758,7 +1762,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         target = '.' if entry.is_dir else scope.paths.basename(resolved)
         prepare, permitted = self._batch_authorizer(scope, cwd)
         prefix = scope.relative(cwd, scope.bounds.root)
-        include_hidden = bool(include_glob and _explicit_hidden(include_glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(include_glob and _explicit_hidden(include_glob))
         # `rg --glob` anchors a glob with a `/` in it and its `*` stops at `/`, so `src/*.py` would
         # miss `src/pkg/m.py`. Such a glob is matched with `fnmatch` below instead, as without `rg`,
         # unless it uses syntax only `rg` understands.
@@ -2348,7 +2353,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         else:
             cwd, target = scope.paths.dirname(resolved), posixpath.join('.', scope.paths.basename(resolved))
         prepare, permitted = self._batch_authorizer(scope, cwd)
-        include_hidden = bool(glob and _explicit_hidden(glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(glob and _explicit_hidden(glob))
         hidden_flag = _ripgrep_hidden(glob)
         regex = _grep_regex(pattern, ignore_case=ignore_case, literal=literal)
         arguments = _grep_arguments(
