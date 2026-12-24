@@ -129,6 +129,8 @@ def _needs_preparation(model: models.Model, msgs: list[messages.ModelMessage]) -
     parts = [part for message in msgs for part in message.parts]
     if any(isinstance(part, _PARTS_ONLY_PREPARATION_RENDERS) for part in parts):
         return True
+    if _has_native_tool_part_sent_as_tool_call(model, msgs):
+        return True
     if not any(isinstance(part, messages.ToolAvailabilityDeltaPart) for part in parts):
         return False
     try:
@@ -137,6 +139,22 @@ def _needs_preparation(model: models.Model, msgs: list[messages.ModelMessage]) -
     except NotImplementedError:
         # A router like `FallbackModel` prepares the messages for each model it sends them to.
         return False
+
+
+def _has_native_tool_part_sent_as_tool_call(model: models.Model, msgs: list[messages.ModelMessage]) -> bool:
+    """Whether `msgs` holds a native tool call or result that the model's adapter neither sends back nor owns.
+
+    Only `prepare_messages` sends such a part, as a call to a function tool and that tool's return, like another
+    provider's code execution or `GoogleModel`'s on `GoogleInteractionsModel`; the adapter leaves it out.
+    """
+    model = unwrap_model(model)
+    return any(
+        isinstance(part, messages.NativeToolCallPart | messages.NativeToolReturnPart)
+        and model._sends_native_tool_part_as_tool_call(message, part)  # pyright: ignore[reportPrivateUsage]
+        for message in msgs
+        if isinstance(message, messages.ModelResponse)
+        for part in message.parts
+    )
 
 
 def _prepare_messages_if_needed(
