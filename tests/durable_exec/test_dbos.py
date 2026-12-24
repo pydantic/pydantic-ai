@@ -4954,6 +4954,7 @@ async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the
     async def look_up(ctx: RunContext[None]) -> str:
         nonlocal attempts
         attempts += 1
+        await ctx.emit(DBOSStepProgressEvent(label=f'attempt {attempts}'))
         ctx.enqueue(f'Attempt {attempts} found the service down.')
         raise RuntimeError('lookup failed')
 
@@ -4966,6 +4967,13 @@ async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the
         error: Exception,
     ) -> str:
         return f'Recovered from {type(error).__name__}.'
+
+    observed: list[str] = []
+
+    async def observe(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, DBOSStepProgressEvent):
+                observed.append(event.label)
 
     step_config = StepConfig(retries_allowed=True, max_attempts=2, interval_seconds=0.01) if retries else StepConfig()
     toolset: AbstractToolset[None] = DynamicToolset(
@@ -4981,7 +4989,11 @@ async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the
         name=f'enqueue_then_raise_{label}',
         deps_type=type(None),
         toolsets=[toolset],
-        capabilities=[Hooks[None](tool_execute_error=recover), DBOSDurability(mcp_step_config=step_config)],
+        capabilities=[
+            Hooks[None](tool_execute_error=recover),
+            ProcessEventStream(observe),
+            DBOSDurability(mcp_step_config=step_config),
+        ],
     )
     crash = threading.Event()
     crash.set()
@@ -5006,11 +5018,14 @@ async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the
     assert first_attempts == (2 if retries else 1)
 
     # The recovery replays the failed step's recorded error without running the tool again.
+    observed.clear()
     contents = await (await DBOS.resume_workflow_async(workflow_id)).get_result()
     assert attempts == first_attempts
     error_name = 'DBOSMaxStepRetriesExceeded' if retries else 'RuntimeError'
     delivered = [f'Attempt {first_attempts} found the service down.'] if serializer == 'default' else []
     assert contents == ['Look it up', f'Recovered from {error_name}.', *delivered]
+    # The recovered run emits the event the last attempt emitted, from the recorded error, as the body doesn't run.
+    assert observed == ([f'attempt {first_attempts}'] if serializer == 'default' else [])
 
 
 @pytest.mark.parametrize(
