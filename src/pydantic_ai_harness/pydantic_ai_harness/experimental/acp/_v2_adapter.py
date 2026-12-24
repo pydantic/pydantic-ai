@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Hashable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from inspect import isawaitable
@@ -569,14 +570,14 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
         state.queued_turns.append(task)
         task.add_done_callback(lambda done: _discard_task(state.queued_turns, done))
-        self.on_turn_started(session_id, task)
         return v2_schema.PromptResponse(message_id=message_id)
 
-    def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
-        """Called with the task of each turn `prompt` starts, before it runs; a replayed prompt starts none.
+    def turn_context(self, session_id: str) -> AbstractContextManager[None]:
+        """Entered in a turn's task around its run, once the turns queued before it have ended.
 
-        Override it to tie per-session resources to the turns that use them. Does nothing by default.
+        Override it to tie per-session resources to the turn that uses them. Does nothing by default.
         """
+        return contextlib.nullcontext()
 
     async def cancel_session(self, session_id: str, **kwargs: object) -> None:
         """Cancel the in-flight and queued turns for a session, if any."""
@@ -693,7 +694,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             if self._sessions.get(state.session_id) is not state:
                 await self._send_cancelled_idle(state.session_id)
                 return
-            await self._run_turn(state, message_id, prompt, user_content)
+            with self.turn_context(state.session_id):
+                await self._run_turn(state, message_id, prompt, user_content)
 
     async def _run_turn(
         self,
