@@ -286,12 +286,10 @@ def apply_replacements(text: str, replacements: Sequence[Replacement], path: str
         label = f'replacement {index}' if len(replacements) > 1 else 'old_text'
         if not replacement.old_text:
             raise ValueError(f'{label} is empty; old_text must be the exact text to replace.')
-        # Overlapping matches count too: a later match inside the first would make the offset ambiguous.
-        count = 0
-        offset = text.find(replacement.old_text)
-        while offset != -1:
-            count += 1
-            offset = text.find(replacement.old_text, offset + 1)
+        count = text.count(replacement.old_text)
+        # `str.count` skips overlapping matches, so a count of 1 can still hide a second match inside the first.
+        if count == 1 and text.find(replacement.old_text, text.find(replacement.old_text) + 1) != -1:
+            count = 2
         if count == 0:
             raise ValueError(f'{label} not found in {path}. No changes were written.')
         if count > 1:

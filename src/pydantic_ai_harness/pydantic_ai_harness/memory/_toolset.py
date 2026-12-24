@@ -226,11 +226,10 @@ def _apply_write(
         raise ModelRetry(f'There is no memory file named {name!r} to edit -- omit `old_text` to create it.')
     occurrences = 0
     if old_text:
-        # Overlapping matches count too: a later match inside the first would make the offset ambiguous.
-        offset = existing.find(old_text)
-        while offset != -1:
-            occurrences += 1
-            offset = existing.find(old_text, offset + 1)
+        occurrences = existing.count(old_text)
+        # `str.count` skips overlapping matches, so a count of 1 can still hide a second match inside the first.
+        if occurrences == 1 and existing.find(old_text, existing.find(old_text) + 1) != -1:
+            occurrences = 2
     if occurrences == 1:
         return existing.replace(old_text, content, 1), 'updated'
     if occurrences == 0 and old_text:
@@ -251,6 +250,9 @@ def _replace_normalized(existing: str, content: str, old_text: str) -> tuple[str
     replacement = _CRLF_OR_LF_RE.sub(line_ending, content)
     normalized_old = _CRLF_OR_LF_RE.sub(line_ending, old_text)
     if normalized_old != old_text and (occurrences := existing.count(normalized_old)) > 0:
+        # Same overlapping-match check as the exact branch: `str.count` can report 1 for an ambiguous match.
+        if occurrences == 1 and existing.find(normalized_old, existing.find(normalized_old) + 1) != -1:
+            occurrences = 2
         if occurrences == 1:
             return existing.replace(normalized_old, replacement, 1), 1
         return None, occurrences
