@@ -1170,9 +1170,6 @@ async def test_v2_resume_during_a_turn_keeps_its_resources_until_the_next_turn(
             await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='two')])
             assert (await client.wait_for_idle(count=2)).stop_reason == 'end_turn'
             assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
-            # Resources whose turns have all ended close as soon as a resume replaces them.
-            await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
-            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
     assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
 
 
@@ -1247,8 +1244,7 @@ async def test_v2_resumes_behind_a_blocked_turn_keep_only_its_resources_open(
     in_flight = asyncio.Event()
     release = asyncio.Event()
     loaded: list[SessionPlugins[None]] = []
-    closed: list[SessionPlugins[None]] = []
-    blocking_closed = asyncio.Event()
+    closed = asyncio.Queue[SessionPlugins[None]]()
     load_all, close = SessionPlugins.load_all, SessionPlugins.close
 
     async def recording_load(self: SessionPlugins[None], *, exclude: tuple[str, ...] = ()) -> None:
@@ -1257,9 +1253,10 @@ async def test_v2_resumes_behind_a_blocked_turn_keep_only_its_resources_open(
 
     async def recording_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
         await close(self, reason)
-        closed.append(self)
-        if self is loaded[0]:
-            blocking_closed.set()
+        closed.put_nowait(self)
+
+    async def next_closed() -> SessionPlugins[None]:
+        return await asyncio.wait_for(closed.get(), timeout=READINESS_WAIT_TIMEOUT)
 
     monkeypatch.setattr(SessionPlugins, 'load_all', recording_load)
     monkeypatch.setattr(SessionPlugins, 'close', recording_close)
@@ -1286,12 +1283,12 @@ async def test_v2_resumes_behind_a_blocked_turn_keep_only_its_resources_open(
             for _ in range(4):
                 await conn.resume_session(session_id=session.session_id, cwd=str(tmp_path))
                 await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='queued')])
-            assert closed == loaded[1:4]
+            assert [await next_closed() for _ in range(3)] == loaded[1:4]
             release.set()
             await client.wait_for_idle(count=5)
-            await asyncio.wait_for(blocking_closed.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            assert closed == [*loaded[1:4], loaded[0]]
-    assert closed == [*loaded[1:4], loaded[0], loaded[4]]
+            assert await next_closed() is loaded[0]
+            assert closed.empty()
+    assert closed.get_nowait() is loaded[4]
 
 
 async def test_v2_a_failed_resume_keeps_the_session_and_its_running_turn(
@@ -1339,30 +1336,48 @@ async def test_v2_a_failed_resume_keeps_the_session_and_its_running_turn(
     assert [(model.entered, model.open) for model in built] == [(1, 0)]
 
 
-async def test_v2_resumes_without_a_prompt_close_the_resources_they_replace(
+async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Resources no prompt ran on close at the next resume, so repeated resumes hold none back.
+    """A resume doesn't wait for the resources it replaces to close, so no turn starts between the swap and its commit.
+
+    The next resume does wait, so repeated resumes hold none back.
 
     Not a VCR test: no model request is made.
     """
-    closed: list[SessionEndReason] = []
-    close = SessionPlugins.close
+    events: list[str] = []
+    release = asyncio.Event()
+    load_all, close = SessionPlugins.load_all, SessionPlugins.close
 
-    async def counting_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
-        closed.append(reason)
+    async def recording_load(self: SessionPlugins[None], *, exclude: tuple[str, ...] = ()) -> None:
+        events.append('load')
+        await load_all(self, exclude=exclude)
+
+    async def gated_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        await release.wait()
         await close(self, reason)
+        events.append('close')
 
-    monkeypatch.setattr(SessionPlugins, 'close', counting_close)
+    monkeypatch.setattr(SessionPlugins, 'load_all', recording_load)
+    monkeypatch.setattr(SessionPlugins, 'close', gated_close)
     store = SettingsStore(tmp_path / 'config.db')
     async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
         async with wire_router_v2(router) as (conn, _client):
             await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
             session = await conn.new_session(cwd=str(tmp_path))
-            for _ in range(3):
-                await conn.resume_session(session_id=session.session_id, cwd=str(tmp_path))
-            assert closed == ['exit'] * 3
-    assert closed == ['exit'] * 4
+            await asyncio.wait_for(
+                conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)), timeout=READINESS_WAIT_TIMEOUT
+            )
+            assert events == ['load', 'load']
+            resume = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)))
+            # Answered after the resume was received, which is by then waiting.
+            await conn.list_sessions()
+            assert events == ['load', 'load']
+            release.set()
+            await resume
+            assert events[:4] == ['load', 'load', 'close', 'load']
+            await conn.close_session(session_id=session.session_id)
+            assert events == ['load', 'load', 'close', 'load', 'close', 'close']
 
 
 async def test_v2_a_close_during_a_resume_closes_the_rebuilt_resources(

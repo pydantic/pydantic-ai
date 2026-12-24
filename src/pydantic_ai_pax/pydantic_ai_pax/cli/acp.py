@@ -250,7 +250,8 @@ class _RetiredResources:
     """Session resources a v2 resume replaced, which the turn running then still uses (v1 cancels it)."""
 
     locks: dict[str, Lock] = field(default_factory=dict[str, Lock])
-    closing: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
+    closing: dict[asyncio.Task[None], str] = field(default_factory=dict[asyncio.Task[None], str])
+    """Tasks closing retired resources, with the session each belongs to."""
 
     @asynccontextmanager
     async def rebuilding(
@@ -258,29 +259,37 @@ class _RetiredResources:
         session: ACPSession | ACPv2Session,
         sessions: dict[str, tuple[StockAgent[None, str], _SessionResources, _PreviewTarget | None]],
     ) -> AsyncGenerator[None]:
-        """Rebuild a session's resources one request at a time, then retire the ones a v2 rebuild replaced."""
+        """Rebuild a session's resources one request at a time, then retire the ones a v2 rebuild replaced.
+
+        Nothing is awaited after the rebuild, so no turn starts on the new resources before the harness has their
+        config. The next rebuild waits for the replaced ones to close instead.
+        """
         session_id = session.session_id
         async with self.locks.setdefault(session_id, Lock()):
+            await self.wait_closed(session_id)
             entry = sessions.get(session_id) if isinstance(session, ACPv2Session) else None
             yield
             if entry is not None:
-                await self.retire(entry[1])
+                self.retire(session_id, entry[1])
 
-    async def retire(self, resources: _SessionResources) -> None:
+    def retire(self, session_id: str, resources: _SessionResources) -> None:
         """Close replaced resources, once the turn running on them ends."""
         if resources.in_use:
-            resources.on_idle = partial(self.close_idle, resources)
-            return
-        with CancelScope(shield=True):
-            await resources.close('exit')
+            resources.on_idle = partial(self.close, session_id, resources)
+        else:
+            self.close(session_id, resources)
 
-    def close_idle(self, resources: _SessionResources) -> None:
+    def close(self, session_id: str, resources: _SessionResources) -> None:
         task = asyncio.get_running_loop().create_task(resources.close('exit'))
-        self.closing.add(task)
-        task.add_done_callback(self.closing.discard)
+        self.closing[task] = session_id
+        task.add_done_callback(self.closing.pop)
+
+    async def wait_closed(self, session_id: str) -> None:
+        if tasks := [task for task, owner in self.closing.items() if owner == session_id]:
+            await asyncio.wait(tasks)
 
     def forget(self, session_id: str) -> None:
-        """Drop a closed session's lock; the harness cancels its turns first, which closes what they retired."""
+        """Drop a closed session's lock."""
         self.locks.pop(session_id, None)
 
     async def close_all(self) -> None:
@@ -838,6 +847,7 @@ async def open_acp_router(
         with CancelScope(shield=True):
             async with retired.locks.setdefault(session_id, Lock()):
                 await close_resources(session_id)
+                await retired.wait_closed(session_id)
             retired.forget(session_id)
 
     async def build_session(session: ACPSession | ACPv2Session) -> ACPSessionConfig[None]:
