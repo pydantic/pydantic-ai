@@ -1934,9 +1934,6 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             max_bytes=_MAX_SEARCH_FILE_BYTES,
             limit=_MAX_SKIPPED_LISTED,
         )
-        if not records and incomplete:
-            # The size check didn't run, so nothing is known to be skipped: a caveat, after the result.
-            return [], [_unlisted_note()]
         notes = await self._too_large_notes(
             scope,
             cwd,
@@ -1947,7 +1944,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             prefix=prefix,
             include_hidden=include_hidden or bool(hidden_flag),
         )
-        return notes, []
+        # With nothing it may name, an incomplete list is only a caveat after the result: none is known skipped.
+        return notes, [] if notes or not incomplete else [_unlisted_note()]
 
     async def _posix_too_large_notes(
         self,
@@ -1981,7 +1979,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
 
         A file the search may not show is left out, so the note never reveals it.
         """
-        if not records and not incomplete:
+        if not records:
             return []
         prepare, permitted = self._batch_authorizer(scope, cwd)
         await prepare(records)
@@ -1992,10 +1990,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             and permitted(record)
             and (path := self._ripgrep_entry(scope, cwd, record, include_hidden=include_hidden)) is not None
         ]
-        if not skipped:
-            # Nothing the search may show was skipped, or nothing could be listed: either way none is named.
-            return [_unlisted_note()] if incomplete else []
-        return [_skipped_note(skipped, incomplete=incomplete)]
+        return [_skipped_note(skipped, incomplete=incomplete)] if skipped else []
 
     async def _selected_match(
         self,
