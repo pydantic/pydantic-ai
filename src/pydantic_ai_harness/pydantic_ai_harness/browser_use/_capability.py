@@ -108,10 +108,9 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     ) = field(default=None, repr=False)
     """Full browser configuration: proxy, `user_data_dir`, `storage_state`, viewport, and the rest.
 
-    Accepts a static `BrowserProfile`, or a sync/async callable `(ctx: RunContext) -> BrowserProfile | None`
-    resolved per `browse_web` call for multi-tenant runs (requires `session_scope='call'`). Resolved profiles
-    are deep-copied so per-call overrides cannot mutate caller-owned state; returning a profile with an empty
-    `allowed_domains` fails closed with `UserError` unless the capability's own `allowed_domains` overrides it.
+    Also accepts a sync/async `(ctx: RunContext) -> BrowserProfile | None` per call
+    (requires `session_scope='call'`); deep-copied per call, and an explicit
+    `allowed_domains=[]` fails closed with `UserError` unless overridden.
 
     Kept out of `repr()` for the same reason as `sensitive_data`: a profile carries proxy
     credentials and `storage_state` cookies.
@@ -125,10 +124,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     allowed_domains: list[str] | Callable[[RunContext[AgentDepsT]], list[str] | Awaitable[list[str]]] | None = None
     """Domains the sub-agent may navigate to; `None` means no restriction.
 
-    Accepts a static list, or a sync/async callable `(ctx: RunContext) -> list[str]`
-    resolved per `browse_web` call (requires `session_scope='call'`). A callable must
-    return a non-empty list of domain strings (returning `None` or `[]` raises `UserError`,
-    because browser-use treats an empty allowlist as unrestricted).
+    Also accepts a sync/async `(ctx: RunContext) -> list[str]` per call (requires
+    `session_scope='call'`; `None`, `[]`, or non-list raises `UserError`).
 
     Enforced by browser-use's `BrowserProfile`; navigation outside the list is
     blocked. Glob patterns like `'*.example.com'` are supported. A bare
@@ -189,11 +186,9 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     ) = field(default=None, repr=False)
     """Secrets the sub-agent may type without the values entering its own messages.
 
-    Accepts a static mapping, or a sync/async callable `(ctx: RunContext) -> dict | None`
-    resolved per `browse_web` call so each call resolves its own secrets and redacts only
-    the values it resolved (requires `session_scope='call'`). When paired with a custom
-    `agent_settings.tools` instance, `evaluate` is excluded upfront so tool availability does
-    not depend on call order.
+    Also accepts a sync/async `(ctx: RunContext) -> dict | None` per call (requires
+    `session_scope='call'`; with custom `agent_settings.tools`, `evaluate` is
+    excluded upfront).
 
     Kept out of `repr()`, so the values do not reach a traceback, a log line, or a span
     attribute.
@@ -243,11 +238,8 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
     cdp_url: str | Callable[[RunContext[AgentDepsT]], str | Awaitable[str]] | None = field(default=None, repr=False)
     """Attach to an existing Chromium over CDP instead of launching one locally.
 
-    Accepts a static URL, or a sync/async callable `(ctx: RunContext) -> str`
-    resolved per `browse_web` call so a single agent can route concurrent runs to
-    per-tenant remote browser sessions (requires `session_scope='call'`). A callable
-    must return a non-empty URL string (returning `None` or an empty string raises
-    `UserError`).
+    Also accepts a sync/async `(ctx: RunContext) -> str` per call (requires
+    `session_scope='call'`; `None` or blank raises `UserError`).
 
     Points the session at a remote browser, e.g. a container or a hosted
     browser service. When set, it overrides the `browser_profile`'s own
