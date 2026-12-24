@@ -163,7 +163,10 @@ async def test_work_that_fails_to_stop_is_reported_and_a_prompt_can_go_on_meanwh
     broken = PluginSettings(id='broken', factory=f'{__name__}:{_BrokenWork.__name__}')
     async with _interrupted(tmp_path, start, broken) as (shell, live, prompts):
         assert 'Plugin broken failed to list its background work' in caplog.text
+        shell.console.width = 40
         live.feed('ctrl-x')
+        assert live.notice == 'Ctrl+X again stops 1 shell job.'
+        shell.console.width = 300
         live.feed('ctrl-x')
         shell.send_input('go on')
         await _until(lambda: len(prompts) == 2)

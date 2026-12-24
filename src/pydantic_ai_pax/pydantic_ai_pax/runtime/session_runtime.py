@@ -2378,10 +2378,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         ]
 
     def offer_stop(self) -> str:
-        """Ctrl+X after Esc: name the background work that a second Ctrl+X stops."""
+        """Ctrl+X after Esc: name the background work that a second Ctrl+X stops, or count it where the names don't fit."""
         work = self._background_work() if self._wakes_held_by_interrupt else []
         self._stop_offer = {(item.kind, item.id) for item in work}
-        return f'{self._stop_key()} again stops {_name_work(work)}.' if work else ''
+        if not work:
+            return ''
+        named, counted = (f'{self._stop_key()} again stops {_name_work(work, names=names)}.' for names in (True, False))
+        return named if len(named) <= self.console.width else counted
 
     def stop_offered(self) -> str:
         """Stop the work the first Ctrl+X named that still runs, and nothing started since."""
@@ -3434,16 +3437,17 @@ def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
     )
 
 
-def _name_work(work: Sequence[BackgroundWork]) -> str:
-    """`2 background tasks (Explore 1a2b3c4d, worker 5e6f7a8b), 1 timer (check CI)`."""
-    names: dict[str, list[str]] = {}
+def _name_work(work: Sequence[BackgroundWork], *, names: bool = True) -> str:
+    """`2 background tasks (Explore 1a2b3c4d, worker 5e6f7a8b), 1 timer (check CI)`, or only the counts."""
+    kinds: dict[str, list[str]] = {}
     for item in work:
         name = one_line(item.name)
-        names.setdefault(item.kind, []).append(
+        kinds.setdefault(item.kind, []).append(
             name if len(name) <= _WORK_NAME_CHARS else f'{name[: _WORK_NAME_CHARS - 3]}...'
         )
     return ', '.join(
-        f'{len(found)} {kind}{"" if len(found) == 1 else "s"} ({", ".join(found)})' for kind, found in names.items()
+        f'{len(found)} {kind}{"" if len(found) == 1 else "s"}' + (f' ({", ".join(found)})' if names else '')
+        for kind, found in kinds.items()
     )
 
 
