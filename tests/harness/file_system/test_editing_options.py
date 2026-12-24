@@ -102,6 +102,13 @@ class TestReplacements:
         assert 'old_text not found in f.txt. No changes were written.' in result
         assert 'closest' not in result
 
+    async def test_not_found_hint_skipped_for_huge_files(self, tmp_path: Path) -> None:
+        """Above the probe's size cap the plain message stands; the hint is best-effort, the edit is not."""
+        (tmp_path / 'f.txt').write_bytes(b'x' * 2_000_001 + b'\nsecond line\n')
+        result = await call(tmp_path, 'edit_file', {'old_text': 'second line hero', 'new_text': 'second line'})
+        assert 'old_text not found in f.txt. No changes were written.' in result
+        assert 'closest' not in result
+
     @pytest.mark.parametrize(
         'arguments,message',
         [
