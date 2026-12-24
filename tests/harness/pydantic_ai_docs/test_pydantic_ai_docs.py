@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -21,10 +22,11 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCall
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError, WorkspaceUnavailableError
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsToolset, PydanticAIDocsTopic
 from tests.docs_model_aliases import ALIAS_RE, resolve_model_aliases
 from tests.harness._recording_durability import FunctionToolsetRejectingDurability
+from tests.workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, RunOnlyWorkspaceBackend
 
 
 def _docs_returns(messages: list[ModelMessage]) -> list[str]:
@@ -325,6 +327,106 @@ class TestPydanticAIDocsToolset:
             await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
             == '# Hooks home'
         )
+
+    async def test_link_out_of_the_docs_is_fetched_instead(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace: Workspace
+    ) -> None:
+        """An untrusted checkout can't have a page, a page's folder or the alias file read from outside its docs."""
+        page_url = f'{_REMOTE_DOCS}/agent.md'
+        overview_url = f'{_REMOTE_DOCS}/capabilities/overview.md'
+        aliases_url = f'{_REMOTE_DOCS}/model_aliases/aliases.json'
+        requested = _install_fake_httpx(
+            monkeypatch, text={page_url: _ALIASED_PAGE, overview_url: '# Remote', aliases_url: _ALIASES_JSON}
+        )
+        # Shares the docs folder's name as a prefix, which a plain string comparison would let through.
+        outside = tmp_path / 'docs-private'
+        outside.mkdir()
+        (outside / 'secret').write_text('secret', encoding='utf-8')
+        (outside / 'overview.md').write_text('secret', encoding='utf-8')
+        (outside / 'aliases.json').write_text(json.dumps({'openai:medium': 'openai:secret'}), encoding='utf-8')
+        docs = tmp_path / 'docs'
+        docs.mkdir()
+        (docs / 'agent.md').symlink_to(outside / 'secret')
+        (docs / 'capabilities').symlink_to(outside, target_is_directory=True)
+        (docs / 'model_aliases').symlink_to(outside, target_is_directory=True)
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('docs'), cache=None)
+
+        page = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+        overview = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.capabilities)
+
+        assert (page, overview) == (_RESOLVED_PAGE, '# Remote')
+        assert requested == [page_url, aliases_url, overview_url]
+
+    async def test_link_inside_the_docs_is_read(self, tmp_path: Path, workspace: Workspace) -> None:
+        """A linked docs folder, and a page linked to another file in it, are still read locally."""
+        real = tmp_path / 'checkout'
+        real.mkdir()
+        (real / 'hooks-v2.md').write_text('# Hooks local', encoding='utf-8')
+        (real / 'hooks.md').symlink_to('hooks-v2.md')
+        (tmp_path / 'docs').symlink_to(real, target_is_directory=True)
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('docs'), cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert result == '# Hooks local'
+
+    async def test_link_past_the_shell_resolution_limit_is_fetched_instead(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Without native `realpath`, resolution runs in the shell, which stops following links after 40."""
+        _install_fake_httpx(monkeypatch, text='# Remote')
+        (tmp_path / 'secret').write_text('secret', encoding='utf-8')
+        docs = tmp_path / 'docs'
+        docs.mkdir()
+        (docs / 'hooks.md').symlink_to('link-0')
+        for index in range(40):
+            (docs / f'link-{index}').symlink_to(f'link-{index + 1}')
+        (docs / 'link-40').symlink_to(tmp_path / 'secret')
+        workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(working_dir=tmp_path)))
+        toolset = PydanticAIDocsToolset[object](local_docs_path=docs, cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert result == '# Remote'
+
+    @pytest.mark.parametrize(
+        ('error', 'expectation'),
+        [
+            (WorkspaceError('no readlink'), nullcontext()),
+            (WorkspaceUnavailableError('gone'), pytest.raises(WorkspaceUnavailableError, match='gone')),
+        ],
+        ids=['unreadable-link', 'workspace-gone'],
+    )
+    async def test_failure_to_resolve_links(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        error: WorkspaceError,
+        expectation: AbstractContextManager[object],
+    ) -> None:
+        """A link that can't be read is fetched instead, but a workspace that is gone still raises."""
+
+        class _FailingRealpath(LocalWorkspaceBackend):
+            async def realpath(self, path: str) -> str:
+                raise error
+
+        _install_fake_httpx(monkeypatch, text='# Remote')
+        (tmp_path / 'hooks.md').write_text('# Local', encoding='utf-8')
+        workspace = Workspace(_FailingRealpath(working_dir=tmp_path))
+        toolset = PydanticAIDocsToolset[object](local_docs_path=tmp_path, cache=None)
+
+        with expectation:
+            result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+            assert result == '# Remote'
+
+    async def test_workspace_that_cannot_resolve_links_is_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_httpx(monkeypatch, text='# Remote')
+        backend = FilesystemOnlyWorkspaceBackend(FakeWorkspace('files', {'/app/docs/hooks.md': b'# Local'}))
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('/app/docs'), cache=None)
+
+        result = await _call_docs_tool(toolset, Workspace(backend), 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert result == '# Remote'
 
     async def test_tilde_is_rejected(self, workspace: Workspace) -> None:
         toolset = PydanticAIDocsToolset[object](local_docs_path=Path('~/docs'), cache=None)
