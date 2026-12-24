@@ -17,7 +17,7 @@ from pydantic_ai_pax.models.github_copilot import _PREFERRED  # pyright: ignore[
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.ui.prompt.prompt_transcript import _MARKS  # pyright: ignore[reportPrivateUsage]
 from tests._regex_call_sites import PackageScan
-from tests._regex_steps import Method, linearity_failure
+from tests._regex_steps import linearity_failure
 
 PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
     'KEY_NAME': {'KEY_NAME': (KEY_NAME, 0)},
@@ -33,6 +33,8 @@ RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
     'cli/shell_terminal.py::FULL_SCREEN': ('bytes pattern (not modeled by `StepCounter`)',),
     'cli/shell_terminal.py::_ESCAPE': ('bytes pattern (not modeled by `StepCounter`)',),
     'cli/shell_terminal.py::_LINE_END': ('bytes pattern (not modeled by `StepCounter`)',),
+    'cli/shell_terminal.py::_SCREEN': ('bytes pattern (not modeled by `StepCounter`)',),
+    'cli/shell_terminal.py::_STRING': ('bytes pattern (not modeled by `StepCounter`)',),
     'config/api_keys.py::normalize_name': ('`KEY_NAME` imported from `models.profiles`',),
     'models/github_copilot.py::default_model': ('each family pattern in `_PREFERRED`',),
     'runtime/git_diff.py::_GIT_ESCAPE_RE': ('bytes pattern (not modeled by `StepCounter`)',),
@@ -57,31 +59,32 @@ KNOWN_NONLINEAR: dict[str, str] = {
 }
 """Pre-existing `pydantic_ai_pax` patterns that still fail `linearity_failure`, tracked in https://github.com/pydantic/pydantic-ai/issues/17179."""
 
-_SCAN = PackageScan(Path(pydantic_ai_pax.__file__).parent)
-_CHECKED = _SCAN.checked_patterns(PATTERN_TABLES)
+
+@pytest.fixture(scope='module')
+def scan() -> PackageScan:
+    return PackageScan(Path(pydantic_ai_pax.__file__).parent)
 
 
-@pytest.mark.parametrize(
-    ('pattern', 'flags', 'method'),
-    [
-        pytest.param(
-            *p,
-            id=label,
-            marks=pytest.mark.xfail(strict=True, reason=KNOWN_NONLINEAR[label]) if label in KNOWN_NONLINEAR else (),
-        )
-        for label, p in _CHECKED.items()
-    ],
-)
-def test_scanning_is_linear(pattern: str, flags: int, method: Method) -> None:
-    assert linearity_failure(pattern, flags, method) is None
+def test_scanning_is_linear(scan: PackageScan) -> None:
+    checked = scan.checked_patterns(PATTERN_TABLES)
+    failures = {
+        label: failure
+        for label, (pattern, flags, method) in checked.items()
+        if (failure := linearity_failure(pattern, flags, method)) is not None
+    }
+    # Every known nonlinear pattern must still fail (strict xfail semantics) and no other pattern may fail.
+    assert set(failures) == set(KNOWN_NONLINEAR), {
+        'unexpected': {k: v for k, v in failures.items() if k not in KNOWN_NONLINEAR},
+        'fixed_remove_from_KNOWN_NONLINEAR': sorted(set(KNOWN_NONLINEAR) - set(failures)),
+    }
 
 
-def test_every_runtime_pattern_says_where_it_comes_from() -> None:
+def test_every_runtime_pattern_says_where_it_comes_from(scan: PackageScan) -> None:
     """Each unresolved call has an entry in `RUNTIME_PATTERNS`, and every `KNOWN_NONLINEAR` key still exists."""
-    assert _SCAN.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
-    assert KNOWN_NONLINEAR.keys() <= _CHECKED.keys()
+    assert scan.unresolved() == {location: len(sources) for location, sources in RUNTIME_PATTERNS.items()}
+    assert KNOWN_NONLINEAR.keys() <= scan.checked_patterns(PATTERN_TABLES).keys()
 
 
-def test_re_functions_are_only_called_directly() -> None:
+def test_re_functions_are_only_called_directly(scan: PackageScan) -> None:
     """A `from re import compile`, a renamed `re` or `re.compile` passed on would hide calls from the scan above."""
-    assert _SCAN.hidden_re_uses() == []
+    assert scan.hidden_re_uses() == []

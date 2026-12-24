@@ -14,6 +14,7 @@ from __future__ import annotations as _annotations
 import json
 import re
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -33,7 +34,7 @@ from pydantic_ai.settings import ModelSettings
 
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
-from ..test_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, get_mock_chat_completion_kwargs
 from .conftest import reject_request
 
 with try_import() as imports_successful:
@@ -60,7 +61,7 @@ if TYPE_CHECKING:
 
     ANTHROPIC_MODEL_FIXTURE = Callable[..., AnthropicModel]
 
-from ..test_anthropic import completion_message
+from ..mock_anthropic import completion_message
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -370,7 +371,8 @@ async def test_strict_tool_draft07_definitions_by_client(
             toolsets=[ExternalToolset([tool])],
             output_type=[str, DeferredToolRequests],
         )
-        with pytest.raises(ModelHTTPError, match='Mocked'):
+        folded = input_schema is _FOLDED_ADDRESS_SCHEMA
+        with pytest.raises(ModelHTTPError, match='Mocked'), _lossy_strict_warning() if folded else nullcontext():
             await agent.run('Save my address.')
 
     [body] = bodies
@@ -397,6 +399,13 @@ _FOLDED_LABELS_SCHEMA: JsonSchema = {
     'required': ['labels'],
     'description': "{definitions: {'Labels': {'type': 'object', 'additionalProperties': {'type': 'string'}}}}",
 }
+
+
+def _lossy_strict_warning() -> AbstractContextManager[object]:
+    """`transform_schema()` folds draft-07 `definitions` into the description, which the strict-loss warning reports."""
+    return pytest.warns(
+        UserWarning, match="removed or moved into the description by Anthropic's strict-schema transformation"
+    )
 
 
 def _without_structured_output(default: ModelProfile) -> ModelProfile:
@@ -576,7 +585,8 @@ def test_draft07_definitions_another_transformer_decides_schema(client: Callable
     model = AnthropicModel('claude-haiku-4-5', provider=MarkingProvider(anthropic_client=client()))
     tool = ToolDefinition(name='save_labels', parameters_json_schema=_WRITTEN_LABELS_SCHEMA, strict=True)
 
-    _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
+    with _lossy_strict_warning():
+        _, prepared = model.prepare_request(None, ModelRequestParameters(function_tools=[tool]))
 
     [prepared_tool] = prepared.function_tools
     assert prepared_tool.parameters_json_schema == MarkingTransformer(_WRITTEN_LABELS_SCHEMA, strict=True).walk()
@@ -1091,6 +1101,13 @@ THINKING_OUTPUT_CASES = {
     'sonnet-5-5-default': ThinkingOutputCase(
         'claude-sonnet-5-5', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
     ),
+    # Opus 5.6 and Sonnet 5.6 reject a forced choice outright and can't turn thinking off, like the 5.5 pair.
+    'opus-5-6-default': ThinkingOutputCase(
+        'claude-opus-5-6', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
+    ),
+    'sonnet-5-6-default': ThinkingOutputCase(
+        'claude-sonnet-5-6', {}, {'thinking': None, 'tool_choice': None, 'output_format': True}, thinks=True
+    ),
     # `thinking=False` thinks at the lowest effort instead.
     'opus-5-5-thinking-off': ThinkingOutputCase(
         'claude-opus-5-5',
@@ -1104,6 +1121,19 @@ THINKING_OUTPUT_CASES = {
         {'thinking': False},
         {'thinking': {'type': 'between_tools'}, 'tool_choice': {'type': 'auto'}, 'output_format': False},
         thinks=False,
+    ),
+    # `thinking=False` on a 5.6 model thinks adaptively at the lowest effort instead.
+    'opus-5-6-thinking-off': ThinkingOutputCase(
+        'claude-opus-5-6',
+        {'thinking': False},
+        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        thinks=True,
+    ),
+    'sonnet-5-6-thinking-off': ThinkingOutputCase(
+        'claude-sonnet-5-6',
+        {'thinking': False},
+        {'thinking': {'type': 'adaptive'}, 'tool_choice': None, 'output_format': True},
+        thinks=True,
     ),
 }
 

@@ -55,7 +55,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: ./.github/actions/build-pax-web-ui
+      - uses: $/.github/actions/build-pax-web-ui
         with:
           npm-cache: "false"
 

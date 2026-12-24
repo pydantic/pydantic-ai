@@ -15,6 +15,7 @@ from ..providers import Provider
 from ..providers.system_one import SystemOneProvider
 from ..settings import ModelSettings
 from ..usage import RequestUsage
+from ._transport_errors import redact_echoed_header_value
 from .decision import (
     DecisionAnswer,
     DecisionModel,
@@ -135,7 +136,10 @@ class SystemOneModel(DecisionModel[httpx2.AsyncClient]):
             response = await self.client.send(http_request)
         except httpx2.TransportError as e:
             raise _model_errors.connection_error(
-                self._model_name, f'{type(e).__name__}: {e}', e, timeout=isinstance(e, httpx2.TimeoutException)
+                self._model_name,
+                redact_echoed_header_value(f'{type(e).__name__}: {e}'),
+                e,
+                timeout=isinstance(e, httpx2.TimeoutException),
             ) from e
 
         if response.is_error:

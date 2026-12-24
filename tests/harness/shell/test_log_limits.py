@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import signal
 import sys
@@ -14,17 +15,17 @@ import anyio
 import pytest
 
 from pydantic_ai.workspaces import CommandResult, FileEntry, LocalWorkspaceBackend, WorkspaceCommand
-from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.shell import CommandProgressEvent, Shell
 
 from .._tool_calls import call_tool
-from ._context import run_context
+from ._context import PAST_DEADLINE, SET_DEADLINE, bounded_until, run_context
 from .test_persistent import Recorder, shell
 
 pytestmark = [pytest.mark.skipif(os.name == 'nt', reason='POSIX shell commands and process groups')]
 
 NOTICE = '[Log exceeded max_log_bytes=2000; earlier output was cleared.]'
-CHATTY = "while :; do printf '%01000d\\n' 0{redirect}; sleep 0.01; done"
-"""Writes about 100 KB a second until stopped."""
+CHATTY = f"{SET_DEADLINE}; until {PAST_DEADLINE}; do printf '%01000d\\n' 0{{redirect}}; sleep 0.01; done"
+"""Writes about 100 KB a second until stopped, or until the deadline `SET_DEADLINE` sets has passed."""
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +46,11 @@ async def _wait_for_notice(log: Path) -> None:
 def _script(command: WorkspaceCommand) -> str:
     """The shell script `command` runs: a job log is read with one, and a job is launched with `sh -c <script> ...`."""
     return command if isinstance(command, str) else command[2]
+
+
+WAIT_WATCH_STOP = bounded_until('[ -e "$dir/watch.stop" ]')
+WAIT_RELEASE = bounded_until('[ -e "$dir/release" ]')
+LOG_CLEARED = '[ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]'
 
 
 class _FirstReadMarked(LocalWorkspaceBackend):
@@ -126,6 +132,29 @@ class _ClearedOnEveryRead(LocalWorkspaceBackend):
         for job in self.jobs.iterdir():
             with (job / 'log_clears').open('ab') as clears:
                 clears.write(b'xx')
+
+
+class _ClearedOnEverySize(LocalWorkspaceBackend):
+    """Reports a new `max_log_bytes` clear of a job's log each time the log's size is read, leaving the log as is.
+
+    Reading the size past the event budget also creates `checked` in the working directory, for the command to end on.
+    """
+
+    def __init__(self, working_dir: Path) -> None:
+        super().__init__(working_dir)
+        self.checked = working_dir / 'checked'
+
+    async def stat(self, path: str) -> FileEntry:
+        entry = await super().stat(path)
+        if path.endswith('/output.log'):
+            await anyio.to_thread.run_sync(self._clear, Path(path))
+            await anyio.Path(self.checked).touch()
+        return entry
+
+    @staticmethod
+    def _clear(log: Path) -> None:
+        with (log.parent / 'log_clears').open('ab') as clears:
+            clears.write(b'xx')
 
 
 class _ClearsAroundReads(LocalWorkspaceBackend):
@@ -230,7 +259,7 @@ class _WatcherTrapsLate(LocalWorkspaceBackend):
             sh, flag, script, *arguments = command
             late = script.replace(
                 'watch_logs() {\n  trap',
-                'watch_logs() {\n  until [ -e "$dir/watch.stop" ]; do sleep 0.01; done\n  trap',
+                f'watch_logs() {{\n  {WAIT_WATCH_STOP}\n  trap',
             )
             assert late != script
             command = [sh, flag, late, *arguments]
@@ -255,7 +284,7 @@ class _HeldAtWatcherFork(LocalWorkspaceBackend):
         sh, flag, script, *arguments = command
         held = script.replace(
             'watch_logs "$6" "$7" &',
-            ': > "$dir/forking"; until [ -e "$dir/release" ]; do sleep 0.01; done; watch_logs "$6" "$7" &',
+            f': > "$dir/forking"; {WAIT_RELEASE}; watch_logs "$6" "$7" &',
         )
         assert held != script
         return await super().run([sh, flag, held, *arguments], shell=shell, env=env, timeout=timeout)
@@ -311,8 +340,8 @@ class TestShellLogLimits:
     async def test_events_report_a_cleared_log(self, tmp_path: Path) -> None:
         # The first write is streamed before the second pushes the log past the limit and it is emptied.
         command = (
-            "printf '%01500d\\n' 0; until [ -e read ]; do sleep 0.01; done; printf '%01500d\\n' 0; "
-            'until [ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]; do sleep 0.01; done; '
+            f"printf '%01500d\\n' 0; {bounded_until('[ -e read ]')}; printf '%01500d\\n' 0; "
+            f'{bounded_until(LOG_CLEARED)}; '
             'echo after'
         )
         recorder = Recorder()
@@ -333,8 +362,8 @@ class TestShellLogLimits:
         # once the log has been emptied; the read after the first is held until then, so it lands in the
         # regrown log, and the events must start again from the notice.
         command = (
-            "printf '%01500d\\n' 0; until [ -e read ]; do sleep 0.01; done; printf '%01500d\\n' 0; "
-            'until [ "$(cat .pydantic-ai-harness/shell/*/log_clears 2> /dev/null | wc -c)" -ge 2 ]; do sleep 0.01; done; '
+            f"printf '%01500d\\n' 0; {bounded_until('[ -e read ]')}; printf '%01500d\\n' 0; "
+            f'{bounded_until(LOG_CLEARED)}; '
             "printf '%01800d\\n' 0; echo after; : > written"
         )
         recorder = Recorder()
@@ -355,7 +384,7 @@ class TestShellLogLimits:
         output = await call_tool(
             [Shell[None](denied_commands=[], tools=['shell'], max_log_bytes=2000), recorder],
             'shell',
-            {'command': 'echo first; until [ -e cleared ]; do sleep 0.01; done; echo after', 'timeout': 30},
+            {'command': f'echo first; {bounded_until("[ -e cleared ]")}; echo after', 'timeout': 30},
             workspace=_ClearsAroundReads(tmp_path),
         )
         assert '"exit_code": 0' in output
@@ -367,7 +396,7 @@ class TestShellLogLimits:
         output = await call_tool(
             [Shell[None](denied_commands=[], tools=['shell'], max_log_bytes=2000), recorder],
             'shell',
-            {'command': 'echo first; until [ -e cleared ]; do sleep 0.01; done; echo after', 'timeout': 30},
+            {'command': f'echo first; {bounded_until("[ -e cleared ]")}; echo after', 'timeout': 30},
             workspace=_ClearedAgainDuringTheReread(tmp_path),
         )
         assert '"exit_code": 0' in output
@@ -407,7 +436,7 @@ class TestShellLogLimits:
         output = await call_tool(
             [Shell[None](denied_commands=[], tools=['shell'], max_log_bytes=2000), recorder],
             'shell',
-            {'command': 'echo first; until [ -e read ]; do sleep 0.01; done', 'timeout': 30},
+            {'command': f'echo first; {bounded_until("[ -e read ]")}', 'timeout': 30},
             workspace=_ClearedWhileCounted(tmp_path),
         )
         assert '"exit_code": 0' in output
@@ -513,6 +542,26 @@ class TestShellLogLimits:
         assert '"exit_code": 0' in output
         assert recorder.finished.truncated
         assert recorder.finished.line_count is None
+
+    @pytest.mark.parametrize('interval', [0.0, math.inf])
+    async def test_progress_reports_a_clear_at_an_unchanged_size_and_is_throttled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: float
+    ) -> None:
+        """Past the event budget, a clear reports progress even at a size reported before, once per interval."""
+        monkeypatch.setattr('pydantic_ai_harness.shell._persistent._PROGRESS_INTERVAL', interval)
+        recorder = Recorder()
+        await call_tool(
+            [Shell[None](denied_commands=[], tools=['shell']), recorder],
+            'shell',
+            # The command runs until the first check past the budget; the wait's final drain checks once more.
+            {'command': "head -c 20000 /dev/zero | tr '\\0' x; " + bounded_until('[ -e checked ]'), 'timeout': 30},
+            workspace=_ClearedOnEverySize(tmp_path),
+        )
+        sizes = [event.log_bytes for event in recorder.events if isinstance(event, CommandProgressEvent)]
+        if interval:
+            assert len(sizes) == 1
+        else:
+            assert len(set(sizes)) < len(sizes)
 
     async def test_events_without_a_limit(self, tmp_path: Path) -> None:
         recorder = Recorder()

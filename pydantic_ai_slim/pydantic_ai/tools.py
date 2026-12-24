@@ -47,6 +47,7 @@ from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
 from .messages import (
+    Authority,
     ToolPartKind,
     ToolReturn,
     ToolUIVisibility as ToolUIVisibility,
@@ -104,12 +105,12 @@ Usage `SystemPromptFunc[AgentDepsT]`.
 ToolFuncContext: TypeAlias = Callable[Concatenate[RunContext[AgentDepsT], ToolParams], Any]
 """A tool function that takes `RunContext` as the first argument.
 
-Usage `ToolContextFunc[AgentDepsT, ToolParams]`.
+Usage `ToolFuncContext[AgentDepsT, ToolParams]`.
 """
 ToolFuncPlain: TypeAlias = Callable[ToolParams, Any]
 """A tool function that does not take `RunContext` as the first argument.
 
-Usage `ToolPlainFunc[ToolParams]`.
+Usage `ToolFuncPlain[ToolParams]`.
 """
 ToolFuncEither: TypeAlias = ToolFuncContext[AgentDepsT, ToolParams] | ToolFuncPlain[ToolParams]
 """Either kind of tool function.
@@ -127,6 +128,8 @@ ArgsValidatorFunc: TypeAlias = (
 
 The validator receives the same typed parameters as the tool function,
 with [`RunContext`][pydantic_ai.tools.RunContext] as the first argument for dependency access.
+For a function tool with positional-only or `*args` parameters, the validator can mirror them: it is called
+the way the tool function is, unless it also accepts the arguments by keyword (for example through `**kwargs`).
 
 Raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and try
 again, or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a terminal failure the model should
@@ -810,8 +813,10 @@ class ToolAnnotations:
     They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
     staleness/checkpointing) can reason about how a tool behaves without pattern-matching tool
     names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
-    means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
-    an MCP server are what that server declares, so only act on them for servers you trust.
+    means nothing and never changes behavior. They are not part of the tool schema a model receives; a
+    realtime session acts on [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] per
+    provider. Annotations on tools from an MCP server are what that server declares, so only act on them
+    for servers you trust.
 
     The default for every hint is `None`, meaning "unknown/unspecified", which is distinct from an
     explicit `True` or `False`.
@@ -927,9 +932,11 @@ class ToolDefinition:
     annotations: ToolAnnotations | None = None
     """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing how this tool behaves (read-only, destructive, idempotent, open-world, long-running, model-facing).
 
-    They're never sent to the model. They let capabilities reason
-    about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`
-    or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None` (unknown).
+    They are not part of the tool schema a model receives; a realtime session acts on
+    [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] per provider. They let capabilities
+    reason about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP
+    `ToolAnnotations` or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None`
+    (unknown).
     """
 
     timeout: float | None = None
@@ -1095,6 +1102,24 @@ class ToolDefinition:
     for the rest of that run — it does not change or reset between steps. For a tool owned by a
     deferred capability it gates visibility: the tool is revealed once that capability's id appears
     in [`RunContext.loaded_capability_ids`][pydantic_ai.tools.RunContext.loaded_capability_ids].
+    """
+
+    description_authority: Annotated[Authority, Field(exclude_if=lambda authority: authority == 'operator')] = (
+        'operator'
+    )
+    """Who wrote this definition's text, and so how much authority it carries: the description, and every description,
+    title and example inside the parameter and return JSON schemas.
+
+    `'operator'`, the default, is right for a tool defined in code. A toolset that builds definitions from data it
+    doesn't control sets it from its source: an [`MCP`][pydantic_ai.capabilities.MCP] capability lowered below
+    `'operator'`, for one. Text from below `'operator'` never goes to the model as the application's own, in a native
+    tool slot or in a system or developer field: the tools of a toolset whose definitions are below it are offered
+    through one tool that calls them by name, with their catalog stated as framed data at this authority.
+
+    It only goes down. A wrapper that derives its definitions with `dataclasses.replace` keeps it, as the built-in
+    ones do, and a `prepare` function can't raise it: its result is clamped to the level the definition came in with.
+    A custom wrapper that builds a new `ToolDefinition` from a lowered one isn't clamped: it must copy
+    `description_authority` over, or the text goes out as the operator's. Not sent to the model.
     """
 
     @cached_property

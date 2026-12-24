@@ -14,11 +14,11 @@ if TYPE_CHECKING:
     from termflow.diff import DiffRenderer, DiffTheme
     from termflow.themes import TerminalPalette
 
-_ACTIVE: ContextVar[Callable[[], str]] = ContextVar('clai_theme', default=lambda: 'default')
-_BRANDED: ContextVar[bool] = ContextVar('clai_branded', default=False)
-_LIGHT_BACKGROUND: ContextVar[str | None] = ContextVar('clai_light_background', default=None)
-_REPORTED_BACKGROUND: ContextVar[str | None] = ContextVar('clai_reported_background', default=None)
-_DIFF_BLOCKS: ContextVar[Callable[[], bool]] = ContextVar('clai_diff_blocks', default=lambda: False)
+_ACTIVE: ContextVar[Callable[[], str]] = ContextVar('pax_theme', default=lambda: 'default')
+_BRANDED: ContextVar[bool] = ContextVar('pax_branded', default=False)
+_LIGHT_BACKGROUND: ContextVar[str | None] = ContextVar('pax_light_background', default=None)
+_REPORTED_BACKGROUND: ContextVar[str | None] = ContextVar('pax_reported_background', default=None)
+_DIFF_BLOCKS: ContextVar[Callable[[], bool]] = ContextVar('pax_diff_blocks', default=lambda: False)
 
 
 def names() -> tuple[str, ...]:
@@ -68,6 +68,14 @@ def light_background() -> str | None:
 def reported_background() -> str | None:
     """The background the terminal itself reported (OSC 11), light or dark; a guess does not count."""
     return _REPORTED_BACKGROUND.get()
+
+
+RenderKey = tuple[str, str | None, bool]
+
+
+def render_key() -> RenderKey:
+    """What a render depends on besides width: the theme, a light background, and `display.diff_blocks`."""
+    return name(), light_background(), _DIFF_BLOCKS.get()()
 
 
 def color(role: str) -> str:
@@ -310,8 +318,10 @@ ELEMENT_PURPLE = '#49353F'
 GREY = '#8F888E'
 AI_CYAN = '#00FFEB'
 AI_YELLOW = '#D0FF71'
+AMBER = '#FFB347'
 
 ACCENT = f'bold {LITHIUM}'
+SHELL = f'bold {AMBER}'
 INFO = AI_CYAN
 SUCCESS = AQUA
 WARNING = AI_YELLOW
@@ -341,6 +351,7 @@ _SLOTS = {
     ELEMENT_PURPLE: 8,
     AI_CYAN: 6,
     AI_YELLOW: 3,
+    AMBER: 11,
 }
 # The default theme's roles on a light terminal: an xterm 256-colour shade close to each brand colour's hue that
 # reads at WCAG AA (4.5:1) on white, cream and light grey, so 256-colour terminals show the same shade;
@@ -353,7 +364,9 @@ _ON_LIGHT = {
     GREY: ('#6C6C6C', 242),
     AI_CYAN: ('#005F5F', 23),
     AI_YELLOW: ('#875F00', 94),
+    AMBER: ('#5F5F00', 58),
     SUGAR: ('#1C1C1C', 234),  # Near-white body text, such as `/plugins` descriptions, becomes near-black.
+    LIGHT_PURPLE: ('#5F0087', 54),
 }
 _BASIC = {
     LITHIUM: 95,
@@ -362,9 +375,12 @@ _BASIC = {
     AQUA: 96,
     SUGAR: 97,
     LIGHT_PURPLE: 97,
+    DARK_PURPLE: 30,
     GREY: 90,
+    ELEMENT_PURPLE: 90,
     AI_CYAN: 96,
     AI_YELLOW: 93,
+    AMBER: 33,
 }
 
 
@@ -392,3 +408,8 @@ def sgr(role: str, *, bold: bool = False) -> str:
     else:
         code = str(_BASIC[resolved])
     return f'\x1b[{prefix}{code}m'
+
+
+def paint(text: str, *, role: str, bold: bool = False) -> str:
+    """`text` in `role`'s colour for surfaces that bypass Rich; `text` must be terminal-safe."""
+    return f'{sgr(role, bold=bold)}{text}\x1b[0m'

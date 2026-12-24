@@ -5,6 +5,8 @@ import type { CompletionInfo, QueuedItem } from '../protocol'
 import { ArrowUpIcon, BoltIcon, ChevronIcon, CheckIcon, CloseIcon, StopIcon } from './icons'
 import { STEER_KEY } from '../platform'
 import { QueuePanel } from './QueuePanel'
+import { errorMessage } from '../format'
+import { useDismiss } from '../hooks'
 
 export interface ComposerHandle {
   focus: () => void
@@ -53,6 +55,8 @@ interface Props {
   chat?: { send: (text: string) => Promise<void>; interrupt: () => Promise<unknown> }
   /** Whether `/` completes commands and the model picker changes the model; the orchestrator chat has neither. */
   commands?: boolean
+  /** Whether Enter queues a message while a turn runs; the orchestrator chat takes one only between turns. */
+  queues?: boolean
   /**
    * The shown session's queued input, listed above the box. With it, Alt+Enter steers the running turn, as in the
    * terminal; the orchestrator chat has no queue to show or turn to steer.
@@ -87,6 +91,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     onAttachments,
     chat,
     commands = true,
+    queues = true,
     queue,
     history = [],
     label = 'Message Pax',
@@ -194,22 +199,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     setSuggestions([])
   }
 
-  useEffect(() => {
-    if (!models) return
-    const close = (event: Event) => {
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') return
-      if (event instanceof MouseEvent && (event.target as HTMLElement).closest('.model-picker')) return
-      event.preventDefault()
-      setModels(null)
-    }
-    // Capture phase, so Esc closes the menu before the page's own Esc handler can interrupt a turn.
-    window.addEventListener('keydown', close, true)
-    window.addEventListener('mousedown', close)
-    return () => {
-      window.removeEventListener('keydown', close, true)
-      window.removeEventListener('mousedown', close)
-    }
-  }, [models])
+  useDismiss(models, '.model-picker', () => setModels(null))
 
   /** Whether the files listed are for a draft or caret since changed. */
   const stale = () => anchor.current.text !== text || anchor.current.caret !== area.current?.selectionStart
@@ -240,14 +230,15 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     area.current?.focus()
   }
 
-  const report = (error: unknown) => onError(error instanceof Error ? error.message : String(error))
+  const report = (error: unknown) => onError(errorMessage(error))
   const steers = queue !== undefined && !chat
   const empty = !text.trim() && attachments.length === 0
+  const held = running && !queues
 
   const send = async (steer = false) => {
     const raw = text
     const value = raw.trim()
-    if (disabled) return
+    if (disabled || held) return
     if (empty) {
       // As in the terminal: Alt+Enter with nothing typed steers the oldest queued follow-up, which stays if it cannot.
       const head = steer ? queue?.[0] : undefined
@@ -293,7 +284,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
       const read = await readImages(files, attachments)
       onAttachments((current) => [...current, ...read])
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
     area.current?.focus()
   }
@@ -415,7 +406,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     try {
       setModels(await api.models())
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
 
@@ -424,7 +415,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     try {
       await session.selectModel(name)
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error))
+      onError(errorMessage(error))
     }
   }
 
@@ -512,7 +503,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
               </button>
               {models && (
                 <div className="menu model-menu" role="menu">
-                  {models.length === 0 && <div className="menu-empty">No saved models. Add one with /model add in the terminal.</div>}
+                  {models.length === 0 && <div className="menu-empty">No saved models. Enter /model to add one.</div>}
                   {models.map((name) => (
                     <button key={name} onClick={() => void pickModel(name)}>
                       <span>{name}</span>
@@ -542,7 +533,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
                 <BoltIcon size={15} />
               </button>
             )}
-            {running && empty ? (
+            {running && (empty || held) ? (
               <button
                 className="send stop"
                 onClick={() => void interrupt(onError, chat?.interrupt ?? session.interrupt)}

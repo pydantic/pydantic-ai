@@ -5,13 +5,19 @@ from collections.abc import Awaitable, Callable
 from prefect import task
 from prefect.context import FlowRunContext, TaskRunContext
 
-from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, EventStreamHandlerId
+from pydantic_ai.durable_exec._operation import (
+    CapabilityOperationId,
+    DurableOperationId,
+    EventStreamHandlerId,
+    ModelRequestId,
+)
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, RoleBasedOperationConfig
 from pydantic_ai.durable_exec._workspace import WORKSPACE_OPERATION_ID
 from pydantic_ai.messages import ModelResponseRejectedEvent
 from pydantic_ai.tools import RunContext
 
 from ._operation_names import PrefectOperationNamer
+from ._request_settings import uncached_if_settings_unkeyable
 from ._types import TaskConfig
 
 PrefectOperationConfig = RoleBasedOperationConfig[TaskConfig]
@@ -79,5 +85,7 @@ class PrefectOperationBackend(CallableOperationBackend[TaskConfig]):
         async def operation(operation_name: str, *logical_inputs: object) -> object:
             return await body()
 
-        options = config or {}
+        options: TaskConfig = config or {}
+        if isinstance(operation_id, ModelRequestId):
+            options = uncached_if_settings_unkeyable(options)
         return await operation.with_options(name=name, **options)(name, *cache_key)

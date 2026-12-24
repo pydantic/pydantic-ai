@@ -41,7 +41,7 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
 )
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, ModelHTTPError
 from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, ThinkingPartDelta
 from pydantic_ai.models import ModelRequestParameters, ToolDefinition
 from pydantic_ai.result import RunUsage
@@ -1140,23 +1140,29 @@ text 2\
 
 
 @pytest.mark.parametrize(
-    'content_item, error_message',
+    'content_item, error_message, feature',
     [
-        (AudioUrl(url='url'), 'AudioUrl is not supported for Hugging Face'),
-        (DocumentUrl(url='url'), 'DocumentUrl is not supported for Hugging Face'),
-        (VideoUrl(url='url'), 'VideoUrl is not supported for Hugging Face'),
-        (UploadedFile(file_id='file-123', provider_name='anthropic'), 'UploadedFile is not supported for Hugging Face'),
+        (AudioUrl(url='url'), 'AudioUrl is not supported for Hugging Face', 'audio_input'),
+        (DocumentUrl(url='url'), 'DocumentUrl is not supported for Hugging Face', 'document_input'),
+        (VideoUrl(url='url'), 'VideoUrl is not supported for Hugging Face', 'video_input'),
+        (
+            UploadedFile(file_id='file-123', provider_name='anthropic'),
+            'UploadedFile is not supported for Hugging Face',
+            'uploaded_file_input',
+        ),
     ],
 )
-async def test_unsupported_media_types(allow_model_requests: None, content_item: Any, error_message: str):
+async def test_unsupported_media_types(allow_model_requests: None, content_item: Any, error_message: str, feature: str):
     model = HuggingFaceModel(
         'Qwen/Qwen2.5-VL-72B-Instruct',
         provider=HuggingFaceProvider(api_key='x'),
     )
     agent = Agent(model)
 
-    with pytest.raises(NotImplementedError, match=error_message):
+    with pytest.raises(NotImplementedError, match=error_message) as exc_info:
         await agent.run(['hello', content_item])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == feature
 
 
 def test_unsupported_media_type_in_tool_return_is_replaced_by_a_note():
@@ -1516,7 +1522,7 @@ async def test_hf_model_reasoning_field_thinking_part_round_trip(allow_model_req
 async def test_cache_point_filtering():
     """Test that CachePoint is filtered out in HuggingFace message mapping."""
     # Test the static method directly
-    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]))  # pyright: ignore[reportPrivateUsage]
+    msg = await HuggingFaceModel._map_user_prompt(UserPromptPart(content=['text', CachePoint()]), model_name='hf')  # pyright: ignore[reportPrivateUsage]
 
     # CachePoint should be filtered out
     assert msg['role'] == 'user'
@@ -1526,7 +1532,7 @@ async def test_cache_point_filtering():
 async def test_map_user_prompt_with_text_content():
     """Test that UserPromptPart with text content is mapped correctly."""
     msg = await HuggingFaceModel._map_user_prompt(  # pyright: ignore[reportPrivateUsage]
-        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})])
+        UserPromptPart(content=['hello', TextContent(content='there', metadata={'id': 'h01'})]), model_name='hf'
     )
 
     assert msg.content[0].text == snapshot('hello')  # pyright: ignore[reportAttributeAccessIssue, reportOptionalSubscript, reportUnknownMemberType]
@@ -1594,3 +1600,107 @@ async def test_empty_stream_raises_model_empty_response_error(allow_model_reques
     with pytest.raises(ModelEmptyResponseError, match='Streamed response ended without content or tool calls'):
         async with Agent(model).run_stream('hello'):
             pass
+
+
+@pytest.mark.parametrize(
+    ('stream', 'prompt_tokens_details', 'expected_cache_read_tokens'),
+    [
+        pytest.param(False, {'cached_tokens': 1920}, 1920, id='run-set'),
+        pytest.param(True, {'cached_tokens': 1920}, 1920, id='stream-set'),
+        pytest.param(False, {'cached_tokens': 0}, 0, id='run-zero'),
+        pytest.param(True, {'cached_tokens': 0}, 0, id='stream-zero'),
+        pytest.param(False, {'cached_tokens': None}, 0, id='run-null'),
+        pytest.param(True, {'cached_tokens': None}, 0, id='stream-null'),
+        pytest.param(False, None, 0, id='run-absent'),
+        pytest.param(True, None, 0, id='stream-absent'),
+        pytest.param(False, 'not-a-dict', 0, id='run-non-dict-details'),
+        pytest.param(True, 'not-a-dict', 0, id='stream-non-dict-details'),
+        pytest.param(False, {'cached_tokens': True}, 0, id='run-bool-cached-tokens'),
+        pytest.param(True, {'cached_tokens': True}, 0, id='stream-bool-cached-tokens'),
+        pytest.param(False, {'cached_tokens': -5}, 0, id='run-negative-cached-tokens'),
+        pytest.param(True, {'cached_tokens': -5}, 0, id='stream-negative-cached-tokens'),
+    ],
+)
+async def test_cache_read_tokens_from_prompt_tokens_details(
+    allow_model_requests: None,
+    stream: bool,
+    prompt_tokens_details: dict[str, object] | None | str,
+    expected_cache_read_tokens: int,
+):
+    """A backend reporting OpenAI-style `prompt_tokens_details.cached_tokens` surfaces it as `cache_read_tokens`.
+
+    Mocked because the malformed variants (bool, negative, non-dict details) cannot be recorded from a real
+    response; the nonzero shape is covered by a recorded router test.
+    """
+    usage: dict[str, object] = {'prompt_tokens': 1986, 'completion_tokens': 5, 'total_tokens': 1991}
+    if prompt_tokens_details is not None:
+        usage['prompt_tokens_details'] = prompt_tokens_details
+
+    if stream:
+        stream_chunk = ChatCompletionStreamOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+            {
+                'id': '123',
+                'model': 'hf-model',
+                'object': 'chat.completion.chunk',
+                'created': 0,
+                'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}],
+                'usage': usage,
+            }
+        )
+        mock_client = MockHuggingFace.create_stream_mock([stream_chunk])
+        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+        async with Agent(model).run_stream('hello') as result:
+            assert await result.get_output() == 'hello'
+            run_usage = result.usage
+    else:
+        output = ChatCompletionOutput.parse_obj_as_instance(  # pyright: ignore[reportUnknownMemberType]
+            {
+                'id': '123',
+                'model': 'hf-model',
+                'object': 'chat.completion',
+                'created': 0,
+                'choices': [
+                    {
+                        'index': 0,
+                        'message': {'role': 'assistant', 'content': 'hello'},
+                        'finish_reason': 'stop',
+                    }
+                ],
+                'usage': usage,
+            }
+        )
+        mock_client = MockHuggingFace.create_mock([output])
+        model = HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=mock_client, api_key='x'))
+        result = await Agent(model).run('hello')
+        assert result.output == 'hello'
+        run_usage = result.usage
+
+    assert run_usage.input_tokens == 1986
+    assert run_usage.output_tokens == 5
+    assert run_usage.cache_read_tokens == expected_cache_read_tokens
+
+
+@pytest.mark.vcr()
+async def test_cache_read_tokens_from_recorded_router_hit(allow_model_requests: None, huggingface_api_key: str):
+    """A repeated prompt on the default router route reports recorded cache-read counts on run and stream, pinned exactly.
+
+    Each asserted call follows a same-mode warm-up of the same prompt, so the router backend can cache the
+    shared prefix first; which asserted calls hit still varies by route between recordings.
+    """
+    agent = Agent(HuggingFaceModel('openai/gpt-oss-20b', provider=HuggingFaceProvider(api_key=huggingface_api_key)))
+    prompt = ('The capital of France is Paris. ' * 12) + 'What is the capital of France? Answer with one word.'
+
+    await agent.run(prompt)  # warm-up so the router backend caches the shared prefix
+    first_result = await agent.run(prompt)
+    assert first_result.usage.cache_read_tokens == 64
+    result = await agent.run(prompt)
+    assert result.usage.cache_read_tokens == 64
+
+    async with agent.run_stream(prompt) as stream_result:  # fresh warm-up for the stream path
+        await stream_result.get_output()
+    async with agent.run_stream(prompt) as stream_result:
+        await stream_result.get_output()
+        assert stream_result.usage.cache_read_tokens == 160
+    async with agent.run_stream(prompt) as stream_result:
+        await stream_result.get_output()
+        assert stream_result.usage.cache_read_tokens == 160

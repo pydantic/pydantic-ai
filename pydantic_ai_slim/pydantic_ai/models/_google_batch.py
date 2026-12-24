@@ -42,6 +42,7 @@ from pydantic import TypeAdapter
 from pydantic_core import to_json
 from typing_extensions import TypedDict
 
+from .._http import LegacyHTTPStatusError, LegacyTransportError
 from .._utils import is_str_dict, now_utc
 from ..exceptions import UserError
 from ..messages import ModelResponse
@@ -50,6 +51,7 @@ from ._batch_codec import (
     BatchJobError,
     batch_priced,
     check_batch_bytes,
+    credential_hash,
     group_matches,
     prepare_decode,
     refuse_http_client_auth,
@@ -64,6 +66,13 @@ from .google import (
     GoogleModelSettings,
     _http_error,  # pyright: ignore[reportPrivateUsage]
 )
+
+# A deprecated legacy `httpx.AsyncClient` raises its own errors, which `google-genai` lets through unwrapped as it does
+# `httpx2`'s. TODO(v3): drop the legacy errors, along with legacy `httpx.AsyncClient` support.
+_TRANSPORT_STATUS_ERRORS = (httpx2.HTTPStatusError, LegacyHTTPStatusError)
+"""A status a retrying transport gave up on, on an `httpx2` or a legacy `httpx` client."""
+_CLEANUP_ERRORS = (errors.APIError, httpx2.TransportError, LegacyTransportError, *_TRANSPORT_STATUS_ERRORS)
+"""What a best-effort input file deletion can raise, which never replaces the call's own outcome."""
 
 MAX_BATCH_BYTES = 2_000_000_000
 """The most bytes the Gemini API accepts in a batch's input file."""
@@ -199,12 +208,12 @@ async def batch_create(model: GoogleModel, requests: Sequence[EncodedBatchReques
             src=file.name,
             config=CreateBatchJobConfigDict(display_name='pydantic-ai-batch', http_options=no_retries),
         )
-    except (errors.ClientError, httpx2.HTTPStatusError) as error:
+    except (errors.ClientError, *_TRANSPORT_STATUS_ERRORS) as error:
         # Google refused to create the job, so nothing reads the file, which would otherwise count against the
         # project's file storage until it expires. After a server error or no response, the job may have been created,
         # so the file is left for it. A retrying transport raises the status it gave up on as `HTTPStatusError`.
         if isinstance(error, errors.ClientError) or 400 <= error.response.status_code < 500:
-            with suppress(errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError):
+            with suppress(*_CLEANUP_ERRORS):
                 await client.aio.files.delete(name=file.name, config={'http_options': http_options})
         raise
     assert job.name is not None
@@ -234,7 +243,7 @@ async def batch_results(model: GoogleModel, batch: Batch) -> list[BatchResult]:
     ):
         # The job has ended, so its input file isn't needed again; it would otherwise count against the project's
         # file storage until it expires. The handle's `input_file` isn't trusted: see `_UPLOADED_INPUT_FILES`.
-        with suppress(errors.APIError, httpx2.TransportError, httpx2.HTTPStatusError):
+        with suppress(*_CLEANUP_ERRORS):
             await client.aio.files.delete(name=input_file, config={'http_options': http_options})
     if job.dest is None or job.dest.file_name is None:
         # A job that expired, or was canceled or failed before it ran a request, writes no results. The job doesn't
@@ -349,27 +358,30 @@ def _to_batch(
     )
 
 
-_CREDENTIAL_HEADERS = ('x-goog-api-key', 'authorization')
-"""The headers a Gemini API request authenticates with; the SDK adds and changes its other headers as it goes."""
-
-
 def _batch_group(model: GoogleModel) -> str:
     api_client = _batch_client(model)._api_client  # pyright: ignore[reportPrivateUsage]
     # The SDK sends the API key as a header, which `http_options.headers` can override, and which joins the HTTP
-    # client's own headers, so the credential is what those headers end up sending rather than the client's `api_key`.
+    # client's own headers, so the group is what those headers end up sending rather than the client's `api_key`.
     http_client = api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
     # google-genai leaves it unset only for Google Cloud over mTLS, which `_batch_client` refuses.
     assert http_client is not None
-    client_headers = http_client.headers
-    request_headers = (api_client._http_options.headers or {}).items()  # pyright: ignore[reportPrivateUsage]
-    credential: list[list[str]] = []
-    for name in _CREDENTIAL_HEADERS:
-        # A request's headers replace the client's of the same name, and differently cased ones are each sent.
-        sent = sorted(value for key, value in request_headers if key.lower() == name)
-        credential.append(sent or client_headers.get_list(name))
+    request_headers = api_client._http_options.headers or {}  # pyright: ignore[reportPrivateUsage]
     group: _Group = {
         'endpoint': hashlib.sha256(model.base_url.encode()).hexdigest(),
-        'credential': hashlib.sha256(json.dumps(credential).encode()).hexdigest(),
+        # A request's headers replace the HTTP client's of the same name. The HTTP library sets `accept-encoding`, so
+        # SDK-built and caller-supplied clients send different values.
+        'credential': credential_hash(
+            [
+                {name: value for name, value in http_client.headers.items() if name != 'accept-encoding'},
+                # Differently cased names are each sent, so a request's header layer keeps every value under a
+                # lowercased name.
+                {
+                    name: '\n'.join(sorted(value for key, value in request_headers.items() if key.lower() == name))
+                    for name in {key.lower() for key in request_headers}
+                },
+            ],
+            None,
+        ),
         'model': model.model_name,
     }
     return json.dumps(group, sort_keys=True)

@@ -45,7 +45,7 @@ class _RecordingConfig:
         tool: object | None,
         tool_name: str,
     ) -> None | Literal[False]:
-        return None  # pragma: no cover - protocol stub; these tests do not wrap tools
+        return None
 
 
 class _RecordingBackend(CallableOperationBackend[None]):

@@ -24,9 +24,10 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 from unittest import mock
 
-import websockets
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close
+
+from pydantic_ai.realtime import _websocket
 
 from ._truth import GroundTruth
 
@@ -254,5 +255,5 @@ class Network:
                 assert self._socket is not None
                 await self._socket.close()
 
-        with mock.patch.object(websockets, 'connect', _Connect):
+        with mock.patch.object(_websocket, 'RealtimeConnect', _Connect):
             yield

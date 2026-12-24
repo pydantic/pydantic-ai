@@ -2921,7 +2921,10 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
         ),
         'a smoke install of the packages the run built',
     ),
-    (re.compile(r'pip install --no-config "browser-use>=[^"]+"'), 'a test dependency of one ci.yml job'),
+    (
+        re.compile(r'pip install --no-config "browser-use>=[^"]+" fastmcp fastmcp-slim fastmcp-tasks'),
+        'a test dependency of one ci.yml job, and the FastMCP packages that resolve against its mcp pin',
+    ),
     (
         re.compile(r'--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"'),
         'the FastMCP versions of the MCP test matrix',
@@ -2995,8 +2998,8 @@ def _job_run_commands(steps: list[dict[str, Any]]) -> list[str]:
     repo_root = _SCRIPTS.parent.parent
     for step in steps:
         uses = step.get('uses')
-        if isinstance(uses, str) and uses.startswith('./.github/actions/'):
-            action_path = repo_root / uses.removeprefix('./') / 'action.yml'
+        if isinstance(uses, str) and uses.startswith(('./.github/actions/', '$/.github/actions/')):
+            action_path = repo_root / uses.removeprefix('$/').removeprefix('./') / 'action.yml'
             if action_path.is_file():
                 commands.extend(_run_commands(yaml.safe_load(action_path.read_text(encoding='utf-8'))))
     return commands

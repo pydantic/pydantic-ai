@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness._usage import leaves_a_turn_after_nested_request
-from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._receipts import (
     RECEIPT_EVENT_NAME,
     ReceiptInfo,
@@ -49,9 +48,6 @@ TRIGGER_FIELDS = ('max_messages', 'max_tokens', 'max_fraction', 'context_window'
 
 _traced: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.traced', default=False)
 """Whether a `traced_compaction` is running, so a handler it runs doesn't emit a span of its own."""
-
-_measured_by_caller: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.measured_by_caller', default=False)
-"""Whether the caller of a handler measures its result itself, so `is_smaller` leaves that to it."""
 
 _spent_earlier: ContextVar[RequestUsage | None] = ContextVar(
     'pydantic_ai_harness.compaction.spent_earlier', default=None
@@ -78,30 +74,6 @@ def spent_earlier(usages: Sequence[RequestUsage]) -> Generator[None]:
         _spent_earlier.reset(token)
 
 
-@contextmanager
-def untraced() -> Generator[None]:
-    """Run handlers without their own `compact_messages` spans, for a compaction that's recorded when it's applied."""
-    token = _traced.set(True)
-    try:
-        yield
-    finally:
-        _traced.reset(token)
-
-
-@contextmanager
-def measured_by_caller() -> Generator[None]:
-    """Run handlers whose result the caller measures, against the anchored history, before it's used.
-
-    A background compaction's result is measured when it's taken, against the history's reported usage, which the
-    text estimate `is_smaller` would use can't see: it underprices content such as an image.
-    """
-    token = _measured_by_caller.set(True)
-    try:
-        yield
-    finally:
-        _measured_by_caller.reset(token)
-
-
 SPAN_NAME = 'compact_messages'
 """Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
 goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
@@ -126,35 +98,48 @@ def loads_option_removed(owner: str) -> TypeError:
     )
 
 
-def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None) -> Callable[[_ClassT], _ClassT]:
+def reject_trigger_fields(
+    *fields: str, removed: Mapping[str, str] | None = None, unset: Mapping[str, object] | None = None
+) -> Callable[[_ClassT], _ClassT]:
     """Make a strategy's constructor raise `trigger_fields_removed` for *fields*, its removed trigger fields.
 
     It raises `loads_option_removed` for `preserve_loaded_capabilities` too.
 
-    *removed* maps other removed fields to the message of the `TypeError` they raise. Apply it above
-    `positional_args_deprecated`, so it sees the keyword arguments the caller passed.
+    *removed* maps other removed fields to the message of the `TypeError` they raise, checked first. *unset* maps a
+    field to the value that counts as not passing it, as the field's old default did.
     """
     others = dict(removed or {})
+    defaults = dict(unset or {})
 
     def decorate(cls: _ClassT) -> _ClassT:
         init = cls.__init__
 
         def __init__(self: object, *args: Any, **kwargs: Any) -> None:
-            if given := [name for name in fields if name in kwargs]:
-                raise trigger_fields_removed(type(self).__name__, given)
-            if 'preserve_loaded_capabilities' in kwargs:
-                raise loads_option_removed(type(self).__name__)
-            for name, message in others.items():
-                if name in kwargs:
-                    raise TypeError(message)
-            init(self, *args, **kwargs)
+            _reject_removed(type(self).__name__, kwargs, fields, others, defaults)
+            init(self, *args, **{name: value for name, value in kwargs.items() if name not in defaults})
 
         functools.update_wrapper(__init__, init)
-        register_init_shim(__init__.__code__)
         setattr(cls, '__init__', __init__)
         return cls
 
     return decorate
+
+
+def _reject_removed(
+    owner: str,
+    kwargs: Mapping[str, Any],
+    fields: Sequence[str],
+    others: Mapping[str, str],
+    defaults: Mapping[str, object],
+) -> None:
+    passed = {name for name, value in kwargs.items() if name not in defaults or value != defaults[name]}
+    for name, message in others.items():
+        if name in passed:
+            raise TypeError(message)
+    if given := [name for name in fields if name in passed]:
+        raise trigger_fields_removed(owner, given)
+    if 'preserve_loaded_capabilities' in kwargs:
+        raise loads_option_removed(owner)
 
 
 def is_manual(reason: CompactionReason) -> bool:
@@ -268,6 +253,13 @@ def with_part(standing: Sequence[SystemPromptPart], part: CompactionPart) -> Mod
 CLEARED_NOTE_METADATA = 'pydantic-ai-harness.compaction.cleared-results.v1'
 """`CompactionPart.metadata` key holding how many tool results the in-place handlers cleared behind the part."""
 
+NOTE_METADATA = 'pydantic-ai-harness.compaction.note.v1'
+"""`CompactionPart.metadata` key holding the notes a handler put after the part's earlier text, such as a summary.
+
+A note says what a handler left out or cleared, so it is taken off before that text is carried into a new part or
+updated as the previous summary.
+"""
+
 
 def latest_compaction(messages: Sequence[ModelMessage]) -> tuple[int, CompactionPart] | None:
     """The index of the message holding the latest `CompactionPart` in *messages*, and the part, or `None`."""
@@ -290,31 +282,53 @@ def cleared_note(count: int) -> str:
     return f'{cleared} cleared to save context. Call the tool again if you need its result.'
 
 
+def split_note(part: CompactionPart) -> tuple[str, str]:
+    """*part*'s text before the notes a handler put after it, such as a summary, and the notes."""
+    text = part.content or ''
+    metadata = part.metadata or {}
+    note = metadata.get(NOTE_METADATA)
+    if not isinstance(note, str):
+        # A part written before its notes were recorded: a cleared note is the one that can be found, by its count.
+        cleared = metadata.get(CLEARED_NOTE_METADATA)
+        note = cleared_note(cleared) if isinstance(cleared, int) else ''
+    if not note or not text.endswith(note):
+        return text, ''
+    return text.removesuffix(note).removesuffix('\n\n'), note
+
+
 def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[ModelMessage], CompactionPart]:
     """*messages*, whose tool results were cleared in place, with a note saying *cleared* of them were.
 
     Every model is sent the history from the latest request-side `CompactionPart` on, so the note can't go after
     one, or what it marks would be left out: it takes the latest one's place, carrying its text, such as an earlier
     summary, ahead of the note and adding up the counts of earlier notes. Without one, it goes right after the
-    standing system prompt.
+    standing system prompt. The notes are recorded, so the earlier text can be told apart from them. With
+    *cleared* at `0`, as when only call arguments were blanked, the latest one is copied as it is; there has to be
+    one.
     """
     latest = latest_compaction(messages)
     if latest is None:
+        note = cleared_note(cleared)
         part = CompactionPart(
-            content=cleared_note(cleared), kind='truncation', metadata={CLEARED_NOTE_METADATA: cleared}
+            content=note, kind='truncation', metadata={CLEARED_NOTE_METADATA: cleared, NOTE_METADATA: note}
         )
         standing, rest = split_standing_prompt(messages)
         return [with_part(standing, part), *rest], part
     index, previous = latest
-    metadata = dict(previous.metadata or {})
-    earlier = metadata.get(CLEARED_NOTE_METADATA)
-    text = previous.content or ''
-    if isinstance(earlier, int):
-        text = text.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
-        cleared += earlier
-    metadata[CLEARED_NOTE_METADATA] = cleared
-    note = cleared_note(cleared)
-    part = CompactionPart(content=f'{text}\n\n{note}' if text else note, kind=previous.kind, metadata=metadata)
+    if cleared:
+        metadata = dict(previous.metadata or {})
+        earlier = metadata.get(CLEARED_NOTE_METADATA)
+        text, notes = split_note(previous)
+        if isinstance(earlier, int):
+            notes = notes.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
+            cleared += earlier
+        note = cleared_note(cleared)
+        notes = f'{notes}\n\n{note}' if notes else note
+        metadata[CLEARED_NOTE_METADATA] = cleared
+        metadata[NOTE_METADATA] = notes
+        part = CompactionPart(content=f'{text}\n\n{notes}' if text else notes, kind=previous.kind, metadata=metadata)
+    else:
+        part = replace(previous)
     holder = messages[index]
     assert isinstance(holder, ModelRequest), 'the caller declines after a provider compaction'
     rebuilt = replace(holder, parts=[part if p is previous else p for p in holder.parts])
@@ -450,10 +464,7 @@ class NestedUsage:
     usage: RunUsage
     """A copy of the run's usage the nested run counts in, so it's checked against the run's usage limits."""
     baseline: RunUsage
-    """The run's usage when the nested run started: what it counted is `usage` beyond this.
-
-    The run's own usage can move on meanwhile, as it does under a background compaction.
-    """
+    """The run's usage when the nested run started: what it counted is `usage` beyond this."""
 
     @property
     def spent(self) -> RunUsage:
@@ -461,10 +472,9 @@ class NestedUsage:
         return self.usage - self.baseline
 
     def following(self, ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
-        """What the nested run counted, on top of the run's usage as it is now, for its next request.
+        """What the nested run counted, on top of the run's usage, for its next request, such as a summary's next chunk.
 
-        The run can make requests while the nested run is in flight, as it does next to a background compaction, so
-        each further request is checked against what the run spent meanwhile too.
+        Each further request is checked against the run's limits with what the earlier ones spent.
         """
         current = nested_usage(ctx, uncounted=uncounted)
         current.usage.incr(self.spent)
@@ -548,10 +558,8 @@ def is_smaller(
     """Whether *result* is estimated smaller than *messages*; when not, that's recorded on a `compact_messages` span.
 
     Compaction that wasn't asked for by hand runs to make the request smaller, so a handler leaves one that isn't to
-    the next handler. Under `measured_by_caller`, the caller measures it instead.
+    the next handler.
     """
-    if _measured_by_caller.get():
-        return True
     tokens_before = estimate_token_count(messages, tokenizer)
     tokens_after = estimate_token_count(result.messages, tokenizer)
     if tokens_after < tokens_before:

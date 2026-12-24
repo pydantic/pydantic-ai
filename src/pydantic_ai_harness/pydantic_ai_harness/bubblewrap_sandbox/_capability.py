@@ -42,7 +42,7 @@ class BubblewrappedWorkspace(WrapperCapability[AgentDepsT]):
 
     _: KW_ONLY
 
-    network: bool = False
+    allow_internet_access: bool = False
     """Whether commands share the host's network; without it, a seccomp filter also blocks every socket connection."""
 
     bwrap_args: Sequence[str] = ()
@@ -53,4 +53,4 @@ class BubblewrappedWorkspace(WrapperCapability[AgentDepsT]):
         if backend is None:
             return None
         workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-        return BubblewrapWorkspace(workspace, network=self.network, bwrap_args=self.bwrap_args)
+        return BubblewrapWorkspace(workspace, network=self.allow_internet_access, bwrap_args=self.bwrap_args)
