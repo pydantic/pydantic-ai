@@ -574,7 +574,8 @@ def test_thread_limiter_is_per_client_and_cached():
         limiter = _thread_limiter(first)
         assert limiter is not None
         assert _thread_limiter(first) is limiter
-        assert _thread_limiter(second) is not limiter
+        other = _thread_limiter(second)
+        assert other is not None and other is not limiter and other.total_tokens == 100
 
     asyncio.run(main())
 
