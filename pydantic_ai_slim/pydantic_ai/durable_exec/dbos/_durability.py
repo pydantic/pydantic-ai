@@ -16,10 +16,12 @@ from weakref import WeakKeyDictionary
 import anyio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
+from dbos._dbos import _get_dbos_instance  # pyright: ignore[reportPrivateUsage]
 from dbos._error import (
     DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,
 )
+from dbos._serialization import DefaultSerializer
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
@@ -45,6 +47,7 @@ from pydantic_ai.durable_exec._run_context import DurableRunContext
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
+    failed_unit_side_effects,
     guarding_run_context,
     holds_tool_instance_defaults,
     is_tool_return,
@@ -142,8 +145,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     # DBOS tool-call step names deliberately carry no tool name (every tool in a toolset shares one
     # step), so per-tool config would be first-tool-wins.
 
-    # A step's error is raised in the workflow's process, and DBOS pickles the one it records, attributes included,
-    # so a recovery raises it with what the step enqueued and emitted too.
+    # A step's error is raised in the workflow's process, and DBOS's default serializer pickles the one it records,
+    # attributes included, so a recovery raises it with what the step enqueued and emitted too (see
+    # `_failed_unit_side_effects` for other serializers).
     _delivers_failed_unit_side_effects = True
 
     def __init__(
@@ -562,7 +566,12 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # A step that used up its retries raises DBOS's own error, with each attempt's: the last one is the step's
         # outcome, and the earlier attempts' side effects are dropped with them, as a retried attempt's are.
         if isinstance(error, DBOSMaxStepRetriesExceeded) and error.errors:
-            return super()._failed_unit_side_effects(error.errors[-1])
+            error = error.errors[-1]
+        if not _pickles_recorded_errors():
+            # Another serializer records an error by its message, name, code and data only, so a recovery would
+            # raise it without them: drop them on the first run too, as before.
+            failed_unit_side_effects(error)
+            return None
         return super()._failed_unit_side_effects(error)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
@@ -742,6 +751,15 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
 
 _child_workflow_config_adapter = TypeAdapter(ChildWorkflowConfig)
+
+
+def _pickles_recorded_errors() -> bool:
+    """Whether DBOS records a step's or a child workflow's error with its default serializer, which keeps its attributes.
+
+    A custom serializer, such as DBOS's portable JSON one, records only the error's message, name, code and data.
+    """
+    serializer = getattr(_get_dbos_instance(), '_serializer', None)
+    return serializer is None or isinstance(serializer, DefaultSerializer)
 
 
 def _child_workflow_config(tool: ToolsetTool[Any] | None, name: str) -> ChildWorkflowConfig | Literal[False]:
