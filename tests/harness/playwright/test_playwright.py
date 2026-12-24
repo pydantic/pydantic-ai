@@ -5183,6 +5183,23 @@ class TestEnforcedPolicyPageApis:
         assert [page.closed for page in startup.pages] == [True]
         assert own.service_workers == 'block'
 
+    async def test_a_failed_setup_with_a_window_removes_its_profile_before_the_next_attempt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+
+        async def failing_context(self: _FakePlaywrightBrowser, **_: object) -> _FakeBrowserContext:
+            raise PlaywrightError('context creation failed')
+
+        async with PlaywrightBrowserSession(headless=False) as session:
+            with monkeypatch.context() as patched:
+                patched.setattr(_FakePlaywrightBrowser, 'new_context', failing_context)
+                with pytest.raises(PlaywrightError):
+                    await session.ensure_page()
+            await session.ensure_page()
+            kept = [await anyio.Path(profile).exists() for profile, _ in cm.driver.chromium.profiles]
+            assert kept == [False, True]
+
     async def test_a_failed_launch_with_a_window_leaves_no_profile(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cm = _install_fake_driver(monkeypatch, _FakePage(), launch_error=PlaywrightError('no display'))
         async with PlaywrightBrowserSession(headless=False) as session:

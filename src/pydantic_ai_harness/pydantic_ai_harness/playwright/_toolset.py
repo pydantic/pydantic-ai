@@ -165,6 +165,16 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_the_installed_bundle_lists_playwrights_features` and
   `test_a_launched_browser_queues_no_report`, or grep the bundle for
   `disabledFeatures = [`.
+- `launch_persistent_context` is the only launch that takes a profile. The context it
+  returns has a `browser`, whose `new_context()` works and whose `close()` ends both
+  contexts and the process. Verified 2026-12-24 against 1.61.0, 1.65.2 and 1.66.0 with
+  Chromium 159. Source:
+  <https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context>.
+  Re-check: run `test_a_page_opens_no_desktop_app`.
+- A headless launch runs `chrome-headless-shell`, which opens no desktop apps. Verified
+  2026-12-24 against 1.65.2 and Chromium 159. Source:
+  <https://playwright.dev/python/docs/browsers#chromium-headless-shell>. Re-check: run
+  the `headless` case of `test_a_page_opens_no_desktop_app`.
 """
 
 from __future__ import annotations
@@ -1193,7 +1203,8 @@ class PlaywrightBrowserSession:
         self._pending_child_replies: dict[int, anyio.Event] = {}
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
-        self._launch_stack = AsyncExitStack()
+        self._proxy_stack = AsyncExitStack()
+        self._profile_stack = AsyncExitStack()
         self._proxy: ProxySettings | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
@@ -1466,6 +1477,7 @@ class PlaywrightBrowserSession:
             stale = self._browser
             await self._bounded(stale.close())
             self._browser = None
+            await self._profile_stack.aclose()
         self._browser_context_id = None
         self._frame_ids.clear()
         self._targets.clear()
@@ -2002,8 +2014,8 @@ class PlaywrightBrowserSession:
                 args=args,
                 proxy=proxy,
             )
-            # Chromium launched, so its profile is kept until the session ends.
-            self._launch_stack.push_async_exit(stack.pop_all())
+            # Chromium launched, so its profile is kept until that browser is closed.
+            self._profile_stack.push_async_exit(stack.pop_all())
         assert context.browser is not None
         return context.browser
 
@@ -2039,7 +2051,7 @@ class PlaywrightBrowserSession:
         if proxies:
             return None
         if self._proxy is None:
-            port = await self._launch_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+            port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
             self._proxy = {'server': f'socks5://127.0.0.1:{port}', 'bypass': '<-loopback>'}
         return self._proxy
 
@@ -2355,7 +2367,8 @@ class PlaywrightBrowserSession:
                     raise
             finally:
                 self._proxy = None
-                await self._launch_stack.aclose()
+                await self._profile_stack.aclose()
+                await self._proxy_stack.aclose()
 
 
 async def _moved_through_history(page: _Page, traverse: Callable[[], Awaitable[object]]) -> bool:

@@ -443,22 +443,26 @@ async def test_a_launched_browser_queues_no_report(server: _Server, monkeypatch:
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Chromium finds the desktop app launcher on `PATH` only on Linux')
 @pytest.mark.parametrize(
-    'script',
+    ('script', 'headless'),
     [
-        pytest.param("location.href = 'mailto:a@b.test'", id='location'),
-        pytest.param("open('mailto:a@b.test')", id='popup'),
+        pytest.param("location.href = 'mailto:a@b.test'", False, id='location'),
+        pytest.param("location.href = 'mailto:a@b.test'", True, id='headless'),
+        pytest.param("open('mailto:a@b.test')", False, id='popup'),
         pytest.param(
             "document.body.append(Object.assign(document.createElement('iframe'), {src: 'mailto:a@b.test'}))",
+            False,
             id='frame',
         ),
-        pytest.param("location.href = '/forward?status=302&to=mailto:a@b.test'", id='redirect'),
+        pytest.param("location.href = '/forward?status=302&to=mailto:a@b.test'", False, id='redirect'),
         pytest.param(
-            """location.href = '/page?body=<meta http-equiv=refresh content="0;url=mailto:a@b.test">'""", id='refresh'
+            """location.href = '/page?body=<meta http-equiv=refresh content="0;url=mailto:a@b.test">'""",
+            False,
+            id='refresh',
         ),
     ],
 )
 async def test_a_page_opens_no_desktop_app(
-    script: str, server: _Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    script: str, headless: bool, server: _Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     opened = tmp_path / 'opened'
     # Stands in for every launcher Chromium runs, so nothing opens on the machine running the test.
@@ -466,11 +470,11 @@ async def test_a_page_opens_no_desktop_app(
         (tmp_path / name).write_text(f'#!/bin/sh\ncase "$1" in mailto:*) echo "$1" >> {opened};; esac\n')
         (tmp_path / name).chmod(0o755)
     monkeypatch.setenv('PATH', f'{tmp_path}{os.pathsep}{os.environ["PATH"]}')
-    # A browser with windows, on a display that draws none.
+    # A display that draws no windows.
     launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(toolset_module, '_ENFORCED_POLICY_ARGS', (*launch_args, '--ozone-platform=headless'))
     origin, _ = _urls(server, 302)
-    async with _browser(_POLICIES['allowlist'], monkeypatch, headless=False) as toolset:
+    async with _browser(_POLICIES['allowlist'], monkeypatch, headless=headless) as toolset:
         await toolset.navigate(origin)
         await toolset.execute_js(f'setTimeout(() => {{ {script} }}); 0')
         # real-wait: Chromium gives no signal that it will not open an app
