@@ -14,9 +14,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakKeyDictionary
 
 import anyio
-from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
+from dbos import (
+    DBOS,
+    SetWorkflowID,
+    SetWorkflowTimeout,
+    _dbos as dbos_internals,  # pyright: ignore[reportPrivateUsage]
+)
 from dbos._context import DBOSContext, get_local_dbos_context
-from dbos import _dbos as dbos_internals  # pyright: ignore[reportPrivateUsage]
 from dbos._error import (
     DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,

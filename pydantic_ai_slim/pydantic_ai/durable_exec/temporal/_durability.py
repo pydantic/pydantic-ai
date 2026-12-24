@@ -17,6 +17,7 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 from pydantic_ai import _run_user
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai._run_context import dispatch_event_ahead, swap_current_run_context, tool_function_scope
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
@@ -40,7 +41,6 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetKind,
     ToolsetValidateToolArgumentsId,
 )
-from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.durable_exec._toolset import DurableToolsetBase, load_failed_unit_side_effects
 from pydantic_ai.durable_exec._utils import disable_threads, has_retry_on_model_errors, managed_model_scope
 from pydantic_ai.exceptions import (
@@ -632,10 +632,10 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         return [cast(Any, operation).registration for operation in operations]
 
     def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
-        if (effects := super()._failed_unit_side_effects(error)) is not None:
-            return effects
+        # A failure that crossed an activity or child workflow carries them as a detail; any other error, as an
+        # attribute.
         if (payload := failed_unit_side_effects_from_details(error)) is None:
-            return None
+            return super()._failed_unit_side_effects(error)
         # A history recorded by a workflow that didn't deliver them replays without them: a worker that ran the
         # activity on newer code can have added the detail to a failure the workflow's original run ignored.
         if workflow.in_workflow() and not workflow.patched(_FAILED_UNIT_SIDE_EFFECTS_PATCH):

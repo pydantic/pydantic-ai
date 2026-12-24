@@ -156,7 +156,6 @@ pytest.importorskip('dbos')
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID, StepInfo
 from dbos._core import DEFAULT_STEP_OPTIONS
-from dbos._serialization import DefaultSerializer, Serializer
 from dbos._error import (
     DBOSAwaitedWorkflowCancelledError,
     DBOSMaxStepRetriesExceeded,
@@ -164,6 +163,7 @@ from dbos._error import (
     DBOSUnexpectedStepError,
     DBOSWorkflowCancelledError,
 )
+from dbos._serialization import DefaultSerializer, Serializer
 
 from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import unwrap_recorded_tool_call_result, wrap_tool_call_result

@@ -744,20 +744,19 @@ def carrying_unit_side_effects() -> Generator[UnitSideEffects]:
             raise
 
 
-def failed_unit_side_effects(error: BaseException, *, take: bool = True) -> Any | None:
+def failed_unit_side_effects(error: BaseException) -> Any | None:
     """What the durable unit body that raised `error` enqueued and emitted, as the JSON value `carrying_unit_side_effects` set.
 
     Looked up on `error` and the errors it was raised from, as an engine may raise its own error from the body's.
-    Taken off the error by default, so a container delivers them once, and an enclosing unit that the error goes on
-    to end carries its own.
+    Taken off the error, so a container delivers them once, and an enclosing unit that the error goes on to end
+    carries its own.
     """
     current: BaseException | None = error
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if (payload := current.__dict__.get(FAILED_UNIT_SIDE_EFFECTS_KEY)) is not None:
-            if take:
-                delattr(current, FAILED_UNIT_SIDE_EFFECTS_KEY)
+            delattr(current, FAILED_UNIT_SIDE_EFFECTS_KEY)
             return payload
         current = current.__cause__
     return None
