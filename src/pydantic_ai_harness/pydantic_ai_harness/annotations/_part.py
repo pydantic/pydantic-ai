@@ -42,10 +42,10 @@ class QuotePart(
 ):
     """A span of an earlier assistant message that the user reacted or replied to.
 
-    The model gets the span as data in a `<pyai:data kind="annotations.quote">` frame, with a note saying what the user did. A reply is the
-    `UserPromptPart` that follows this part. Build these with
-    [`build_annotation_parts`][pydantic_ai_harness.annotations.build_annotation_parts], which checks each span
-    against the history.
+    The model gets the span as data in a `<pyai:data kind="annotations.quote">` frame, with a note saying what the user
+    did. A reply is the `UserPromptPart` that follows this part. Build these with
+    [`build_annotation_parts`][pydantic_ai_harness.annotations.build_annotation_parts], which checks each span against
+    the history.
     """
 
     id: str

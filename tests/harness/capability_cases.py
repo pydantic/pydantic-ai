@@ -2117,6 +2117,17 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(pending=_no_annotations), cls(pending=_later_annotations)),
         ),
         build=lambda _: Annotations(),
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            # A reply would follow its quote as a plain `UserPromptPart` in the user's words, which no channel covers.
+            Stream(
+                'capability_parts',
+                'model',
+                'none',
+                None,
+                unsent='the case has no `pending` store, so nothing is delivered',
+            ),
+        ),
     ),
     'Peers': CapabilityCase(
         Narrows(

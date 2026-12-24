@@ -730,6 +730,23 @@ images are cached by content hash and target type (`max_cached`, `max_cached_byt
 conversion emits a `convert_file` span with `pydantic_ai.convert_files.source_media_type`, `target_media_type`, `source_bytes`,
 `target_bytes`, `cache_hit` and `outcome` (`converted` or `failed`); `error` only with `trace_include_content`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
 
+## Annotations
+
+Use `Annotations` when a person can react or reply to a span of an earlier assistant message. Pass
+`pending=`, an async function of `RunContext` that reads `Annotation(id=..., quote=..., reaction=...)` or
+`reply=...` records from your store. The capability delivers them in the next model request, skipping any
+quote that isn't verbatim assistant text. Drop a record once your saved history holds a `QuotePart` with
+its `id`. Not supported with durable execution. To deliver some other way, use
+`build_annotation_parts(..., history=...)` from `pydantic_ai_harness.annotations`.
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Annotations
+
+agent = Agent('test', capabilities=[Annotations()])
+```
+
 ## Media externalization (not a capability)
 
 `pydantic_ai_harness.media` holds content-addressed stores (`FileMediaStore`, `SqliteMediaStore`,
@@ -757,22 +774,4 @@ Use `warn_on_cache_busts.WarnOnCacheBusts` (not `cache_stability` / `CacheStabil
 - https://pydantic.dev/docs/ai/harness/convert-files/
 - https://pydantic.dev/docs/ai/harness/media/
 - https://pydantic.dev/docs/ai/capabilities/compaction/
-
-## Annotations
-
-Use `Annotations` when a person can react or reply to a span of an earlier assistant message. Pass
-`pending=`, an async function of `RunContext` that reads `Annotation(id=..., quote=..., reaction=...)` or
-`reply=...` records from your store. The capability delivers them in the next model request, skipping any
-quote that isn't verbatim assistant text. Drop a record once your saved history holds a `QuotePart` with
-its `id`. Not supported with durable execution. To deliver some other way, use
-`build_annotation_parts(..., history=...)` from `pydantic_ai_harness.annotations`.
-
-```python
-from pydantic_ai import Agent
-
-from pydantic_ai_harness import Annotations
-
-agent = Agent('test', capabilities=[Annotations()])
-```
-
 - https://pydantic.dev/docs/ai/harness/annotations/

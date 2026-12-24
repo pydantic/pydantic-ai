@@ -149,6 +149,7 @@ How the agent spends its context window: the difference between an agent that de
 | [Tool Output Limits](https://pydantic.dev/docs/ai/harness/tool-output-limits/) | Harness | Truncate, spill to a queryable file, or summarize oversized tool returns at the source |
 | [Warn On Cache Busts](https://pydantic.dev/docs/ai/harness/warn-on-cache-busts/) | Harness | Detect prompt-cache prefix collapses between requests, from the provider's own numbers |
 | [Label Cross Model History](https://pydantic.dev/docs/ai/harness/label-cross-model-history/) | Harness | Tell the model when earlier assistant turns came from another model, after a model switch or handoff |
+| [Annotations](https://pydantic.dev/docs/ai/harness/annotations/) | Harness | Tell the model about a user's reactions and replies to spans of its earlier messages |
 
 ### Knowledge & memory {#knowledge-memory}
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -41,6 +41,7 @@ class Annotations(AbstractCapability[AgentDepsT]):
     [`build_annotation_parts`][pydantic_ai_harness.annotations.build_annotation_parts].
     """
 
+    _: KW_ONLY
     id: str | None = 'annotations'
 
     @classmethod

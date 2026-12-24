@@ -7,8 +7,6 @@ description: "Tell the model about a user's reactions and replies to spans of it
 
 Let a person react or reply to a span of an earlier assistant message. The model gets the span quoted as data with a note saying what they did. The annotated message is never edited.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Usage
 
 ```bash
