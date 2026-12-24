@@ -89,7 +89,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - Control flow and validation: `tests/test_logfire.py::test_deferral_call_deferred_v5`, `::test_deferral_model_retry_still_errors_v5`, `::test_tool_argument_validation_failure_emits_span`, `::test_recovered_tool_validation_emits_no_error_span`; `tests/test_telemetry.py::test_a_deferral_skip_or_retry_is_not_an_error`, `::test_a_cancellation_is_not_an_error`.
 - Usage: `tests/test_logfire.py::test_run_span_reports_the_runs_own_usage_not_the_conversations`, `::test_run_span_excludes_an_uninstrumented_delegates_usage`, `::test_root_conversation_id_ignores_incoming_baggage`; `tests/test_usage_attribution.py`.
 - Capability spans: `tests/test_telemetry.py` (`::test_application_code_gets_a_user_error`, `::test_a_key_outside_the_namespace_raises`, `::test_content_is_left_out_without_include_content`).
-- Durable: `tests/durable_exec/temporal/test_durability.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
+- Durable: `tests/durable_exec/temporal/test_durability_tools.py::test_a_tool_activity_records_content_only_if_the_worker_allows_it`, `tests/durable_exec/test_replay_telemetry.py`.
 - Cost and lifecycle: `tests/test_logfire.py::test_model_request_attributes_are_not_serialized_when_span_is_not_recording`, `::test_history_mutation_in_errored_run_does_not_displace_the_run_error`.
 - Span schema: the `tests/span_schema.py` plugin, and `tests/test_span_schema.py::test_a_declared_property_the_span_leaves_out_fails_its_test`.
 - A refactor of the area leaves spans unchanged, checked with `tests/refactor_capture.py` ([tests/AGENTS.md](../tests/AGENTS.md)).

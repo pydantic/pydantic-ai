@@ -116,39 +116,33 @@ def test_ctrl_enter_steers_on_windows_and_in_windows_terminal(
     assert ctrl_enter_steers(platform=platform, environ=environ) is expected
 
 
-@pytest.mark.parametrize(
-    'sequence',
-    ['\x1b\x7f', '\x1b\x08', '\x1b[27;3;127~', '\x1b[27;3;8~', '\x1b[127;3u', '\x1b[8;3u'],
-)
-@pytest.mark.parametrize('split', [False, True])
-async def test_alt_backspace_through_actual_decoder(sequence: str, split: bool) -> None:
-    events: list[tuple[str, str]] = []
-    with create_pipe_input() as pipe:
-        keys = PromptKeys(source=pipe, feed=lambda key, data: events.append((key, data)), eof=lambda: None)
-        try:
-            for chunk in sequence if split else [sequence]:
-                pipe.send_text(chunk)
-                keys.read()
-            assert [key for key, _ in events] == ['alt-backspace']
-        finally:
-            keys.stop()
+async def test_alt_backspace_through_actual_decoder() -> None:
+    for sequence in ('\x1b\x7f', '\x1b\x08', '\x1b[27;3;127~', '\x1b[27;3;8~', '\x1b[127;3u', '\x1b[8;3u'):
+        for split in (False, True):
+            events: list[tuple[str, str]] = []
+            with create_pipe_input() as pipe:
+                keys = PromptKeys(source=pipe, feed=lambda key, data: events.append((key, data)), eof=lambda: None)
+                try:
+                    for chunk in sequence if split else [sequence]:
+                        pipe.send_text(chunk)
+                        keys.read()
+                    assert [key for key, _ in events] == ['alt-backspace'], (sequence, split)
+                finally:
+                    keys.stop()
 
 
-@pytest.mark.parametrize('sequence', ['\x1b[27;3;127~', '\x1b[27;3;8~', '\x1b[127;3u', '\x1b[8;3u'])
-def test_modified_alt_backspace_tokens_and_literal_paste(sequence: str) -> None:
-    events: list[tuple[str, str]] = []
-    with create_pipe_input() as pipe:
-        keys = PromptKeys(source=pipe, feed=lambda key, data: events.append((key, data)), eof=lambda: None)
-        keys.dispatch(KeyPress(Keys.ControlH, sequence))
-        keys.dispatch(KeyPress(Keys.BracketedPaste, sequence))
-        assert events == [('alt-backspace', sequence), ('paste', sequence)]
+def test_modified_alt_backspace_tokens_and_literal_paste() -> None:
+    for sequence in ('\x1b[27;3;127~', '\x1b[27;3;8~', '\x1b[127;3u', '\x1b[8;3u'):
+        events: list[tuple[str, str]] = []
+        with create_pipe_input() as pipe:
+            keys = PromptKeys(source=pipe, feed=lambda key, data: events.append((key, data)), eof=lambda: None)
+            keys.dispatch(KeyPress(Keys.ControlH, sequence))
+            keys.dispatch(KeyPress(Keys.BracketedPaste, sequence))
+            assert events == [('alt-backspace', sequence), ('paste', sequence)], sequence
 
 
-@pytest.mark.parametrize('split', [False, True])
-@pytest.mark.parametrize('report', ['\x1b[{code};{modifier}u', '\x1b[27;{modifier};{code}~'])
-@pytest.mark.parametrize(
-    ('code', 'modifier', 'expected'),
-    [
+async def test_modified_reporting_preserves_editor_keys() -> None:
+    cases = (
         (13, 1, 'enter'),
         (13, 2, 'shift-enter'),
         (13, 3, 'alt-enter'),
@@ -199,31 +193,28 @@ def test_modified_alt_backspace_tokens_and_literal_paste(sequence: str) -> None:
         (57425, 1, 'insert'),
         (57426, 1, 'delete'),
         (57427, 1, 'begin'),
-    ],
-)
-async def test_modified_reporting_preserves_editor_keys(
-    code: int, modifier: int, expected: str, report: str, split: bool
-) -> None:
-    events: list[tuple[str, str]] = []
-    sequence = report.format(code=code, modifier=modifier)
+    )
     with create_pipe_input() as pipe:
+        events: list[tuple[str, str]] = []
         keys = PromptKeys(source=pipe, feed=lambda key, data: events.append((key, data)), eof=lambda: None)
         try:
-            for chunk in sequence if split else [sequence]:
-                pipe.send_text(chunk)
-                keys.read()
-            assert events == [(expected, sequence)]
-            keys.dispatch(KeyPress(Keys.BracketedPaste, sequence))
-            assert events[-1] == ('paste', sequence)
+            for code, modifier, expected in cases:
+                for report in ('\x1b[{code};{modifier}u', '\x1b[27;{modifier};{code}~'):
+                    sequence = report.format(code=code, modifier=modifier)
+                    for split in (False, True):
+                        events.clear()
+                        for chunk in sequence if split else [sequence]:
+                            pipe.send_text(chunk)
+                            keys.read()
+                        assert events == [(expected, sequence)], (code, modifier, report, split)
+                        keys.dispatch(KeyPress(Keys.BracketedPaste, sequence))
+                        assert events[-1] == ('paste', sequence)
         finally:
             keys.stop()
 
 
-@pytest.mark.parametrize('split', [False, True])
-@pytest.mark.parametrize('lock', [0, 64, 128])
-@pytest.mark.parametrize(
-    ('code', 'modifier', 'suffix', 'expected'),
-    [
+async def test_navigation_reports_with_lock_modifiers() -> None:
+    cases = (
         (1, 1, 'A', 'up'),
         (1, 1, 'B', 'down'),
         (1, 1, 'C', 'right'),
@@ -238,28 +229,26 @@ async def test_modified_reporting_preserves_editor_keys(
         (1, 3, 'C', 'alt-right'),
         (1, 3, 'D', 'alt-left'),
         (3, 3, '~', 'alt-delete'),
-    ],
-)
-async def test_navigation_reports_with_lock_modifiers(
-    code: int, modifier: int, suffix: str, expected: str, lock: int, split: bool
-) -> None:
-    events: list[str] = []
-    sequence = f'\x1b[{code};{modifier + lock}{suffix}'
+    )
     with create_pipe_input() as pipe:
+        events: list[str] = []
         keys = PromptKeys(source=pipe, feed=lambda key, data: events.append(key), eof=lambda: None)
         try:
-            for chunk in sequence if split else [sequence]:
-                pipe.send_text(chunk)
-                keys.read()
-            assert events == [expected]
+            for code, modifier, suffix, expected in cases:
+                for lock in (0, 64, 128):
+                    sequence = f'\x1b[{code};{modifier + lock}{suffix}'
+                    for split in (False, True):
+                        events.clear()
+                        for chunk in sequence if split else [sequence]:
+                            pipe.send_text(chunk)
+                            keys.read()
+                        assert events == [expected], (sequence, split)
         finally:
             keys.stop()
 
 
-@pytest.mark.parametrize('split', [False, True])
-@pytest.mark.parametrize(
-    ('sequence', 'expected'),
-    [
+async def test_alternate_key_reports_preserve_control_shortcuts() -> None:
+    cases = (
         ('\x1b[1089::99;5u', 'ctrl-c'),
         ('\x1b[1089:1057:99;69u', 'ctrl-c'),
         ('\x1b[1089:1057:99;6u', 'ctrl-shift-c'),
@@ -268,34 +257,34 @@ async def test_navigation_reports_with_lock_modifiers(
         ('\x1b[99:67;6u', 'ctrl-shift-c'),
         ('\x1b[1103::122;9u', 'super-z'),
         ('\x1b[122:90;10u', 'super-shift-z'),
-    ],
-)
-async def test_alternate_key_reports_preserve_control_shortcuts(sequence: str, expected: str, split: bool) -> None:
-    events: list[str] = []
+    )
     with create_pipe_input() as pipe:
+        events: list[str] = []
         keys = PromptKeys(source=pipe, feed=lambda key, data: events.append(key), eof=lambda: None)
         try:
-            for chunk in sequence if split else [sequence]:
-                pipe.send_text(chunk)
-                keys.read()
-            assert events == [expected]
+            for sequence, expected in cases:
+                for split in (False, True):
+                    events.clear()
+                    for chunk in sequence if split else [sequence]:
+                        pipe.send_text(chunk)
+                        keys.read()
+                    assert events == [expected], (sequence, split)
         finally:
             keys.stop()
 
 
-@pytest.mark.parametrize(
-    'sequence',
-    ['\x1b[13;0u', '\x1b[99;17u', '\x1b[999u', '\x1b[97u', '\x1b[99;5:3u', '\x1b[1;73D', '\x1b[999;65Z'],
-)
-async def test_unrequested_or_invalid_reports_are_not_editor_keys(sequence: str) -> None:
-    events: list[str] = []
+async def test_unrequested_or_invalid_reports_are_not_editor_keys() -> None:
+    sequences = ('\x1b[13;0u', '\x1b[99;17u', '\x1b[999u', '\x1b[97u', '\x1b[99;5:3u', '\x1b[1;73D', '\x1b[999;65Z')
     with create_pipe_input() as pipe:
+        events: list[str] = []
         keys = PromptKeys(source=pipe, feed=lambda key, data: events.append(key), eof=lambda: None)
         try:
-            pipe.send_text(sequence)
-            keys.read()
-            keys.flush()
-            assert events == []
+            for sequence in sequences:
+                events.clear()
+                pipe.send_text(sequence)
+                keys.read()
+                keys.flush()
+                assert events == [], sequence
         finally:
             keys.stop()
 

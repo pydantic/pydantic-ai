@@ -5563,8 +5563,8 @@ async def test_agent_conversation_id_surfaces_on_iter_and_async_stream() -> None
 def test_agent_conversation_id_surfaces_on_sync_stream() -> None:
     """`conversation_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', conversation_id='conv-sync-stream')
-    assert result.conversation_id == 'conv-sync-stream'
+    with agent.run_stream_sync('hi', conversation_id='conv-sync-stream') as result:
+        assert result.conversation_id == 'conv-sync-stream'
 
 
 async def test_agent_run_result_conversation_id_property() -> None:
@@ -5658,8 +5658,8 @@ async def test_after_model_request_fresh_response_stamps_call_tools_node() -> No
 def test_agent_run_id_surfaces_on_sync_stream() -> None:
     """`run_id` is reachable from `StreamedRunResultSync`."""
     agent = Agent(TestModel(custom_output_text='surfaced'))
-    result = agent.run_stream_sync('hi', run_id='run-sync-stream')
-    assert result.run_id == 'run-sync-stream'
+    with agent.run_stream_sync('hi', run_id='run-sync-stream') as result:
+        assert result.run_id == 'run-sync-stream'
 
 
 async def test_agent_run_result_run_id_property() -> None:
@@ -12683,7 +12683,7 @@ def test_construction_toolsets_ignores_overrides():
     workflow or flow. This unit test pins the list arithmetic itself: what `override` and a
     `@agent.toolset` each do to the two lists, wrapper unwrapping, and the plain-`AbstractAgent`
     fallback. The end-to-end rejection they enable there is covered by the durability corpora:
-    `tests/durable_exec/temporal/test_durability.py`, `tests/durable_exec/test_dbos.py`, and
+    `tests/durable_exec/temporal/test_durability_tools.py`, `tests/durable_exec/test_dbos.py`, and
     `tests/durable_exec/test_prefect.py`.
     """
     registered = FunctionToolset(id='registered')
@@ -13146,18 +13146,17 @@ def test_set_mcp_sampling_model():
     assert server2.sampling_model is server1.sampling_model
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_explicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13170,18 +13169,17 @@ async def test_explicit_context_manager():
             assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 async def test_implicit_context_manager():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
-    transport = StdioTransport(command='python', args=['-m', 'tests.mcp_server'])
-    server1 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
-    server2 = MCPToolset(transport, init_timeout=READINESS_WAIT_TIMEOUT)
+    server1 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+    server2 = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     toolset = CombinedToolset([server1, PrefixedToolset(server2, 'prefix')])
     agent = Agent('test', toolsets=[toolset])
 
@@ -13190,12 +13188,12 @@ async def test_implicit_context_manager():
         assert server2.is_running
 
 
-@pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
 def test_parallel_mcp_calls():
     try:
-        from fastmcp.client.transports import StdioTransport
+        from fastmcp.client.transports import FastMCPTransport
 
         from pydantic_ai.mcp import MCPToolset
+        from tests.mcp_server import mcp as mcp_server
     except ImportError:  # pragma: lax no cover
         pytest.skip('mcp is not installed')
 
@@ -13210,9 +13208,7 @@ def test_parallel_mcp_calls():
         else:
             return ModelResponse(parts=[TextPart('finished')])
 
-    server = MCPToolset(
-        StdioTransport(command='python', args=['-m', 'tests.mcp_server']), init_timeout=READINESS_WAIT_TIMEOUT
-    )
+    server = MCPToolset(FastMCPTransport(mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
     agent = Agent(FunctionModel(call_tools_parallel), toolsets=[server])
     result = agent.run_sync('call tools in parallel')
     assert result.output == snapshot('finished')
