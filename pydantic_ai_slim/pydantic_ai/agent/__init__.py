@@ -6141,8 +6141,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
-                if ending_error is not None and not isinstance(ending_error, Exception):
-                    # A cancellation while the run ends is what it leaves with, even when the run had failed.
+                if run_error is not None and ending_error is not None and not isinstance(ending_error, Exception):
+                    # A cancellation while a failed run ends is what it leaves with, not the run's failure.
                     run_error = ending_error
                 if run_error is not None:
                     # The error `on_run_error` gets: the node's own, unless the run is leaving with a cancellation.
