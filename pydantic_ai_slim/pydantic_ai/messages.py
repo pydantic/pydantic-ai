@@ -9940,9 +9940,9 @@ The UI adapters do send them, so a server that reloads a history it dumped sends
 sent before the dump, and a computer call reloads with the `confirmation` its runner reads. Every key a model reads
 from a response part's `provider_details` to build a request is here, in `_KEPT_PART_DETAILS_KEYS`, in
 `_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS` for a tool search part, or sent whole with a Google Interactions native
-step or a `CompactionPart`, with one deliberate exception: a text part's raw `citations`, which the UI adapters drop
-even though Anthropic and OpenAI Responses read them to build a request, since the typed citations still reach the
-client. Add a key in the change that makes a model read it.
+step or a `CompactionPart`, with one deliberate exception: a text part's raw `citations`, which the Vercel adapter
+drops even though Anthropic and OpenAI Responses read them to build a request; the Vercel adapter still sends the
+typed citations, and AG-UI never sent them. Add a key in the change that makes a model read it.
 """
 
 _TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
@@ -9993,7 +9993,8 @@ def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
     """A response part's `details` as a UI adapter sends them to the client: only the keys continuing the conversation reads.
 
     Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`, plus the tool search keys
-    for a tool search part. The rest, such as a provider's raw citations, stay on the server.
+    for a tool search part; a Google Interactions native step passes whole. The rest, such as a provider's raw
+    citations, stay on the server.
     """
     if (
         details
