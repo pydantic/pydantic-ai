@@ -571,20 +571,16 @@ def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
         content = part.content
     else:
         return part
-    try:
-        escaped = _escaped(content)
-    except _TooDeep:
-        escaped = _escaped_json_text(content)
+    escaped = _escaped(content)
     return part if escaped is content else replace(part, content=escaped)
 
 
 _MAX_DEPTH = 64
-"""How deep `_escaped` walks a value; a deeper one is escaped as its JSON text, so a scan can't recurse without end."""
+"""How deep `_escaped` walks a value; a deeper one is escaped as its JSON text, so a scan can't recurse without end.
 
-
-class _TooDeep(Exception):
-    """A value nests deeper than `_MAX_DEPTH`."""
-
+Only that deeper value becomes text, so a file the tool returned next to it, such as a `DocumentUrl` the adapter
+downloads, is still sent as a file and its URL isn't.
+"""
 
 def _escaped(value: Any, depth: int = 0) -> Any:
     """*value* with the `<` of each tag the record is written in escaped, or *value* itself when it spells none.
@@ -599,7 +595,7 @@ def _escaped(value: Any, depth: int = 0) -> Any:
         case _ if is_multi_modal_content(value) and not isinstance(value, BinaryContent):
             return value
         case _ if depth > _MAX_DEPTH:
-            raise _TooDeep
+            return _escaped_json_text(value)
         case TextContent():
             text = _escaped(value.content)
             return value if text is value.content else replace(value, content=text)
