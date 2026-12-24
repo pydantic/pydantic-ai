@@ -869,6 +869,21 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert summarize.calls == 1
 
+    async def test_an_unmeasured_filtered_record_is_left_to_the_next_handler_and_counted(self):
+        filtered = ModelResponse(
+            parts=[TextPart('<summary>partial</summary>')],
+            finish_reason='content_filter',
+            usage=RequestUsage(unmeasured_requests=1),
+        )
+        recorder = Recorder(record=filtered)
+        summarize = Summarize()
+        agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction(), summarize])
+
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+
+        assert summarize.calls == 1
+        assert result.usage.unmeasured_requests == 1
+
     async def test_sends_no_earlier_agent_instructions(self):
         recorder = Recorder(record='<summary>s</summary>')
         agent = Agent(FunctionModel(recorder), capabilities=[InContextCompaction()])
