@@ -21,7 +21,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext
 from pydantic_ai.workspaces import AuthorityWorkspace, Workspace, host_realpath
-from pydantic_ai_harness.skills import SkillCatalog
+from pydantic_ai_harness.skills import SkillCatalog, skill_source
 from pydantic_ai_pax.plugins import DepsT
 from pydantic_ai_pax.runtime.session import (
     LocalBackend,
@@ -125,10 +125,7 @@ class SkillCommands(AbstractCapability[DepsT]):
                 authority={'.': run_folder_authority(), **folder_lowered_paths()},
             )
         )
-        # As `Skills`: a library is the operator's, so the skill's directory gets the level of what covers it.
-        directory = workspace.paths.dirname(await workspace.resolve(path))
-        view = AuthorityWorkspace(workspace, authority={'.': 'operator', directory: 'operator'})
-        source = await WorkspaceSource.from_workspace(view, path)
+        source = await skill_source(workspace, path)
         return None if source.authority == 'operator' else source
 
     async def _judged(self, path: str) -> str | None:
