@@ -290,7 +290,8 @@ class AnthropicModelProfile(ModelProfile, total=False):
     """Whether the API accepts Anthropic Files API file IDs and code execution container IDs. Default: `True`.
 
     `AnthropicModel` sets it to `False` on the Bedrock, Vertex AI and Foundry clients. There, an
-    [`UploadedFile`][pydantic_ai.messages.UploadedFile] from Anthropic raises a `UserError`, a
+    [`UploadedFile`][pydantic_ai.messages.UploadedFile] from Anthropic raises a
+    [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], a
     [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool]'s Anthropic files aren't uploaded to its
     container, and no container from earlier in the history, including a paused turn's, is sent.
     """

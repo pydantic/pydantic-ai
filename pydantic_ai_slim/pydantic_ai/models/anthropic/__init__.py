@@ -2604,7 +2604,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         already perform — so the beta is added exactly when the wire shape
         requires it. `UploadedFile`s for other providers are intentionally
         ignored here; they will raise the existing `UserError` later in the
-        request-mapping path, as will Anthropic ones on a client without the Files API.
+        request-mapping path. Anthropic ones on a client without the Files API raise
+        `ModelFeatureUnsupportedError` there instead.
         """
         if not self.profile.get('anthropic_accepts_file_and_container_ids', True):
             return False
