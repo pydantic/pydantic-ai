@@ -1819,7 +1819,8 @@ stored per conversation beside the saved history (so the model's history stays
 unchanged). `/new` resets them, and a cancelled turn's partial responses are
 counted. Compaction drops older foreground responses from retained history while
 recording its own summary, relevance-judgement and in-context record requests as auxiliary usage. An in-context
-record that comes back unusable is counted in the run's usage limits but not in `/usage`, `/cost` or the footer.
+record that isn't used (unreadable, or no smaller than the history) is counted in the run's usage limits but not in
+`/usage`, `/cost` or the footer.
 Conversations named by an earlier Pax version have no `naming` cost breakdown;
 `/usage` still notes their recorded naming tokens. These are not lifetime
 spending totals or a billing ledger.
@@ -3403,7 +3404,7 @@ own history and settings plus one message asking for a record, so on a warm prom
 record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping only the
 turn being answered: `protected_tokens` doesn't apply to it, since the request has to be the conversation's own
 cached history. It's cheaper only while the cache is warm, and it ignores `summarization_model`, so it still runs
-when a `claude-agent:` `summarization_model` couldn't be built. Its cost is recorded as `compaction` usage. Automatic
+when a `claude-agent:` `summarization_model` couldn't be built. The cost of a record it uses is recorded as `compaction` usage. Automatic
 compaction then tries, in order, until one compacts:
 
 1. native compaction, while `native` is on and the model compacts on demand;
@@ -3484,7 +3485,7 @@ You can also redeclare the plugin with your own settings;
 | `threshold_tokens` | unset | tokens above which the fallback chain runs, in place of `threshold` |
 | `protected_tokens` | `50000` | tokens of the most recent messages never compacted; `reset` keeps the last two messages instead, and native and in-context compaction keep the turn being answered |
 | `context_window` | unset | overrides the catalog when it is wrong or silent for your model |
-| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
+| `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone (after the in-context record, with `in_context` on) until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
 | `in_context` | `false` | with `summarization`, the model running the conversation writes the summary first, as one more request on the conversation's own history, so it reads the prompt cache ([below](#in-context-compaction)); automatic compaction only |

@@ -425,7 +425,8 @@ def build_chain(
     `/compact`, which asks the conversation for it first. With `in_context` on, `InContextCompaction` comes just
     before the summarizer in the automatic chain only: `/compact` summarizes, so a focus it is given is honoured.
     A `summarization_model` the caller resolved
-    replaces the configured string; `drop_summarizer` leaves the sliding window alone.
+    replaces the configured string; `drop_summarizer` leaves the sliding window, after the in-context record with
+    `in_context` on.
 
     The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
     the agent: it calls no model, so no `judge` leads it and no failure of its own falls back to truncation.
@@ -688,7 +689,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         self._summarization_model: Model | str | None = None
         """The summarization model `prepare` resolved for a plain `claude-agent:` name, else unset to use the setting."""
         self._summarization_off = False
-        """Whether resolving that name failed, leaving the sliding window alone."""
+        """Whether resolving that name failed, leaving the sliding window, after the in-context record with `in_context`."""
 
     async def prepare(self) -> None:
         if self.settings.strategy == 'reset':  # A reset calls no model: no judge leads it.
