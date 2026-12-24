@@ -14,7 +14,11 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
+from pydantic_ai.exceptions import FallbackExceptionGroup
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models import Model
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
@@ -128,7 +132,7 @@ def _call(name: str, arguments: str) -> dict[str, object]:
     }
 
 
-def _agent(model: OpenAIResponsesModel, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
+def _agent(model: Model, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
     agent = Agent(model, deps_type=type(None), capabilities=capabilities)
 
     @agent.tool_plain(requires_approval=True)
@@ -162,6 +166,36 @@ async def test_a_review_never_sends_a_fallbacks_headers_to_the_primary_endpoint(
     assert review.tenant_key == (None if primary_down else 'key for https://primary.test/v1/')
     answered_by = 'fallback.test' if primary_down else 'primary.test'
     assert (api.requests[-1].host, api.requests[-1].tenant_key) == (answered_by, f'key for https://{answered_by}/v1/')
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_a_review_keeps_the_headers_when_a_fallback_models_own_candidate_answers() -> None:
+    """Every candidate is already sent the run's headers."""
+    api = _ResponsesAPI(down=frozenset({'first.test'}))
+    model = FallbackModel(api.model('first.test'), api.model('second.test'))
+    agent = _agent(InstrumentedModel(model), ApprovalReviewer(question='Could this cause harm?'))
+
+    await agent.run('go', model_settings={'extra_headers': {'x-tenant-key': 'acme'}})
+
+    assert api.requests[1].host == 'second.test'
+    [review] = api.nested
+    assert review.tenant_key == 'acme'
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_a_review_on_a_fallback_model_drops_the_headers_of_a_model_past_it() -> None:
+    api = _ResponsesAPI(down=frozenset({'first.test', 'second.test'}))
+    agent = _agent(
+        FallbackModel(api.model('first.test'), api.model('second.test')),
+        ApprovalReviewer(question='Could this cause harm?'),
+        ModelFallback(api.model('third.test'), fallback_on=FallbackExceptionGroup),
+    )
+
+    await agent.run('go', model_settings=_endpoint_key)
+
+    assert api.requests[-1].tenant_key == 'key for https://third.test/v1/'
+    [review] = api.nested
+    assert (review.host, review.tenant_key) == ('first.test', None)
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')

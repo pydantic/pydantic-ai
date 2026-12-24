@@ -8,7 +8,7 @@ provider-native tools are turned off, so the model's own defaults don't bring th
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from functools import cache
 from typing import cast
 
@@ -16,6 +16,9 @@ from pydantic import ConfigDict, TypeAdapter, with_config
 
 from pydantic_ai._utils import redact_url
 from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import AbstractModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.realtime.settings import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -113,16 +116,28 @@ def inherited_run_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
 
 
 def _model_endpoint_answered(ctx: RunContext[AgentDepsT]) -> bool:
-    """Whether the latest response came from `ctx.model`'s endpoint.
+    """Whether the latest response came from an endpoint `ctx.model` sends to.
 
-    After a fallback, `ctx.model` stays the step's model while `ctx.model_settings` holds the fallback's settings.
+    After `ModelFallback` moves on, `ctx.model` stays the step's model while `ctx.model_settings` holds the fallback's
+    settings.
     """
     response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    # A recorded `provider_url` is redacted.
-    endpoint = None if ctx.model.base_url is None else redact_url(ctx.model.base_url)
-    # A model without a URL, such as a `FunctionModel`, is told apart by its ID.
-    return (
-        response is not None
-        and response.provider_url == endpoint
-        and (endpoint is not None or response.model_id == ctx.model.model_id)
-    )
+    return response is not None and any(_answered(model, response) for model in _candidates(ctx.model))
+
+
+def _candidates(model: AbstractModel) -> Iterator[AbstractModel]:
+    """The models a request to `model` can go to: a `FallbackModel` sends each of its own the same settings."""
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    if isinstance(model, FallbackModel):
+        for candidate in model.models:
+            yield from _candidates(candidate)
+    else:
+        yield model
+
+
+def _answered(model: AbstractModel, response: ModelResponse) -> bool:
+    # A recorded `provider_url` is redacted. A model without a URL, such as a `FunctionModel`, is told apart by its ID.
+    if model.base_url is None:
+        return response.provider_url is None and response.model_id == model.model_id
+    return response.provider_url == redact_url(model.base_url)
