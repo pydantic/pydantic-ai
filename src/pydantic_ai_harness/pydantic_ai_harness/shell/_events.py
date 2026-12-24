@@ -80,7 +80,6 @@ class StoppableShellJob(BackgroundShellJob, Protocol):
 
     async def kill(self) -> None:
         """Stop the job's processes: `SIGTERM`, then `SIGKILL` for those that outlive a short grace period."""
-        ...
 
 
 @dataclass(frozen=True, kw_only=True)
