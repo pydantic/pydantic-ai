@@ -152,7 +152,7 @@ def default_model(names: list[str]) -> str:
 
 
 def _version(name: str) -> tuple[int, ...]:
-    """The first dotted version in a model id, else its first digit, as Copilot writes Opus 4.1 as `claude-opus-41`."""
+    """The first number in a model id if dotted, else its first digit, as Copilot writes Opus 4.1 as `claude-opus-41`."""
     found = re.search(r'\d+(?:\.\d+)*', name)
     if found is None:
         return ()
