@@ -1239,10 +1239,12 @@ async def test_a_failing_cancel_callback_doesnt_replace_the_runs_own_error():
         )
         raise ValueError('the run fails')
 
-    with pytest.raises(ValueError, match='the run fails'):
+    with pytest.raises(ValueError, match='the run fails') as error:
         await agent.run('go')
 
     assert handles['job'].state == 'cancelled'
+    # Not raised, but in the run's error's notes, so its traceback still shows it.
+    assert "Cancelling in-flight work also failed: RuntimeError('process already gone')" in error.value.__notes__
 
 
 async def test_a_failing_cancel_callback_is_noted_on_the_runs_cancellation():
