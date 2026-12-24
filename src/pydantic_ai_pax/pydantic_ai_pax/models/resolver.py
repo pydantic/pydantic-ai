@@ -543,6 +543,10 @@ class ModelResolver:
             from pydantic_ai_pax.models import key_profiles
 
             return await to_thread.run_sync(partial(key_profiles.model, name, **built), abandon_on_cancel=True)
+        if ref.provider.startswith('gateway/'):
+            from pydantic_ai_pax.models.key_profiles import raise_for_dotenv_logfire_gateway_key
+
+            raise_for_dotenv_logfire_gateway_key(None)
         return name
 
     async def _built(self, name: str) -> dict[str, str]:

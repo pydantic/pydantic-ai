@@ -1335,7 +1335,7 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
             'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, CODEX_HOME, EDITOR, '
             'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, NODE_OPTIONS, '
-            'OPENAI_BASE_URL, PAX_BLEEDING_URL, PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL, WS_PROXY, https_proxy'
+            'OPENAI_BASE_URL, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
         )
     else:
         assert observed[0]['LOGFIRE_TOKEN'] is None

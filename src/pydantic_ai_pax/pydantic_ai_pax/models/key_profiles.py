@@ -203,10 +203,9 @@ def build_provider(provider: str, *, key: str | None = None, base_url: str | Non
     """
     if provider.startswith('gateway/'):
         from pydantic_ai.providers.gateway import gateway_provider
-        from pydantic_ai_pax.dotenv_loading import without_dotenv_logfire_gateway_key
 
-        with without_dotenv_logfire_gateway_key():
-            return gateway_provider(provider.removeprefix('gateway/'), api_key=key, base_url=base_url)
+        raise_for_dotenv_logfire_gateway_key(key)
+        return gateway_provider(provider.removeprefix('gateway/'), api_key=key, base_url=base_url)
     if provider == 'xai' and base_url is not None:
         base_url = _grpc_host(base_url)
     options = {'api_key': key, _url_argument(provider): base_url}
@@ -249,6 +248,27 @@ def takes_key(provider: str) -> bool:
         return keyed_provider(provider) is not None
     except ImportError:  # A known provider; building it reports the missing extra.
         return True
+
+
+def raise_for_dotenv_logfire_gateway_key(explicit_key: str | None) -> None:
+    """Raise core's missing-key `UserError` when the only Gateway key would be a dotenv Logfire key Pax must not count.
+
+    That is when a loaded `.env` set `LOGFIRE_BASE_URL` and Pax ignored it, no Gateway variable is set, and no
+    explicit key was passed: building the provider would otherwise send a self-hosted Logfire's key to the
+    public Gateway. The environment is never changed, so Pax's Logfire tools keep the key.
+    """
+    if explicit_key:
+        return
+    from pydantic_ai.providers.gateway import API_KEY_ENV_VARS
+    from pydantic_ai_pax.dotenv_loading import logfire_base_url_ignored_from_dotenv
+
+    if any(os.getenv(name) for name in API_KEY_ENV_VARS) or not logfire_base_url_ignored_from_dotenv(os.environ):
+        return
+    raise UserError(
+        'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
+        ' that names a region and has Gateway access, with `LOGFIRE_BASE_URL` not set) or pass it via'
+        ' `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway provider.'
+    )
 
 
 def gateway_api_key_from_env(base_url: str | None = None) -> str | None:

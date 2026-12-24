@@ -96,27 +96,6 @@ def logfire_base_url_ignored_from_dotenv(environment: Mapping[str, str]) -> bool
     return bool(environment.get(IGNORED_LOGFIRE_BASE_URL_ENV))
 
 
-@contextmanager
-def without_dotenv_logfire_gateway_key() -> Generator[None]:
-    """Temporarily take `LOGFIRE_API_KEY` out of the environment when it must not count as a Gateway key.
-
-    That is when `logfire_base_url_ignored_from_dotenv` holds and no Gateway variable is set: building a
-    `gateway/` provider would otherwise send a self-hosted Logfire's key to the public Gateway. The key is
-    restored after, so Pax's Logfire tools keep receiving it exactly as before.
-    """
-    from pydantic_ai.providers.gateway import API_KEY_ENV_VARS
-
-    if not logfire_base_url_ignored_from_dotenv(os.environ) or any(os.getenv(name) for name in API_KEY_ENV_VARS):
-        yield
-        return
-    value = os.environ.pop('LOGFIRE_API_KEY', None)
-    try:
-        yield
-    finally:
-        if value is not None:
-            os.environ['LOGFIRE_API_KEY'] = value
-
-
 def dotenv_var_names(environment: Mapping[str, str]) -> set[str]:
     """The names `environment` records as loaded from a `.env`."""
     return set(environment.get(DOTENV_VARS_ENV, '').split('\n')) - {''}

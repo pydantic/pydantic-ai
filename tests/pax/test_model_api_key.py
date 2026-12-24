@@ -226,6 +226,21 @@ def test_building_a_gateway_model_never_sends_a_dotenv_logfire_key_pax_ignored(m
     assert os.environ['LOGFIRE_API_KEY'] == 'pylf_v1_us_secret'
 
 
+async def test_resolving_a_plain_gateway_model_never_counts_a_dotenv_logfire_key_pax_ignored(
+    store: SettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default resolver path raises the missing-key error instead of returning the name for core to build."""
+    for name in ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY', 'PYDANTIC_AI_GATEWAY_BASE_URL', 'PAIG_BASE_URL'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_secret')
+    resolver = ModelResolver(console=Console(file=io.StringIO()), store=store)
+    assert await resolver.resolve('gateway/openai:gpt-5') == 'gateway/openai:gpt-5'
+    monkeypatch.setenv('PAX_DOTENV_IGNORED_LOGFIRE_BASE_URL', '1')
+    with pytest.raises(UserError, match='Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable'):
+        await resolver.resolve('gateway/openai:gpt-5')
+    assert os.environ['LOGFIRE_API_KEY'] == 'pylf_v1_us_secret'
+
+
 def test_model_and_key_names_share_one_pattern() -> None:
     assert KeyReference.model_fields['name'].metadata[0].pattern == KEY_NAME
     assert ModelSettingsForm.model_fields['api_key'].metadata[0].pattern == KEY_NAME

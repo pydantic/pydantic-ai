@@ -9,7 +9,7 @@ it loads a trusted folder's `.env`.
 
 import os
 
-from pydantic_ai_pax.dotenv_loading import TELEMETRY_PREFIXES
+from pydantic_ai_pax.dotenv_loading import IGNORED_LOGFIRE_BASE_URL_ENV, TELEMETRY_PREFIXES
 
 CONFIG_DIR_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
 """Directory variables a checkout `.env` may not set for `pax acp`, whose plugin folder follows them."""
@@ -67,6 +67,8 @@ LAUNCHER_ONLY_ENV_SUFFIXES = ('_URL', '_API_BASE', '_ENDPOINT', '_PROXY')
 
 def is_launcher_only(name: str) -> bool:
     """Whether `pax acp` takes `name` only from its launcher, never from a `.env`."""
+    if name.upper() == IGNORED_LOGFIRE_BASE_URL_ENV:
+        return False  # Pax's own record that a `.env` set LOGFIRE_BASE_URL; never a user-facing notice name.
     upper = name.upper()
     return (
         upper in LAUNCHER_ONLY_ENV_VARS
