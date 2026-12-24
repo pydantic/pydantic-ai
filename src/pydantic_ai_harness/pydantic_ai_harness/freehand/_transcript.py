@@ -1008,7 +1008,7 @@ def _with_revert_note(
     return reverted
 
 
-async def _off_loop(ctx: RunContext[Any], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
+async def _off_loop(ctx: RunContext[object], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
     """Run `func` on a worker thread, so a large transcript doesn't hold up the event loop.
 
     Inline where the engine spec says the durable container's loop can't be woken from another thread, as Azure Durable

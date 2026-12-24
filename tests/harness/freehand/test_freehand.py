@@ -2210,7 +2210,8 @@ class TestFreehandEditableTranscript:
         assert 'tool return(s) without preceding tool call' in orphaned_note
 
         # So is one with an added empty message, which merging would drop.
-        emptied = [*json.loads(ModelMessagesTypeAdapter.dump_json(history[:1])), {'kind': 'request', 'parts': []}]
+        emptied = json.loads(ModelMessagesTypeAdapter.dump_json(history[:1]))
+        emptied.append({'kind': 'request', 'parts': []})
         (tmp_path / 'empty_message_resume.json').write_text(json.dumps(emptied), encoding='utf-8')
         agent_empty = Agent(
             TestModel(call_tools=[], custom_output_text='ok'),
