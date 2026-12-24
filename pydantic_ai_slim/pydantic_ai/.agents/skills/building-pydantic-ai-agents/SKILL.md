@@ -76,7 +76,7 @@ Don't choose a model from memory, and don't copy one from an example. Your train
 
 Ask the [Pydantic AI Model Registry](https://pydantic.dev/models/) API instead. It needs no key:
 
-- **Which model should this agent use?** `POST https://pydantic.dev/models/api/select` with a JSON body: `description` (what the agent does, its tools, who uses it and how often), `code` (the agent's code, if it exists) and `system_prompt` (its instructions, if any). Don't include sensitive data, or send only a high-level `description`. Set `price_appetite` from 1 (the cheapest model that works) to 5 (the best available), `latency: true` for an interactive agent, and `weights: "open"` when the model must be open-weight. It returns up to five models, best first, each with reasons, prices and the model string, and takes up to a minute.
+- **Which model should this agent use?** `POST https://pydantic.dev/models/api/select` with a JSON body: `description` (what the agent does, its tools, who uses it and how often), `code` (the agent's code, if it exists) and `system_prompt` (its instructions, if any). Ask the user before sending repository `code` or `system_prompt`; don't include sensitive data, or send only a high-level `description`. Set `price_appetite` from 1 (the cheapest model that works) to 5 (the best available), `latency: true` for an interactive agent, and `weights: "open"` when the model must be open-weight. It returns up to five models, best first, each with reasons, prices and the model string, and takes up to a minute.
 - **What is model X called, and what does it cost?** `GET https://pydantic.dev/models/api/search?query=<text>`, then `GET https://pydantic.dev/models/api/models/<slug>` for every provider's price and model string.
 
 Add `intent` (what you're trying to do), `stack` (`python,pydantic-ai`) and `harness` (the coding agent and model you are running as) to the query string of every request to <https://pydantic.dev/models/>. The registry's [choose-a-model skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md) covers the rest of the API, and the same operations are tools of its MCP server at `https://pydantic.dev/models/mcp`.
@@ -278,7 +278,7 @@ chunks carry no sample-rate metadata.
 On OpenAI GPT-Live, the agent's instructions go to the delegated backend; to change how the voice model speaks
 mid-call, use `session.append_voice_instructions(text)` (at most 500 tokens per call; other models raise `UserError`,
 their voice model takes the agent's instructions). For phone calls over Twilio Media Streams, follow
-`docs/realtime/deployment.md#twilio-media-streams`: convert the line's 8 kHz mu-law, send a `mark` after each chunk
+[Twilio Media Streams](https://pydantic.dev/docs/ai/realtime/deployment/#twilio-media-streams): convert the line's 8 kHz mu-law, send a `mark` after each chunk
 and pass the bytes of acknowledged marks to `interrupt(played_bytes=...)`, and drop pending marks before `clear`
 while still counting their bytes toward later positions.
 After `RealtimeTurnCompleteEvent` (or a greeting's finalized `SpeechPart`), await

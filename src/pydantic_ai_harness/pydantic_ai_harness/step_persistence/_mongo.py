@@ -38,6 +38,7 @@ import logging
 from collections.abc import AsyncGenerator
 from datetime import datetime
 
+import anyio.lowlevel
 from pymongo import AsyncMongoClient, ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
@@ -426,6 +427,8 @@ class MongoStepStore:
         stored_messages, stored_instructions = await self._load_messages(docs)
         snapshots: list[ContinuableSnapshot] = []
         for doc in docs:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 snapshots.append(await self._snapshot_from_doc(run_id, doc, stored_messages, stored_instructions))
             except Exception:

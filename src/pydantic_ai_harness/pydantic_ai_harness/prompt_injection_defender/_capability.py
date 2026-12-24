@@ -7,13 +7,13 @@ import sys
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import anyio.to_thread
 from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import TextContent, ToolCallPart, ToolReturn
 from pydantic_ai.run import AgentRunResult
@@ -21,7 +21,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelect
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._tool_names import SelectorCoverage
-from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -222,12 +221,12 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     _defense: PromptDefense = field(init=False, repr=False)
-    _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
     _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
+
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _coverage: ClassVar[CapabilityState[SelectorCoverage]] = CapabilityState(SelectorCoverage)
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and `defense`'s
     # `PromptDefense` has no JSON schema, so only the bare `'PromptInjectionDefender'` is published.
@@ -244,7 +243,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
-        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -257,7 +255,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             tools=tools,
             on_detection=on_detection,
             blocked_message=blocked_message,
-            tool_filter=tool_filter,
         )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -265,10 +262,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
@@ -337,24 +330,27 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PromptInjectionDefender[AgentDepsT]:
-        """Count this run's tools and matches apart from other runs'."""
-        run = copy(self)
-        run._coverage = SelectorCoverage()
-        return run
+        """Return a copy, so each registration of one instance counts its tools and matches on its own.
+
+        The coverage is per-run capability state, which is kept per instance: without a copy for each registration,
+        two registrations of one instance would share their counts, and the first to report would keep the other
+        from reporting. A shallow copy, so the copies share the classifier probe.
+        """
+        return copy(self)
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Note the tools offered this step, unchanged."""
-        self._coverage.offered.update(tool_def.name for tool_def in tool_defs)
+        self._coverage(ctx).offered.update(tool_def.name for tool_def in tool_defs)
         return tool_defs
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Warn about a listed tool name the run never had, and record the matched count."""
-        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        self._coverage(ctx).report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
         return result
 
     async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
         """Report a failed run's coverage too, then let the error propagate."""
-        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        self._coverage(ctx).report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
         raise error
 
     async def after_tool_execute(
@@ -369,7 +365,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         """Classify each model-visible part; withhold the whole result when any part is blocked."""
         if not await matches_tool_selector(self.tools, ctx, tool_def):
             return result
-        self._coverage.matched += 1
+        self._coverage(ctx).matched += 1
         payloads = [_payload(value) for value in _model_visible_values(result)]
         # A supplied defense may run Tier 2 or Tier 3, which can't run in workflow code either.
         if self.semantic_detection or self.defense is not None:

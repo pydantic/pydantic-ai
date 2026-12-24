@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal, Protocol, TypeVar, runtime_checkable
 from uuid import uuid4
 
+import anyio.lowlevel
 import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -1246,6 +1247,8 @@ class FileStepStore:
         parsed, stored_instructions = await anyio.to_thread.run_sync(self._sync_read_snapshot_texts, run_id)
         snapshots: list[ContinuableSnapshot] = []
         for data in parsed:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 state = _snapshot_state(data.get('state'))
                 if state == 'interrupted' and not include_interrupted:
@@ -2084,6 +2087,8 @@ class SqliteStepStore:
         rows, instructions = await anyio.to_thread.run_sync(self._sync_load_snapshot_rows, run_id, include_interrupted)
         snapshots: list[ContinuableSnapshot] = []
         for row in rows:
+            # Decoding a large run takes a while: let a deadline, such as a search's, end it between snapshots.
+            await anyio.lowlevel.checkpoint()
             try:
                 step_index, conv_id, parent_id, agent_name, timestamp_iso, state_raw, messages_json_text, key = row
                 if not (

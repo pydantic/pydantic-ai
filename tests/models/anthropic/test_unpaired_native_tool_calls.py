@@ -50,7 +50,7 @@ from pydantic_ai.tools import ToolDefinition
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import, with_native_system_role
 from ..conftest import AnthropicModelFactory, message_shape
-from ..test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+from ..mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 with try_import() as imports_successful:
     from anthropic.types.beta import BetaMessageParam, BetaTextBlock, BetaUsage

@@ -36,7 +36,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from pydantic_ai_harness._events import event_ctx
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored, warn_argument_renamed
 from pydantic_ai_harness._workspace import raise_tool_failure, supports_commands, workspace_path
 from pydantic_ai_harness.file_system._access import AccessPatterns
 from pydantic_ai_harness.file_system._changes import Change, count_lines, skip_lines, split_lines
@@ -706,20 +705,11 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         id: str | None = None,
         content_hashes: bool = True,
         tools: Sequence[str] = DEFAULT_TOOL_NAMES,
-        protected_patterns: Sequence[str] | None = None,
-        cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
         max_media_bytes: int = MAX_MEDIA_BYTES,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
-        if cwd is not None:
-            warn_argument_ignored('FileSystemToolset', 'cwd', SET_WORKING_DIR_ON_THE_WORKSPACE, stacklevel=3)
-        if protected_patterns is not None:
-            if read_only_patterns is not None:
-                raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
-            warn_argument_renamed('FileSystemToolset', 'protected_patterns', 'read_only_patterns')
-            read_only_patterns = protected_patterns
         # A workspace path, absolute or relative to the workspace's working directory, resolved
         # against the workspace a call acts on; `None` bounds calls by the working directory itself.
         self._root_spelling = root_spelling(root_dir)
@@ -1717,6 +1707,10 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             # A single inaccessible file should not hide matches in the rest of the tree.
             skipped.append(scope.relative(file.path, scope.bounds.cwd))
             return None
+        if len(raw) > _MAX_SEARCH_FILE_BYTES:
+            # A workspace that reports no size, as `FileEntry.size` allows, is only caught here, once it's read.
+            skipped.append(scope.relative(file.path, scope.bounds.cwd))
+            return None
         if is_binary(raw):
             return None
         return raw.decode('utf-8', errors='replace')
@@ -1734,7 +1728,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         target = '.' if entry.is_dir else scope.paths.basename(resolved)
         prepare, permitted = self._batch_authorizer(scope, cwd)
         prefix = scope.relative(cwd, scope.bounds.root)
-        include_hidden = bool(include_glob and _explicit_hidden(include_glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(include_glob and _explicit_hidden(include_glob))
         # `rg --glob` anchors a glob with a `/` in it and its `*` stops at `/`, so `src/*.py` would
         # miss `src/pkg/m.py`. Such a glob is matched with `fnmatch` below instead, as without `rg`,
         # unless it uses syntax only `rg` understands.
@@ -2187,7 +2182,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         else:
             cwd, target = scope.paths.dirname(resolved), posixpath.join('.', scope.paths.basename(resolved))
         prepare, permitted = self._batch_authorizer(scope, cwd)
-        include_hidden = bool(glob and _explicit_hidden(glob))
+        # A hidden file the caller names is searched, as the walk searches it (#20128).
+        include_hidden = not entry.is_dir or bool(glob and _explicit_hidden(glob))
         hidden_flag = _ripgrep_hidden(glob)
         regex = _grep_regex(pattern, ignore_case=ignore_case, literal=literal)
         arguments = _grep_arguments(
