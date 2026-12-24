@@ -1280,6 +1280,32 @@ async def test_a_failing_cancel_callback_is_noted_on_the_runs_cancellation():
     assert cancelled[0].__notes__ == ["Cancelling in-flight work also failed: RuntimeError('process already gone')"]
 
 
+async def test_a_failing_cancel_callback_is_noted_on_the_error_of_a_run_that_fails_while_it_starts():
+    """A run that fails in `before_run`, before its toolset is entered, still cancels the work it started then.
+
+    The run's own error is what it raises, with what the work's `cancel` callback raised in its notes.
+    """
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @dataclass
+    class _StartsThenFails(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+            raise ValueError('setup failed')
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise NotImplementedError  # pragma: no cover
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_StartsThenFails()], deps_type=type(None))
+
+    with pytest.raises(ValueError, match='setup failed') as error:
+        await agent.run('go')
+
+    assert error.value.__notes__ == ["Cancelling in-flight work also failed: RuntimeError('process already gone')"]
+
+
 async def test_a_cancellation_while_an_abandoned_run_stops_its_work_is_not_replaced_by_a_failing_on_deactivate():
     """A run left by a `break` has no error of its own. A cancellation landing while it waits for its work to stop, as
     an enclosing `asyncio.timeout` can, is what it leaves with: what `on_deactivate` raised goes in its notes."""
