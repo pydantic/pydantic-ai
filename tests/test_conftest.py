@@ -192,9 +192,13 @@ def test_function_model_prefix_check_disabled_when_explicitly_configured(
         next(fixture)
 
     monkeypatch.delenv('FUNCTION_MODEL_PREFIX_CHECK', raising=False)
+
+    def _has_benchmark_marker(_name: str) -> object:
+        return object()
+
     benchmark_only_request = cast(
         pytest.FixtureRequest,
-        SimpleNamespace(session=SimpleNamespace(items=[SimpleNamespace(get_closest_marker=lambda name: object())])),
+        SimpleNamespace(session=SimpleNamespace(items=[SimpleNamespace(get_closest_marker=_has_benchmark_marker)])),
     )
     benchmark_fixture = conftest._install_function_model_recorder._fixture_function(benchmark_only_request)  # pyright: ignore[reportPrivateUsage]
     assert next(benchmark_fixture) is None
