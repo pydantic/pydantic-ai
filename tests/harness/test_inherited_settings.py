@@ -14,7 +14,7 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
-from pydantic_ai.exceptions import FallbackExceptionGroup
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
@@ -42,7 +42,7 @@ with try_import() as google_imports:
 with try_import() as xai_imports:
     from pydantic_ai.models.xai import XaiModel, XaiModelSettings
     from pydantic_ai.providers.xai import XaiProvider
-    from tests.models.mock_xai import MockXai, create_response, get_mock_chat_create_kwargs
+    from tests.models.mock_xai import MockXai, create_response, create_tool_call, get_mock_chat_create_kwargs
 
 with try_import() as claude_agent_imports:
     from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
@@ -178,6 +178,29 @@ async def test_a_review_keeps_the_headers_when_a_fallback_models_own_candidate_a
     await agent.run('go', model_settings={'extra_headers': {'x-tenant-key': 'acme'}})
 
     assert api.requests[1].host == 'second.test'
+    [review] = api.nested
+    assert review.tenant_key == 'acme'
+
+
+@pytest.mark.skipif(not (openai_imports() and xai_imports()), reason='openai or xai-sdk not installed')
+@pytest.mark.filterwarnings(
+    'ignore:The `extra_headers` setting is not supported:pydantic_ai.exceptions.UnsupportedSettingWarning'
+)
+async def test_a_review_keeps_the_headers_when_an_xai_candidate_answers() -> None:
+    """An xAI response records a URL that `XaiModel.base_url` doesn't give; xAI itself takes no headers."""
+    client = MockXai.create_mock(
+        [
+            create_response(tool_calls=[create_tool_call('call_1', 'delete_all', {})], finish_reason='tool_call'),
+            ModelAPIError('grok-4-1-fast-non-reasoning', 'down'),
+        ]
+    )
+    xai = XaiModel('grok-4-1-fast-non-reasoning', provider=XaiProvider(xai_client=client))
+    api = _ResponsesAPI()
+    agent = _agent(FallbackModel(xai, api.model('second.test')), ApprovalReviewer(question='Could this cause harm?'))
+
+    result = await agent.run('go', model_settings={'extra_headers': {'x-tenant-key': 'acme'}})
+
+    assert result.output == 'done'
     [review] = api.nested
     assert review.tenant_key == 'acme'
 

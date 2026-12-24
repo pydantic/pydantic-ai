@@ -23,6 +23,8 @@ from pydantic_ai.realtime.settings import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
+from ._models import is_request_response_model
+
 
 @with_config(ConfigDict(arbitrary_types_allowed=True))
 class _InheritedRunSettings(ModelSettings, total=False):
@@ -149,7 +151,11 @@ def _candidates(model: AbstractModel) -> Iterator[AbstractModel]:
 
 
 def _answered(model: AbstractModel, response: ModelResponse) -> bool:
-    # A recorded `provider_url` is redacted. A model without a URL, such as a `FunctionModel`, is told apart by its ID.
-    if model.base_url is None:
+    # A response records its provider's URL, which `XaiModel.base_url` doesn't give.
+    provider = model.provider if is_request_response_model(model) else None
+    endpoint = model.base_url if provider is None else provider.base_url
+    if endpoint is None:
+        # Such as a `FunctionModel`.
         return response.provider_url is None and response.model_id == model.model_id
-    return response.provider_url == redact_url(model.base_url)
+    # A recorded `provider_url` is redacted.
+    return response.provider_url == redact_url(endpoint)
