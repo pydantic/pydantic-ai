@@ -1085,7 +1085,8 @@ The currently configured model is kept in the list when upgrading.
 
 A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
 the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
-in the settings database, so a restart remembers it, and clears it once the model answers.
+in the settings database, so a restart remembers it, and clears it once the model answers. A fallback chain shows it once
+every model listed in it does; an account pool in the chain isn't expanded for this.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
@@ -3679,7 +3680,9 @@ Nested children join their descendants and receive their reports before settling
 
 `delegate_task` offers your saved models, their variants on signed-in named profiles
 (`claude-agent@work:...`), and the active model. A model in quota cooldown is listed as
-unavailable until its reset and refused if the model picks it. A failed task's row,
+unavailable until its reset and refused if the model picks it. Each model a fallback chain or account
+pool runs on has its own cooldown: the chain or pool is unavailable only while all of them are in
+cooldown, and otherwise a task skips the exhausted ones and runs on the rest. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
 `Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
 

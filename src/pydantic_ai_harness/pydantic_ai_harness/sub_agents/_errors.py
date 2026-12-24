@@ -198,7 +198,7 @@ def classify_model_error(
         if (shared := _shared_failure(exc, now=now)) is None:
             return None
         exc, retry_after = shared
-        target = f'{target} and its fallbacks'
+        target = f'every model tried for {target}'
     else:
         retry_after = extract_retry_after(exc, now=now)
     return (

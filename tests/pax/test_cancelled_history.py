@@ -567,7 +567,7 @@ async def test_a_turn_whose_whole_chain_is_out_of_quota_says_so_and_cools_each_m
     await session.close_models()
     assert session.model_cooldowns.active() == resets
     [notice] = [part for message in session.messages for part in message.parts if isinstance(part, TurnFailurePart)]
-    assert 'Usage limit reached on a@work:x and its fallbacks (resets at ' in str(notice.content)
+    assert 'Usage limit reached on every model tried for a@work:x (resets at ' in str(notice.content)
 
 
 async def test_a_cooldown_save_error_still_saves_the_failed_turn(

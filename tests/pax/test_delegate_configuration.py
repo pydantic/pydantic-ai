@@ -1233,7 +1233,7 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
                 await agent.run('go', workspace=Workspace(LocalWorkspaceBackend(tmp_path)))
         return outputs[-1]
 
-    assert 'Usage limit reached on chain:review and its fallbacks' in await delegate('review')
+    assert 'Usage limit reached on every model tried for chain:review' in await delegate('review')
     assert resolved == ['a:x', 'b:y']
     assert cooldowns.active() == {'a:x': 600.0, 'b:y': 1200.0}
     assert '`review`' not in instructions[0]

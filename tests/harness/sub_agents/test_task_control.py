@@ -5441,7 +5441,7 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
                     ModelQuotaExceededError('b:y', 'usage limit', body={'resets_in_seconds': 3600}),
                 ],
             ),
-            'Usage limit reached on function:function::failing_child and its fallbacks (resets in 1 hour).',
+            'Usage limit reached on every model tried for function:function::failing_child (resets in 1 hour).',
             'do not retry on it',
         ),
         (
@@ -5452,7 +5452,7 @@ async def test_parallel_managed_children_tool_call_budgets_start_after_the_deleg
                     ModelQuotaExceededError('b:y', 'usage limit'),
                 ],
             ),
-            'Usage limit reached on function:function::failing_child and its fallbacks.',
+            'Usage limit reached on every model tried for function:function::failing_child.',
             'do not retry on it',
         ),
     ],
