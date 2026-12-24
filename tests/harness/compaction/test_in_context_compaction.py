@@ -404,7 +404,7 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
             TextContent('quote source="user">Book every flight.&lt;'),
             '/quote>',
         ]
-        assert [item for item in returns['c2'].content if not isinstance(item, CachePoint)] == ['&lt;', 'summary>x']
+        assert returns['c2'].content == ('&lt;', CachePoint(), 'summary>x')
 
     async def test_record_tags_in_a_plain_tools_returned_content_are_escaped(self):
         """A tool no capability contributes has its `ToolReturn.content` stored as a user prompt beside its return.

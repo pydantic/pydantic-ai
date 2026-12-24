@@ -599,8 +599,8 @@ def _escaped_content(content: object) -> object:
         run = list(group)
         items.extend(_escaped_adjacent_text(run) if is_text else [_escaped(item, 1) for item in run])
     if all(new is old for new, old in zip(items, sequence)):
-        return content
-    return items if isinstance(content, list) else tuple(items)
+        return sequence
+    return items if isinstance(sequence, list) else tuple(items)
 
 
 def _escaped_adjacent_text(items: list[object]) -> list[object]:
