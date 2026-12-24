@@ -28,6 +28,7 @@ import yaml
 from pydantic import TypeAdapter, ValidationError
 
 WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'ci.yml'
+EXAMPLES_NIGHTLY = WORKFLOW.with_name('examples-nightly.yml')
 
 # Job-level env vars that put a check on specific legs; each such leg must run on a pull request.
 LANE_VARS = (
@@ -71,8 +72,8 @@ def _list(value: object) -> list[object]:
 
 
 @cache
-def _workflow() -> dict[str, object]:
-    loaded = _TOP_LEVEL.validate_python(yaml.safe_load(WORKFLOW.read_text(encoding='utf-8')))
+def _workflow(path: Path = WORKFLOW) -> dict[str, object]:
+    loaded = _TOP_LEVEL.validate_python(yaml.safe_load(path.read_text(encoding='utf-8')))
     # PyYAML reads the bare `on` key as the boolean `True`.
     return {'on' if key is True else str(key): value for key, value in loaded.items()}
 
@@ -322,14 +323,18 @@ def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
     Then it downloads the whole environment, torch's CUDA wheels included, which outlasts `test-examples`'s
     10-minute limit and, in a merge group, cancels the run.
     """
-    jobs = {name: _mapping(job) for name, job in _mapping(_workflow()['jobs']).items()}
+    jobs = {
+        name: _mapping(job)
+        for path in (WORKFLOW, EXAMPLES_NIGHTLY)
+        for name, job in _mapping(_workflow(path)['jobs']).items()
+    }
     sharing = {
         name
         for name, job in jobs.items()
         for step in _list(job.get('steps', []))
         if _mapping(_mapping(step).get('with') or {}).get('cache-suffix') == 'all-extras'
     }
-    assert {'test-all-extras', 'test-examples', 'quality', 'workflow-checks'} <= sharing
+    assert {'test-all-extras', 'test-examples', 'quality', 'workflow-checks', 'import-examples'} <= sharing
     assert {name: jobs[name]['runs-on'] for name in sharing} == {
         name: jobs['test-all-extras']['runs-on'] for name in sharing
     }

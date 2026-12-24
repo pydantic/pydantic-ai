@@ -30,7 +30,7 @@ jobs:
   import-examples:
     name: import examples on ${{ matrix.python-version }}
     # The image `test-all-extras` in `ci.yml` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
