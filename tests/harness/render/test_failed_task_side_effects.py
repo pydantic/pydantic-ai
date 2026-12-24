@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import ParamSpec, TypeVar
 
 import pytest
+from pydantic import field_serializer
 from render.client.errors import TaskRunError
 from render.workflows import TaskDefinition, Workflows
 
@@ -37,6 +38,15 @@ _ENQUEUED = 'The workspace was slow.'
 @dataclass(kw_only=True)
 class SlowWorkspace(CustomEvent, name='harness_test_render_slow_workspace'):
     seconds: int
+
+
+@dataclass(kw_only=True)
+class UndumpableWorkspace(CustomEvent, name='harness_test_render_undumpable_workspace'):
+    seconds: int
+
+    @field_serializer('seconds')
+    def refuse(self, seconds: int) -> int:
+        raise ValueError('This event cannot be dumped.')
 
 
 @dataclass(kw_only=True)
@@ -73,7 +83,12 @@ class EnqueueThenRaise:
 
 
 def enqueue_then_raise(
-    make_error: Callable[[], Exception], *, message: str = _ENQUEUED, enqueue: bool = True, emit: bool = True
+    make_error: Callable[[], Exception],
+    *,
+    message: str = _ENQUEUED,
+    enqueue: bool = True,
+    emit: bool = True,
+    event: CustomEvent | None = None,
 ) -> EnqueueThenRaise:
     """An agent whose `act` tool enqueues `message` with `enqueue` and emits an event with `emit`, then raises
     `make_error()`, which a hook recovers."""
@@ -119,7 +134,7 @@ def enqueue_then_raise(
         if enqueue:
             ctx.enqueue(message)
         if emit:
-            await ctx.emit(SlowWorkspace(seconds=5))
+            await ctx.emit(event or SlowWorkspace(seconds=5))
         raise make_error()
 
     return EnqueueThenRaise(agent, runtime, recovered, events)
@@ -256,6 +271,25 @@ class TestFailedTaskSideEffects:
         assert await run_agent_in_task(agent, runtime, RecordingTaskContext(sdk_failures=True)) == 'done'
         assert [(event.seconds, event.capability_id) for event in seen] == [(5, 'failing_owner')]
         [error] = recovered
+        assert isinstance(error, TaskRunError)
+        assert error.args == ('Subtask failed: flaky',)
+
+    async def test_an_event_that_cannot_be_dumped_is_dropped_and_the_message_crosses(self) -> None:
+        """An event the child task can't dump is dropped, as the core record drops one, and what the tool enqueued
+        still crosses with the tool's own error message.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
+        """
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'), event=UndumpableWorkspace(seconds=5))
+        context = RecordingTaskContext(sdk_failures=True)
+
+        assert await run_prompts(run, context) == ['go', _ENQUEUED]
+        assert run.events == []
+        [failure] = context.failures
+        failed_unit = json.loads(failure.removeprefix(_MARKER))
+        assert failed_unit['message'] == 'flaky'
+        assert not failed_unit['side_effects'].get('emitted')
+        [error] = run.recovered
         assert isinstance(error, TaskRunError)
         assert error.args == ('Subtask failed: flaky',)
 

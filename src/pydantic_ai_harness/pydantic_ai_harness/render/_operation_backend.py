@@ -197,7 +197,7 @@ def _with_recorded_events(side_effects: Any, recorder: EffectRecorder) -> Any:
     try:
         effects = recorder.effects()
         events = effects.get('events') if effects is not None else None
-    except Exception:  # pragma: no cover - only an event whose own field serializer raises
+    except Exception:
         # An event that can't be dumped as JSON is dropped with the others, as the error's record drops it.
         events = None
     if not events:
