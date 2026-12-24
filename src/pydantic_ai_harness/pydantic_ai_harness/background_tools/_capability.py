@@ -561,6 +561,8 @@ class _TrackedCall:
     cancel_reason: str | None = None
     move_when_ready: bool = False
     """Whether `BackgroundTools` moves the call on its own as soon as the tool body starts."""
+    moved_automatically: bool = False
+    """Whether `BackgroundTools` moved the call on its own, rather than `RunningCalls.background`."""
 
     def snapshot(self) -> RunningCall:
         return RunningCall(
@@ -606,7 +608,7 @@ class _CallRegistry:
         if (entry := self.unready.pop((run_id, call_id), None)) is not None:
             entry.ready = True
             if entry.move_when_ready:
-                _move(entry)
+                _move_automatically(entry)
 
     def discard(self, entry: _TrackedCall) -> None:
         self.entries.pop(entry.invocation, None)
@@ -614,10 +616,10 @@ class _CallRegistry:
             del self.unready[key]
 
 
-def _move(entry: _TrackedCall) -> None:
-    """Move a running call to the background, as `RunningCalls.background` does."""
+def _move_automatically(entry: _TrackedCall) -> None:
+    """Move a running call to the background on `BackgroundTools`' own decision, as `RunningCalls.background` does."""
     if not entry.backgrounded and not entry.scoped.task.done():
-        entry.backgrounded = True
+        entry.backgrounded = entry.moved_automatically = True
         entry.request.set()
 
 
@@ -628,7 +630,7 @@ def _move_when_ready(entry: _TrackedCall) -> None:
     still be deferred for approval, which must happen in the foreground.
     """
     if entry.ready:
-        _move(entry)
+        _move_automatically(entry)
     else:
         entry.move_when_ready = True
 
@@ -1139,7 +1141,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 await asyncio.wait((scoped.task, request_task), return_when=asyncio.FIRST_COMPLETED)
             # A call moved on its own can finish in the same step it became ready, such as by raising
             # `ApprovalRequired` from a toolset below the marker: core handles that in the foreground.
-            if entry.backgrounded and not (auto and scoped.task.done()):
+            if entry.backgrounded and not (entry.moved_automatically and scoped.task.done()):
                 receipt = self._start_background(ctx, call, args, handler, adopted=entry)
                 adopted = True
                 return receipt

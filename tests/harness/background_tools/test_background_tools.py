@@ -5848,6 +5848,37 @@ class TestAutoBackground:
         assert [call.tool_call_id for call in result.output.approvals] == ['call_deploy']
         assert _results(result.all_messages()) == []
 
+    async def test_a_call_moved_by_hand_stays_moved_when_it_finishes_right_away(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        calls = RunningCalls(on_complete=completions.append)
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+
+        agent = Agent(
+            _model_calling('slow', tool_call_id='call_slow'),
+            capabilities=[BackgroundTools(calls=calls, auto_background_after=3600)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            await proceed.wait()
+            return 'slow-value'
+
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('go'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [live] = calls.live()
+            assert calls.background(live) is True
+            # The call finishes before the handover resumes: it still moved, as the host was told.
+            proceed.set()
+            result = await asyncio.wait_for(run, timeout=READINESS_WAIT_TIMEOUT)
+            await calls.aclose()
+
+        assert _ack_seen(result.all_messages())
+        [completion] = completions
+        assert (completion.call_id, completion.outcome) == ('call_slow', 'ok')
+
     async def test_a_call_moved_automatically_is_detached_with_on_complete(self) -> None:
         completions: list[BackgroundCallCompletion] = []
         settled = asyncio.Event()
