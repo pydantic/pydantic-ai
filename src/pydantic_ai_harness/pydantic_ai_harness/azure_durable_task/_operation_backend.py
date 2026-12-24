@@ -10,7 +10,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Generic, Literal, TypeVar
 
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from durabletask import task
@@ -375,8 +375,8 @@ class _FailedUnitPropertiesProvider:
     """The worker's `exception_properties_provider`, recording what a failed activity's body enqueued and emitted.
 
     It keeps the properties of the provider the worker was configured with, if any. The side effects property is set
-    only on the error `_carry_failed_unit_side_effects` marked, and taken out of the configured provider's properties
-    at every depth, so only this module puts it in failure details. It never raises: the SDK drops every property of an
+    only on the error `_carry_failed_unit_side_effects` marked, and taken out of the configured provider's properties,
+    so only this module puts it in failure details: it's only read at the top level of a failure's properties. It never raises: the SDK drops every property of an
     error whose provider raised. Under a worker's own data converter it records no side effects at all.
     """
 
@@ -388,23 +388,24 @@ class _FailedUnitPropertiesProvider:
         self.scopes = 1
         """The `worker_scope`s using this provider, which the last of them to exit uninstalls."""
 
-    def get_exception_properties(self, exception: Exception) -> Mapping[str, Any] | None:
+    def get_exception_properties(self, exception: Exception) -> Mapping[str, object] | None:
         properties = self._wrapped_properties(exception)
         encoded = exception.__dict__.get(_FAILED_UNIT_PROPERTY_ATTRIBUTE)
         if self.carries and isinstance(encoded, str):
             properties = {**(properties or {}), FAILED_UNIT_SIDE_EFFECTS_KEY: encoded}
         return properties
 
-    def _wrapped_properties(self, exception: Exception) -> dict[str, Any] | None:
+    def _wrapped_properties(self, exception: Exception) -> dict[str, object] | None:
         if self.wrapped is None:
             return None
         try:
-            provided: object = self.wrapped.get_exception_properties(exception)
+            provided = self.wrapped.get_exception_properties(exception)
             if provided is None:
                 return None
-            if not isinstance(provided, Mapping):
+            # A provider can return something other than what its protocol promises.
+            if not isinstance(provided, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise TypeError('ExceptionPropertiesProvider.get_exception_properties() must return a mapping or None.')
-            return _without_failed_unit_property(cast(Mapping[Any, Any], provided))
+            return {key: value for key, value in provided.items() if key != FAILED_UNIT_SIDE_EFFECTS_KEY}
         except Exception:
             # As the SDK does for a provider that raises, but keeping the side effects property.
             self._logger.warning(
@@ -413,23 +414,6 @@ class _FailedUnitPropertiesProvider:
                 exc_info=True,
             )
             return None
-
-
-def _without_failed_unit_property(properties: Mapping[Any, Any]) -> dict[str, Any]:
-    """`properties` without the side effects property, at every depth, like in an inner failure's properties."""
-    return {
-        str(key): _value_without_failed_unit_property(value)
-        for key, value in properties.items()
-        if str(key) != FAILED_UNIT_SIDE_EFFECTS_KEY
-    }
-
-
-def _value_without_failed_unit_property(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return _without_failed_unit_property(cast(Mapping[Any, Any], value))
-    if isinstance(value, list | tuple):
-        return [_value_without_failed_unit_property(item) for item in cast(Sequence[Any], value)]
-    return value
 
 
 @contextmanager

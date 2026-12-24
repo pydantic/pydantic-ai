@@ -329,19 +329,14 @@ class TestFailedActivitySideEffects:
         recovered_task_failure(run)
 
     def test_a_configured_provider_is_kept_without_the_property(self) -> None:
-        """The worker's own provider's properties are merged in, without the side effects property at any depth.
+        """The worker's own provider's properties are merged in, without its own side effects property.
 
         Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
         """
 
         class TenantProperties:
             def get_exception_properties(self, exception: Exception) -> Mapping[str, object] | None:
-                return {
-                    'tenant': 'acme',
-                    _PROPERTY: 'forged',
-                    'inner': {_PROPERTY: 'forged', 'kept': 'yes'},
-                    'items': [{_PROPERTY: 'forged'}],
-                }
+                return {'tenant': 'acme', _PROPERTY: 'forged'}
 
         configured = TenantProperties()
         worker = InMemoryWorker(exception_properties_provider=configured)
@@ -359,18 +354,10 @@ class TestFailedActivitySideEffects:
 
         [failed] = failed_activities(worker)
         assert failed.properties is not None
-        assert {key: value for key, value in failed.properties.items() if key != _PROPERTY} == {
-            'tenant': 'acme',
-            'inner': {'kept': 'yes'},
-            'items': [{}],
-        }
+        assert {key: value for key, value in failed.properties.items() if key != _PROPERTY} == {'tenant': 'acme'}
         assert _ENQUEUED in failed.properties[_PROPERTY]
         # The recovered error keeps the configured provider's properties, without the side effects property.
-        assert recovered_task_failure(run).details.properties == {
-            'tenant': 'acme',
-            'inner': {'kept': 'yes'},
-            'items': [{}],
-        }
+        assert recovered_task_failure(run).details.properties == {'tenant': 'acme'}
 
     @pytest.mark.parametrize(
         'provided',
