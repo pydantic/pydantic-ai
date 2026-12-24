@@ -50,6 +50,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -57,8 +58,8 @@ import anyio
 import pytest
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai import Agent, ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai import Agent, ModelRetry, RetryModelRequest, RunContext, ToolOutput
+from pydantic_ai.capabilities import AbstractCapability, Capability, WrapModelRequestHandler, WrapRunHandler
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -404,6 +405,8 @@ class Scenario:
     prompts: tuple[str, ...] = ('Question 1', 'Question 2')
     canonical_system: str | None = None
     """The `canonical_system` the script's streamed responses carry, as a provider model's do."""
+    stream: StreamFunctionDef | None = None
+    """A stream function to answer with instead of streaming the script's responses, for a stream a hook stops."""
     gaps: dict[GapKey, str] = field(default_factory=dict[GapKey, str])
     """Known round-trip losses, as `(property, path, protocol)` -> a reason naming the issue or PR.
 
@@ -423,12 +426,11 @@ class Scenario:
             async for item in _stream_response(self.script(messages, info)):
                 yield item
 
+        stream = stream_function if self.stream is None else self.stream
         script_model = (
-            FunctionModel(self.script, stream_function=stream_function)
+            FunctionModel(self.script, stream_function=stream)
             if self.canonical_system is None
-            else _StampedFunctionModel(
-                self.script, stream_function=stream_function, canonical_system=self.canonical_system
-            )
+            else _StampedFunctionModel(self.script, stream_function=stream, canonical_system=self.canonical_system)
         )
         model: Model = script_model if provider is None else _ProviderWire(provider, script_model, calls)
         agent = Agent(model, toolsets=self.toolsets(), **self.agent_kwargs)
@@ -717,6 +719,78 @@ def _reject_drafts(agent: Agent[None, str]) -> None:
         return output
 
 
+_DRAFT_ATTEMPTS: ContextVar[dict[int, int]] = ContextVar('_DRAFT_ATTEMPTS')
+"""How many times the model was asked for each request of the run, by its history's length (`_RejectDraftCalls`)."""
+
+
+def _rejected_call_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """A tool call the agent rejects once it streamed (`_RejectDraftCalls`), then a new call in its place."""
+    if _results_since_question(messages):
+        return ModelResponse(parts=[TextPart('It is sunny in Paris.')])
+    attempts = _DRAFT_ATTEMPTS.get()
+    attempt = attempts[len(messages)] = attempts.get(len(messages), 0) + 1
+    kind = 'draft' if attempt == 1 else 'final'
+    return ModelResponse(
+        parts=[
+            TextPart('Let me check.'),
+            ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id=f'{kind}-{len(messages)}'),
+        ]
+    )
+
+
+class _RejectDraftCalls(AbstractCapability[None]):
+    """Rejects a streamed response with a draft tool call, so the agent asks the model again for the same step."""
+
+    async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        token = _DRAFT_ATTEMPTS.set({})
+        try:
+            return await handler()
+        finally:
+            _DRAFT_ATTEMPTS.reset(token)
+
+    async def after_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        if any(isinstance(part, ToolCallPart) and part.tool_call_id.startswith('draft-') for part in response.parts):
+            raise RetryModelRequest()
+        return response
+
+
+_FIRST_CHUNK: ContextVar[anyio.Event] = ContextVar('_FIRST_CHUNK')
+"""Set once the stream `_ReplaceStreamedResponse` stops has sent its first chunk."""
+
+
+async def _cut_off_call_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+    """A frontend tool call, then nothing until `_ReplaceStreamedResponse` stops the stream."""
+    yield {0: DeltaToolCall(name='show_map', json_args='{"city": "Paris"}', tool_call_id=f'map-{len(messages)}')}
+    _FIRST_CHUNK.get().set()
+    await anyio.Event().wait()
+    yield 'never'  # pragma: no cover
+
+
+class _ReplaceStreamedResponse(AbstractCapability[None]):
+    """Stops the model's stream once its first chunk arrived, and answers with a response of its own (#13260)."""
+
+    async def wrap_model_request(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+    ) -> ModelResponse:
+        first_chunk = anyio.Event()
+
+        async def stream() -> None:
+            await handler(request_context)
+
+        async with anyio.create_task_group() as task_group:
+            token = _FIRST_CHUNK.set(first_chunk)
+            try:
+                # The task gets a copy of the context, with the event the stream sets.
+                task_group.start_soon(stream)
+            finally:
+                _FIRST_CHUNK.reset(token)
+            await first_chunk.wait()
+            task_group.cancel_scope.cancel()
+        return ModelResponse(parts=[TextPart('Here is Paris instead.')])
+
+
 def _silent_first_script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     """Answer nothing at first, so the framework asks again in its own voice (`no_output` feedback)."""
     if _responses_since_question(messages) == 0:
@@ -815,6 +889,13 @@ _SERVER_OWN_SYSTEM_PROMPT = (
     "in `manage_system_prompt='server'` the stream never sends the server's own system prompt to the client, so "
     'client-held history lacks the copy of it that sanitizing the server-held history lowers; the reinjector adds the '
     "agent's prompt on the next turn either way"
+)
+
+
+_UNRUN_CALL_ANSWERED = (
+    "a streamed response the run doesn't keep, one a hook rejected or replaced, has its tool calls answered with a "
+    "synthetic `'failed'` or `'interrupted'` result, so the frontend doesn't run them (#13260); the client keeps the "
+    "response and that result and sends them back, while the server's history holds neither; #14478"
 )
 
 
@@ -977,6 +1058,32 @@ SCENARIOS = [
         script=_skipped_calls_script,
         setup=_get_weather,
         agent_kwargs={'output_type': ToolOutput(str), 'end_strategy': 'early'},
+    ),
+    Scenario(
+        id='rejected_tool_call',
+        script=_rejected_call_script,
+        setup=_get_weather,
+        agent_kwargs={'capabilities': [_RejectDraftCalls()]},
+        gaps=_gaps(
+            _UNRUN_CALL_ANSWERED,
+            ('load', 'stream', 'vercel'),
+            ('load', 'stream', 'agui'),
+            ('wire', 'stream', 'vercel'),
+            ('wire', 'stream', 'agui'),
+        ),
+    ),
+    Scenario(
+        id='replaced_tool_call',
+        script=_text_script,
+        stream=_cut_off_call_stream,
+        agent_kwargs={'capabilities': [_ReplaceStreamedResponse()]},
+        gaps=_gaps(
+            _UNRUN_CALL_ANSWERED,
+            ('load', 'stream', 'vercel'),
+            ('load', 'stream', 'agui'),
+            ('wire', 'stream', 'vercel'),
+            ('wire', 'stream', 'agui'),
+        ),
     ),
     Scenario(
         id='output_validation_feedback',
@@ -1408,7 +1515,7 @@ class Gap:
         recorded = KNOWN_GAPS / f'{self.name}.diff'
         if os.environ.get(UPDATE_GAPS):
             recorded.write_text(diff + '\n')
-        assert recorded.is_file(), f'No recorded difference for this known gap; run with {UPDATE_GAPS}=1'
+        assert recorded.is_file(), f'No recorded difference for this known gap; run with {UPDATE_GAPS}=1:\n{diff}'
         assert diff + '\n' == recorded.read_text(), f'The known gap ({self.reason}) now differs differently'
 
 
@@ -1723,6 +1830,8 @@ def test_server_held_history_has_none_of_the_client_round_trip_gaps() -> None:
             'mid_run_tool_addition',
             'no_output_feedback',
             'output_validation_feedback',
+            'rejected_tool_call',
+            'replaced_tool_call',
             'structured_content',
             'tool_availability_delta',
         ]
