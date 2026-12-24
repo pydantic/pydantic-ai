@@ -2,11 +2,11 @@
 
 import json
 import os
-import sqlite3
 import stat
 import subprocess
 import threading
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from io import StringIO
 from pathlib import Path
@@ -570,11 +570,10 @@ async def test_a_clone_another_pax_is_using_is_kept(
     """Not a VCR test: local Git clones and a file lock, with no model request."""
 
     waits: list[float] = []
-    connect = sqlite3.connect
 
-    def recorded(path: Path, *, timeout: float) -> sqlite3.Connection:
+    def recorded(path: Path, *, timeout: float) -> AbstractContextManager[None]:
         waits.append(timeout)
-        return connect(path, timeout=0)
+        return file_lock(path, timeout=0)
 
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
     workspace = await workspaces.create(kind='clones')
@@ -587,7 +586,7 @@ async def test_a_clone_another_pax_is_using_is_kept(
 
     def while_locked() -> None:
         with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
-            monkeypatch.setattr(sqlite3, 'connect', recorded)
+            monkeypatch.setattr(backend, 'file_lock', recorded)
             anyio.from_thread.run(create_and_destroy)
 
     await anyio.to_thread.run_sync(while_locked)
