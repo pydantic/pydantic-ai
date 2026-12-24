@@ -593,6 +593,7 @@ def _sanitize_at(
         allowed_file_url_schemes=('http', 'https'),
         allowed_file_url_force_download=(),
         allow_uploaded_files=False,
+        rejected_files='drop',
         strip_workspace_refs=True,
         strip_provider_part_state=strip_provider_part_state,
         resolved_tool_call_ids=(),
@@ -985,11 +986,14 @@ def _tool_return_history(content: object) -> list[ModelMessage]:
 
 
 def _rejected_history(position: str, item: UserContent) -> list[ModelMessage]:
-    """A history with `item` among the content of a user prompt, a tool return, or nested in a tool return."""
+    """A history with `item` among the content of a user prompt or a tool return, nested in a tool return, or as the
+    whole content of a tool return."""
     if position == 'user_prompt':
         return [_request(_prompt('look', item, 'after'))]
     if position == 'tool_return':
         return _tool_return_history([item, 'after'])
+    if position == 'tool_return_scalar':
+        return _tool_return_history(item)
     return _tool_return_history({'files': [{'file': item}], 'note': 'after'})
 
 
@@ -999,7 +1003,7 @@ def _rejected_content(messages: Sequence[ModelMessage]) -> object:
     return part.content
 
 
-_REJECTED_POSITIONS = ['user_prompt', 'tool_return', 'nested_tool_return']
+_REJECTED_POSITIONS = ['user_prompt', 'tool_return', 'nested_tool_return', 'tool_return_scalar']
 
 
 @pytest.mark.parametrize('position', _REJECTED_POSITIONS)
@@ -1019,6 +1023,7 @@ def test_rejected_files_are_dropped_by_default(item: UserContent, position: str)
             'user_prompt': ['look', 'after'],
             'tool_return': ['after'],
             'nested_tool_return': {'files': [{}], 'note': 'after'},
+            'tool_return_scalar': None,
         }[position]
     )
 
@@ -1045,7 +1050,7 @@ def test_rejected_files_are_kept_as_data_in_a_user_prompt(item: UserContent):
     assert text == json.dumps(_kept_dict(item), separators=(',', ':'))
 
 
-@pytest.mark.parametrize('position', ['tool_return', 'nested_tool_return'])
+@pytest.mark.parametrize('position', ['tool_return', 'nested_tool_return', 'tool_return_scalar'])
 @pytest.mark.parametrize('item', _REJECTED_FILES)
 def test_rejected_files_are_kept_as_data_in_a_tool_return(item: UserContent, position: str):
     history = _rejected_history(position, item)
@@ -1054,8 +1059,13 @@ def test_rejected_files_are_kept_as_data_in_a_tool_return(item: UserContent, pos
         sanitized = sanitize_messages(history, rejected_files='keep_as_data')
 
     data = _kept_dict(item)
-    assert _rejected_content(sanitized) == (
-        [data, 'after'] if position == 'tool_return' else {'files': [{'file': data}], 'note': 'after'}
+    assert (
+        _rejected_content(sanitized)
+        == {
+            'tool_return': [data, 'after'],
+            'nested_tool_return': {'files': [{'file': data}], 'note': 'after'},
+            'tool_return_scalar': data,
+        }[position]
     )
 
 
@@ -2539,6 +2549,7 @@ def test_client_capability_unload_is_reset_at_every_ceiling(
         allowed_file_url_schemes=('http', 'https'),
         allowed_file_url_force_download=(),
         allow_uploaded_files=False,
+        rejected_files='drop',
         strip_workspace_refs=True,
         strip_provider_part_state=False,
         resolved_tool_call_ids=(),
