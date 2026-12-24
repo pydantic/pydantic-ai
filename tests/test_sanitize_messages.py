@@ -16,7 +16,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal, SupportsIndex, TypeGuard
+from typing import Literal, SupportsIndex, TypeGuard
 
 import pytest
 from pydantic_core import ErrorDetails
@@ -970,7 +970,7 @@ def test_public_file_urls_are_kept(url: str, position: str):
     assert _file_urls(sanitized) == [url]
 
 
-_REJECTED_FILES: list[Any] = [
+_REJECTED_FILES = [
     pytest.param(ImageUrl('s3://bucket/key.png'), id='non-http-scheme'),
     pytest.param(DocumentUrl('files/abc123', media_type='application/pdf'), id='provider-file-url'),
     pytest.param(UploadedFile('file-1', provider_name='openai', media_type='image/png'), id='uploaded-file'),
@@ -986,24 +986,38 @@ def _tool_return_history(content: object) -> list[ModelMessage]:
 
 
 def _rejected_history(position: str, item: UserContent) -> list[ModelMessage]:
-    """A history with `item` among the content of a user prompt or a tool return, nested in a tool return, or as the
-    whole content of a tool return."""
+    """A history with `item` among the content of a user prompt, a tool return or a native tool return, nested in a
+    tool return, or as the whole content of a tool return."""
     if position == 'user_prompt':
         return [_request(_prompt('look', item, 'after'))]
     if position == 'tool_return':
         return _tool_return_history([item, 'after'])
     if position == 'tool_return_scalar':
         return _tool_return_history(item)
+    if position == 'native_tool_return':
+        return [
+            _response(
+                NativeToolCallPart('read', tool_call_id='call-1', provider_name='google'),
+                NativeToolReturnPart(
+                    'read', [item, 'after'], tool_call_id='call-1', provider_name='google', timestamp=_T
+                ),
+            ),
+            _LAST,
+        ]
     return _tool_return_history({'files': [{'file': item}], 'note': 'after'})
 
 
-def _rejected_content(messages: Sequence[ModelMessage]) -> object:
-    part = messages[1 if len(messages) == 3 else 0].parts[0]
-    assert isinstance(part, UserPromptPart | ToolReturnPart)
+def _rejected_content(messages: Sequence[ModelMessage], position: str) -> object:
+    """The content `_rejected_history(position, ...)` put the item in, after sanitizing."""
+    if position == 'native_tool_return':
+        part = messages[0].parts[1]
+    else:
+        part = messages[0 if position == 'user_prompt' else 1].parts[0]
+    assert isinstance(part, UserPromptPart | ToolReturnPart | NativeToolReturnPart)
     return part.content
 
 
-_REJECTED_POSITIONS = ['user_prompt', 'tool_return', 'nested_tool_return', 'tool_return_scalar']
+_REJECTED_POSITIONS = ['user_prompt', 'tool_return', 'nested_tool_return', 'tool_return_scalar', 'native_tool_return']
 
 
 @pytest.mark.parametrize('position', _REJECTED_POSITIONS)
@@ -1018,17 +1032,18 @@ def test_rejected_files_are_dropped_by_default(item: UserContent, position: str)
 
     assert default == explicit
     assert (
-        _rejected_content(default)
+        _rejected_content(default, position)
         == {
             'user_prompt': ['look', 'after'],
             'tool_return': ['after'],
+            'native_tool_return': ['after'],
             'nested_tool_return': {'files': [{}], 'note': 'after'},
             'tool_return_scalar': None,
         }[position]
     )
 
 
-def _kept_dict(item: UserContent) -> dict[str, Any]:
+def _kept_dict(item: UserContent) -> dict[str, object]:
     return ModelMessagesTypeAdapter.dump_python(
         [_request(ToolReturnPart('read', [item], tool_call_id='call-1', timestamp=_T))], mode='json'
     )[0]['parts'][0]['content'][0]
@@ -1041,7 +1056,7 @@ def test_rejected_files_are_kept_as_data_in_a_user_prompt(item: UserContent):
     with pytest.warns(UserWarning, match='were kept as plain data'):
         sanitized = sanitize_messages(history, rejected_files='keep_as_data')
 
-    content = _rejected_content(sanitized)
+    content = _rejected_content(sanitized, 'user_prompt')
     assert _is_sequence(content)
     assert content[0] == 'look' and content[2] == 'after'
     text = content[1]
@@ -1050,7 +1065,7 @@ def test_rejected_files_are_kept_as_data_in_a_user_prompt(item: UserContent):
     assert text == json.dumps(_kept_dict(item), separators=(',', ':'))
 
 
-@pytest.mark.parametrize('position', ['tool_return', 'nested_tool_return', 'tool_return_scalar'])
+@pytest.mark.parametrize('position', ['tool_return', 'nested_tool_return', 'tool_return_scalar', 'native_tool_return'])
 @pytest.mark.parametrize('item', _REJECTED_FILES)
 def test_rejected_files_are_kept_as_data_in_a_tool_return(item: UserContent, position: str):
     history = _rejected_history(position, item)
@@ -1060,9 +1075,10 @@ def test_rejected_files_are_kept_as_data_in_a_tool_return(item: UserContent, pos
 
     data = _kept_dict(item)
     assert (
-        _rejected_content(sanitized)
+        _rejected_content(sanitized, position)
         == {
             'tool_return': [data, 'after'],
+            'native_tool_return': [data, 'after'],
             'nested_tool_return': {'files': [{'file': data}], 'note': 'after'},
             'tool_return_scalar': data,
         }[position]
@@ -1077,7 +1093,7 @@ def test_rejected_files_kept_as_data_snapshot():
     with pytest.warns(UserWarning):
         sanitized = sanitize_messages(history, rejected_files='keep_as_data')
 
-    assert _rejected_content(sanitized) == snapshot(
+    assert _rejected_content(sanitized, 'tool_return') == snapshot(
         [
             {
                 'url': 's3://bucket/key.png',
