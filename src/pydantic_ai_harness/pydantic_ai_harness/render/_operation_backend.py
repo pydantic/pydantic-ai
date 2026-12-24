@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, NoReturn, NotRequired, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, NotRequired, TypeVar
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from render import Options, Retry, TaskContext, Workflows
@@ -187,7 +187,7 @@ def _encoded_failed_unit(failed_unit: _FailedUnit) -> str:
     return f'{_FAILED_UNIT_MARKER}{json.dumps(failed_unit)}'
 
 
-def _with_recorded_events(side_effects: JsonValue, recorder: EffectRecorder) -> JsonValue:
+def _with_recorded_events(side_effects: Any, recorder: EffectRecorder) -> Any:
     """`side_effects` with the events the operation emitted, which a Render child task records in `recorder`.
 
     `RenderRunContext.emit` records an event there only, so the error's own record has none. They weren't delivered
@@ -202,10 +202,10 @@ def _with_recorded_events(side_effects: JsonValue, recorder: EffectRecorder) -> 
         events = None
     if not events:
         return side_effects
-    carried: dict[str, JsonValue] = {}
-    if isinstance(side_effects, dict):
-        carried.update((key, value) for key, value in side_effects.items() if key != 'execution_id')
-    carried['emitted'] = list[JsonValue](events)
+    carried: dict[str, object] = {}
+    if is_object_dict(side_effects):
+        carried.update((str(key), value) for key, value in side_effects.items() if key != 'execution_id')
+    carried['emitted'] = events
     carried['events_attributed'] = False
     return carried
 
