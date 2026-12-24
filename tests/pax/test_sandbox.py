@@ -2866,7 +2866,7 @@ class TestKubernetes:
         assert kubernetes_provider.KubernetesProvider().missing() == (message if refused else None)
 
     def _plant_kubectl(self, directory: Path) -> Path:
-        directory.mkdir()
+        directory.mkdir(parents=True)
         kubectl = directory / 'kubectl'
         kubectl.write_text('#!/bin/sh\n')
         kubectl.chmod(0o755)
@@ -2876,17 +2876,20 @@ class TestKubernetes:
     def test_a_kubectl_shadowed_by_an_earlier_relative_path_entry_is_refused(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """`k8s_agent_sandbox` runs `kubectl` by bare name, so a relative entry ahead of the real one would win."""
-        self._plant_kubectl(tmp_path / 'rel')
+        """`k8s_agent_sandbox` runs `kubectl` by bare name, so an entry the working directory controls would win."""
+        work = tmp_path / 'work'
+        self._plant_kubectl(work / 'rel')
+        inside = self._plant_kubectl(work / 'bin')
         absolute = self._plant_kubectl(tmp_path / 'bin')
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv('PATH', os.pathsep.join(['rel', str(absolute.parent)]))
-        assert kubernetes_provider.KubernetesProvider().missing() == (
-            f'A relative PATH entry would run {os.path.join("rel", "kubectl")} instead of the kubectl in an '
-            'absolute PATH directory. Remove the relative entry from PATH, or start Pax from another folder.'
-        )
+        monkeypatch.chdir(work)
+        for entry, shadow in (('rel', os.path.join('rel', 'kubectl')), (str(inside.parent), str(inside))):
+            monkeypatch.setenv('PATH', os.pathsep.join([entry, str(absolute.parent)]))
+            assert kubernetes_provider.KubernetesProvider().missing() == (
+                f'A PATH entry inside the folder Pax runs in, or a relative one, would run {shadow} instead of an '
+                'installed kubectl. Remove that entry from PATH, or start Pax from another folder.'
+            )
 
     @pytest.mark.skipif(os.name == 'nt', reason='Windows is handled by the working-directory check above')
     @pytest.mark.parametrize('order', ['relative-after', 'relative-without-kubectl'])
@@ -2894,16 +2897,17 @@ class TestKubernetes:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: str
     ) -> None:
         """A relative entry after the absolute one, or one without `kubectl`, doesn't shadow the real `kubectl`."""
+        work = tmp_path / 'work'
         absolute = self._plant_kubectl(tmp_path / 'bin')
         if order == 'relative-after':
-            self._plant_kubectl(tmp_path / 'rel')
+            self._plant_kubectl(work / 'rel')
             path = [str(absolute.parent), 'rel']
         else:
-            (tmp_path / 'rel').mkdir()
+            (work / 'rel').mkdir(parents=True)
             path = ['rel', str(absolute.parent)]
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform='linux'))
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.chdir(work)
         monkeypatch.setenv('PATH', os.pathsep.join(path))
         assert kubernetes_provider.KubernetesProvider().missing() is None
 

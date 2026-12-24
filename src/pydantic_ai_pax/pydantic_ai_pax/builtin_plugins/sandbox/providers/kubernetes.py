@@ -73,12 +73,12 @@ class KubernetesProvider:
             return 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
         # k8s_agent_sandbox 1.0.11 starts `kubectl` by bare name with no way to pass a path or `env`
         # (`asyncio.create_subprocess_exec('kubectl', 'port-forward', ...)` in its `async_connector.py`,
-        # inheriting `os.environ`), so a relative `PATH` entry ahead of the absolute one would run that
-        # `kubectl` instead. Pax can't give that one process a clean `PATH`, so refuse here.
+        # inheriting `os.environ`), so a relative `PATH` entry, or one inside the folder Pax runs in, ahead of the
+        # installed one would run that `kubectl` instead. Pax can't give that one process a clean `PATH`, so refuse.
         if (shadow := shadowing_program('kubectl')) is not None:
             return (
-                f'A relative PATH entry would run {shadow} instead of the kubectl in an absolute PATH directory. '
-                'Remove the relative entry from PATH, or start Pax from another folder.'
+                f'A PATH entry inside the folder Pax runs in, or a relative one, would run {shadow} instead of an '
+                'installed kubectl. Remove that entry from PATH, or start Pax from another folder.'
             )
         if _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME) is None:
             return (

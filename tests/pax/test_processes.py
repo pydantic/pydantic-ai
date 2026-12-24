@@ -151,7 +151,7 @@ def test_windows_git_ignores_working_directory_and_relative_path_entries(
 
 
 def _make_kubectl(directory: Path) -> Path:
-    directory.mkdir()
+    directory.mkdir(parents=True)
     kubectl = directory / 'kubectl'
     kubectl.write_text('#!/bin/sh\n')
     kubectl.chmod(0o755)
@@ -176,9 +176,10 @@ def test_shadowing_program_returns_what_a_relative_entry_would_run_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`execvp` runs the first `PATH` entry that has the program, so a relative one ahead of the absolute wins."""
-    relative = _make_kubectl(tmp_path / 'rel')
+    work = tmp_path / 'work'
+    relative = _make_kubectl(work / 'rel')
     absolute = _make_kubectl(tmp_path / 'bin')
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(work)
     # A relative entry (and an empty one, which means the working directory) ahead of the absolute one shadows it.
     monkeypatch.setenv('PATH', os.pathsep.join(['rel', str(absolute.parent)]))
     assert shadowing_program('kubectl', windows=False) == os.path.join('rel', 'kubectl')
@@ -188,13 +189,35 @@ def test_shadowing_program_returns_what_a_relative_entry_would_run_first(
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX `execvp` semantics')
+def test_shadowing_program_returns_what_an_absolute_entry_inside_the_working_directory_would_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An absolute entry inside the working directory, or an alias of it, is the working directory's to plant in."""
+    work = tmp_path / 'work'
+    inside = _make_kubectl(work / 'bin')
+    outside = _make_kubectl(tmp_path / 'bin')
+    monkeypatch.chdir(work)
+    monkeypatch.setenv('PATH', os.pathsep.join([str(inside.parent), str(outside.parent)]))
+    assert shadowing_program('kubectl', windows=False) == str(inside)
+    # The same directory reached through a symlink is compared by its canonical path.
+    (tmp_path / 'alias').symlink_to(work, target_is_directory=True)
+    aliased = tmp_path / 'alias' / 'bin'
+    monkeypatch.setenv('PATH', os.pathsep.join([str(aliased), str(outside.parent)]))
+    assert shadowing_program('kubectl', windows=False) == str(aliased / 'kubectl')
+    # An installed `kubectl` outside the working directory, found first, is what runs.
+    monkeypatch.setenv('PATH', os.pathsep.join([str(outside.parent), str(inside.parent)]))
+    assert shadowing_program('kubectl', windows=False) is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX `execvp` semantics')
 def test_shadowing_program_is_none_when_the_absolute_entry_wins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No shadow when the absolute entry comes first, when the relative entry has no match, or when nothing has it."""
+    work = tmp_path / 'work'
     absolute = _make_kubectl(tmp_path / 'bin')
-    (tmp_path / 'rel').mkdir()
-    monkeypatch.chdir(tmp_path)
+    (work / 'rel').mkdir(parents=True)
+    monkeypatch.chdir(work)
     # The absolute entry resolves `kubectl` before the later relative entry does.
     monkeypatch.setenv('PATH', os.pathsep.join([str(absolute.parent), 'rel']))
     assert shadowing_program('kubectl', windows=False) is None
