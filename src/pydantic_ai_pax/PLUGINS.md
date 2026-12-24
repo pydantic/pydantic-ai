@@ -599,7 +599,7 @@ The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) b
 `Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
 `list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
 timers survive between turns within the active conversation, the status row shows the pending timer
-count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
+count, `/timers [cancel <id|all>]` inspects or cancels them, Ctrl+X after Esc stops them with the other background work, and firing while idle calls `host.wake()`
 to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
 `/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
 timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
@@ -3911,7 +3911,7 @@ What does not apply under `pax acp`:
   `AskUser` capability (including wrapped, combined, or per-run callable capabilities), which are
   stripped; other `HandleDeferredToolCalls` capabilities stay active for external `CallDeferred`
   calls, with `approvals` masked so held writes and commands always reach the ACP client
-- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `get_spinners()`,
+- `get_commands()`, `render()`, `render_task()`, `get_status_segments()`, `background_work()`, `get_spinners()`,
   `get_side_panels()`, `get_logins()`, `settings_menu()`, and `configure()`
 - Shell-owned moments (`on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`,
   `on_history_replaced`, `on_command_end`, `on_task_progress`, `on_fork_end`, `on_install_progress`,

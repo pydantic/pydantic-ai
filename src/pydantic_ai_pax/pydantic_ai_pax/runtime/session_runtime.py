@@ -97,6 +97,7 @@ from pydantic_ai_pax.models.context_window import saved_context_window
 from pydantic_ai_pax.models.profiles import base_model, provider_of
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
+    BackgroundWork,
     CommandEnd,
     ConversationChanged,
     ConversationDeleted,
@@ -1137,6 +1138,11 @@ _DROPPED_SHOWN = 20
 _FAILED_TURNS_BEFORE_HOLDING_WAKES = 3
 """Turns failing in a row after which wake-ups wait for a prompt; a `UserError` holds them after one."""
 
+_STOPPING = 'Stopping background work...'
+
+_WORK_NAME_CHARS = 40
+"""How much of a command or timer prompt tells one piece of background work from another."""
+
 _WAKES_HELD = (
     'Automatic wake-ups are paused after this error, so it does not repeat. '
     'What woke this turn waits for your next prompt.'
@@ -1270,7 +1276,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     _run_began: bool = field(default=False, init=False, repr=False)
     """Whether the running turn's run has started, so a session no longer running means it is over."""
     _closing: bool = field(default=False, init=False, repr=False)
-    _selections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
+    _input_tasks: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
     _question_status: QuestionStatus[DepsT] = field(init=False, repr=False)
     _footer_activity: FooterActivity[DepsT] = field(init=False, repr=False)
@@ -1291,6 +1297,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
 
     A wake-up a failed run leaves, like a timer's it did not deliver, wakes the session again straight away.
     """
+    _stop_offer: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]], init=False, repr=False)
+    """The kind and ID of the work the last Ctrl+X named, which a second one stops."""
     _interrupted_conversation: str | None = field(default=None, init=False, repr=False)
     """The conversation whose automated wake-ups wait for the user after its turn was interrupted."""
     _held_wake: str | None = field(default=None, init=False, repr=False)
@@ -1494,7 +1502,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             try:
                 try:
                     try:
-                        await cancel_and_drain(*self._selections)
+                        await cancel_and_drain(*self._input_tasks)
                         await self._close_tools()
                         await self.session.save_unsaved_turn()
                     finally:
@@ -2283,8 +2291,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if events:
             # One task per selection, so a drag over several answers reaches the plugin in transcript order.
             task = asyncio.create_task(self._fire_in_order(events))
-            self._selections.add(task)
-            task.add_done_callback(self._selections.discard)
+            self._input_tasks.add(task)
+            task.add_done_callback(self._input_tasks.discard)
 
     async def _fire_in_order(self, events: Sequence[TranscriptSelection]) -> None:
         async with self.loader.hold():
@@ -2352,6 +2360,65 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def promote_background(self) -> str:
         """Ctrl+B: move a foreground `!` line to the background, else the turn's tasks or tool calls."""
         return self.bang_lines.promote() or self.tasks.promote()
+
+    def _background_work(self) -> list[BackgroundWork]:
+        """The conversation's background tasks, tool calls, shell jobs and timers; not `!` lines, which no turn started."""
+        return [
+            *self.tasks.background_work(),
+            *(
+                BackgroundWork(
+                    id=job.job_id,
+                    kind='shell job',
+                    name=job.command,
+                    stop=partial(self.shell_jobs.stop, job.job_id),
+                )
+                for job in self.shell_jobs.running(self.session.summary.id)
+            ),
+            *self.loader.background_work(),
+        ]
+
+    def offer_stop(self) -> str:
+        """Ctrl+X after Esc: name the background work that a second Ctrl+X stops."""
+        work = self._background_work() if self._wakes_held_by_interrupt else []
+        self._stop_offer = {(item.kind, item.id) for item in work}
+        return f'{self._stop_key()} again stops {_name_work(work)}.' if work else ''
+
+    def stop_offered(self) -> str:
+        """Stop the work the first Ctrl+X named that still runs, and nothing started since."""
+        offered, self._stop_offer = self._stop_offer, set[tuple[str, str]]()
+        work = [item for item in self._background_work() if (item.kind, item.id) in offered]
+        if not work:
+            return ''
+        task = asyncio.create_task(self._stop_work(work))
+        self._input_tasks.add(task)
+        task.add_done_callback(self._input_tasks.discard)
+        return _STOPPING
+
+    async def _stop_work(self, work: Sequence[BackgroundWork]) -> None:
+        failed: dict[tuple[str, str], str] = {}
+
+        async def stop(item: BackgroundWork) -> None:
+            try:
+                await item.stop()
+            except Exception as exc:  # noqa: BLE001 -- one that fails to stop must not keep the others running.
+                failed[item.kind, item.id] = f'Could not stop {item.kind} {one_line(item.name)}: {error_message(exc)}'
+
+        async with create_task_group() as stops:
+            for item in work:
+                stops.start_soon(stop, item)
+        if stopped := [item for item in work if (item.kind, item.id) not in failed]:
+            _report_muted(f'Stopped {_name_work(stopped)}.', self.console)
+        for message in failed.values():
+            self.console.print(message, style=theme.color(theme.WARNING), markup=False)
+        if self.editor is not None and self.editor.notice == _STOPPING:
+            self.editor.notice = ''
+            self.editor.paint()
+        if self._wakes_held_by_interrupt:
+            self._show_held_wakes()
+
+    def _stop_key(self) -> str:
+        assert self.editor is not None
+        return self.editor.control_hints().hint('task-stop').label
 
     def plugins_busy(self, text: str) -> bool:
         """Keep plugin-owned transports alive until all children using them settle."""
@@ -2523,15 +2590,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     def _hold_wakes_after_interrupt(self) -> None:
         self._interrupted_conversation = self.session.summary.id
         self._held_notice = ''
-        cid = self.session.summary.id
-        running: list[str] = []
-        bg_tasks = sum(1 for r in self.tasks.records() if r.background and r.status == 'running')
-        if bg_tasks:
-            running.append('1 background task (/tasks)' if bg_tasks == 1 else f'{bg_tasks} background tasks (/tasks)')
-        if self.shell_jobs.busy(cid):
-            running.append('background shell jobs')
-        if running:
-            _report_muted(f'Still running in background: {", ".join(running)}.', self.console)
+        if running := self._background_work():
+            hint = f' {self._stop_key()} stops all of it.' if self.editor is not None else ''
+            _report_muted(f'Still running in background: {_name_work(running)}.{hint}', self.console)
         self._show_held_wakes()
 
     async def _automated_turn(self) -> SessionEndReason | None:
@@ -3370,6 +3431,19 @@ def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
     own = agent.model_settings
     return callable(own) or bool(
         own and own.keys() & {'thinking', 'openai_reasoning_effort', 'openai_reasoning_deadline'}
+    )
+
+
+def _name_work(work: Sequence[BackgroundWork]) -> str:
+    """`2 background tasks (Explore 1a2b3c4d, worker 5e6f7a8b), 1 timer (check CI)`."""
+    names: dict[str, list[str]] = {}
+    for item in work:
+        name = one_line(item.name)
+        names.setdefault(item.kind, []).append(
+            name if len(name) <= _WORK_NAME_CHARS else f'{name[: _WORK_NAME_CHARS - 3]}...'
+        )
+    return ', '.join(
+        f'{len(found)} {kind}{"" if len(found) == 1 else "s"} ({", ".join(found)})' for kind, found in names.items()
     )
 
 

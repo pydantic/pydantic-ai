@@ -254,6 +254,23 @@ class ShellJobWatcher:
         self._drop_pending(job_id=job_id, conversation_id=conversation_id)
         self._drop_in_flight(job_id=job_id, conversation_id=conversation_id)
 
+    def running(self, conversation_id: str) -> list[BackgroundShellJob]:
+        """The jobs of `conversation_id` still watched, oldest first."""
+        return [watched.job for watched in self._watched.values() if watched.conversation_id == conversation_id]
+
+    async def stop(self, job_id: str) -> None:
+        """Kill a watched job and queue its finish notice, for a host whose user stops it.
+
+        A job no longer watched is left alone. One killed before it published an exit code gives no notice.
+        """
+        watched = self._watched.get(job_id)
+        if watched is None:
+            return
+        await watched.job.kill()
+        _, exit_code = await watched.job.status()
+        watched.scope.cancel()
+        self._finish(watched, exit_code)
+
     def reports(self) -> ShellJobReports:
         """The run capability that delivers this watcher's completion notices into a run."""
         return ShellJobReports(link=self._link)
@@ -366,22 +383,27 @@ class ShellJobWatcher:
                 while True:
                     exit_code, done, last_liveness_check = await self._poll_once(job, last_liveness_check)
                     if done:
-                        if exit_code is None:
-                            return
                         break
                     await anyio.sleep(delay)
                     delay = min(delay * 2, self._poll_max)
-                completion = _CompletedJob(
-                    job_id=job.job_id,
-                    pid=job.pid,
-                    launch_tool=job.launch_tool,
-                    tool_call_id=job.tool_call_id,
-                    output_path=job.output_path,
-                    exit_code=exit_code,
-                )
-                self._record_completion(watched.conversation_id, completion)
+                self._finish(watched, exit_code)
         finally:
             self._watched.pop(job.job_id, None)
+
+    def _finish(self, watched: _WatchedJob, exit_code: int | None) -> None:
+        """End the watch, which `_watch` and `stop` can both reach, and queue one notice if the job has an exit code."""
+        job = watched.job
+        if self._watched.pop(job.job_id, None) is None or exit_code is None:
+            return
+        completion = _CompletedJob(
+            job_id=job.job_id,
+            pid=job.pid,
+            launch_tool=job.launch_tool,
+            tool_call_id=job.tool_call_id,
+            output_path=job.output_path,
+            exit_code=exit_code,
+        )
+        self._record_completion(watched.conversation_id, completion)
 
     async def _poll_once(self, job: BackgroundShellJob, last_liveness_check: float) -> tuple[int | None, bool, float]:
         """Poll `job.status()` once, checking `is_alive()` when `liveness_check_interval` has elapsed."""

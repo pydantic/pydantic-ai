@@ -73,6 +73,10 @@ class BackgroundShellJob(Protocol):
         """Whether the job's supervisor process is still alive in the workspace."""
         ...
 
+    async def kill(self) -> None:
+        """Stop the job's processes: `SIGTERM`, then `SIGKILL` for those that outlive a short grace period."""
+        ...
+
 
 @dataclass(frozen=True, kw_only=True)
 class ShellJobHandle:
@@ -88,12 +92,16 @@ class ShellJobHandle:
     status_path: str
     _status: Callable[[], Awaitable[tuple[bool, int | None]]] = field(repr=False, compare=False)
     _is_alive: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
+    _kill: Callable[[], Awaitable[None]] = field(repr=False, compare=False)
 
     async def status(self) -> tuple[bool, int | None]:
         return await self._status()
 
     async def is_alive(self) -> bool:
         return await self._is_alive()
+
+    async def kill(self) -> None:
+        await self._kill()
 
 
 _JOB_HANDLE_SCHEMA = GetPydanticSchema(

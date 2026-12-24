@@ -68,12 +68,16 @@ class FakeJob:
     output_path: str = '/tmp/output.log'
     status_path: str = '/tmp/status.json'
     alive_fn: Callable[[], Awaitable[bool]] | None = None
+    kill_fn: Callable[[], Awaitable[None]] = anyio.lowlevel.checkpoint
 
     async def status(self) -> tuple[bool, int | None]:
         return await self.status_fn()
 
     async def is_alive(self) -> bool:
         return True if self.alive_fn is None else await self.alive_fn()
+
+    async def kill(self) -> None:
+        await self.kill_fn()
 
 
 def fake_job(
@@ -87,6 +91,7 @@ def fake_job(
     output_path: str = '/tmp/output.log',
     status_path: str = '/tmp/status.json',
     is_alive: Callable[[], Awaitable[bool]] | None = None,
+    kill: Callable[[], Awaitable[None]] = anyio.lowlevel.checkpoint,
 ) -> BackgroundShellJob:
     return FakeJob(
         job_id=job_id,
@@ -98,6 +103,7 @@ def fake_job(
         status_path=status_path,
         status_fn=status,
         alive_fn=is_alive,
+        kill_fn=kill,
     )
 
 

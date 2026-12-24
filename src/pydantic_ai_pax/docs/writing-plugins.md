@@ -90,6 +90,7 @@ contributes nothing:
 | `render(event)` | a drawing for a main-run stream event, or `None` for the default |
 | `render_task(event)` | a drawing for a delegated task's stream event (`TaskProgress`), or `None` to leave it out |
 | `get_status_segments()` | text or links in the main footer's configurable `plugins` group |
+| `background_work()` | work Pax lists after Esc, and stops on Ctrl+X |
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_logins()` | sign-ins added to `/login` |
@@ -1418,6 +1419,31 @@ from pydantic_ai_pax.plugins import Plugin, StatusLink, StatusSegment
 class Docs(Plugin):
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (lambda: StatusLink(text='docs', url='https://pydantic.dev/docs/ai/'),)
+```
+
+### Let the user stop background work: `background_work()`
+
+Return a `BackgroundWork` for each thing the plugin has running or scheduled for the current conversation. After Esc,
+Pax lists them with its own background tasks and shell jobs, and [Ctrl+X](reference.md#interrupting-a-turn) awaits
+each one's `stop`. Pax calls the method for the list and for each Ctrl+X, so read live state and don't block. The same
+work must keep its `id` between calls. The built-in `timers` plugin lists its pending timers this way.
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai_pax.plugins import BackgroundWork, Plugin
+
+
+class Watch(Plugin):
+    watching = False
+
+    def background_work(self) -> Sequence[BackgroundWork]:
+        if not self.watching:
+            return ()
+        return (BackgroundWork(id='watch', kind='file watch', name='src/', stop=self.stop),)
+
+    async def stop(self) -> None:
+        self.watching = False
 ```
 
 ### Show a page beside the conversation: `get_side_panels()`
