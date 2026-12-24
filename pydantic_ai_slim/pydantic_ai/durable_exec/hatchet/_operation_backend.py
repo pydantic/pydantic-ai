@@ -30,6 +30,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 from pydantic.errors import PydanticUserError
 from typing_extensions import TypedDict
 
+from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai.durable_exec._model_error_codec import decode_model_error, encode_model_error
 from pydantic_ai.durable_exec._operation import (
     CapabilityOperationId,
@@ -166,6 +167,8 @@ _ERROR_PREFIX = 'pydantic_ai_error:'
 
 _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
 
+_attempt_timing_adapter: TypeAdapter[AttemptTiming] = TypeAdapter(AttemptTiming)
+
 
 class TaskOutput(BaseModel):
     """The JSON output of every Hatchet task that runs a durable operation."""
@@ -206,16 +209,26 @@ def _model_error_message(error: ModelAPIError) -> str:
     if (output_mode := resolved_output_mode(error)) is not None:
         # The output mode the stream's answering model resolved `'auto'` to, absent from errors that don't carry one.
         model_error['output_mode'] = output_mode
+    if (timing := attempt_timing(error)) is not None:
+        # When the request started and how long it ran, which the run records on the failed attempt. Without it, a
+        # replay would time the attempt again, and the next task's input would differ from the recorded one.
+        model_error['attempt_timing'] = _attempt_timing_adapter.dump_python(timing, mode='json')
     return _encoded_error_message('model_error', model_error, str(error))
 
 
 def _rebuild_model_error(model_error: dict[str, Any]) -> BaseException | None:
-    """The model error `_model_error_message` encoded, with what its stream produced and the output mode it resolved."""
+    """The model error `_model_error_message` encoded, with what it carries across the task boundary.
+
+    That's what its stream produced, the output mode it resolved and the timing of the request it ended. An error a
+    task encoded before the timing was carried rebuilds without it.
+    """
     rebuilt = decode_model_error(model_error['error'])
     if rebuilt is not None and (streamed := model_error.get('streamed')) is not None:
         mark_streamed_before_failing(rebuilt, _response_adapter.validate_python(streamed))
     if rebuilt is not None and (output_mode := model_error.get('output_mode')) in ('tool', 'native', 'prompted'):
         mark_resolved_output_mode(rebuilt, output_mode)
+    if rebuilt is not None and (timing := model_error.get('attempt_timing')) is not None:
+        mark_attempt_timing(rebuilt, _attempt_timing_adapter.validate_python(timing))
     return rebuilt
 
 

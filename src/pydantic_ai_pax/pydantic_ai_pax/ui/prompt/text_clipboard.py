@@ -108,6 +108,12 @@ class LatestCopy:
 _COPIES = LatestCopy()
 
 
+def local_copy_command() -> ClipboardCommand | None:
+    """The clipboard command `copy_text` runs; `None` over SSH, where OSC 52 reaches the user's own terminal."""
+    remote = bool(os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
+    return None if remote else copy_command()
+
+
 def copy_text(text: str, *, output: IO[str]) -> None:
     """Put `text` on the clipboard of the machine the user is sitting at.
 
@@ -115,8 +121,7 @@ def copy_text(text: str, *, output: IO[str]) -> None:
     stalls input. Over SSH, or without such a command, OSC 52 asks the terminal to set its clipboard.
     Not both: some terminals ask before honouring OSC 52, and the local command already did the copy.
     """
-    remote = bool(os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'))
-    command = None if remote else copy_command()
+    command = local_copy_command()
     if command is None:
         output.write(make_clipboard_copy(text))
         output.flush()

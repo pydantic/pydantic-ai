@@ -49,15 +49,13 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._message_text import is_parent_message
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._typeguards import is_object_dict
-from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
+from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
 from pydantic_ai_harness.compaction._pinning import is_pinned
 from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.file_system import READ_FILE_KIND
 
 if TYPE_CHECKING:
     from opentelemetry.util.types import AttributeValue
-
-    from pydantic_ai.models import ModelRequestContext
 
 # ---------------------------------------------------------------------------
 # Token estimation
@@ -95,78 +93,15 @@ def validate_token_trigger(
         raise ValueError('context_window must be positive.')
 
 
-def context_for_request(
-    ctx: RunContext[AgentDepsT],
-    request_context: ModelRequestContext,
-) -> RunContext[AgentDepsT]:
-    """The run context as it applies to *this* request.
-
-    A capability may replace `ModelRequestContext.model` before the request leaves, so a
-    strategy driven from `before_model_request` has to see the model the request is going to
-    rather than the one the run started with. Everything a strategy reads off the context
-    follows: the window a fraction resolves against, the model a summarizing tier calls, and
-    the same for a `TieredCompaction` nested inside another one. The request's model settings
-    follow too, both when they come with a replaced model and when a capability changed them.
-
-    Returns `ctx` itself when no capability replaced the model or its settings, which is the common case.
-    """
-    if request_context.model is ctx.model and request_context.model_settings is ctx.model_settings:
-        return ctx
-    return replace(ctx, model=request_context.model, model_settings=request_context.model_settings)
-
-
 def is_realtime_model(model: AbstractModel | str) -> bool:
     """Whether *model* is a realtime model: an `AbstractModel` that is not a request-response `Model`.
 
-    A realtime model has no request-response context-window/token semantics, so the token
-    triggers skip it. Written as a boolean check (rather than an inline `isinstance`) so callers
+    A realtime model has no request-response context-window/token semantics, so it's never
+    compacted. Written as a boolean check (rather than an inline `isinstance`) so callers
     keep the `AbstractModel | str` type -- narrowing against the un-parameterized generic `Model`
     would otherwise widen the value to `Model[Unknown]`. #585
     """
     return isinstance(model, AbstractModel) and not isinstance(model, Model)
-
-
-def resolve_token_trigger(
-    max_tokens: int | None,
-    max_fraction: float | None,
-    model: AbstractModel | str,
-    fallback_context_window: int = DEFAULT_CONTEXT_WINDOW,
-    context_window: int | None = None,
-) -> int | None:
-    """Absolute token trigger for this request, or `None` when no token trigger is configured.
-
-    `max_fraction` is resolved against the model's real context window, so one configuration
-    behaves correctly on a 128K model and on a 1M one. When the window cannot be resolved
-    `fallback_context_window` stands in; it defaults to the conservative
-    `DEFAULT_CONTEXT_WINDOW`, because compacting earlier than necessary costs a summary while
-    overestimating costs the whole request.
-
-    `context_window` overrides resolution entirely. The registry can be confidently wrong --
-    it records the maximum a model can be made to accept, which for a beta-gated or
-    tier-gated window is not what an ordinary request gets, and a self-hosted endpoint
-    reports an id whose registry entry describes someone else's deployment. `fallback_*`
-    cannot cover those: it only applies when resolution *fails*, and here it succeeds.
-
-    Pass the model the request will actually be sent to. A capability may replace
-    `ModelRequestContext.model` before the request leaves, so the run's model and the request's
-    model are not always the same one.
-
-    `RunContext.model` is typed as the wider `AbstractModel`, but a realtime session never
-    compacts: its message history can't be modified mid-run, so the compaction hooks that call
-    this never fire, and `model` is a request-response `Model` at runtime. The realtime guard
-    below only keeps that wider type sound -- it returns `None`. #585
-    """
-    if is_realtime_model(model):
-        # Unreachable at runtime (a realtime session doesn't compact, see above); the guard exists
-        # only because `RunContext.model` is now the wider `AbstractModel`. #585
-        return None
-    if max_tokens is not None:
-        return max_tokens
-    if max_fraction is None:
-        return None
-    if context_window is None:
-        context_window = resolve_context_window(model)
-    return max(1, int((context_window if context_window is not None else fallback_context_window) * max_fraction))
 
 
 # ---------------------------------------------------------------------------
@@ -294,9 +229,6 @@ def record_failed_compaction(
 # Safe cutoff logic -- preserves tool-call / tool-return pairs
 # ---------------------------------------------------------------------------
 
-_TOOL_PAIR_SEARCH_RANGE = 5
-"""Number of messages to search around a cutoff point for tool-call pairs."""
-
 
 def _is_tool_reply(
     part: ModelRequestPart,
@@ -309,44 +241,15 @@ def _is_tool_reply(
     )
 
 
-def _is_safe_cutoff(
-    messages: list[ModelMessage],
-    cutoff: int,
-    search_range: int = _TOOL_PAIR_SEARCH_RANGE,
-) -> bool:
-    """Return True if cutting at *cutoff* does not orphan any tool-call pair.
+def _safe_cutoff_before(messages: list[ModelMessage], cutoff: int) -> int:
+    """The last cutoff at or before *cutoff* that doesn't split a tool pair, or 0 when there's none.
 
-    A tool-call pair is a `ToolCallPart` in a `ModelResponse` together with
-    the corresponding `ToolReturnPart` (a retried call's included), or a legacy
-    `RetryPromptPart` that rejected it, in a subsequent `ModelRequest`.  Both
-    sides must end up on the same side of the cut.
+    A tool pair is a `ToolCallPart` together with the replies to it: its `ToolReturnPart` (a retried
+    call's included), or a legacy `RetryPromptPart` that rejected it. Each reply is paired with the
+    nearest call before it with its id, as `tool_pair_boundaries` does, so a later turn that reuses
+    the id doesn't make every cut between the two turns look unsafe.
     """
-    if cutoff >= len(messages):
-        return True
-
-    start = max(0, cutoff - search_range)
-    end = min(len(messages), cutoff + search_range)
-
-    for i in range(start, end):
-        # Empty for a request, whose parts are never calls.
-        call_ids = {
-            part.tool_call_id for part in messages[i].parts if isinstance(part, ToolCallPart) and part.tool_call_id
-        }
-        if not call_ids:
-            continue
-
-        for j in range(i + 1, len(messages)):
-            if _replies_to(messages[j], call_ids) and (i < cutoff) != (j < cutoff):
-                return False
-
-    return True
-
-
-def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
-    """Whether *message* is a request holding a reply to one of *call_ids*."""
-    return isinstance(message, ModelRequest) and any(
-        _is_tool_reply(part) and part.tool_call_id in call_ids for part in message.parts
-    )
+    return max((index for index in tool_pair_boundaries(messages) if index <= cutoff), default=0)
 
 
 def _ends_with_next_turn_placeholder(messages: Sequence[ModelMessage]) -> bool:
@@ -378,16 +281,12 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     if len(messages) <= keep:
         return 0
 
-    target = _keeping_workspace(messages, len(messages) - keep)
-    for index in range(target, -1, -1):
-        if _is_safe_cutoff(messages, index):
-            return index
-    return 0  # pragma: no cover
+    return _safe_cutoff_before(messages, _keeping_workspace(messages, len(messages) - keep))
 
 
 def safe_cutoff_from(messages: list[ModelMessage], start: int) -> int:
     """The first cutoff at or after *start* that doesn't split a tool pair, or `len(messages)` when there's none."""
-    return next((index for index in range(start, len(messages)) if _is_safe_cutoff(messages, index)), len(messages))
+    return next((index for index in (0, *tool_pair_boundaries(messages)) if index >= start), len(messages))
 
 
 def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
@@ -520,11 +419,7 @@ def _legacy_token_cutoff(messages: list[ModelMessage], target_tokens: int, tail_
     if candidate >= len(messages):
         candidate = max(0, len(messages) - 1)
 
-    # Walk backward to a safe point.
-    for index in range(_keeping_workspace(messages, candidate), -1, -1):
-        if _is_safe_cutoff(messages, index):
-            return index
-    return 0  # pragma: no cover
+    return _safe_cutoff_before(messages, _keeping_workspace(messages, candidate))
 
 
 # ---------------------------------------------------------------------------
@@ -832,7 +727,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
 
     The cleared part is marked in its `metadata` when that is `None` or a `dict`, so
     `has_cleared_mark` recognizes it without trusting its model-visible content. A typed part with
-    other metadata can't be marked, so it isn't cleared.
+    other metadata can't be marked, so it isn't cleared. Marks of an earlier placeholder clear are dropped:
+    *placeholder* may be other content, like a pruned summary, that later clears should still replace.
     """
     if not _has_clearable_type(part):
         return None
@@ -841,7 +737,8 @@ def cleared_return(part: ToolReturnPart, placeholder: str) -> ToolReturnPart | N
     if metadata is None:
         metadata = {CLEARED_TOOL_RESULT_METADATA: True}
     elif is_str_dict(metadata):
-        metadata = {**_with_cleared_nested_returns(metadata), CLEARED_TOOL_RESULT_METADATA: True}
+        kept = {key: value for key, value in metadata.items() if key not in _PLACEHOLDER_MARKS}
+        metadata = {**_with_cleared_nested_returns(kept), CLEARED_TOOL_RESULT_METADATA: True}
     elif not is_plain:
         # Only a plain part's clear is recognized by its content, so a cleared typed part without the mark
         # would go unrecognized.
@@ -904,19 +801,53 @@ Set next to `CLEARED_TOOL_RESULT_METADATA`, which other strategies set too: a fu
 per result, so this key tells a result `ClearToolResults` cleared with one apart from other strategies' clears.
 """
 
+PLACEHOLDER_METADATA = 'pydantic-ai-harness.compaction.cleared-by-placeholder.v1'
+"""Model-invisible `ToolReturnPart.metadata` key marking a result cleared with a string placeholder.
 
-def _clear_once(part: ToolReturnPart, placeholder: str | Callable[[ToolReturnPart], str]) -> ToolReturnPart | None:
+Set next to `CLEARED_TOOL_RESULT_METADATA` by `ClearToolResults` and `DeduplicateFileReads`, so each tells the
+other's placeholders apart from content other strategies leave behind the cleared mark, like a pruned summary.
+"""
+
+_PLACEHOLDER_MARKS = (PLACEHOLDER_METADATA, PLACEHOLDER_FUNCTION_METADATA)
+"""The marks of a clear with a placeholder, which `cleared_return` drops when it writes other content."""
+
+
+def _has_placeholder_mark(part: ToolReturnPart) -> bool:
+    """Whether *part* was cleared with a placeholder, a string or a function, rather than to other content."""
+    return is_str_dict(part.metadata) and (
+        part.metadata.get(PLACEHOLDER_METADATA) is True or part.metadata.get(PLACEHOLDER_FUNCTION_METADATA) is True
+    )
+
+
+def _clear_once(
+    part: ToolReturnPart,
+    placeholder: str | Callable[[ToolReturnPart], str],
+    *,
+    treat_marked_as_cleared: bool = False,
+) -> ToolReturnPart | None:
     """*part* cleared with *placeholder*, or `None` if it is already cleared or can't be cleared.
 
-    A string placeholder recognizes its own clears by their content, as it always has. A function's
-    output differs per part, so its clears are recognized by their metadata marks instead, and a part
-    whose metadata can't hold them is left alone: clearing it again would call the placeholder on its
-    own output. An already cleared `run_code` result whose nested returns an older version left in place
-    only gets those cleared.
+    A string placeholder recognizes its own clears by their content, as it always has. With
+    *treat_marked_as_cleared*, as `ClearToolResults` and `DeduplicateFileReads` clear, a string clear is
+    also marked with `PLACEHOLDER_METADATA`, and a part carrying that mark or `PLACEHOLDER_FUNCTION_METADATA`
+    counts as cleared whatever its placeholder, so the two strategies don't clear each other's results
+    again. Other content behind the cleared mark, like a `PruneToolResults` summary or a `RelevanceCompaction`
+    head, stays clearable. A function's output differs per part, so its clears are recognized by their
+    metadata marks instead, and a part whose metadata can't hold them is left alone: clearing it again
+    would call the placeholder on its own output. An already cleared `run_code` result whose nested returns
+    an older version left in place only gets those cleared.
     """
     if isinstance(placeholder, str):
-        done = str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
-        return _with_nested_cleared(part) if done else cleared_return(part, placeholder)
+        done = (treat_marked_as_cleared and _has_placeholder_mark(part)) or (
+            str(part.content) == placeholder and (has_cleared_mark(part) or not _is_code_mode_result(part))
+        )
+        if done:
+            return _with_nested_cleared(part)
+        cleared = cleared_return(part, placeholder)
+        if treat_marked_as_cleared and cleared is not None and has_cleared_mark(cleared):
+            assert is_str_dict(cleared.metadata), 'the cleared mark is only set in a dict'
+            cleared = replace(cleared, metadata={**cleared.metadata, PLACEHOLDER_METADATA: True})
+        return cleared
     metadata: object = {} if part.metadata is None else part.metadata
     if not is_str_dict(metadata) or not _has_clearable_type(part):
         return None
@@ -947,13 +878,16 @@ def rebuild_with_cleared(
     selected id would blank the newer turn's result too.
 
     The `ToolReturnPart` / `ToolCallPart` are kept in place with placeholder content,
-    so tool-call pairing is never broken.  Already-blanked parts are left untouched. A
-    callable *placeholder* is called once per part it clears, with the original part. A
-    `load_capability` call keeps its input: core reads which capability is loaded from it.
+    so tool-call pairing is never broken.  Already-blanked parts are left untouched, including ones
+    another strategy blanked with its own placeholder. A callable *placeholder* is called once per
+    part it clears, with the original part. A `load_capability` call keeps its input: core reads
+    which capability is loaded from it.
     """
     contents = dict.fromkeys(clear_return_positions, placeholder)
     return [
-        _clear_returns(message, lambda part_index, _: contents.get((message_index, part_index)))
+        _clear_returns(
+            message, lambda part_index, _: contents.get((message_index, part_index)), treat_marked_as_cleared=True
+        )
         if isinstance(message, ModelRequest)
         else _clear_inputs(message, message_index, clear_input_positions)
         for message_index, message in enumerate(messages)
@@ -963,17 +897,21 @@ def rebuild_with_cleared(
 def _clear_returns(
     message: ModelRequest,
     placeholder_for: Callable[[int, ToolReturnPart], str | Callable[[ToolReturnPart], str] | None],
+    *,
+    treat_marked_as_cleared: bool = False,
 ) -> ModelRequest:
     """*message* with each return that `placeholder_for(part_index, part)` names a placeholder for cleared once.
 
-    Returns *message* itself when no part changes.
+    Returns *message* itself when no part changes. *treat_marked_as_cleared* is passed to `_clear_once`.
     """
     request_parts: list[ModelRequestPart] = []
     changed = False
     for part_index, part in enumerate(message.parts):
         placeholder = placeholder_for(part_index, part) if isinstance(part, ToolReturnPart) else None
         cleared = (
-            _clear_once(part, placeholder) if isinstance(part, ToolReturnPart) and placeholder is not None else None
+            _clear_once(part, placeholder, treat_marked_as_cleared=treat_marked_as_cleared)
+            if isinstance(part, ToolReturnPart) and placeholder is not None
+            else None
         )
         if cleared is not None:
             request_parts.append(cleared)

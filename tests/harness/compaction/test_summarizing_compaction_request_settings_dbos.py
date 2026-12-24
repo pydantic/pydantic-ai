@@ -24,6 +24,7 @@ try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -51,8 +52,7 @@ async def dbos_directory(tmp_path_factory: pytest.TempPathFactory) -> AsyncGener
         'system_database_url': f'sqlite:///{directory / "dbostest.sqlite"}',
         'enable_otlp': False,
     }
-    DBOS(config=dbos_config)
-    DBOS.launch()
+    launch_dbos(dbos_config)
     try:
         yield directory
     finally:

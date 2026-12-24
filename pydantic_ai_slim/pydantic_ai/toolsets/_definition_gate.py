@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, Generic, NotRequired, cast
 from pydantic_core import PydanticCustomError, SchemaValidator, core_schema
 from typing_extensions import TypedDict
 
+from .._deferred_capabilities import context_code_unloaded_capability_ids
 from .._instructions import lowered_block_id
 from .._json_schema_validation import json_schema_validator
 from .._run_context import AgentDepsT, RunContext
@@ -93,6 +94,21 @@ def _gets_gate(tool_def: ToolDefinition) -> bool:
     return tool_def.description_authority != 'operator' and tool_def.unless_native is None
 
 
+def _kept_after_code_unload(tool_def: ToolDefinition, ctx: RunContext[Any]) -> bool:
+    """Whether `tool_def` is a revealed tool of a capability the application unloaded, which stays offered.
+
+    Its definition stays in what the model is given, so the cached prefix holds, and calls to it are refused: an
+    operator definition stays revealed (`_revealed_tool_names`), and a gated one keeps its gate tool, through which a
+    call is refused as a call to an operator definition is. The load revealed the gate
+    tool's name, not the tool's (see `visible_tool_names`), so that's the reveal it stays offered on. It isn't in its
+    group's catalog (`GateGroup.catalogued`): its capability's `prepare_tools` no longer runs, so its definition here
+    is the toolset's own, which may show what that hook hid or redacted.
+    """
+    if tool_def.capability_id not in context_code_unloaded_capability_ids(ctx):
+        return False
+    return any(name in ctx.discovered_tool_names for name in visible_tool_names([tool_def], ctx))
+
+
 def _gate_tool_def(name: str, wording: GateWording) -> ToolDefinition:
     return ToolDefinition(
         name=name,
@@ -132,6 +148,8 @@ class GateGroup(Generic[AgentDepsT]):
     """The capability the tools belong to, whose block carries the catalog, if they are a capability's."""
     tools: dict[str, ToolsetTool[AgentDepsT]]
     """The tools as a native call would find them: after every wrapper toolset and `prepare_tools` has run."""
+    catalogued: set[str] = field(default_factory=set[str])
+    """The names of the tools its catalog lists: the available ones, not those kept only so a call is refused."""
 
     @property
     def name(self) -> str:
@@ -178,7 +196,10 @@ class GateGroup(Generic[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        _check_server_schema(tool_name, self.tools[tool_name], arguments)
+        if tool_name in self.catalogued:
+            # A tool kept only after a code unload has its toolset's own schema, which `prepare_tools` may have
+            # redacted: the nested manager refuses the call before anything checks the arguments against it.
+            _check_server_schema(tool_name, self.tools[tool_name], arguments)
         return tool_name, arguments
 
 
@@ -208,10 +229,14 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         """The tools below `'operator'` among `tools`, grouped, by the name of the gate tool that offers each group."""
         below: dict[str, dict[str, ToolsetTool[AgentDepsT]]] = {}
         owners: dict[str, AbstractCapability[AgentDepsT] | None] = {}
+        catalogued: dict[str, set[str]] = {}
         for name, tool in tools.items():
             # A tool not offered yet (deferred, and not loaded or discovered) isn't in any catalog or gate: its
             # definition is hidden, and revealing it brings it in here.
-            if not _gets_gate(tool.tool_def) or not ctx.is_tool_available(tool.tool_def):
+            if not _gets_gate(tool.tool_def):
+                continue
+            available = ctx.is_tool_available(tool.tool_def)
+            if not (available or _kept_after_code_unload(tool.tool_def, ctx)):
                 continue
             namespace, owner = _namespace(tool.tool_def, ctx)
             if namespace is None:
@@ -222,9 +247,11 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
                 )
             below.setdefault(namespace, {})[name] = tool
             owners.setdefault(namespace, owner)
+            if available:
+                catalogued.setdefault(namespace, set()).add(name)
         groups: dict[str, GateGroup[AgentDepsT]] = {}
         for namespace, gated in below.items():
-            group = GateGroup(namespace, owners[namespace], gated)
+            group = GateGroup(namespace, owners[namespace], gated, catalogued.get(namespace, set()))
             tool_name = group.tool_name
             if tool_name in groups:
                 raise UserError(
@@ -278,7 +305,8 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         descriptions and input schemas from it, and not from tool definitions. As the step's tool collection found
         them: every caller reads them from the toolset of a `ToolManager` prepared for `ctx`'s step, which collected
         them. Reading before collection raises even under `python -O`: the previous step may have gated different
-        tools or none at all.
+        tools or none at all. A group with no tool in its catalog, as when its capability was unloaded from code, has
+        none, so the block that stated it is withdrawn.
         """
         if self._groups_step != ctx.run_step:
             raise RuntimeError(
@@ -287,7 +315,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             )
         if not self._groups:
             return []
-        return [(group, *_catalog_of(group)) for group in self._groups.values()]
+        return [(group, *_catalog_of(group)) for group in self._groups.values() if group.catalogued]
 
     @property
     def tool_name_conflict_hint(self) -> str:
@@ -494,15 +522,15 @@ def _reserve_inner_call(ctx: RunContext[Any], call: ToolCallPart) -> ToolCallRes
 
 def _catalog_of(group: GateGroup[Any]) -> tuple[InstructionPart, Authority]:
     authority: Authority = 'user'
-    for tool in group.tools.values():
-        authority = _lower_authority(authority, tool.tool_def.description_authority)
+    for name in group.catalogued:
+        authority = _lower_authority(authority, group.tools[name].tool_def.description_authority)
     # The gate tool's name lets the model match this catalog to its gate; the namespace is data here, never in a
     # definition. Sorted by name, so a server that lists the same tools in another order doesn't restate its catalog.
     catalog = json.dumps(
         {
             'gate_tool': group.tool_name,
             group.wording.catalog_key: group.name,
-            'tools': [_catalog_entry(group.tools[name].tool_def) for name in sorted(group.tools)],
+            'tools': [_catalog_entry(group.tools[name].tool_def) for name in sorted(group.catalogued)],
         },
         ensure_ascii=False,
     )

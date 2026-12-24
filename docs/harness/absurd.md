@@ -137,6 +137,11 @@ rebuilt from its message, is checkpointed, so workflow code that caught it the f
 subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `PydanticUserError` or
 `WorkspaceOutputLimitError`, are not, and the step runs again as before.
 
+A tool or durable operation that enqueued messages with `ctx.enqueue()` or emitted events with `ctx.emit()` before it
+raised leaves them, as outside durable execution, when the run recovers from the error, such as with an
+`on_tool_execute_error` hook: the step raises the error in the task handler, and a checkpointed failure keeps them,
+so a retried task delivers them again.
+
 These are not checkpointed and run again on replay:
 
 - a tool call whose `ToolReturn.content` holds items that aren't `UserContent`.

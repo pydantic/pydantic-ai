@@ -65,6 +65,35 @@ instead, counted and checked as each one's usage arrives: see
 [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] from iteration, or when the
 session context exits if only an audio or transcript view is consumed.
 
+On a [browser WebRTC call](deployment.md#browser-webrtc-server-sideband), a breach only detaches your
+server's sideband, as closing it does: the browser's call stays up, and billed, and with server-side
+VAD the provider keeps answering the browser with no agent behind it. To end the call when a limit
+trips, catch the error and [hang up](deployment.md#browser-webrtc-server-sideband):
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.realtime import RealtimeProviderSession
+from pydantic_ai.usage import UsageLimits
+
+agent = Agent()
+realtime = agent.realtime('{{ openai:realtime }}', usage_limits=UsageLimits(request_limit=50))
+
+
+async def run_sideband(provider_session: RealtimeProviderSession) -> None:
+    try:
+        async with realtime.session(provider_session=provider_session) as session:
+            async for event in session:
+                print(event)
+    except UsageLimitExceeded:
+        await realtime.hang_up(provider_session)  # (1)!
+        raise
+```
+
+1. The session has already detached, so the call is ended with
+   [`AgentRealtime.hang_up`][pydantic_ai.agent.AgentRealtime.hang_up], given the `session` of the
+   WebRTC answer.
+
 Provider-specific usage fields belong on the
 [OpenAI](openai.md#feature-support-and-limitations),
 [Azure OpenAI](azure.md#feature-support-and-limitations),
