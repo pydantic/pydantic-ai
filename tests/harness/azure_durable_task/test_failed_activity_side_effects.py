@@ -3,7 +3,6 @@ exception property of the activity's failure details, on the first run and on ev
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import AsyncIterator, Callable, Generator, Mapping
 from dataclasses import dataclass
