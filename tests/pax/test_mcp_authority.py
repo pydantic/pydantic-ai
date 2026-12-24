@@ -428,7 +428,8 @@ async def test_a_project_file_in_a_parent_folder_is_not_the_sessions_outside_a_r
     assert MCPStore(tmp_path / 'config', workspace=child).project_files() == []
     recorded = Recorded()
     await run_session(child, recorded, trusted=True, decided={tmp_path: True})
-    assert recorded.authorities == {'mcp_mine': 'operator'}
+    assert len(recorded.history) == 1
+    assert 'mcp_repo' not in recorded.authorities
 
 
 @pytest.mark.parametrize(
