@@ -711,6 +711,32 @@ def _build_parallel(hatchet: Hatchet) -> StreamScenario:
     return StreamScenario(run=run, durability=durability, workflows=[run, *durability.workflows])
 
 
+def _build_execution_mode(hatchet: Hatchet) -> Scenario:
+    """One run in the default parallel execution mode and one in `'sequential'` mode, recording the mode each runs in."""
+    calls: list[str] = []
+
+    class ReadsMode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.tool_manager is not None
+            calls.append(ctx.tool_manager.get_parallel_execution_mode())
+
+    durability = HatchetDurability[None](hatchet)
+    agent = Agent(
+        TestModel(custom_output_text='done'),
+        name='execution_mode',
+        deps_type=type(None),
+        capabilities=[durability, ReadsMode()],
+    )
+
+    @hatchet.durable_task(name='pydantic_ai_test_execution_mode', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, str]:
+        await agent.run(input.prompt)
+        with agent.parallel_tool_call_execution_mode('sequential'):
+            return {'output': (await agent.run(input.prompt)).output}
+
+    return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
+
+
 def _durable_run(
     hatchet: Hatchet,
     name: str,
@@ -1364,6 +1390,7 @@ def _build_scenarios(hatchet: Hatchet, workspace_dir: Path) -> dict[str, Scenari
         'file_shaped_data': _build_file_shaped_data(hatchet),
         'unencodable_model_error': _build_unencodable_model_error(hatchet),
         'enqueue_then_raise': _build_enqueue_then_raise(hatchet),
+        'execution_mode': _build_execution_mode(hatchet),
         'strict_deps': _build_strict_deps(hatchet, 'strict_deps', deps_type_on_capability=False),
         'deps_type': _build_strict_deps(hatchet, 'deps_type', deps_type_on_capability=True),
         **{
@@ -1814,6 +1841,12 @@ async def test_parallel_tool_results_are_published_in_call_order(app: App):
         events = [event async for event in app.parallel.durability.stream_agent_events(ref.workflow_run_id)]
     results = [event.part.tool_name for event in events if isinstance(event, FunctionToolResultEvent)]
     assert results == ['first', 'second']
+
+
+async def test_a_sequential_run_stays_sequential(app: App):
+    """A durable task orders a run's tool events by call, unless the run executes its tool calls one at a time."""
+    assert await _run(app, 'execution_mode') == {'output': 'done'}
+    assert app.scenarios['execution_mode'].calls == ['parallel_ordered_events', 'sequential']
 
 
 async def test_strict_deps_cross_the_task_boundary(app: App):

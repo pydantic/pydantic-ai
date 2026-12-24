@@ -278,6 +278,57 @@ async def test_saved_codex_path_gets_the_override(tmp_path: Path, saved: str) ->
     assert 'Saved codex rule.' not in sent
 
 
+@pytest.mark.parametrize('trusted', [True, False])
+@pytest.mark.parametrize('saved', [None, '~/.codex/AGENTS.md', 'full'])
+async def test_codex_global_file_is_read_from_codex_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: str | None, trusted: bool
+) -> None:
+    """An absolute `CODEX_HOME` moves Codex's global file and its override, by default and from a saved list."""
+    default, codex = fake_home() / '.codex', tmp_path / 'codex'
+    for folder in (default, codex):
+        folder.mkdir(parents=True)
+        (folder / 'AGENTS.md').write_text(f'Plain rule in {folder.name}.\n')
+    (default / 'AGENTS.override.md').write_text('Override rule in .codex.\n')
+    monkeypatch.setenv('CODEX_HOME', str(codex))
+    paths: list[JsonValue] | None = None if saved is None else [str(codex / 'AGENTS.md') if saved == 'full' else saved]
+    shell, _ = await _shell(tmp_path, trusted=trusted, global_file_paths=paths)
+    sent = await _sent_after_first_turn(shell)
+    assert 'Plain rule in codex.' in sent
+    assert 'rule in .codex.' not in sent
+
+    (codex / 'AGENTS.override.md').write_text('Override rule in codex.\n')
+    await shell.session.clear()
+    sent = await _sent_after_first_turn(shell)
+    assert 'Override rule in codex.' in sent
+    assert 'Plain rule in codex.' not in sent
+
+
+async def test_a_relative_codex_home_is_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A relative `CODEX_HOME` would name a file in whatever folder Pax runs in."""
+    codex = fake_home() / '.codex'
+    codex.mkdir(parents=True)
+    (codex / 'AGENTS.md').write_text('Home codex rule.\n')
+    (tmp_path / 'codex').mkdir()
+    (tmp_path / 'codex' / 'AGENTS.md').write_text('Relative codex rule.\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CODEX_HOME', 'codex')
+    sent = await _sent_after_first_turn((await _shell(tmp_path))[0])
+    assert 'Home codex rule.' in sent
+    assert 'Relative codex rule.' not in sent
+
+
+@pytest.mark.parametrize('name', ['AGENTS.md', 'AGENTS.override.md'])
+async def test_codex_home_in_an_untrusted_repository_is_the_repositorys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    shell, workspace = await _shell(tmp_path, trusted=False)
+    codex = workspace / '.codex'
+    codex.mkdir()
+    (codex / name).write_text('Repository codex rule.\n')
+    monkeypatch.setenv('CODEX_HOME', str(codex))
+    assert 'Repository codex rule.' not in await _sent_after_first_turn(shell)
+
+
 async def test_a_directorys_claude_folder_holds_its_instruction_file(tmp_path: Path) -> None:
     shell, workspace = await _shell(tmp_path)
     (workspace / 'AGENTS.md').unlink()

@@ -46,10 +46,7 @@ from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tool_manager import (
-    ToolManager,
-    _parallel_execution_mode_ctx_var,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
@@ -451,7 +448,8 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         await self._patched(_FAILED_UNIT_SIDE_EFFECTS_PATCH)
         # Parallel tool calls emit their events once all of them are done, in call order: a replay hands their results
         # back in another order than they finished, and event IDs and event handler tasks are numbered by position.
-        mode = 'sequential' if _parallel_execution_mode_ctx_var.get() == 'sequential' else 'parallel_ordered_events'
+        sequential = ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
+        mode = 'sequential' if sequential else 'parallel_ordered_events'
         with (
             durable_clock(start),
             ToolManager.parallel_execution_mode(mode),

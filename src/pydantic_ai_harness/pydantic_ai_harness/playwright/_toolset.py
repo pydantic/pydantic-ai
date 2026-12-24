@@ -1780,8 +1780,8 @@ class PlaywrightBrowserSession:
     ) -> None:
         # Chromium rejects a message whose id is still in flight, so each gets its own.
         for index, session_id in enumerate(reversed(path)):
-            msg_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
-            message = json.dumps({'id': msg_id, 'method': method, 'params': params})
+            resolved_message_id = message_id if index == 0 and message_id is not None else next(self._message_ids)
+            message = json.dumps({'id': resolved_message_id, 'method': method, 'params': params})
             method, params = 'Target.sendMessageToTarget', {'sessionId': session_id, 'message': message}
         await cdp.send(method, params)
 

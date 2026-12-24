@@ -21,7 +21,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
     post_compaction_window,
 )
-from pydantic_ai.tool_manager import _parallel_execution_mode_ctx_var  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._background_completion import BackgroundToolResultPart
@@ -203,7 +202,8 @@ class Planning(AbstractCapability[AgentDepsT]):
         """
         if not self._keeps_run_plan(ctx):
             return
-        if ctx.durability.runs_function_tools_inline or _parallel_execution_mode_ctx_var.get() == 'sequential':
+        sequential = ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
+        if ctx.durability.runs_function_tools_inline or sequential:
             return
         self._sequential_plan_tools = await replay_patched(ctx, _SEQUENTIAL_PLAN_TOOLS_PATCH)
         if not self._sequential_plan_tools:
