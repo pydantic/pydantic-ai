@@ -1145,7 +1145,12 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 append_to_sha=state.saved_sha,
                 append_base_bytes=state.saved_bytes,
             )
-        elif state.saved_sha is None and (earlier := _describe_earlier_history(cleaned)) is not None:
+        elif (
+            # Without durable payloads to keep small, a full write is cheaper than recognizing the file.
+            ctx.durability.active
+            and state.saved_sha is None
+            and (earlier := _describe_earlier_history(cleaned)) is not None
+        ):
             written = await self._write_transcript_op(
                 ctx, cleaned[earlier.start :], self.transcript_path, ctx.conversation_id, earlier=earlier
             )
