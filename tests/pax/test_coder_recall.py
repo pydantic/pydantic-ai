@@ -696,7 +696,10 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
 async def test_a_saved_session_that_never_loads_does_not_hold_up_listing_or_newer_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`list_runs` lists saved sessions without loading them, so newer step runs are still read (#18960)."""
+    """`list_runs` lists saved sessions without loading them, so newer step runs are still read (#18960).
+
+    Not a VCR test: the catalog is made to hang before any model request, which no provider exchange records.
+    """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = InMemoryStepStore()
     catalog = _StoreCatalog(store)
