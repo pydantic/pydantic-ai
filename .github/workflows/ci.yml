@@ -184,9 +184,9 @@ jobs:
             esac
           }
 
-          # Outside its own suite, only `pydantic-ai-pax` and the gh-aw shim (tested in `quality`, which
-          # still runs) import `pydantic-ai-harness`; core and its tests merely probe whether it is
-          # installed. So a change confined to the two packages and content runs the harness and
+          # Outside its own suite, only `pydantic-ai-pax` and the gh-aw shim (tested in
+          # `workflow-checks`, which still runs) import `pydantic-ai-harness`; core and its tests merely
+          # probe whether it is installed. So a change confined to the two packages and content runs the harness and
           # Pax suites -- on every install shape, resolution, and Temporal leg -- and skips the jobs
           # that exercise only the rest of the workspace. That includes a `pydantic-ai-pax` change that
           # also touches content. The harness `pyproject.toml` stays on the full path: its dependency
@@ -286,6 +286,7 @@ jobs:
       # test-durations baseline. So it runs in full when the push changes what keys those caches, and on
       # the first push of each six hours, to restore evicted ones. Any failed lookup runs in full.
       # `quality` runs either way: `pyright_trend.py` reads its Pyright step's timing from `main` runs.
+      # `workflow-checks` does too: its policy check fetches gh-aw's current compatibility file.
       - name: Reuse the merge group's test results
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -333,14 +334,9 @@ jobs:
     # Pyright's step has its own limit, but any other step that stalls would otherwise hold the job
     # until GitHub's 6-hour limit, and a merge group until the `main` ruleset's status-check timeout.
     # From 2026-11-28 to 30 the job passed in at most 15.4 minutes on pull requests, 16.7 in merge
-    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum.
+    # groups and 18.8 on `main` pushes; 30 is about 1.6x that maximum. Those runs included the steps that
+    # `workflow-checks` now runs.
     timeout-minutes: 30
-    # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
-    # it works today on `contents: read` alone only because this repo is public; declaring
-    # it keeps the step working on a private fork or mirror.
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -358,61 +354,6 @@ jobs:
         id: install
         run: uv sync --all-extras --all-packages --group lint
 
-      - name: Test GitHub agentic workflow policy
-        env:
-          UV_NO_SYNC: "1"
-        run: >-
-          uv run pytest -n logical
-          .github/scripts/test_pydantic_ai_runner.py
-          .github/scripts/test_workflow_agent.py
-          .github/scripts/test_review_lifecycle.py
-          .github/scripts/test_pre_agent_steps_tag_fetch.py
-          .github/scripts/test_check_api_compatibility.py
-          .github/scripts/test_issue_pr_attention_monitor.py
-          .github/scripts/test_latest_versions_canary_report.py
-          .github/scripts/test_community_demand.py
-          .github/scripts/test_triage_chain.py
-          .github/scripts/test_triage_telemetry.py
-          .github/scripts/test_feature_digest.py
-          .github/scripts/test_agentic_workflow_guard.py
-          .github/scripts/test_weekly_ce_audit.py
-          .github/scripts/test_agent_spend_report.py
-          .github/scripts/test_docs_navigation_workflow.py
-          .github/scripts/test_protect_github_dir.py
-          .github/scripts/test_pr_guard.py
-          .github/scripts/test_pr_guard_sweep.py
-          .github/scripts/test_lint_exemptions.py
-          .github/scripts/test_pr_gates.py
-          .github/scripts/test_pr_readiness.py
-          .github/scripts/test_review_threads.py
-          .github/scripts/test_douwebot_config_approval.py
-          .github/scripts/test_douwebot_usage_limit.py
-          .github/scripts/test_douwebot_opencode_run.py
-          .github/scripts/test_douwebot_opencode_result.py
-          .github/scripts/test_douwebot_secret_guard.py
-          .github/scripts/test_pr_review_checks.py
-          .github/scripts/test_run_pr_review_check.py
-          .github/scripts/test_publish_pr_review_checks.py
-          .github/scripts/test_sparse_checkout_imports.py
-          .github/scripts/test_review_areas.py
-          .github/scripts/test_gh_aw_opencode_detect.py
-          .github/scripts/test_size_label.py
-          .github/scripts/test_ci_content_classifier.py
-          .github/scripts/test_gh_aw_engine_pin_bump.py
-          .github/scripts/test_pax_web_bundle.py
-          .github/scripts/test_release_path_caches.py
-          .github/scripts/test_write_permission_caches.py
-          .github/scripts/test_shard_durations.py
-          .github/scripts/test_ci_duration.py
-          .github/scripts/test_pyright_trend.py
-          .github/scripts/test_ci_matrix.py
-          .github/scripts/test_harness_integration_paths.py
-          .github/scripts/test_uv_caches.py
-          scripts/test_gather_pydantic_ai_review_context.py
-
-      - name: Test threat detector telemetry
-        run: node --test .github/scripts/test_detector_telemetry.cjs .github/scripts/test_workflow_telemetry.cjs
-
       # `make typecheck-changed` narrows Pyright to the files a change reaches, so a wrong
       # answer here silently stops type errors reaching a developer's terminal.
       # It lives outside `testpaths`, in the job that installs Pyright, because one of its
@@ -427,83 +368,6 @@ jobs:
         env:
           UV_NO_SYNC: "1"
         run: uv run pytest scripts/test_check_complexity.py scripts/test_check_test_waits.py
-
-      # `uv run --script` in the smoke test below silently re-locks a stale runner lock, so
-      # it can't catch one. A change to the runner's dependencies, `pydantic_ai_slim`'s
-      # included, must refresh it.
-      - name: Check the gh-aw runner's script lock is up to date
-        run: >-
-          uv lock --script .github/scripts/pydantic-ai-runner --check
-          || { echo "::error file=.github/scripts/pydantic-ai-runner.lock::Stale gh-aw runner lock; run: uv lock --script .github/scripts/pydantic-ai-runner"; exit 1; }
-
-      # Runs the shim through the legacy `uv run --script` runner, which no workflow uses
-      # (#12796), with no argv, so it reaches the empty-prompt short-circuit without touching
-      # the network. This catches general shim breakage — a syntax error, a bad import, a
-      # module the runner lock doesn't carry. The runner installs this checkout's
-      # `pydantic-ai-slim` and harness, so a `pydantic_ai` symbol missing from the pinned
-      # engine runtime still imports here; "Import the gh-aw shim on the pinned engine
-      # runtime" at the end of this job catches that. The shim exits non-zero on an empty
-      # prompt, so the assertion is on its output, never its status: `|| true` holds
-      # whether or not the shell has `pipefail` (the default `run` shell here is
-      # `bash -e`, but `shell: bash` would add it).
-      - name: Smoke-test the gh-aw shim against the runner's own dependencies
-        run: |
-          uv run --script .github/scripts/pydantic-ai-runner 2>&1 | tee /tmp/shim-smoke.log || true
-          grep -q 'empty prompt' /tmp/shim-smoke.log
-
-      # Every check except lock freshness reads the tree alone, so run them on `main`
-      # too. Two independently-green PRs can still merge into a drifted `main` — the
-      # classic case being one that bumps the gh-aw compiler while another adds a lock
-      # at the old version — and without this the drift first surfaces as a red `quality checks`
-      # on whichever contributor next opens a PR, about workflows they never touched.
-      #
-      # The fetch retries every 10 s for 2 minutes, so a runner that cannot resolve the host
-      # for about a minute still gets the file. A host that stays unreachable still fails the
-      # step, so the policy check never runs without the file.
-      - name: Fetch gh-aw compatibility policy
-        run: >-
-          curl --fail --silent --show-error --location
-          --retry 12 --retry-delay 10 --retry-max-time 120 --retry-all-errors
-          https://raw.githubusercontent.com/github/gh-aw/main/.github/aw/compat.json
-          --output /tmp/gh-aw-compat.json
-
-      - name: Check agentic workflow policy
-        env:
-          UV_NO_SYNC: "1"
-        run: >-
-          uv run python .github/scripts/agentic_workflow_guard.py check
-          --compatibility-file /tmp/gh-aw-compat.json
-
-      # Actions runs the `*.lock.yml`, never the `*.md`, so a source edited without
-      # its recompiled lock is a silent no-op. The checkout is shallow, so feed the
-      # guard the PR's file list rather than a `git diff` range.
-      - name: Check agentic workflow locks were regenerated
-        if: github.event_name == 'pull_request'
-        env:
-          UV_NO_SYNC: "1"
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          # `gh pr view --json files` truncates at 100 files, which would silently hide an
-          # un-recompiled lock on a large PR. Paginate the REST endpoint instead — and since
-          # that endpoint itself hard-caps at 3,000 files, fail closed when the list comes
-          # back short rather than let the guard pass on an incomplete changeset.
-          total=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.changed_files')
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
-            --jq '.[] | {filename, previous_filename, status} | tojson' > /tmp/pr-files.jsonl
-          # One JSON object per changed file, so this is the count to compare against.
-          retrieved=$(wc -l < /tmp/pr-files.jsonl | tr -d '[:space:]')
-          # A renamed file reports only its new path in `filename`; the old path lives in
-          # `previous_filename`. Without it, renaming a source away from its lock leaves the
-          # lock orphaned and runnable, and the guard never sees the old source as gone.
-          jq -r '.filename, (select(.status == "renamed") | .previous_filename)' \
-            /tmp/pr-files.jsonl > /tmp/changed-files.txt
-          if [ "$retrieved" -lt "$total" ]; then
-            echo "::error::Retrieved only $retrieved of $total changed files (the PR files API caps at 3000)." \
-              "Lock freshness cannot be verified for this PR, so failing closed rather than passing blind."
-            exit 1
-          fi
-          uv run python .github/scripts/agentic_workflow_guard.py check --changed-file-list /tmp/changed-files.txt
 
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
         with:
@@ -636,17 +500,180 @@ jobs:
           git fetch --depth=1 origin tag "$release_tag"
           uv run python .github/scripts/check_api_compatibility.py --against "$release_tag"
 
+      - run: uv build --all-packages --no-sources
+      - run: uv run python .github/scripts/check_http_dependencies.py
+      - run: ls -lh dist/
+      - run: uvx twine check --strict dist/*
+
+  # The tests of `.github/scripts` and the checks of the gh-aw workflows and their engine. They run apart
+  # from `quality` so that neither job is among the last that `check` waits for.
+  workflow-checks:
+    name: workflow checks
+    needs: classify
+    if: needs.classify.outputs.content_only != 'true'
+    # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    # `pull-requests: read` is for the lock-regeneration guard's PR file listing. Reading
+    # it works today on `contents: read` alone only because this repo is public; declaring
+    # it keeps the step working on a private fork or mirror.
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
+      - uses: $/.github/actions/setup-uv
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-suffix: all-extras
+          save-cache: false
+
+      - name: Install dependencies
+        run: uv sync --all-extras --all-packages --group lint
+
+      - name: Test GitHub agentic workflow policy
+        env:
+          UV_NO_SYNC: "1"
+        run: >-
+          uv run pytest -n logical
+          .github/scripts/test_pydantic_ai_runner.py
+          .github/scripts/test_workflow_agent.py
+          .github/scripts/test_review_lifecycle.py
+          .github/scripts/test_pre_agent_steps_tag_fetch.py
+          .github/scripts/test_check_api_compatibility.py
+          .github/scripts/test_issue_pr_attention_monitor.py
+          .github/scripts/test_latest_versions_canary_report.py
+          .github/scripts/test_community_demand.py
+          .github/scripts/test_triage_chain.py
+          .github/scripts/test_triage_telemetry.py
+          .github/scripts/test_feature_digest.py
+          .github/scripts/test_agentic_workflow_guard.py
+          .github/scripts/test_weekly_ce_audit.py
+          .github/scripts/test_agent_spend_report.py
+          .github/scripts/test_docs_navigation_workflow.py
+          .github/scripts/test_protect_github_dir.py
+          .github/scripts/test_pr_guard.py
+          .github/scripts/test_pr_guard_sweep.py
+          .github/scripts/test_lint_exemptions.py
+          .github/scripts/test_pr_gates.py
+          .github/scripts/test_pr_readiness.py
+          .github/scripts/test_review_threads.py
+          .github/scripts/test_douwebot_config_approval.py
+          .github/scripts/test_douwebot_usage_limit.py
+          .github/scripts/test_douwebot_opencode_run.py
+          .github/scripts/test_douwebot_opencode_result.py
+          .github/scripts/test_douwebot_secret_guard.py
+          .github/scripts/test_pr_review_checks.py
+          .github/scripts/test_run_pr_review_check.py
+          .github/scripts/test_publish_pr_review_checks.py
+          .github/scripts/test_sparse_checkout_imports.py
+          .github/scripts/test_review_areas.py
+          .github/scripts/test_gh_aw_opencode_detect.py
+          .github/scripts/test_size_label.py
+          .github/scripts/test_ci_content_classifier.py
+          .github/scripts/test_gh_aw_engine_pin_bump.py
+          .github/scripts/test_pax_web_bundle.py
+          .github/scripts/test_release_path_caches.py
+          .github/scripts/test_write_permission_caches.py
+          .github/scripts/test_shard_durations.py
+          .github/scripts/test_ci_duration.py
+          .github/scripts/test_pyright_trend.py
+          .github/scripts/test_ci_matrix.py
+          .github/scripts/test_harness_integration_paths.py
+          .github/scripts/test_uv_caches.py
+          scripts/test_gather_pydantic_ai_review_context.py
+
+      - name: Test threat detector telemetry
+        run: node --test .github/scripts/test_detector_telemetry.cjs .github/scripts/test_workflow_telemetry.cjs
+
+      # `uv run --script` in the smoke test below silently re-locks a stale runner lock, so
+      # it can't catch one. A change to the runner's dependencies, `pydantic_ai_slim`'s
+      # included, must refresh it.
+      - name: Check the gh-aw runner's script lock is up to date
+        run: >-
+          uv lock --script .github/scripts/pydantic-ai-runner --check
+          || { echo "::error file=.github/scripts/pydantic-ai-runner.lock::Stale gh-aw runner lock; run: uv lock --script .github/scripts/pydantic-ai-runner"; exit 1; }
+
+      # Runs the shim through the legacy `uv run --script` runner, which no workflow uses
+      # (#12796), with no argv, so it reaches the empty-prompt short-circuit without touching
+      # the network. This catches general shim breakage — a syntax error, a bad import, a
+      # module the runner lock doesn't carry. The runner installs this checkout's
+      # `pydantic-ai-slim` and harness, so a `pydantic_ai` symbol missing from the pinned
+      # engine runtime still imports here; "Import the gh-aw shim on the pinned engine
+      # runtime" at the end of this job catches that. The shim exits non-zero on an empty
+      # prompt, so the assertion is on its output, never its status: `|| true` holds
+      # whether or not the shell has `pipefail` (the default `run` shell here is
+      # `bash -e`, but `shell: bash` would add it).
+      - name: Smoke-test the gh-aw shim against the runner's own dependencies
+        run: |
+          uv run --script .github/scripts/pydantic-ai-runner 2>&1 | tee /tmp/shim-smoke.log || true
+          grep -q 'empty prompt' /tmp/shim-smoke.log
+
+      # Every check except lock freshness reads the tree alone, so run them on `main`
+      # too. Two independently-green PRs can still merge into a drifted `main` — the
+      # classic case being one that bumps the gh-aw compiler while another adds a lock
+      # at the old version — and without this the drift first surfaces as a red `workflow checks`
+      # on whichever contributor next opens a PR, about workflows they never touched.
+      #
+      # The fetch retries every 10 s for 2 minutes, so a runner that cannot resolve the host
+      # for about a minute still gets the file. A host that stays unreachable still fails the
+      # step, so the policy check never runs without the file.
+      - name: Fetch gh-aw compatibility policy
+        run: >-
+          curl --fail --silent --show-error --location
+          --retry 12 --retry-delay 10 --retry-max-time 120 --retry-all-errors
+          https://raw.githubusercontent.com/github/gh-aw/main/.github/aw/compat.json
+          --output /tmp/gh-aw-compat.json
+
+      - name: Check agentic workflow policy
+        env:
+          UV_NO_SYNC: "1"
+        run: >-
+          uv run python .github/scripts/agentic_workflow_guard.py check
+          --compatibility-file /tmp/gh-aw-compat.json
+
+      # Actions runs the `*.lock.yml`, never the `*.md`, so a source edited without
+      # its recompiled lock is a silent no-op. The checkout is shallow, so feed the
+      # guard the PR's file list rather than a `git diff` range.
+      - name: Check agentic workflow locks were regenerated
+        if: github.event_name == 'pull_request'
+        env:
+          UV_NO_SYNC: "1"
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # `gh pr view --json files` truncates at 100 files, which would silently hide an
+          # un-recompiled lock on a large PR. Paginate the REST endpoint instead — and since
+          # that endpoint itself hard-caps at 3,000 files, fail closed when the list comes
+          # back short rather than let the guard pass on an incomplete changeset.
+          total=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.changed_files')
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+            --jq '.[] | {filename, previous_filename, status} | tojson' > /tmp/pr-files.jsonl
+          # One JSON object per changed file, so this is the count to compare against.
+          retrieved=$(wc -l < /tmp/pr-files.jsonl | tr -d '[:space:]')
+          # A renamed file reports only its new path in `filename`; the old path lives in
+          # `previous_filename`. Without it, renaming a source away from its lock leaves the
+          # lock orphaned and runnable, and the guard never sees the old source as gone.
+          jq -r '.filename, (select(.status == "renamed") | .previous_filename)' \
+            /tmp/pr-files.jsonl > /tmp/changed-files.txt
+          if [ "$retrieved" -lt "$total" ]; then
+            echo "::error::Retrieved only $retrieved of $total changed files (the PR files API caps at 3000)." \
+              "Lock freshness cannot be verified for this PR, so failing closed rather than passing blind."
+            exit 1
+          fi
+          uv run python .github/scripts/agentic_workflow_guard.py check --changed-file-list /tmp/changed-files.txt
+
       # `src/pydantic_ai_harness/gh-aw/pydantic.md` is the engine definition gh-aw consumers compile
       # from the default branch, so nothing downstream re-checks it. `--published` refuses an
       # `engine.version` PyPI does not serve.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_version.py --published
       # The definition installs its runtime from `gh-aw/requirements.txt` at the blob id and sha256 it names.
       - run: uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py check
-
-      - run: uv build --all-packages --no-sources
-      - run: uv run python .github/scripts/check_http_dependencies.py
-      - run: ls -lh dist/
-      - run: uvx twine check --strict dist/*
 
       # The gh-aw workflows run the shim on the published engine runtime `shared/engine-refuseless.md`
       # pins, not on this checkout's packages. A shim that imports a `pydantic_ai` symbol missing
@@ -1307,8 +1334,8 @@ jobs:
 
       # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
       # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
-      # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
-      # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
+      # `quality`, `workflow-checks`, `docs-only`, `test-examples` and `test-harness-browser-use` restore
+      # it and never save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
       # job saves the key, and the cache holds this whole environment. The key includes the runner's
       # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
       - uses: $/.github/actions/setup-uv
@@ -3007,6 +3034,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
+  cancel-after-workflow-checks:
+    needs: workflow-checks
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.workflow-checks.result == 'failure' || needs.workflow-checks.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
   cancel-after-complexity:
     needs: complexity
     if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.complexity.result == 'failure' || needs.complexity.result == 'cancelled') }}
@@ -3202,6 +3236,7 @@ jobs:
     needs:
       - classify
       - quality
+      - workflow-checks
       - complexity
       - mypy
       - docs-assets
@@ -3247,10 +3282,10 @@ jobs:
             ${{
               needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
+              && 'quality,workflow-checks,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
               || needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed != 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
+              && 'quality,workflow-checks,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
               && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
