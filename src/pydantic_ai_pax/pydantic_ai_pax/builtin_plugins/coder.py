@@ -737,6 +737,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             models=models,
             include_self=True,
             agent_folders=settings.folders(home=Path.home()) or None,
+            # Pax asks you about each delegation to an untrusted folder's sub-agent, through its approval handling.
+            untrusted_agents='ask',
             task_control=TaskControl() if settings.task_control else None,
             workspace_resolver=review_workspace if settings.review_agent else None,
             shared_capabilities=shared,
