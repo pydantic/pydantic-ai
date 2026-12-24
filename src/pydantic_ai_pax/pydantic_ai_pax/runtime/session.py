@@ -1915,6 +1915,8 @@ class Session(Generic[DepsT, OutputT]):
     ) -> None:
         self.delegations: DelegationTasks | None = None
         self.model_cooldowns: ModelCooldowns | None = None
+        self.process_id = ''
+        """`PaxProcess.id` of the process this session runs in."""
         self.shell_jobs: ShellJobWatcher | None = None
         self.running_calls: Callable[[], RunningCalls | None] = lambda: None
         self.tool_reports: Callable[[], AbstractCapability[object]] = lambda: CombinedCapability([])
@@ -3386,7 +3388,7 @@ class Session(Generic[DepsT, OutputT]):
         # Before the workspace, so a sandbox plugin listed earlier still supplies it.
         capabilities[before_workspace:before_workspace] = [
             self.peer_input,
-            SessionNotices[DepsT](previous, self.model),
+            SessionNotices[DepsT](previous, self.model, self.process_id),
             ClampOversizedParts[DepsT](),
         ]
         if self.shell_jobs is not None:

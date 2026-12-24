@@ -4208,7 +4208,8 @@ moves Pax into its own directory (see below). The saved model name is shown for 
 
 Your next prompt in a session another Pax process last ran, as after `/update`, a
 crash, or `pax --resume`, tells the model that it now runs in a new process, so it
-checks work that was in progress. The note is saved in the conversation.
+checks work that was in progress. The note is saved in the conversation. `/reload`
+keeps the process, so it sends none.
 
 Resuming shows the restored conversation in the terminal: the last 10 prompts
 with their answers, reasoning, and tool calls, drawn the way they streamed.

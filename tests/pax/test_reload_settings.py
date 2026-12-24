@@ -16,7 +16,7 @@ import pytest
 from rich.console import Console
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai_codex import OpenAICodexProvider
@@ -29,6 +29,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.process import PaxProcess
+from pydantic_ai_pax.runtime.session_notices import PROCESS, NewProcessPart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
 from tests.pax.function_models import without_working_directory
@@ -193,6 +194,23 @@ async def test_reload_keeps_the_settings_a_caller_supplied(
     )
     [shell] = rebuilt
     assert _model(shell) == ('test', True)
+
+
+async def test_reload_is_not_told_as_a_new_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
+) -> None:
+    inputs(monkeypatch, ['one', '/reload', 'two', '/exit'])
+    await app.chat(
+        Agent(TestModel()),
+        deps=None,
+        console=Console(file=io.StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[],
+    )
+    [shell] = rebuilt
+    requests = [message for message in shell.session.messages if isinstance(message, ModelRequest)]
+    assert [(message.metadata or {})[PROCESS] for message in requests] == [shell.process.id] * 2
+    assert not any(isinstance(part, NewProcessPart) for message in requests for part in message.parts)
 
 
 async def test_reload_checks_project_permissions_against_the_saved_mode(

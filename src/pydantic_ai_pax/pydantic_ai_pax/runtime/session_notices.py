@@ -8,7 +8,7 @@ unrelated question without mentioning them. Not probed on Claude or Gemini.
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from uuid import uuid4
+from typing import Self
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import InstructionCapabilityPart, ModelMessage, OperatorSource, OperatorText
@@ -20,8 +20,6 @@ MODEL = 'pax_model'
 """Request metadata naming the session's model when it was sent, empty for the agent's own."""
 PROCESS = 'pax_process'
 """Request metadata identifying the Pax process that sent it."""
-PROCESS_ID = uuid4().hex
-"""This process. A PID won't do: `/update` keeps it."""
 
 NEW_PROCESS_NOTICE = (
     'This session now runs in a new Pax process, because it was restarted or resumed. Commands, background tasks and '
@@ -51,19 +49,23 @@ class SessionNotices(AbstractCapability[AgentDepsT]):
 
     previous: Sequence[ModelMessage]
     model: str | None
-    _told: bool = field(default=False, init=False, repr=False)
+    process_id: str
+    _told: bool = field(default=False, repr=False)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
         """Not spec-serializable: it holds the session's history."""
         return None
 
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
+        return replace(self, _told=False)
+
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if not self._told:
             self._told = True
-            for part in _notices(self.previous, base_model(self.model or '')):
+            for part in _notices(self.previous, base_model(self.model or ''), self.process_id):
                 ctx.enqueue(part)
         return request_context
 
@@ -72,7 +74,7 @@ class SessionNotices(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         # Not in `before_model_request`: core replaces the request a notice joins with a copy, without the marks.
         latest = ctx.messages[-1]
-        latest.metadata = {**(latest.metadata or {}), MODEL: base_model(self.model or ''), PROCESS: PROCESS_ID}
+        latest.metadata = {**(latest.metadata or {}), MODEL: base_model(self.model or ''), PROCESS: self.process_id}
         return request_context
 
 
@@ -95,7 +97,9 @@ def _latest_marks(messages: Sequence[ModelMessage]) -> dict[str, str] | None:
     )
 
 
-def _notices(previous: Sequence[ModelMessage], model: str) -> Iterator[ModelSwitchPart | NewProcessPart]:
+def _notices(
+    previous: Sequence[ModelMessage], model: str, process_id: str
+) -> Iterator[ModelSwitchPart | NewProcessPart]:
     marks = _latest_marks(previous)
     if marks is None:
         return
@@ -106,7 +110,7 @@ def _notices(previous: Sequence[ModelMessage], model: str) -> Iterator[ModelSwit
             f'Earlier replies in this conversation may have come from {before}.'
         )
         yield ModelSwitchPart(content=OperatorText(text), source=OperatorSource())
-    if marks[PROCESS] != PROCESS_ID:
+    if marks[PROCESS] != process_id:
         yield NewProcessPart(content=NEW_PROCESS_NOTICE, source=OperatorSource())
 
 

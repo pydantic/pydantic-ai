@@ -294,6 +294,7 @@ def _process(
     builtin_plugins: Sequence[PluginSettings],
     only_plugins: Collection[str] | None,
     launch_plugins: Sequence[str],
+    process_id: str | None,
 ) -> PaxProcess[DepsT]:
     """The process a session joins: `process`, else a new one over `store` with `builtin_plugins` and `launch_plugins`."""
     if process is not None and store is not None:
@@ -303,6 +304,7 @@ def _process(
         builtin_plugins=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in builtin_plugins),
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        process_id=process_id,
     )
 
 
@@ -464,6 +466,7 @@ def create_shell(
     launch_plugins: Sequence[str] = (),
     trust: WorkspaceTrust | None = None,
     agent_folder: Path | None = None,
+    process_id: str | None = None,
 ) -> 'SessionRuntime[DepsT, OutputT]':
     """Build one session's runtime, without attaching terminal input in headless mode.
 
@@ -477,6 +480,7 @@ def create_shell(
     `launch_plugins` with `load_plugins=False`.
     `kept_plugins` stay listed with `load_plugins=False` and never come from an unapproved project declaration.
     `trust` is whether you trust the session's directory; by default, what you decided before, else untrusted.
+    `process_id` is the `PaxProcess.id` a `/reload` keeps, when no `process` is given.
     """
     settings = (
         Settings.model_validate(settings.model_dump(exclude_unset=True))
@@ -489,6 +493,7 @@ def create_shell(
         builtin_plugins=builtin_plugins,
         only_plugins=only_plugins,
         launch_plugins=launch_plugins,
+        process_id=process_id,
     )
     _check_launch(launch_plugins, process=process, project=project, load_plugins=load_plugins, console=console)
     store, conversations = process.store, process.conversations
@@ -507,6 +512,7 @@ def create_shell(
     session.model = settings.model
     session.model_chosen = 'model' in settings.model_fields_set
     session.model_cooldowns = process.model_cooldowns
+    session.process_id = process.id
     session.tool_retries = settings.tool_retries
     session.instructions = settings.instructions
     session.interrupt_note = settings.interrupt_note
@@ -1738,6 +1744,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         child.model = model or self.session.model
         child.model_chosen = model is not None or self.session.model_chosen
+        child.process_id = self.session.process_id
         child.tool_retries = self.session.tool_retries
         child.instructions = self.session.instructions
         child.interrupt_note = self.session.interrupt_note

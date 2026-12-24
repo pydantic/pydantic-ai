@@ -14,8 +14,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
-from pydantic_ai_pax.runtime import session_notices
-from pydantic_ai_pax.runtime.session_notices import ModelSwitchPart, NewProcessPart, SessionNotices
+from pydantic_ai_pax.runtime.session_notices import NEW_PROCESS_NOTICE, ModelSwitchPart, NewProcessPart, SessionNotices
 
 A = 'anthropic:claude-opus-5-5'
 B = 'openai-codex:gpt-5.4'
@@ -43,6 +42,7 @@ class _Models:
 
     def __init__(self) -> None:
         self.failing = False
+        self.resolved: list[str] = []
         self.seen: list[list[ModelMessage]] = []
 
     async def _reply(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -52,6 +52,7 @@ class _Models:
         yield 'ok'
 
     def model(self, name: str = 'own') -> FunctionModel:
+        self.resolved.append(name)
         return FunctionModel(stream_function=self._reply, model_name=name)
 
     def session(
@@ -159,15 +160,19 @@ async def test_model_names(before: str | None, after: str, expected: list[str]) 
 
 
 async def test_a_one_turn_override_is_not_a_switch() -> None:
-    session = _Models().session()
+    models = _Models()
+    session = models.session()
+    models.resolved.clear()
     await session.prompt('one')
     await session.prompt('two', model=B)
     await session.prompt('three')
+    assert models.resolved == [A, B, A]
     assert _notices(session.messages) == []
 
 
+@pytest.mark.parametrize('model,switched', [(A, []), (B, [_switched(f'`{A}`', f'`{B}`')])])
 async def test_resuming_in_a_new_process_is_told_once(
-    store: SqliteSessionStore, monkeypatch: pytest.MonkeyPatch
+    store: SqliteSessionStore, model: str, switched: list[str]
 ) -> None:
     models = _Models()
     first = models.session(store)
@@ -176,12 +181,12 @@ async def test_resuming_in_a_new_process_is_told_once(
     await first.prompt('two')
     assert _notices(first.messages) == []
 
-    monkeypatch.setattr(session_notices, 'PROCESS_ID', 'restarted')
-    second = models.session(store, model=B)
+    second = models.session(store, model=model)
+    second.process_id = 'restarted'
     await second.resume(first.conversation_id)
     await second.prompt('three')
     await second.prompt('four')
-    expected = [_switched(f'`{A}`', f'`{B}`'), session_notices.NEW_PROCESS_NOTICE]
+    expected = [*switched, NEW_PROCESS_NOTICE]
     assert _notices(second.messages) == expected
     assert all(notice in models.sent() for notice in expected)
 
