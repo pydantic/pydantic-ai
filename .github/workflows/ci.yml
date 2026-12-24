@@ -1161,11 +1161,11 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=6
-            # 3.11 runs 12 shards and 3.14 runs 7; the other versions run 6. `fetch` skips a run that has
+            # 3.11 runs 14 shards, 3.12 and 3.14 run 7, and 3.13 and 3.15 run 6. `fetch` skips a run that has
             # not uploaded all of them (falling back to the newest completed successful contiguous run
             # with the largest total duration-artifact bytes during transitions).
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=12; fi
-            if [[ "$python" == 3.14 ]]; then all_extras_shards=7; fi
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=14; fi
+            if [[ "$python" == 3.12 || "$python" == 3.14 ]]; then all_extras_shards=7; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1203,9 +1203,9 @@ jobs:
   # `test` job's timeout budget with the three much lighter install shapes.
   # Each shard spends about 2 minutes on setup and collection before its tests run, so more shards cost
   # more runner time. The counts aim to keep every shard under 7 minutes, less than the slowest other
-  # jobs `coverage` waits for take: 3.11's legacy coverage tracer gets 12 shards, 3.14's sys.monitoring
-  # coverage gets 7 (also to keep peak memory below the 16 GB runner limit, #19821), and the
-  # coverage-free versions get 6.
+  # jobs `coverage` waits for take: 3.11's legacy coverage tracer gets 14 shards, 3.14's sys.monitoring
+  # coverage gets 7 (also to keep peak memory below the 16 GB runner limit, #19821), 3.12, whose shards
+  # take longer than the other coverage-free versions', gets 7, and 3.13 and 3.15 get 6.
   # A `pydantic-ai-harness`-only change runs just `tests/harness` and `tests/pax` here, using
   # 6 shards on 3.11 and 4 on every other version. Shard 1 also runs the tests in the
   # root of `tests/` that read the Harness source or its bundled skills, which such a change can
@@ -1214,8 +1214,8 @@ jobs:
   test-all-extras:
     name: >-
       test on ${{ matrix.python-version }} (all-extras, shard ${{ matrix.shard }}/${{
-        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 12)
-        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
+        matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 14)
+        || (matrix.python-version == '3.12' || matrix.python-version == '3.14') && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
         || (needs.classify.outputs.harness_only == 'true' && 4 || 6)
       }})
     needs: [classify, test-durations-baseline]
@@ -1230,7 +1230,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1, 2, 3, 4]' || '[1, 2, 3, 4, 5, 6]') }}
+        shard: ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[1, 2, 3, 4]' || '[1, 2, 3, 4, 5, 6, 7]') }}
         # 3.11 and 3.14 collect coverage and 3.13 enforces the per-test budget, so a pull request skips
         # 3.12, and 3.15 unless it changes only `pydantic-ai-harness`: the `test` job runs the newest
         # Python on a pull request, but not for that route, where this leg is the only 3.15
@@ -1239,13 +1239,18 @@ jobs:
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         include: >-
-          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 5}, {"python-version": "3.11", "shard": 6}]' || '[{"python-version": "3.11", "shard": 7}, {"python-version": "3.11", "shard": 8}, {"python-version": "3.11", "shard": 9}, {"python-version": "3.11", "shard": 10}, {"python-version": "3.11", "shard": 11}, {"python-version": "3.11", "shard": 12}, {"python-version": "3.14", "shard": 7}]') }}
+          ${{ fromJSON(needs.classify.outputs.harness_only == 'true' && '[{"python-version": "3.11", "shard": 5}, {"python-version": "3.11", "shard": 6}]' || '[{"python-version": "3.11", "shard": 8}, {"python-version": "3.11", "shard": 9}, {"python-version": "3.11", "shard": 10}, {"python-version": "3.11", "shard": 11}, {"python-version": "3.11", "shard": 12}, {"python-version": "3.11", "shard": 13}, {"python-version": "3.11", "shard": 14}]') }}
         exclude:
           - pull_request: "true"
             python-version: "3.12"
           - pull_request: "true"
             harness_only: "false"
             python-version: "3.15"
+          # 3.13 and 3.15 run 6 shards on the full route; `harness_only` has no shard 7.
+          - python-version: "3.13"
+            shard: 7
+          - python-version: "3.15"
+            shard: 7
     env:
       CI: true
       # Collect 3.14 for fast coverage and 3.11 for branches and extras unavailable on 3.14.
@@ -1255,8 +1260,8 @@ jobs:
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
       SPLITS: >-
-        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 12)
-        || matrix.python-version == '3.14' && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
+        ${{ matrix.python-version == '3.11' && (needs.classify.outputs.harness_only == 'true' && 6 || 14)
+        || (matrix.python-version == '3.12' || matrix.python-version == '3.14') && (needs.classify.outputs.harness_only == 'true' && 4 || 7)
         || (needs.classify.outputs.harness_only == 'true' && 4 || 6) }}
       TEST_PATHS: >-
         ${{ needs.classify.outputs.harness_only == 'true' && (matrix.shard == 1 && 'tests/harness tests/pax

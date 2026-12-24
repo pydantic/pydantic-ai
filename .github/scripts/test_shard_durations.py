@@ -25,9 +25,9 @@ CREATED_AT = '2026-10-09T12:00:00Z'
 CURRENT_RUN_PATH = f'repos/{REPO}/actions/runs/999'
 HISTORY_PATH = f'repos/{REPO}/actions/workflows/ci.yml/runs?branch=main&event=push&created=%3C{CREATED_AT}&per_page=100'
 BASELINES: list[tuple[str, int]] = [
-    ('3.11-all-extras', 12),
+    ('3.11-all-extras', 14),
     ('3.11-lowest-versions', 6),
-    ('3.12-all-extras', 6),
+    ('3.12-all-extras', 7),
     ('3.12-lowest-versions', 6),
     ('3.13-all-extras', 6),
     ('3.13-lowest-versions', 6),
