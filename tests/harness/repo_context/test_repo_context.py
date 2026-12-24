@@ -4539,6 +4539,29 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # The digest of the fourth's directory differs between machines.
         assert parts[3].key.startswith('repo_context:file_sha256:') and parts[3].key not in {p.key for p in parts[:3]}
 
+    async def test_extra_sources_sharing_a_label_in_one_directory_are_stated_apart(self, tmp_path: Path) -> None:
+        # Past the label's digest and the directory's, each further file with that label there is numbered.
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(working_dir=repo)), authority='none')
+        cap = RepoContext[object](
+            extra_sources=tuple(
+                ContextSource(_write(tmp_path / 'shared' / f'{name}.md', name.upper()), label='Team rules')
+                for name in ('one', 'two', 'three', 'four')
+            ),
+            nested_traversal=False,
+        )
+        result = await Agent(FunctionModel(stream_function=_done), capabilities=[cap]).run('go', workspace=workspace)
+        parts = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ContextFileState)
+        ]
+        assert [part.content for part in parts] == ['ONE', 'TWO', 'THREE', 'FOUR']
+        assert len({part.key for part in parts}) == 4
+
     async def test_inventory_lists_loaded_files(self, tmp_path: Path) -> None:
         global_file = _write(tmp_path / 'home' / '.claude' / 'CLAUDE.md', 'GLOBAL')
         repo = tmp_path / 'repo'

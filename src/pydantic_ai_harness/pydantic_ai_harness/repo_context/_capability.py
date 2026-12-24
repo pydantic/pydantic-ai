@@ -1332,16 +1332,21 @@ def _autoload_key(label: str, directory: str, *, taken: Collection[str]) -> str:
     """The `ContextFileState` key for the autoloaded file `label` names, such as `repo_context:file:../AGENTS.md`.
 
     A label no key can hold, such as `~/.claude/CLAUDE.md`, is keyed by a digest of it instead. A key already `taken` by
-    another file, as two extra sources from different directories can share a label, is keyed by a digest of the
-    label, or failing that of the file's directory and label, which no two files the walk-up loads share.
+    another file, as extra sources can share a label, is keyed by a digest of the label, or failing that of the file's
+    directory and label, numbered for each further file in that directory with that label, in the order the walk-up
+    loads them.
     """
     key = _AUTOLOAD_PREFIX + label
     if key not in taken and _is_state_key(key):
         return key
     key = _AUTOLOAD_DIGEST_PREFIX + hashlib.sha256(label.encode()).hexdigest()[:16]
-    if key not in taken:
-        return key
-    return _AUTOLOAD_DIGEST_PREFIX + hashlib.sha256(f'{directory}\n{label}'.encode()).hexdigest()[:16]
+    seed = f'{directory}\n{label}'
+    count = 0
+    while key in taken:
+        key = _AUTOLOAD_DIGEST_PREFIX + hashlib.sha256(seed.encode()).hexdigest()[:16]
+        count += 1
+        seed = f'{directory}\n{label}\n{count}'
+    return key
 
 
 def _is_state_key(key: str) -> bool:
