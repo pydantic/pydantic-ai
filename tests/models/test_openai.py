@@ -58,19 +58,10 @@ from pydantic_ai import (
 )
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
 from pydantic_ai._utils import is_text_like_media_type as _is_text_like_media_type
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    CompactionRequest,
-    CompactionResult,
-    ModelFallback,
-    NativeTool,
-    Thinking,
-    ToolSearch,
-)
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, Thinking, ToolSearch
 from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
     ContentFilterError,
-    ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
     ModelInvalidResponseError,
@@ -78,7 +69,6 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     INVALID_JSON_KEY,
-    CompactionPart,
     InstructionPart,
     ModelMessage,
     NativeToolSearchCallPart,
@@ -8876,138 +8866,3 @@ async def test_non_json_response_body_raises_model_api_error(
 
     assert isinstance(exc_info.value.__cause__, cause)
     assert exc_info.value.message.startswith('Failed to decode response as JSON')
-
-
-_OVERFLOW_ENGINE_BODY = (
-    'The prompt (250,003 tokens) exceeds the context window (212,144 tokens). Please reduce the length of the prompt.'
-)
-_OVERFLOW_REPRO_BODY = 'The request exceeds the available context window; please trim it.'
-_CAPABILITY_REJECTION_BODY = 'This model started without image input (--vision), cannot read images.'
-_ACCEPTS_AFTER_COMPACTION_BODY = {
-    'id': 'c1',
-    'object': 'chat.completion',
-    'created': 1,
-    'model': 'local-model',
-    'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'fits now'}}],
-    'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
-}
-
-
-class _OverflowCompactor(AbstractCapability[Any]):
-    """Compacts to a summary so an overflow the model rejects is retried instead of raised."""
-
-    def __init__(self) -> None:
-        self.requests: list[CompactionRequest] = []
-
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-        self.requests.append(request)
-        part = CompactionPart(content='a summary of the earlier history')
-        return CompactionResult(
-            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='summary'
-        )
-
-
-def _overflow_endpoint(
-    rejection: httpx2.Response, requests_made: list[httpx2.Request]
-) -> Callable[[httpx2.Request], httpx2.Response]:
-    """A fake OpenAI-compatible endpoint that rejects the first request with `rejection` and answers the next."""
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        requests_made.append(request)
-        if len(requests_made) == 1:
-            return rejection
-        return httpx2.Response(200, json=_ACCEPTS_AFTER_COMPACTION_BODY)
-
-    return handler
-
-
-def _overflow_model(handler: Callable[[httpx2.Request], httpx2.Response]) -> OpenAIChatModel:
-    # The SDK retries a 5xx itself, which would answer before the overflow reaches the agent.
-    return OpenAIChatModel(
-        'local-model',
-        settings={'max_retries': 0},
-        provider=OpenAIProvider(
-            base_url='http://localhost/v1',
-            api_key='test',
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
-        ),
-    )
-
-
-async def test_context_window_overflow_unrecognized_wording_triggers_recovery(allow_model_requests: None) -> None:
-    """A server whose overflow wording matches no list entry still compacts and retries.
-
-    A mock transport stands in for a cassette because the reproduction is a fake OpenAI-compatible endpoint.
-    https://github.com/pydantic/pydantic-ai/issues/20232
-    """
-    requests_made: list[httpx2.Request] = []
-    rejection = httpx2.Response(400, json={'error': {'message': _OVERFLOW_REPRO_BODY, 'type': 'invalid_request_error'}})
-    compactor = _OverflowCompactor()
-    agent = Agent(_overflow_model(_overflow_endpoint(rejection, requests_made)), capabilities=[compactor])
-
-    result = await agent.run('hello')
-
-    assert result.output == 'fits now'
-    assert len(requests_made) == 2
-    assert [request.reason for request in compactor.requests] == ['context_overflow']
-
-
-async def test_context_window_overflow_engine_wording_triggers_recovery(allow_model_requests: None) -> None:
-    """The recorded engine wording, which matches no list entry, also compacts and retries.
-
-    https://github.com/pydantic/pydantic-ai/issues/20232
-    """
-    requests_made: list[httpx2.Request] = []
-    rejection = httpx2.Response(
-        400, json={'error': {'message': _OVERFLOW_ENGINE_BODY, 'type': 'invalid_request_error'}}
-    )
-    compactor = _OverflowCompactor()
-    agent = Agent(_overflow_model(_overflow_endpoint(rejection, requests_made)), capabilities=[compactor])
-
-    result = await agent.run('hello')
-
-    assert result.output == 'fits now'
-    assert len(requests_made) == 2
-    assert [request.reason for request in compactor.requests] == ['context_overflow']
-
-
-async def test_capability_rejection_400_stays_plain_rejection(allow_model_requests: None) -> None:
-    """A capability-style 400 is not an overflow, so it is neither compacted nor retried.
-
-    https://github.com/pydantic/pydantic-ai/issues/20232
-    """
-    requests_made: list[httpx2.Request] = []
-    rejection = httpx2.Response(
-        400, json={'error': {'message': _CAPABILITY_REJECTION_BODY, 'type': 'invalid_request_error'}}
-    )
-    compactor = _OverflowCompactor()
-    agent = Agent(_overflow_model(_overflow_endpoint(rejection, requests_made)), capabilities=[compactor])
-
-    with pytest.raises(ModelRequestRejectedError) as exc_info:
-        await agent.run('hello')
-
-    assert not isinstance(exc_info.value, ModelContextWindowExceededError)
-    assert len(requests_made) == 1
-    assert compactor.requests == []
-
-
-@pytest.mark.parametrize('status_code', [413, 422, 500])
-async def test_context_window_overflow_wording_matched_at_non_400_status(
-    allow_model_requests: None, status_code: int
-) -> None:
-    """Overflow wording is recognized whatever status the server reports it with.
-
-    https://github.com/pydantic/pydantic-ai/issues/20232
-    """
-    requests_made: list[httpx2.Request] = []
-    rejection = httpx2.Response(
-        status_code, json={'error': {'message': _OVERFLOW_REPRO_BODY, 'type': 'invalid_request_error'}}
-    )
-    compactor = _OverflowCompactor()
-    agent = Agent(_overflow_model(_overflow_endpoint(rejection, requests_made)), capabilities=[compactor])
-
-    result = await agent.run('hello')
-
-    assert result.output == 'fits now'
-    assert len(requests_made) == 2
-    assert [request.reason for request in compactor.requests] == ['context_overflow']

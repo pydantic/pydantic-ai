@@ -1730,6 +1730,54 @@ CASES = [
         categories=_CONTEXT_WINDOW,
         attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
     ),
+    # Captured from a local OpenAI-compatible engine; see https://github.com/pydantic/pydantic-ai/issues/20232.
+    Case(
+        id='openai-compatible-context-window-exceeds',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'The prompt (250,003 tokens) exceeds the context window (212,144 tokens). '
+                    'Please reduce the length of the prompt.',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        id='openai-compatible-context-window-exceeds-live',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'request exceeds the context window: prompt (864058 tokens) leaves no room '
+                    'to answer in the context (212144); requests are never truncated',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
+    Case(
+        id='openai-compatible-capability-rejection-vision',
+        model=_openai,
+        handler=_json(
+            400,
+            {
+                'error': {
+                    'message': 'This model started without image input (--vision), cannot read images.',
+                    'type': 'invalid_request_error',
+                }
+            },
+        ),
+        categories=_REJECTED,
+        attrs={'status_code': 400, 'provider_error_code': None, 'provider_error_type': 'invalid_request_error'},
+    ),
     Case(
         id='openai-unavailable',
         model=_openai,
