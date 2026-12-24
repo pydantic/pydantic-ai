@@ -5,7 +5,6 @@ import re
 import sqlite3
 import threading
 import time
-import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -251,7 +250,7 @@ class TestSignIn:
 
     async def test_the_link_is_shown_when_no_browser_opens(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def no_browser(url: str) -> bool:
-            raise webbrowser.Error('could not locate runnable browser')
+            return False
 
         monkeypatch.setattr('pydantic_ai_pax.logfire_oauth.open_browser', no_browser)
         logfire = Logfire()

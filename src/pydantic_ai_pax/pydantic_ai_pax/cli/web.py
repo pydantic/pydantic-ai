@@ -216,7 +216,8 @@ async def _serve_web(
                     ) as notice:
                         await shell.loader.load_all()
                         if _loaded_web(shell.loader) is None:
-                            await shell.loader.load(WEB, reason='startup')
+                            with shell.loader.starting():
+                                await shell.loader.load(WEB, reason='startup')
                         web = _loaded_web(shell.loader)
                         assert web is not None, 'a failed load raises'
                         # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.

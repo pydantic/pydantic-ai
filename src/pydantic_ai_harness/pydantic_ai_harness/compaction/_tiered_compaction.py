@@ -24,6 +24,7 @@ from pydantic_ai_harness.compaction._shared import (
     record_span_attributes,
     validate_token_trigger,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 _logger = logging.getLogger(__name__)
 _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escalating', default=False)
@@ -31,7 +32,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 
 @reject_trigger_fields('max_messages', 'max_tokens', 'max_fraction')
 @dataclass
-class TieredCompaction(AbstractCapability[AgentDepsT]):
+class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     When compaction is requested, it runs each tier's `compact_history` in order, re-measuring the
@@ -117,6 +118,11 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     def __post_init__(self) -> None:
         if not self.tiers:
             raise ValueError('tiers must not be empty.')
+        if any(not isinstance(tier, AbstractCapability) for tier in self.tiers):
+            raise TypeError(
+                '`TieredCompaction.tiers` must contain `AbstractCapability` instances. '
+                'Construct `TieredCompaction` in Python and pass it via `capabilities=` to `Agent.from_spec`.'
+            )
         if self.target_tokens is None and self.target_fraction is None:
             raise ValueError('One of target_tokens or target_fraction must be set.')
         validate_token_trigger(

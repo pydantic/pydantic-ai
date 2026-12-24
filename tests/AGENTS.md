@@ -14,13 +14,15 @@ VCR + public-API tests are the default. We test through the public API the way a
 
 Unit tests still earn their place — for internal behavior that is definitory and worth pinning against drift. That includes behavior you can't reach or reliably trigger through the public API (pre-request guards, defensive branches no real model produces), but also behavior a VCR test wouldn't actually protect: our cassette matchers aren't always sensitive to the request body, so a changed internal payload can still match an existing recording and pass green — a unit test asserting the internal shape directly is what catches that regression. Each unit test should still say why it isn't (or can't be) a VCR test.
 
+When a fix targets behavior of an SDK version other than the version pinned in `uv.lock`, test through the production call site instead of only testing a private helper. Simulate the target SDK behavior at the SDK boundary when CI runs on the locked version, so removing or disconnecting the production call site fails the test.
+
 Recording cassettes needs provider API keys and isn't trivial, so contributors routinely under-test the real behavior — writing the VCR test a contributor couldn't is core maintainer work.
 
 Recorded cassettes also double as a suite-wide prompt-cache prefix regression net. The cache-prefix invariant checks that consecutive requests extend the same serialized provider-cache prefix; tests that deliberately move it through compaction, dynamic tool disclosure, or history rewriting must use `@pytest.mark.moves_cache_prefix(reason=...)` on the test.
 
 `tests/test_history_append_only.py` (core) and `tests/harness/test_history_append_only.py` (Harness) check the same invariant without cassettes, over every capability the packages ship. A new capability is picked up automatically; give it a `CASES` entry in `tests/capability_cases.py` (core) or `tests/harness/capability_cases.py` (Harness) (a `build` if it can't be built with its defaults, or `Unbuildable(reason)` if it can't run offline), and, in `tests/harness/test_history_append_only.py`, a `SCENARIOS` entry if it keeps state the conversation should change. If it contributes a toolset or a tool hook, its case also needs `calls` that run its tools offline, or an exemption with its reason: [Capability Conformance](../agent_docs/capability-conformance.md) lists what each area requires. A prefix move that is a bug goes in `KNOWN`, linked to the issue or PR that fixes it; a move that is documented behavior (compaction, a request-only tail) goes in `ALLOWED`, which pins how far it may move.
 
-Tests without a cassette get the same check from `fail_function_model_prefix_violations` in `tests/conftest.py`: every request a `FunctionModel` or `TestModel` receives is rendered offline as the body `AnthropicModel` would send, and compared with the previous request of its run, or, for a run's first request, with the latest shorter request that starts with the same message. A test whose conversation moves the prefix on purpose (it changes the tools or instructions between steps, compacts or rewrites history, drops a request-scoped prompt, rewinds a fallback continuation) uses `@pytest.mark.moves_cache_prefix(reason=...)`, preferably with one of the shared reasons in `tests/function_model_prefix.py`. A move the framework shouldn't make is a bug, the counterpart of a `KNOWN` entry above: fix it rather than mark the test, or, when the fix belongs in its own PR, mark it with a reason that links the issue tracking the fix.
+Tests without a cassette get the same check from `fail_function_model_prefix_violations` in `tests/conftest.py`: every request a `FunctionModel` or `TestModel` receives is rendered offline as the body `AnthropicModel` would send, and compared with the previous request of its run, or, for a run's first request, with the latest shorter request that starts with the same message. A test whose conversation moves the prefix on purpose (it changes the tools or instructions between steps, compacts or rewrites history, drops a request-scoped prompt, rewinds a fallback continuation) uses `@pytest.mark.moves_cache_prefix(reason=...)`, preferably with one of the shared reasons in `tests/function_model_prefix.py`. A move the framework shouldn't make is a bug, the counterpart of a `KNOWN` entry above: fix it rather than mark the test, or, when the fix belongs in its own PR, mark it with a reason that links the issue tracking the fix. Setting `FUNCTION_MODEL_PREFIX_CHECK=false` turns `fail_function_model_prefix_violations` off; CI sets it on the Python 3.11 `all-extras` shards (where the legacy coverage tracer magnifies its per-test cost) and on all `lowest-versions` legs, while the Python 3.12–3.15 locked `all-extras` legs, the standard `test` legs, and local test runs keep it enabled.
 
 ## Test File Structure
 
@@ -147,12 +149,16 @@ For detailed workflows see `.claude/skills/testing-skill/SKILL.md`.
 
 Every cassette must be recorded by its own test. A cassette at `tests/<dir>/cassettes/<file_stem>/<test>.yaml` comes from a `--record-mode=rewrite` run of `<test>` in `tests/<dir>/<file_stem>.py`. Never copy a cassette from another test, and never edit its requests or responses by hand: replay would then test the code against an exchange no provider produced. To replay one recording in several tests, name it with `@pytest.mark.vcr('<name>.yaml')` and say why in the docstring.
 
-### Realtime WebSocket cassettes
+### Realtime WebSocket and LiveKit cassettes
 
 Realtime cassettes live in `tests/realtime/cassettes/<module>/<test>.yaml`. Record them with
 `uv run --env-file .env pytest --record-mode=rewrite <test>`; normal test runs replay them offline.
-Unlike HTTP cassettes, they contain raw WebSocket frames, with secrets scrubbed and audio payloads
-truncated. The testing skill's `parse_cassette.py` is HTTP-only and does not apply to these cassettes.
+Unlike HTTP cassettes, WebSocket cassettes (`tests/realtime/ws_cassettes.py`) contain raw WebSocket
+frames, and Fish Audio LiveKit transport cassettes (`tests/realtime/livekit_cassettes.py`, stored in
+`<module>_and_http` alongside the test's HTTP cassette and identified by a top-level `local_identity:`
+key) contain recorded `_LiveKitTransport` events and outbound sends, both with secrets scrubbed and
+audio payloads truncated. The testing skill's `parse_cassette.py` is HTTP-only and does not apply to
+these cassettes.
 
 ### Asserting what goes out on the wire
 
@@ -325,6 +331,10 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
   - An object in a cycle that's still referenced when its test ends, such as one a module-scoped fixture holds, is collected after the last test if it's dropped later. It's reported on stderr as `Leaked by a test, and dropped after it ended`, without failing anything or naming a test. Until then it keeps whatever it holds, so close resources explicitly in higher-scoped fixtures.
   - A leak finalized in an `xfail` test's teardown is reported as `xfail`, not as an error.
 
+## Restarting from any point
+
+`tests/restart_replay.py` checks the [message history invariant](../pydantic_ai_slim/pydantic_ai/AGENTS.md#message-history-invariant-restart-from-any-point) for what a restart rebuilds from `message_history`; state kept beside the history in a `ConversationStore` isn't covered yet. To check it, add a `Scenario` for the feature to `SCENARIOS` in `tests/test_restart_replay.py`, or call `assert_restart_reproduces_every_request` from the feature's own tests. It restarts a fresh agent from every boundary of a reference conversation and checks each restart sends the request the original run sent there; its module docstring lists the cut points. A scenario that fails on main is a strict `xfail` linked to the issue tracking the fix.
+
 ## Property tests
 
 `tests/history_strategies.py` draws message histories with Hypothesis. `tests/history_invariants.py` holds the checkers: plain functions that return a stable code for each violation. `tests/test_history_properties.py` runs the properties, and `tests/test_history_invariants.py` holds the falsifiers.
@@ -333,7 +343,7 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
 - When a property fails on main for an input in the drawn domain, record it as a known finding: add a `KNOWN_FINDINGS` entry in `tests/test_history_properties.py` that names the `Damage` drawing the input, a hand-built reproducer for each provider it fails on, and, in `tracked_by`, the URL of the GitHub issue tracking it. Open the issue first. The entry leaves the damage out of that property on those providers and pins each reproducer as a strict expected failure. If no `Damage` draws the input alone, add one that does.
 - Never mark a property test as an expected failure: it would then stop checking every other input.
 - Narrow the strategy only to leave out an input that providers and users never produce, or one whose shape needs its own strategy. List each narrowing with its reason in the `tests/history_strategies.py` module docstring.
-- Hypothesis settings are module-local; there is no suite-wide profile. `tests/test_history_properties.py` gives each property its `PROPERTY_SETTINGS`, a derandomized batch of 50 examples, so a run is reproducible and fits the per-test budget. Hunt for new failures with `HISTORY_PROPERTY_EXAMPLES=1000 uv run pytest tests/test_history_properties.py`, which draws 1000 randomized examples per test.
+- Hypothesis settings are module-local; there is no suite-wide profile. `tests/test_history_properties.py` gives each property its `PROPERTY_SETTINGS`, a derandomized batch of 50 examples, so a run is reproducible, and `PROPERTY_COST`, which exempts the properties from the per-test budget, since their cost is the batch they draw. Hunt for new failures with `HISTORY_PROPERTY_EXAMPLES=1000 uv run pytest tests/test_history_properties.py`, which draws 1000 randomized examples per test.
 
 ## Proving a refactor keeps stream events, requests, UI output, realtime behavior, tool plumbing, run event streams, run results, spans and durable execution
 

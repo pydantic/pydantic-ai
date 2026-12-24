@@ -5,7 +5,17 @@ from __future__ import annotations
 import keyword
 import re
 import warnings
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Container,
+    Coroutine,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -19,7 +29,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai._tool_execution import NestedCallContent
+from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
@@ -33,7 +43,6 @@ from pydantic_ai.messages import (
     ToolReturn,
     ToolReturnContent,
     ToolReturnPart,
-    UserContent,
     _rebuild_recorded_file,  # pyright: ignore[reportPrivateUsage]
     _recording_files,  # pyright: ignore[reportPrivateUsage]
 )
@@ -94,7 +103,6 @@ from pydantic_ai_harness._monty_exec import (
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
 from pydantic_ai_harness._mount_guard import requires_read_only_mounts
-from pydantic_ai_harness._warn import renamed_selector
 from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NAME, RunCodeArgs
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
@@ -137,6 +145,7 @@ _SANDBOX_LIMIT_MARKERS = {
 
 _DURABLE_TURNS_PATCH = 'pydantic_ai_harness.code_mode.durable_turns'
 _ASYNC_SEQUENTIAL_PATCH = 'pydantic_ai_harness.code_mode.async_sequential_tools'
+_TOOL_AS_VALUE_PATCH = 'pydantic_ai_harness.code_mode.tool_as_value'
 
 
 def _downgrade_mount(mount: MountDir) -> MountDir:
@@ -904,6 +913,9 @@ class _RunCodeTool(ToolsetTool[AgentDepsT]):
     inline_names: frozenset[str] = frozenset()
     """The sandbox functions rendered as `def` and resolved inline: output functions, and `sequential` tools in a durable run recorded before they were `async def`."""
 
+    value_names: frozenset[str] = frozenset()
+    """The session tools a lookup may bind as callable values; empty when the run predates the gate."""
+
 
 @dataclass
 class RunCodeExecution:
@@ -923,8 +935,8 @@ class RunCodeExecution:
     nested_returns: dict[str, ToolReturnPart] = field(default_factory=dict[str, ToolReturnPart])
     # Nested `ToolReturn.content` never enters the sandbox; it reaches the model on the `run_code` return.
     # Each call reserves its slot when it starts, so concurrent calls keep call order, as core does.
-    user_content: dict[str, tuple[str | None, str | list[UserContent]]] = field(
-        default_factory=dict[str, tuple[str | None, str | list[UserContent]]]
+    user_content: dict[str, tuple[NestedCallSegment, ...] | None] = field(
+        default_factory=dict[str, tuple[NestedCallSegment, ...] | None]
     )
     # Each nested call's error, by call ID in the order the calls settled. Monty hands back only an
     # uncaught error's text, so this is how the feed tells that a `ToolFailed` escaped the snippet.
@@ -993,7 +1005,7 @@ class RunCodeExecution:
             )
         self.call_count += 1
         tool_call_id = f'{self.parent_tool_call_id}__{self.call_count}'
-        self.user_content[tool_call_id] = (None, [])
+        self.user_content[tool_call_id] = None
         return tool_call_id
 
     def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
@@ -1030,7 +1042,10 @@ class RunCodeExecution:
 
         return ToolReturn(
             return_value=return_value,
-            content=NestedCallContent([segment for segment in self.user_content.values() if segment[1]]) or None,
+            content=NestedCallContent(
+                [segment for segments in self.user_content.values() for segment in segments or ()]
+            )
+            or None,
             metadata={
                 'code_mode': True,
                 'tool_calls': self.nested_calls,
@@ -1288,9 +1303,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     )
     """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`."""
 
-    tool_selector: ToolSelector[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
-    """Deprecated: renamed to `tools`."""
-
     dynamic_catalog: bool = False
     """Move the sandboxed-tool catalog out of `run_code.description` and into instructions.
 
@@ -1299,7 +1311,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     When `True`, the description keeps only the static base prose and the catalog is
     surfaced as a dynamic [`InstructionPart`][pydantic_ai.messages.InstructionPart] via
     [`get_instructions`][pydantic_ai_harness.code_mode.CodeModeToolset.get_instructions],
-    with the id `toolset:code_mode:catalog` and `on_change='append'`, so a change to it is
+    with the id `toolset:code_mode:catalog` (or `toolset:<id>:catalog` when `capability` is a
+    `CodeMode` with another `id`) and `on_change='append'`, so a change to it is
     appended to the conversation instead of rewriting the instructions. Deferred tools the
     selector sandboxes are then kept off the wire until they're revealed, and from then on are
     callable only inside `run_code`, so a discovery doesn't change the request's tools either.
@@ -1324,7 +1337,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     """The run's `CodeMode` instance, when this toolset was built by one.
 
     `run_code` is attributed to it the way a capability's own toolset tools are, so capability
-    events emitted from inside the sandbox dispatch carry the right owner.
+    events emitted from inside the sandbox dispatch carry the right owner. Its `id`, when set, also
+    keys the catalog block (see [`id`][pydantic_ai_harness.code_mode.CodeModeToolset.id]).
     """
 
     speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, kw_only=True, repr=False)
@@ -1354,10 +1368,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
     _host_modules_note: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_selector = (
-            renamed_selector('CodeModeToolset', 'tool_selector', self.tool_selector, self.tools),
-            None,
-        )
         modules = self.external_modules or {}
         check_external_modules(modules)
         self._module_functions = module_functions(modules)
@@ -1365,8 +1375,15 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
     @property
     def id(self) -> str | None:
-        """`'code_mode'` with `dynamic_catalog`, which qualifies the catalog block into `toolset:code_mode:catalog`, else `None`."""
-        return _CODE_MODE_TOOLSET_ID if self.dynamic_catalog else None
+        """The id that qualifies the catalog block with `dynamic_catalog`, else `None`.
+
+        `'code_mode'`, so the block is `toolset:code_mode:catalog`, unless `capability` has an `id` of its
+        own, as a second `CodeMode` on the agent needs: then that `id`, so the two catalogs don't collide.
+        """
+        if not self.dynamic_catalog:
+            return None
+        capability_id = None if self.capability is None else self.capability.id
+        return capability_id or _CODE_MODE_TOOLSET_ID
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
         """Return a fresh toolset instance with isolated REPL state for this agent run."""
@@ -1429,7 +1446,9 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             return None
         tool = tool_manager.tools.get(RUN_CODE_TOOL_NAME)
         if tool is None:
-            return None  # pragma: no cover - `CodeMode` always contributes `run_code`
+            # A wrapper outside `CodeMode`, like a prefix, renamed `run_code`. The stream watchers only act on
+            # calls named `run_code`, so there's nothing for them to do.
+            return None
         return tool.toolset if isinstance(tool.toolset, cls) else None
 
     async def _functions_revealed_by(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> dict[str, str]:
@@ -1467,7 +1486,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """Surface the tool catalog as a dynamic instruction when `dynamic_catalog` is set.
 
         The catalog is stashed by `get_tools` earlier in the same step. It's named `'catalog'`,
-        which this toolset's id qualifies into `toolset:code_mode:catalog`, and uses
+        which this toolset's id qualifies into `toolset:code_mode:catalog` by default, and uses
         `on_change='append'`, so a discovery appends the updated catalog to the message history
         instead of rewriting the instructions. It's returned even while empty, which renders as
         nothing, so the run's first instructions already hold it and the first function to appear
@@ -1513,6 +1532,10 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
 
         output_names = self._add_output_functions(ctx, callable_defs) if self.allow_final_output else {}
         inline_names = set(output_names)
+        # Output functions are submitted, not called as tools, so only session tools bind as values.
+        value_names: frozenset[str] = (
+            frozenset(callable_defs) - frozenset(output_names) if await self._binds_tool_values(ctx) else frozenset()
+        )
         sequential = {name for name, tool_def in callable_defs.items() if tool_def.sequential}
         if sequential and not await self._renders_sequential_async(ctx):
             inline_names |= sequential
@@ -1573,7 +1596,8 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 metadata={'code_arg_name': 'code', 'code_arg_language': 'python'},
                 sequential=True,
                 tool_kind=RUN_CODE_KIND,
-                capability_id=self._capability_id(ctx),
+                # The framework runs a capability's wrapper toolset as the capability's own code.
+                capability_id=None if self.capability is None else ctx.attributed_capability_id,
                 ui_visibility=strictest_ui_visibility(callable_defs.values()),
             ),
             max_retries=self.max_retries,
@@ -1583,6 +1607,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             wrapped_tools=wrapped_tools,
             output_names=output_names,
             inline_names=frozenset(inline_names),
+            value_names=value_names,
         )
         return result
 
@@ -1598,6 +1623,19 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if run_state.async_sequential is None:
             run_state.async_sequential = await replay_patched(ctx, _ASYNC_SEQUENTIAL_PATCH)
         return run_state.async_sequential
+
+    async def _binds_tool_values(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether a tool name used as a value binds, which a durable run recorded before that keeps undefined.
+
+        Asked at the first `get_tools`, before the first model request can suspend the run, and fixed from
+        then on: a replayed run that recorded the `NameError` for such a snippet finds its recorded retry.
+        """
+        run_state = self._run_state
+        if run_state is None:
+            return True
+        if run_state.binds_tool_values is None:
+            run_state.binds_tool_values = await replay_patched(ctx, _TOOL_AS_VALUE_PATCH)
+        return run_state.binds_tool_values
 
     @staticmethod
     def _add_output_functions(ctx: RunContext[AgentDepsT], callable_defs: dict[str, ToolDefinition]) -> dict[str, str]:
@@ -1700,12 +1738,6 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         """
         return None if ctx.durability.active else self._repl
 
-    def _capability_id(self, ctx: RunContext[AgentDepsT]) -> str | None:
-        """The id `capability` is registered under this run, so `run_code` is attributed to it."""
-        if self.capability is None:
-            return None
-        return next((run_id for run_id, cap in ctx.capabilities.items() if cap is self.capability), None)
-
     def _turn_operation(self, ctx: RunContext[AgentDepsT]) -> Callable[[TurnRequest], Awaitable[MontyTurn]] | None:
         """`CodeMode`'s `monty_turn` operation for this run, or `None` when it isn't bound.
 
@@ -1794,6 +1826,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         type_check_stubs: str | None,
         limits: ResourceLimits,
         blocks_thread_wakeups: bool,
+        value_names: Collection[str],
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
         read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
@@ -1807,6 +1840,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 _resolve_resource_limits(self.resource_limits),
                 read_only_mounts=read_only_mounts,
                 escaped=in_durable_task_orchestration(),
+                value_names=value_names,
             )
             return partial(feed.start, code, type_check_stubs), None
         type_check = type_check_stubs is not None
@@ -1964,6 +1998,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
             MontyExecutor,
             dispatch=partial(self._dispatch_tool_call, ctx, execution, tool_manager, tool),
             valid_names=callable_defs,
+            value_names=tool.value_names,
             sequential_names=sequential_tools,
             inline_names=set(tool.inline_names),
             global_sequential=global_sequential,
@@ -1985,6 +2020,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
                 type_check_stubs=type_check_stubs if type_check else None,
                 limits=limits,
                 blocks_thread_wakeups=blocks_thread_wakeups,
+                value_names=tool.value_names,
             )
             return await self._feed(executor(portal=portal), start, run_state, execution, fresh_repl=fresh_repl)
 

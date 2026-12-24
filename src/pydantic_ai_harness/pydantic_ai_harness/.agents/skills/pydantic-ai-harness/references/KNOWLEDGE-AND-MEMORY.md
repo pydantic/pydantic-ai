@@ -26,16 +26,17 @@ relative `directory`), `FileSystem` on the agent and `inject_memory=True` (the d
 (`unless_tool_kind=READ_FILE_KIND`, fixed for the run) and an instruction block named `directory`
 (`on_change='append'`, present and empty from the first request until a file reader is on the run; its text
 counts against `max_tokens`) gives the scope's directory, e.g. `.agent-memory/main/`. The guidance names no reader, so it stays static. By default a bounded excerpt of `MEMORY.md` plus the list
-of other files is recorded in message history as a delimited user-role `<memory>` part, with the
-user's prompt on a run's first request, and only when memory changed since the latest snapshot in
-history (after the latest compaction boundary). History stays append-only: earlier snapshots are kept,
-a later one for the same memory supersedes them, and a
-change made during a run (including `write_memory`) reaches the model with the next user prompt,
-not after tool results (the exception: re-enqueuing the run's own snapshot when compaction drops
-it mid tool loop; harness strategies keep it as pinned content, provider-native compaction drops it). It is only added before the model's first response in a run, so a deferred `Memory`
-loaded mid-run waits for the next prompt. Snapshots are `MemorySnapshotPart`s (a `DataCapabilityPart` from
-`pydantic_ai_harness.memory`, `<memory>` frame, `scope_hash` and `memory_id` fields); find them by type. List
-compaction before `Memory`.
+of other files is stated as keyed state: a `MemoryState` (a `StatePart` from `pydantic_ai_harness.memory`, in a
+`<pyai:data kind="memory.state" key="...">` frame) keyed by the capability's `id` (`memory` by default; an `id` no
+state key can hold is keyed `memory:sha256:<digest>`), never by the scope. `Memory` loads it once per run, on its
+first request, from `get_state`; Pydantic AI records it before the user's prompt only when it differs from what the
+model last received (as a diff when shorter), and states it again in full after any compaction, provider-native
+included. Read the current one with `MemoryState.current(messages, key)`. A change made during a run (including
+`write_memory`) reaches the model on the next run with a prompt, not after tool results (the exception: the
+restatement after a compaction mid tool loop goes at the end of that request). A run resuming without a prompt
+(deferred approval, suspended response) or a deferred `Memory` loaded mid-run loads nothing, so changed memory waits
+for the next prompt. With `inject_memory=False` the history's latest statement stays current. `MemorySnapshotPart`
+is deprecated: earlier releases' snapshots still load, and the first run after them states memory once more.
 
 ```python
 from pydantic_ai import Agent
@@ -259,9 +260,15 @@ To search a whole history without loading it, pass a `SearchableHistorySource`: 
 `search(query, *, conversation_id, run_id, limit, context_lines)` returns `HistoryMatch`es from your
 own index, best first. For a `SqliteStepStore`, use the shipped `SqliteIndexedHistorySource(store)`
 (FTS5, same database file); it raises `UserError` for a store subclass, `connection=`, an external
-`media_store`, or SQLite without FTS5. A source you write must enforce `conversation_id` and `run_id` itself, and
+`media_store`, or SQLite without FTS5. Its `search` also takes `conversation_ids=[...]` in place of
+`conversation_id`, to search several conversations without losing history a fork shares with one left out (passing
+both raises `UserError`). On a large existing database the first search indexes every stale run and can take many
+minutes, so build the index in the background first (see the docs' Indexed search section). A source you write must
+enforce `conversation_id` and `run_id` itself, and
 a non-default `max_scanned_messages`, `bm25_k1` or `bm25_b` raises `UserError` with it. The gotchas below about
-scanning, ranking and tokenizing apply to a `HistorySource`.
+scanning, ranking and tokenizing apply to a `HistorySource`. With `scope='all'` and a
+`SqliteIndexedHistorySource` whose store has no `max_snapshots_per_run`, the instructions also tell the model not to copy events, decisions or one-off details into
+memory, since search can find them; `Memory` then holds lasting facts and preferences.
 
 Gotchas:
 - `scope` defaults to `'conversation'`. A step store has no per-run store resolver or
@@ -425,6 +432,10 @@ Gotchas:
   telling it to check `list_skills` at the start of a task. The tools re-read only the skills the run started
   with; skips warn once, at run start. With `read_files=True`, `read_skill_file` reads a listed skill's files
   without a `load_capability` first, also as tool output; an `'operator'` skill must still be loaded.
+  A skill at `'user'` authority (e.g. `LocalWorkspace(..., authority='user')`) is additionally listed in the
+  conversation, and `load_skill` adds its body after its result instead of returning it: framed data on the user
+  channel attributed to the user's `SKILL.md`, never in instructions or tool definitions. Compaction keeps the
+  latest body of each loaded skill (`compaction_survival` keyed by skill name).
 - Instructions that are not `SKILL.md` packages in a directory go in a core deferred
   `Capability(id=..., description=..., instructions=..., defer_loading=True)` instead: ones defined
   in Python, files in a custom format

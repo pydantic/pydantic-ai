@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any, NoReturn
 
 import pytest
@@ -17,6 +17,7 @@ from typing_extensions import TypeVar
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._context_size import mark_context_window
 from pydantic_ai.capabilities import AbstractCapability, Capability, CompactionRequest, CompactionResult, Hooks
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
@@ -33,11 +34,12 @@ from pydantic_ai.messages import (
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import AbstractModel, Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -56,8 +58,8 @@ from pydantic_ai_harness.compaction import (
     estimate_token_count,
     resolve_context_window,
 )
-from pydantic_ai_harness.compaction._shared import resolve_token_trigger
 from pydantic_ai_harness.compaction._summary import SUMMARY_METADATA_KEY, SUMMARY_TIME_METADATA_KEY
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 from ._compact import CompactPastMessages, compacted
 
@@ -79,6 +81,10 @@ class _FakeModel:
 
     model_id: str = 'anthropic:claude-sonnet-4-6'
     context_window: int | None = None
+
+    @property
+    def model_name(self) -> str:
+        return self.model_id.rpartition(':')[2]
 
 
 def _ctx(model: Any = None, *, emitted: list[ContextUsageMeasuredEvent] | None = None) -> Any:
@@ -315,6 +321,71 @@ class TestReportContextUsageInARun:
 
         assert monitor.has_on_event
         assert [reading.used_tokens for reading in seen] == snapshot([1215, 215])
+
+    async def test_recovery_after_a_tool_unit_measures_the_same_readings(self):
+        """A recovery replays the journaled tool call, and the monitor measures each compaction as the first run did.
+
+        `before_model_request` keeps the request's parameters in run state for the reading after the compaction, which
+        counts the schema of the tool the first response revealed from them. The worker crashes on the request after
+        the tool calls, once a compaction ran for it, and the recovered run, taking the first response and the tool call
+        from the journal, reports what a run that never crashed reports.
+        """
+        tool_runs: list[str] = []
+
+        async def readings(journal: dict[tuple[str, int], object], *, crash: bool) -> list[int]:
+            hooks, seen = _usage_hooks()
+            workspace = Capability[None](id='workspace', description='Workspace tools.', defer_loading=True)
+
+            @workspace.tool_plain(description='x' * 1_000)
+            def read_workspace(path: str) -> str:
+                return path  # pragma: no cover - only the schema matters
+
+            async def stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                    yield {
+                        0: DeltaToolCall(name='load_capability', json_args='{"id": "workspace"}', tool_call_id='l1'),
+                        1: DeltaToolCall(name='look', json_args='{}', tool_call_id='look-1'),
+                    }
+                    return
+                if crash:
+                    raise RuntimeError('worker crashed')
+                yield 'done'
+
+            agent = Agent(
+                FunctionModel(stream_function=stream),
+                name='report_context_usage_journal',
+                deps_type=type(None),
+                capabilities=[
+                    workspace,
+                    CompactPastMessages(4),
+                    SlidingWindowCompaction(keep_messages=2),
+                    ReportContextUsage(context_window=20_000, measure_after_compaction=True),
+                    hooks,
+                    JournalDurability(journal),
+                ],
+            )
+
+            @agent.tool_plain
+            def look() -> str:
+                tool_runs.append('look')
+                return 'seen'
+
+            await agent.run('go', message_history=_history(2))
+            return [reading.used_tokens for reading in seen]
+
+        uninterrupted = await readings({}, crash=False)
+        # The last reading measures the compacted history with the revealed schema counted.
+        assert uninterrupted == snapshot([449, 258, 358, 468])
+        assert tool_runs == ['look']
+
+        journal: dict[tuple[str, int], object] = {}
+        with pytest.raises(RuntimeError, match='worker crashed'):
+            await readings(journal, crash=True)
+        assert tool_runs == ['look', 'look']
+
+        assert await readings(journal, crash=False) == uninterrupted
+        # The tool call came from the journal.
+        assert tool_runs == ['look', 'look']
 
 
 class TestRequestModelIsTheOneResolved:
@@ -580,6 +651,46 @@ class TestLimitWarnerFraction:
         await capability.before_model_request(ctx, request_context)
 
         assert 'Context window:' in ctx.enqueued[-1].content
+
+    async def test_a_recorded_window_wins_over_the_models(self, monkeypatch: pytest.MonkeyPatch):
+        """The window the history recorded for the request's model is read first, as `CompactionThreshold` reads it.
+
+        A durable replay then warns as the recorded run did, even when the model now reports another window.
+
+        Not a VCR test: the window is chosen from metadata on the recorded history before any provider exchange, and a
+        recorded request can't give a model a registry window that differs from the one its history recorded.
+        """
+        _fixed_window(monkeypatch, 10_000_000)
+        capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
+        model = _FakeModel()
+        history = _history(6)
+        response = history[-1]
+        assert isinstance(response, ModelResponse)
+        mark_context_window(response, model.model_name, 1_000)
+        request_context = _request_context([*history, ModelRequest(parts=[UserPromptPart('next')])], model)
+
+        ctx = _ctx()
+        await capability.before_model_request(ctx, request_context)
+
+        assert 'Context window:' in ctx.enqueued[-1].content, 'the resolved 10M window would have stayed quiet'
+
+    async def test_a_window_recorded_for_another_model_is_ignored(self, monkeypatch: pytest.MonkeyPatch):
+        """Only a window recorded for the request's model counts; one recorded for another model is skipped.
+
+        Not a VCR test: the window is chosen from metadata on the recorded history before any provider exchange.
+        """
+        _fixed_window(monkeypatch, 10_000_000)
+        capability: WarnNearLimits[None] = WarnNearLimits(max_context_fraction=0.1, warning_threshold=0.5)
+        history = _history(6)
+        response = history[-1]
+        assert isinstance(response, ModelResponse)
+        mark_context_window(response, 'another-model', 1_000)
+        request_context = _request_context([*history, ModelRequest(parts=[UserPromptPart('next')])])
+
+        ctx = _ctx()
+        await capability.before_model_request(ctx, request_context)
+
+        assert ctx.enqueued == []
 
     async def test_stays_quiet_below_the_threshold(self, monkeypatch: pytest.MonkeyPatch):
         _fixed_window(monkeypatch, 10_000_000)
@@ -1074,32 +1185,6 @@ class TestSummarizerMustWriteText:
                 content='Summary.', metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()}
             )
         ]
-
-
-class _FakeRealtimeModel(AbstractModel):
-    """A realtime model: an `AbstractModel` that is deliberately not a request-response `Model`."""
-
-    @property
-    def model_name(self) -> str:
-        return 'gpt-4o-realtime-preview'
-
-    @property
-    def system(self) -> str:
-        return 'openai'
-
-
-class TestRealtimeModel:
-    """A realtime session never compacts (its history can't change mid-run), so these are type-level guards."""
-
-    def test_a_realtime_model_resolves_to_no_trigger(self):
-        model = _FakeRealtimeModel()
-        assert model.model_id == 'openai:gpt-4o-realtime-preview'
-        assert resolve_token_trigger(None, 0.5, model) is None
-        assert resolve_token_trigger(1_000, None, model) is None
-
-    def test_a_request_response_model_still_resolves(self):
-        assert resolve_token_trigger(1_000, None, TestModel()) == 1_000
-        assert resolve_token_trigger(None, None, TestModel()) is None
 
 
 class _RealtimeModel(AbstractModel):

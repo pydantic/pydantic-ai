@@ -109,7 +109,7 @@ _FRAMING = ImportedFraming(
         '{subject} was imported from {source}. Up to the note at its end, it ran in '
         "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
         'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
-        "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
+        "Codex's, and its sub-agents' final answers appear as sub-agent task reports."
     ),
     closing=(
         'The conversation above was imported from Codex, and continues here in Pax, a different harness. The '
@@ -202,7 +202,7 @@ def messages(path: Path) -> list[ModelMessage]:
     listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
     closing = _FRAMING.closing + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        f'before it answered; the accompanying `<{listing.rendering.tag}>` lists them.'
+        'before it answered; the accompanying list of imported sub-agents names them.'
         if listing
         else ''
     )

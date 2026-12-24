@@ -12,17 +12,19 @@ import math
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import anyio
 from opentelemetry import context as otel_context
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, AgentRunResult, Choices, RunContext, StructuredContent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai_harness._inherited_settings import inherited_run_settings
 from pydantic_ai_harness._models import host_instrumentation, is_request_response_model
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness._usage import has_request_room, limits_before_parent_request, run_with_count_tokens_fallback
 from pydantic_ai_harness.cdp_browser._client import CLOSED_ERRORS, CDPClient, CDPError, CDPSession
@@ -46,6 +48,7 @@ from pydantic_ai_harness.cdp_browser._driver_actions import (
     TypeAction,
     build_choices,
     describe_element,
+    element_name,
     extract_probabilities,
     format_report,
     page_fingerprint,
@@ -103,6 +106,15 @@ class _StepFailed(Exception):
         super().__init__(detail)
         self.summary = summary
         self.detail = detail
+
+
+class _StandaloneCDPBrowser(AbstractCapability[Any]):
+    """Stands in as the capability a directly registered toolset's drive span is recorded for, as no capability contributed it."""
+
+    telemetry_namespace = 'cdp_browser'
+
+
+_STANDALONE_CDP_BROWSER = _StandaloneCDPBrowser()
 
 
 class PageDriver:
@@ -368,7 +380,8 @@ class PageDriver:
         await self._click_point(hit.x, hit.y)
 
     async def _pick_action(self, snapshot: Snapshot) -> tuple[Step | DoneAction | StuckAction, str | None]:
-        descriptions, actions = build_choices(snapshot)
+        descriptions, elements, actions = build_choices(snapshot)
+        # The choices name elements by number only; what the page says about them is in the framed page state.
         choice_type = Choices(descriptions, name='browser_action', description='Pick the next browser action.')
         agent: Agent[None, str] = Agent(
             self.config.model,
@@ -379,12 +392,13 @@ class PageDriver:
             model_settings=self._settings_for(self.config.model),
         )
         agent.instrument = self._instrument
-        state = StructuredContent(
-            value={
+        state = _page_state(
+            {
                 'goal': self.goal,
                 'url': snapshot.url,
                 'title': snapshot.title,
                 'text': snapshot.text,
+                'elements': elements,
                 'history': self._history[-10:],
             }
         )
@@ -398,7 +412,7 @@ class PageDriver:
         )
         tiebreak_model = self._tiebreak_model()
         if candidates and tiebreak_model is not None and has_request_room(self.ctx):
-            tiebroken = await self._tiebreak(tiebreak_model, snapshot, descriptions, candidates)
+            tiebroken = await self._tiebreak(tiebreak_model, snapshot, descriptions, elements, actions, candidates)
             if tiebroken in actions:
                 return actions[tiebroken], 'tiebreak'
         return actions[picked], None
@@ -408,9 +422,12 @@ class PageDriver:
         model: DriverModel,
         snapshot: Snapshot,
         descriptions: dict[str, str],
+        elements: dict[str, str],
+        actions: dict[str, Step | DoneAction | StuckAction],
         candidates: list[str],
     ) -> str | None:
         narrowed = {key: descriptions[key] for key in candidates}
+        named = {element_name(actions[key]) for key in candidates}
         choice_type = Choices(narrowed, name='browser_action', description='Pick the best action.')
         agent: Agent[None, str] = Agent(
             model,
@@ -427,6 +444,7 @@ class PageDriver:
                 'url': snapshot.url,
                 'title': snapshot.title,
                 'text': snapshot.text[:4000],
+                'elements': {name: details for name, details in elements.items() if name in named},
                 'history': self._history[-10:],
                 'options': narrowed,
             }
@@ -568,19 +586,19 @@ class PageDriver:
         """
         # The configured limit is a ceiling: the model can ask for fewer steps, never more.
         limit = self.config.max_steps if max_steps is None else min(max_steps, self.config.max_steps)
-        with self.ctx.tracer.start_as_current_span('cdp_browser.drive') as span:
+        with recording_ctx(self.ctx, _STANDALONE_CDP_BROWSER).instrumentation.open_span(
+            'cdp_browser.drive',
+            attributes={'pydantic_ai.cdp_browser.drive.max_steps': limit},
+            content={'pydantic_ai.cdp_browser.drive.goal': self.goal},
+        ) as span:
             self._trace_context = otel_context.get_current()
             status, report = await self._drive(url, limit)
-            if span.is_recording():
-                span.set_attributes(
-                    {
-                        'cdp_browser.drive.status': status,
-                        'cdp_browser.drive.steps': len(self._history),
-                        'cdp_browser.drive.max_steps': limit,
-                    }
-                )
-                if self.ctx.trace_include_content:
-                    span.set_attribute('cdp_browser.drive.goal', self.goal)
+            span.set_attributes(
+                {
+                    'pydantic_ai.cdp_browser.drive.status': status,
+                    'pydantic_ai.cdp_browser.drive.steps': len(self._history),
+                }
+            )
         return report
 
     async def _drive(self, url: str | None, limit: int) -> tuple[ReportStatus, str]:

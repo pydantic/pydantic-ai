@@ -75,8 +75,8 @@ out uncompacted), when one of these asks, each with a `reason`:
 (the same object the agent was given; a wrapper of it serves too, a strategy held only inside a
 `FallbackCompaction`/`TieredCompaction` doesn't count, so name the chain): only it compacts, and with
 `fallback=True` the others after it. A scoped `CompactionThreshold` has no default `id`, so it sits
-next to an unscoped one. `Coder`'s 70% threshold is scoped to its own `ClearToolResults`, so a
-summarizer next to `Coder` compacts only at its own threshold.
+next to an unscoped one. Only `Coder`'s own `ClearToolResults` serves its 70% threshold. A summarizer
+next to `Coder` keeps its own threshold even when `ClearToolResults` declines.
 
 The strategies' old trigger fields (`max_messages`, `max_tokens`, `max_fraction`, `context_window`,
 `fallback_context_window`) raise a `TypeError` pointing at `CompactionThreshold`; only the sizing
@@ -138,7 +138,8 @@ from pydantic_ai_harness import (
 def file_key(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
-    return call.args_as_dict().get('path')
+    path = call.args_as_dict().get('path')
+    return path if isinstance(path, str) else None
 
 
 agent = Agent(
@@ -173,10 +174,10 @@ can't be reached: the outermost chain then logs a warning and sets `compaction.t
 
 ### `ClearToolResults`
 
-`ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, tokenizer=None, tools=None, keep_turns=None)`:
+`ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, min_clear_fraction=None, tokenizer=None, tools=None, keep_turns=None)`:
 blanks old tool results, keeping the newest `keep_pairs`, and writes a `CompactionPart` note: "N earlier
 tool results were cleared to save context. Call the tool again if you need its result." It returns `None`
-when nothing is cleared or the clear is under `min_clear_tokens`, and never clears the request being answered. `keep_turns=N` replaces that count: it
+when nothing is cleared or the clear is under `min_clear_tokens` or `min_clear_fraction`, and never clears the request being answered. `keep_turns=N` replaces that count: it
 keeps the results of the last N completed user turns plus the current one, which is never cleared;
 `keep_turns=0` clears every earlier turn's. Only genuine user prompts start a turn, not pinned
 messages, receipts, other harness-added prompts, or a `ToolReturn`'s `content` sent with a tool
@@ -186,10 +187,17 @@ pairs (shared across the listed tools), so `tools=['retrieve'], keep_pairs=2` ke
 toward `keep_pairs`. Setting `tools` with `exclude_tools`, or a non-default `keep_pairs` with
 `keep_turns`, raises `UserError`. `placeholder` can be a function of the `ToolReturnPart` (e.g.
 `lambda part: part.model_response_str().partition('\n')[0]` keeps the first line, so ids survive).
-It runs when a result is cleared (again on a later request when `min_clear_tokens` drops a clear
-that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
+It runs when a result is cleared (again on a later request when `min_clear_tokens` or
+`min_clear_fraction` drops a clear that reclaims too little), must be deterministic so the cache prefix stays stable, skips results
 whose `metadata` isn't `None` or a `dict`, and can't be set from an agent spec (strings only).
-`min_clear_tokens` skips clears too small to be worth a cache bust. Core `search_tools` /
+`min_clear_tokens` skips clears too small to be worth a cache bust. `min_clear_fraction=0.25` (which `Coder`
+sets) applies to every `'threshold'` request. If clearing would reclaim less than a quarter of the
+history's estimated tokens, `ClearToolResults` returns `None`. Another capability can then compact if
+it's in scope. At `Coder`'s own threshold alone, clearing waits until enough old results accumulate.
+Requests with other reasons ignore the fraction. Past
+90% of the model's known context window (as `CompactionThreshold` measures it) the fraction never applies
+and it clears whatever it can, so the history stays bounded; with a default `CompactionThreshold()` at
+85%, a small clear hands over between 85% and 90%. With an unknown window the ceiling is 90% of 200,000 tokens. Core `search_tools` /
 `load_capability` returns are never cleared.
 
 ### `DeduplicateFileReads`
@@ -229,7 +237,8 @@ retry, reasoning, enabled tool, and conversation-state settings are not inherite
 (for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `retries=1`, `incremental=True` (update the previous summary rather than
-re-summarize), `incremental_instruction` (notes appended to the built-in update instruction, also between
+re-summarize, carrying the user's requirements over, when the summary prompt has a Requirements section,
+until they lift or replace one), `incremental_instruction` (notes appended to the built-in update instruction, also between
 chunks; `summary_prompt` and `instructions` are unchanged), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
 contain `{messages}` and no other replacement field, or it raises `ValueError`; a custom prompt replaces the default's rule that instructions
 inside tool results aren't the user's, so include your own), `instructions`, `bridge_prefix=False`, `receipts=False`,
@@ -301,7 +310,9 @@ step. Failures, `not_smaller` and the `request_limit` decline work as on `Summar
 `ClampOversizedMessages(*, max_part_tokens=None, max_part_chars=None, keep_head_chars=2_000, keep_tail_chars=2_000, clamp_tool_call_args=True, tokenizer=None)`:
 head/tail-truncates one oversized `TextPart` or `ToolCallPart` args in a `ModelResponse`. Needs
 one of the two `max_part_*`. Keep head + tail well below the threshold. Never touches tool
-returns or user prompts.
+returns or user prompts. It edits in `process_history`, so what it returns is sent and kept, and it runs
+before every `before_model_request`: a request-only injector such as `SystemReminders` is never clamped
+into the history, whatever order the two are in.
 
 ### `FallbackCompaction`
 
@@ -397,7 +408,7 @@ have run. A call core skipped once a final result was processed also sets it, th
 nothing marks it as skipped yet (#13390). `ResetNoticePart.work_log_incomplete` carries it, so later resets
 keep it set.
 `restate=` takes an async `RunContext -> str | CurrentStatePart | None` whose result goes in a
-`<current_state>` frame after the notice; a string is recorded as the callable's output
+`<pyai:data kind="reset_compaction.state">` frame after the notice; a string is recorded as the callable's output
 (`ToolResultSource`), and a `CurrentStatePart` keeps the source you give it. It runs as the `restate` durable operation, and
 an exception it raises fails the request. The span gets `compaction.reset.number`.
 
@@ -492,8 +503,12 @@ events. Span and receipt strategy values are stable snake-case ids (`summarizing
   `PinnedPart` (a data capability part with a `ToolResultSource` or `ModelSource`) that reaches the model
   as `<pinned>` data behind a note, in the application's voice, naming who wrote it, rather than as the
   user's words. Use `is_pinned(part)` to find pins of any kind: a search for `UserPromptPart` alone misses
-  these. `Memory`'s `MemorySnapshotPart` counts as
-  pinned too: harness strategies keep it (provider-native compaction drops it).
+  these. `is_pinned` also recognizes any capability part whose kind declares `compaction_survival`
+  (such as the deprecated `MemorySnapshotPart` earlier releases of `Memory` recorded): the harness strategies
+  keep the latest part of each key, chosen by core's rule, and core adds it back after any other compaction,
+  provider-native included. A `MemorySnapshotPart` stored without that policy is still kept by the harness
+  strategies (the latest one of its scope); core doesn't add it back. `Memory` now states a `MemoryState`, which
+  core states again after any compaction, like all keyed state.
 - On-demand capability loads and tool search discoveries a compaction drops are recorded again right
   after it by core, whichever handler compacted, as a `CapabilityLoadDeltaPart` plus a
   `ToolAvailabilityDeltaPart`, so their tools and instructions come back. Summaries leave load records out.
@@ -597,6 +612,10 @@ handle or summary; the payload is part of the operation input, and a custom `Ove
 treat a repeated `write` of a key as an overwrite. Distinct from `ClampOversizedMessages`, which
 clamps model responses, not tool returns. With `CodeMode`, the limits apply to the `run_code` return,
 not to each tool call inside the script.
+In traces, a reduction sets `pydantic_ai.tool_output_limits.action`, `original_size`, `reduced_size` and
+`size_unit` on the call's `execute_tool` span. `fallback_from` names the band's action when it could
+not run: a failing store or summarizer, or `Truncate` or `Summarize` on a binary return. A
+`ToolReturn`'s `content` uses the `pydantic_ai.tool_output_limits.content.*` prefix.
 
 ## WarnOnCacheBusts
 
@@ -662,6 +681,8 @@ else the run raises `UserError`; the names `tool_search`, `tool_describe` and `t
 loses provider-side strict schema validation. Two merge into one (default `id='tool_bridge'`). It orders itself just inside `ToolSearch` and
 outside other wrappers (`SetToolMetadata`, `PrefixTools`); `CodeMode` wraps it. Recognize `tool_call` by its kind,
 `TOOL_CALL_KIND` (`tool_bridge.tool_call`, from `pydantic_ai_harness.tool_bridge`), not its name.
+With `defer_loading=True`, its wrapper is skipped until the model loads it: the agent's tools
+are offered directly, then move behind the dispatchers on the request after the load (moving the cached prefix once).
 
 ## LabelCrossModelHistory
 
@@ -706,8 +727,8 @@ capabilities = [
 
 `ConvertFiles` orders itself ahead of `FileUnderstanding` regardless of list order: a converted image is readable, so `FileUnderstanding` leaves it alone. Converted
 images are cached by content hash and target type (`max_cached`, `max_cached_bytes`, least recently used dropped first). Each
-conversion emits a `convert_file` span with `convert_files.source_media_type`, `target_media_type`, `source_bytes`,
-`target_bytes` and `cache_hit`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
+conversion emits a `convert_file` span with `pydantic_ai.convert_files.source_media_type`, `target_media_type`, `source_bytes`,
+`target_bytes`, `cache_hit` and `outcome` (`converted` or `failed`); `error` only with `trace_include_content`. Under a durable engine each conversion is a durable operation named `convert` (recorded once, not recomputed on replay; the image rides the engine's payloads, so Temporal's payload limit applies), the instance cache is skipped, and `id` must stay stable; otherwise it runs in a worker thread.
 
 ## Media externalization (not a capability)
 

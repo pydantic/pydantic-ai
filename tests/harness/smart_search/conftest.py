@@ -75,9 +75,19 @@ def write_repo(root: Path) -> Path:
     return root
 
 
+_QUERY_FRAME = re.compile(r'<tool_result name="query">(?P<query>.*?)</tool_result>\n', re.DOTALL)
+
+
+def split_state(state: str) -> tuple[str, str]:
+    """The query and the framed snippet of a judge's state, which carries the query's frame first."""
+    match = _QUERY_FRAME.match(state)
+    assert match is not None, state
+    return match['query'], state[match.end() :]
+
+
 @dataclass(init=False)
 class FakeJev(DecisionModel[None]):
-    """Answers P(yes)=`hit` when `needle` is in the state, else `miss`."""
+    """Answers P(yes)=`hit` when `needle` is in the snippet it is shown, else `miss`."""
 
     needle: str
     hit: float
@@ -99,17 +109,17 @@ class FakeJev(DecisionModel[None]):
 
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         self.requests.append(request)
-        p = self.hit if self.needle in str(request.state) else self.miss
+        p = self.hit if self.needle in split_state(str(request.state))[1] else self.miss
         answers: dict[str, DecisionAnswer] = {name: NoulAnswer(noul=p) for name in request.questions}
         return DecisionResponse(answers=answers, model_name=self.model_name)
 
 
 def language_judge(needle: str) -> FunctionModel:
-    """A plain language model judge: fills `Relevance` as structured output."""
+    """A plain language model judge: fills `Relevance` as structured output, rating the snippet by `needle`."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         prompt = next(part.content for part in messages[-1].parts if isinstance(part, UserPromptPart))
-        score = 0.9 if needle in str(prompt) else 0.1
+        score = 0.9 if needle in split_state(str(prompt))[1] else 0.1
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'entity': score, 'operation': score})])
 
     return FunctionModel(respond)
@@ -141,7 +151,7 @@ def judged(model: FakeJev) -> list[Judged]:
     """Every snippet `model` judged, in file and line order."""
     out: list[Judged] = []
     for request in model.requests:
-        match = _FRAME.fullmatch(str(request.state))
+        match = _FRAME.fullmatch(split_state(str(request.state))[1])
         assert match is not None, request.state
         symbol = html.unescape(match['symbol']) if match['symbol'] is not None else None
         out.append(Judged(html.unescape(match['path']), int(match['line']), int(match['end']), symbol, match['text']))
@@ -245,7 +255,7 @@ def indexed(capfire: CaptureLogfire, instrument_all_agents: None) -> Callable[[]
 
     def read() -> list[int | None]:
         return [
-            span['attributes'].get('smart_search.indexed_files')
+            span['attributes'].get('pydantic_ai.smart_search.indexed_files')
             for span in capfire.exporter.exported_spans_as_dict()
             if span['name'] == 'smart search'
         ]

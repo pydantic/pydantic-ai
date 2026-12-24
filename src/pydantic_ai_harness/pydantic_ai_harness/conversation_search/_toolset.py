@@ -13,13 +13,18 @@ from __future__ import annotations
 import json
 import math
 import warnings
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
+import anyio
 from pydantic_core import ErrorDetails
 
 from pydantic_ai import RunContext
+from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai._state_parts import drop_rewritten_state, may_hold_state
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -29,22 +34,26 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
+    ModelResponsePart,
     ModelSettingsDeltaPart,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
+    UnknownCapabilityPart,
     UserPromptPart,
     error_details_ta,
 )
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
+from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip_window, tokenize
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
+from pydantic_ai_harness.compaction._shared import HARNESS_HISTORY_NOTE, describe_harness_data
 from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.conversation_search._source import (
     HistoryMatches,
@@ -54,6 +63,7 @@ from pydantic_ai_harness.conversation_search._source import (
     inherited_count,
     part_hashes,
 )
+from pydantic_ai_harness.step_persistence import RunRecord
 
 _DESCRIPTION_INTRO = """\
 Search persisted conversation history: earlier turns of this conversation \
@@ -107,6 +117,16 @@ its full transcript.
     + _DESCRIPTION_WHEN
 )
 
+_RECALLED_ENTRY = register_tag('recalled_entry')
+"""The tag of each part of a matched excerpt, as `render_history_as_data` renders it."""
+
+_RESULTS_NOTE = (
+    '\n\nEach result is a line saying where it came from, with the positions of its messages in their run when '
+    "known, then the matched messages as one `recalled_entry` element per part. A part's `step` only orders the "
+    f'parts within that result; it is not a position in the run. {HARNESS_HISTORY_NOTE}'
+)
+"""How to read a result, which every description ends with."""
+
 _CONVERSATION_SCOPE_NOTE = (
     '\n\nThis search covers only the current conversation; runs belonging to other '
     'conversations in the same store are not reachable.'
@@ -137,8 +157,19 @@ _EXCERPT_CHARS = 500
 _SHORT_EXCERPT_CHARS = 200
 """Display cap for system text and tool-call arguments."""
 
+_SHORT_EXCERPT_ROLES = ('system', 'tool_call')
+"""The roles of the elements cut to `_SHORT_EXCERPT_CHARS`."""
+
 _ECHOED_QUERY_CHARS = 200
 """How much of the query the result header repeats back."""
+
+SEARCH_DEADLINE_SECONDS = 60.0
+"""How long one search may run before it stops and the tool result says so.
+
+Over a `HistorySource`, a search loads every in-scope run's snapshots before it scores the newest
+`max_scanned_messages`, so a long conversation in a large store can take minutes. The deadline is
+checked at each await, so a store read already in progress finishes first.
+"""
 
 DEFAULT_MAX_SCANNED_MESSAGES = 2_000
 """How many of the newest indexed messages one search scores by default.
@@ -171,26 +202,22 @@ def _retry_text(content: list[ErrorDetails] | str) -> str:
     Serialized with core's `error_details_ta`, without `ctx`, like the errors of a retried
     `ToolReturnPart` (which core also strips of an `input` repeated across root-level errors).
     `RetryFeedbackPart.model_response()` would also add the fence and the line that says the
-    application is speaking, which do not help a search. The excerpt is clipped like the rest.
+    application is speaking, which do not help a search.
     """
     if isinstance(content, str):
         return content
     return error_details_ta.dump_json(content, exclude={'__all__': {'ctx'}}).decode()
 
 
-def _format_request_part(part: ModelRequestPart, *, terms: frozenset[str] | None) -> str | None:
-    """Render one request part to a searchable line, or `None` for non-content parts."""
+def _format_request_part(part: ModelRequestPart) -> str | None:
+    """Render one request part to a line of index text, or `None` for non-content parts."""
     match part:
         case UserPromptPart():
-            return f'User: {clip(" ".join(user_prompt_texts(part)), _EXCERPT_CHARS, terms)}'
+            return f'User: {" ".join(user_prompt_texts(part))}'
         case SystemPromptPart():
-            # Defensive for sources that do not filter compaction artifacts;
-            # `SnapshotHistorySource` already excludes them from the corpus.
-            if part.content.startswith(SUMMARY_PREFIX):
-                return '[Compaction summary]'
-            return f'System: {clip(part.content, _SHORT_EXCERPT_CHARS, terms)}'
+            return _format_system_prompt(part)
         case InstructionDeltaPart():
-            return f'System: {clip(part.render(), _SHORT_EXCERPT_CHARS, terms)}'
+            return f'System: {part.render()}'
         case ToolReturnPart():
             if part.outcome == 'retried':
                 # A retried call reads as a retry rather than a return: why a run changed course is what
@@ -198,30 +225,30 @@ def _format_request_part(part: ModelRequestPart, *, terms: frozenset[str] | None
                 # errors the way the model was shown them, unwrapped because the `{"error": ...}` envelope
                 # is a wire detail; `str(part.content)` would put a Python repr in the index.
                 retry = part.model_response_str(wrap_if_error=False)
-                return f'Retry [{part.tool_name}]: {clip(retry, _EXCERPT_CHARS, terms)}'
+                return f'Retry [{part.tool_name}]: {retry}'
             # `tool_return_text` names each file instead of spelling out its bytes.
-            return f'Tool [{part.tool_name}]: {clip(tool_return_text(part), _EXCERPT_CHARS, terms)}'
+            return f'Tool [{part.tool_name}]: {tool_return_text(part)}'
         case RetryFeedbackPart():
             # The same feedback for a response that answered no particular call. No tool name: it is
             # never bound to a call.
-            return f'Retry: {clip(_retry_text(part.content), _EXCERPT_CHARS, terms)}'
+            return f'Retry: {_retry_text(part.content)}'
         # TODO(v3): remove RetryPromptPart
         case RetryPromptPart():  # pyright: ignore[reportDeprecated]
             # The part the two above replaced. A stored history loads as one of them, but code that
             # builds one by hand and passes it as `message_history` still puts an instance here, and
             # this reads the history before the model translates it.
-            return f'Retry [{part.tool_name}]: {clip(_retry_text(part.content), _EXCERPT_CHARS, terms)}'
+            return f'Retry [{part.tool_name}]: {_retry_text(part.content)}'
         case CompactionPart():
             # An application's own summary is conversation content; `SummarizingCompaction`'s are dropped upstream.
-            return f'Summary: {clip(part.content, _EXCERPT_CHARS, terms)}' if part.content else None
+            return f'Summary: {part.content}' if part.content else None
         case SpeechPart():
             # A realtime user turn: index the spoken transcript so speech is searchable, not the
             # raw audio. `transcript` is optional, so an audio-only part contributes no text.
             if not part.transcript:
                 return None
-            return f'Speech [{part.speaker}]: {clip(part.transcript, _EXCERPT_CHARS, terms)}'
+            return f'Speech [{part.speaker}]: {part.transcript}'
         case CapabilityPart():
-            return _format_capability_part(part, terms=terms)
+            return _format_capability_part(part)
         # Tool-list, capability, instruction and effort bookkeeping rather than conversation. Listed explicitly so the
         # fallback below stays a real runtime branch.
         case (
@@ -240,7 +267,22 @@ def _format_request_part(part: ModelRequestPart, *, terms: frozenset[str] | None
             return None
 
 
-def _format_capability_part(part: CapabilityPart, *, terms: frozenset[str] | None) -> str | None:
+def _format_system_prompt(part: SystemPromptPart) -> str | None:
+    """A system prompt's line of index text, or `None` for a request-scoped one.
+
+    A request-scoped prompt applied to its own request only, so it isn't conversation, and the excerpt leaves it out:
+    indexing it would rank a message on text its excerpt never shows.
+    """
+    # Defensive for sources that do not filter compaction artifacts;
+    # `SnapshotHistorySource` already excludes them from the corpus.
+    if part.content.startswith(SUMMARY_PREFIX):
+        return '[Compaction summary]'
+    if part.scope == 'request':
+        return None
+    return f'System: {part.content}'
+
+
+def _format_capability_part(part: CapabilityPart) -> str | None:
     """What a capability told the model, such as a sub-agent's report or a background tool's result, or `None`.
 
     Labeled with its kind, never as the user's, the way `SummarizingCompaction` shows it. A request-scoped part applied
@@ -248,35 +290,38 @@ def _format_capability_part(part: CapabilityPart, *, terms: frozenset[str] | Non
     """
     if part.scope == 'request':
         return None
-    return f'[{part.kind}]: {clip(capability_part_text(part), _EXCERPT_CHARS, terms)}'
+    return f'[{part.kind}]: {capability_part_text(part)}'
 
 
-def format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
-    """Render one message to text.
+def format_message(message: ModelMessage) -> str:
+    """Render one message to the text the BM25 index and `SqliteIndexedHistorySource` search.
 
-    `terms=None` keeps content full-length so the BM25 index matches terms past the display
-    cutoff; otherwise each part is clipped for display around the first of `terms` it contains.
+    Never shown to a model: a match is shown with `_render_excerpt`. Content is kept full-length, so terms past the
+    excerpt's cut stay findable.
+
+    A message's text is its parts' lines joined, with nothing rendered for the message as a whole:
+    `SqliteIndexedHistorySource` caches words part by part and relies on it.
     """
     lines: list[str] = []
 
     if isinstance(message, ModelRequest):
         for part in message.parts:
-            line = _format_request_part(part, terms=terms)
+            line = _format_request_part(part)
             if line is not None:
                 lines.append(line)
     else:
         for part in message.parts:
             if isinstance(part, TextPart):
-                lines.append(f'Assistant: {clip(part.content, _EXCERPT_CHARS, terms)}')
+                lines.append(f'Assistant: {part.content}')
             elif isinstance(part, ToolCallPart):
                 args = json.dumps(part.args_as_dict(), ensure_ascii=False)
-                lines.append(f'Tool Call [{part.tool_name}]: {clip(args, _SHORT_EXCERPT_CHARS, terms)}')
+                lines.append(f'Tool Call [{part.tool_name}]: {args}')
             elif isinstance(part, SpeechPart) and part.transcript:
                 # `SpeechPart` is in the response union too: a realtime assistant turn. Index the
                 # transcript so spoken replies are searchable. Any other response part (thinking,
                 # file, native-tool bookkeeping) is deliberately skipped rather than misrendered,
                 # so a new upstream part degrades to "not indexed" instead of crashing the run.
-                lines.append(f'Speech [{part.speaker}]: {clip(part.transcript, _EXCERPT_CHARS, terms)}')
+                lines.append(f'Speech [{part.speaker}]: {part.transcript}')
 
     return '\n'.join(lines)
 
@@ -292,16 +337,49 @@ def _section_label(run_id: str | None, conversation_id: str | None) -> str:
     return ' | '.join(f'{name}: {value}' for name, value in named if value is not None)
 
 
-def _display_line(message: ModelMessage, position: int | None, terms: frozenset[str]) -> str:
-    """The excerpt line for `message`, numbered when its position is known.
+def _excerpt_window(terms: frozenset[str]) -> Callable[[str, str], range | None]:
+    """The `excerpt` that cuts each element's text around the first of `terms` it contains, as `clip` does."""
 
-    The `[position]` prefix lives only here, not in the indexed rendering: BM25 would
-    otherwise treat each ordinal as a rare, high-IDF token, letting a numeric query match
-    a message by position instead of content. A message with no renderable text (e.g. a
-    thinking-only response) gets a placeholder so excerpts do not show bare numbered blanks.
+    def window(role: str, text: str) -> range | None:
+        return clip_window(text, _SHORT_EXCERPT_CHARS if role in _SHORT_EXCERPT_ROLES else _EXCERPT_CHARS, terms)
+
+    return window
+
+
+def _render_excerpt(messages: Sequence[ModelMessage], terms: frozenset[str]) -> str:
+    """The matched `messages` as one escaped `recalled_entry` element per part, each cut around the query's terms.
+
+    Rendered as data, so a recalled `approve` reads as what someone said then, not as the user speaking now. System
+    text is shown as the index holds it, so a match on an instruction change shows that change. A compaction summary a
+    source passed through is left out, as the index collapses it. A window with nothing to show, such as a
+    thinking-only response, gets a placeholder so a result is never blank.
     """
-    number = '' if position is None else f'[{position}] '
-    return f'{number}{format_message(message, terms=terms) or "[no text content]"}'
+    rendered = render_relabeled_history_as_data(
+        messages,
+        tag=_RECALLED_ENTRY,
+        describe=describe_harness_data,
+        include_system=True,
+        include=_shown,
+        excerpt=_excerpt_window(terms),
+    )
+    return rendered or '[no text content]'
+
+
+def _shown(part: ModelRequestPart | ModelResponsePart) -> bool:
+    """Whether an excerpt shows `part`: everything but a `SummarizingCompaction` summary a source passed through."""
+    return not (isinstance(part, SystemPromptPart) and part.content.startswith(SUMMARY_PREFIX))
+
+
+def _excerpt_header(*labels: str, first: int | None, count: int) -> str:
+    """The line above an excerpt: its `labels` and the positions of its messages in their run, when known.
+
+    The positions live only here, not in the indexed text: BM25 would otherwise treat each ordinal as a rare,
+    high-IDF token, letting a numeric query match a message by position instead of content.
+    """
+    if first is not None:
+        labels = (*labels, f'message {first}' if count == 1 else f'messages {first}-{first + count - 1}')
+    shown = ' | '.join(label for label in labels if label)
+    return f'[{shown}]\n' if shown else ''
 
 
 @dataclass
@@ -317,10 +395,6 @@ class Section:
     messages: list[ModelMessage]
     index_lines: list[str]
     first_index: int
-
-    def display_line(self, index: int, terms: frozenset[str]) -> str:
-        """The numbered excerpt line for `messages[index]`."""
-        return _display_line(self.messages[index], self.first_index + index, terms)
 
 
 def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[Section], int]:
@@ -341,7 +415,7 @@ def newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: in
             Section(
                 label=label,
                 messages=kept,
-                index_lines=[format_message(message, terms=None) for message in kept],
+                index_lines=[format_message(message) for message in kept],
                 first_index=first_index + skipped,
             )
         )
@@ -384,8 +458,10 @@ def rank_windows(
     return bool(ranked), windows
 
 
-def _searched_note(searched: int, total: int) -> str:
+def _searched_note(searched: int, total: int | None) -> str:
     """Say the corpus was cut, so the model never reads "no matches" as "never said"."""
+    if total is None:
+        return f'the newest {searched} persisted messages the search reached; older messages were not searched'
     return f'the newest {searched} of {total} persisted messages; older messages were not searched'
 
 
@@ -399,6 +475,87 @@ def _reject_scan_options(*, max_scanned_messages: int, bm25_k1: float, bm25_b: f
     ignored = ', '.join(f'`{name}`' for name, value, default in scan_options if value != default)
     if ignored:
         raise UserError(f'{ignored} cannot be set with a `SearchableHistorySource`, which ranks its own matches.')
+
+
+class _ConversationStatements:
+    """Each statement of a conversation once, in order, as the `history` `drop_rewritten_state` decides against.
+
+    A run's record repeats the statements it inherited, with their `record_id`: a repeated copy would read as a later
+    statement that replaced the earlier one. Only the statements are kept, so deciding for each run or match doesn't
+    rescan the conversation, and the records they came from needn't be kept.
+    """
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+        self._parts: list[ModelRequestPart] = []
+
+    def add(self, messages: Iterable[ModelMessage]) -> None:
+        """Take the statements of `messages`, the next messages of the conversation, that weren't taken before."""
+        for message in messages:
+            if not isinstance(message, ModelRequest):
+                continue
+            for part in message.parts:
+                if isinstance(part, StatePart | UnknownCapabilityPart) and part.record_id not in self._seen:
+                    self._seen.add(part.record_id)
+                    self._parts.append(part)
+
+    def history(self) -> list[ModelMessage]:
+        """The statements taken so far, as one request."""
+        return [ModelRequest(parts=list(self._parts))]
+
+
+def _drop_rewritten_state_each(
+    groups: Sequence[Sequence[ModelMessage]], history: list[ModelMessage]
+) -> list[list[ModelMessage]]:
+    """Each of `groups` without the statements `history` replaced, deciding which those are once for all."""
+    dropped = drop_rewritten_state([message for group in groups for message in group], history=history)
+    each: list[list[ModelMessage]] = []
+    start = 0
+    for group in groups:
+        each.append(dropped[start : start + len(group)])
+        start += len(group)
+    return each
+
+
+async def _searched_statements(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str | None, _ConversationStatements]:
+    """The statements of each conversation a run in `histories` is in, reading its other runs from `source`."""
+    searched = {run.conversation_id for run in runs if run.run_id in histories}
+    statements: dict[str | None, _ConversationStatements] = {}
+    for run in runs:
+        if run.conversation_id not in searched:
+            continue
+        messages = histories.get(run.run_id)
+        if messages is None:
+            messages = await source.run_history(run_id=run.run_id)
+        statements.setdefault(run.conversation_id, _ConversationStatements()).add(messages)
+    return statements
+
+
+async def without_rewritten_state(
+    source: HistorySource, runs: Sequence[RunRecord], histories: dict[str, list[ModelMessage]]
+) -> dict[str, list[ModelMessage]]:
+    """`histories` without the statements of `on_change='rewrite'` keys that a later statement replaced.
+
+    The agent's requests leave those values off (`StatePart.on_change`), so a search must not put them back in front of
+    the model. Which ones are replaced is decided against each conversation's whole history, from every run in `runs`
+    that shares it, since the statement that replaces a value is usually in a later run than the one searched. Runs with
+    no conversation id, which only a store written outside `Agent.run` holds, count as one conversation: a run can
+    continue another without saying so, and leaving out a value a run that didn't continue it replaced loses recall,
+    where keeping one a continuing run replaced would leak it. The other runs are only loaded when a searched one may
+    hold a statement, and only their statements are kept. Each statement counts once, where it first appears, so
+    `histories` may hold each run's whole record or only the messages it added.
+    """
+    if not any(may_hold_state(messages) for messages in histories.values()):
+        return histories
+
+    kept: dict[str, list[ModelMessage]] = {}
+    for conversation, taken in (await _searched_statements(source, runs, histories)).items():
+        members = [run.run_id for run in runs if run.conversation_id == conversation and run.run_id in histories]
+        each = _drop_rewritten_state_each([histories[run_id] for run_id in members], taken.history())
+        kept.update(zip(members, each))
+    return {run.run_id: kept[run.run_id] for run in runs if run.run_id in histories}
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
@@ -452,6 +609,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             description = description.replace(_IN_CONTEXT_BULLET, '')
         if scope == 'conversation':
             description += _CONVERSATION_SCOPE_NOTE
+        description += _RESULTS_NOTE
         self.add_function(
             self._search_source_tool if searchable else self.search_conversation_history,
             name='search_conversation_history',
@@ -490,6 +648,26 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         return await self.search_conversation_history(ctx, query, run_id)
 
     async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
+        # The deadline lives here, in the method `ConversationSearch` replaces with its durable `search`
+        # operation, so it runs inside that operation and the engine journals the stopped result. Around the
+        # operation, on an engine that runs tools in workflow code, it would cancel the operation instead.
+        with anyio.move_on_after(SEARCH_DEADLINE_SECONDS):
+            return await self._search_within_deadline(ctx, query, run_id)
+        # Not an error: the model gets a result it can act on, and the next turn is unaffected.
+        stopped = (
+            f'The search stopped after {SEARCH_DEADLINE_SECONDS:g} seconds without finishing, so this is not '
+            'evidence that nothing matches.'
+        )
+        if isinstance(self._source, SearchableHistorySource):
+            # The time went to the source's own search, not to rebuilding the corpus.
+            return f'{stopped} The history search did not answer in time.'
+        if run_id is not None:
+            return f"{stopped} This run's history is too large to search in full."
+        return (
+            f"{stopped} The history in scope is too large to search in full; pass `run_id` to search one run's history."
+        )
+
+    async def _search_within_deadline(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
@@ -543,7 +721,9 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             context_lines=self._context_lines,
         )
         cut: str | None = None
-        if isinstance(matches, HistoryMatches) and matches.searched_messages < matches.total_messages:
+        if isinstance(matches, HistoryMatches) and (
+            matches.total_messages is None or matches.searched_messages < matches.total_messages
+        ):
             cut = _searched_note(matches.searched_messages, matches.total_messages)
         # Drop matches the source labeled with a conversation or run the search did not ask for.
         matches = [
@@ -556,15 +736,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         if not matches:
             return f"No matches for '{echoed}' in {cut or 'persisted history'}."
         terms = frozenset(tokenize(query))
-        results: list[str] = []
-        for match in matches:
-            first = match.first_index
-            excerpt = '\n'.join(
-                _display_line(message, None if first is None else first + offset, terms)
-                for offset, message in enumerate(match.messages)
+        results = [
+            _excerpt_header(
+                _section_label(match.run_id, match.conversation_id), first=match.first_index, count=len(match.messages)
             )
-            label = _section_label(match.run_id, match.conversation_id)
-            results.append(f'[{label}]\n{excerpt}' if label else excerpt)
+            + _render_excerpt(match.messages, terms)
+            for match in matches
+        ]
         where = '' if cut is None else f' in {cut}'
         return f"Found {len(results)} match(es) for '{echoed}'{where}:\n\n" + '\n\n---\n\n'.join(results)
 
@@ -590,8 +768,8 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         return searched
 
     def _render_matches(self, query: str, sections: list[Section], total_messages: int) -> str:
-        # Rank on the untruncated rendering so terms past the display cutoff stay
-        # findable, then show excerpts clipped around the query terms.
+        # Rank on the untruncated index text so terms past the excerpt's cut stay
+        # findable, then show excerpts cut around the query terms.
         matched, windows = rank_windows(
             query, sections, self._params, limit=self._max_matches, context_lines=self._context_lines
         )
@@ -601,10 +779,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             return f"No matches for '{echoed}' in {searched}."
 
         terms = frozenset(tokenize(query))
-        results: list[str] = []
-        for section, window, _, score in windows:
-            excerpt = '\n'.join(section.display_line(index, terms) for index in window)
-            results.append(f'[score: {score:.1f} | {section.label}]\n{excerpt}')
+        results = [
+            _excerpt_header(
+                f'score: {score:.1f}', section.label, first=section.first_index + window.start, count=len(window)
+            )
+            + _render_excerpt([section.messages[index] for index in window], terms)
+            for section, window, _, score in windows
+        ]
 
         header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
         return header + '\n\n---\n\n'.join(results)
@@ -616,18 +797,22 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         runs = await source.list_runs()
         if conversation_id is not None:
             runs = [run for run in runs if run.conversation_id == conversation_id]
-        if run_id is not None:
-            runs = [run for run in runs if run.run_id == run_id]
-        loaded: list[tuple[str, list[ModelMessage], int]] = []
+        searched = runs if run_id is None else [run for run in runs if run.run_id == run_id]
+        added: dict[str, list[ModelMessage]] = {}
+        inherited: dict[str, int] = {}
         # Without this, each inherited message would be indexed once per later run, crowding `max_matches` with
         # copies. An inherited request that core gave a new instruction change in this run counts as new, and is
         # indexed whole: its other parts repeat once.
         seen: set[str] = set()
-        for run in runs:
+        for run in searched:
             messages = await source.run_history(run_id=run.run_id)
-            inherited = inherited_count([[*part_hashes(message), *delta_keys(message)] for message in messages], seen)
-            messages = messages[inherited:]
-            if not messages:
-                continue
-            loaded.append((_section_label(run.run_id, run.conversation_id), messages, inherited))
+            keys = [[*part_hashes(message), *delta_keys(message)] for message in messages]
+            inherited[run.run_id] = inherited_count(keys, seen)
+            added[run.run_id] = messages[inherited[run.run_id] :]
+        added = await without_rewritten_state(source, runs, added)
+        loaded = [
+            (_section_label(run.run_id, run.conversation_id), added[run.run_id], inherited[run.run_id])
+            for run in searched
+            if added[run.run_id]
+        ]
         return newest_sections(loaded, self._max_scanned_messages)

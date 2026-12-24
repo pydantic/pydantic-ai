@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import anyio
 
+from pydantic_ai import _agent_graph
 from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._capability_state import CapabilityState
 from pydantic_ai._fallback import (
     TRANSIENT_MODEL_ERRORS,
     FallbackOn,
@@ -46,6 +48,20 @@ _DEFAULT_SPEC_RETRY_ON: tuple[SpecModelError, ...] = (
     'ModelConnectionError',
     'ModelEmptyResponseError',
 )
+
+
+@dataclass
+class _Attempts:
+    """The attempts a run has made at the model of its current request step."""
+
+    step: int | None = None
+    """The run step the current attempt is in."""
+    model: Model | None = None
+    """The model the current attempt is at, without the wrappers applied to it."""
+    attempt: int = 1
+    """Which attempt in a row at `model` in this step the current one is, counting from 1."""
+    deadline: float | None = None
+    """When the `request_timeout` of the first of those attempts runs out, on anyio's clock, if it has one."""
 
 
 @dataclass(init=False)
@@ -101,14 +117,10 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
 
     _predicates: FallbackPredicates = field(repr=False)
 
-    # Per-run state, on the `for_run` copy so concurrent runs of the same agent don't share a budget.
-    _step: int | None = field(repr=False)
-    _model: Model | None = field(repr=False)
-    """The model the current attempt is at, without the wrappers applied to it."""
-    _attempt: int = field(repr=False)
-    """Which attempt in a row at `_model` in this step the current one is, counting from 1."""
-    _deadline: float | None = field(repr=False)
-    """When the `request_timeout` of the first of those attempts runs out, on anyio's clock, if it has one."""
+    # Only the model request hooks read and change it, in the run's own code, which a durable engine replays, so the
+    # default `tool_access='refuse'` keeps it out of every durable unit's payload. It holds a `Model`, which couldn't
+    # be serialized into one anyway.
+    _attempts: ClassVar[CapabilityState[_Attempts]] = CapabilityState(_Attempts)
 
     def __init__(
         self,
@@ -165,10 +177,6 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
             param='retry_on',
             default='TRANSIENT_MODEL_ERRORS',
         )
-        self._step = None
-        self._model = None
-        self._attempt = 1
-        self._deadline = None
 
     def get_ordering(self) -> CapabilityOrdering:
         # Inside `ModelFallback`, which is innermost too: the error and after hooks run innermost-first and the
@@ -178,8 +186,11 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='innermost', wrapped_by=(ModelFallback,))
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> RetryOnModelErrors[AgentDepsT]:
-        """Return a fresh copy so each run keeps its own attempt count."""
-        return replace_no_init(self, _step=None, _model=None, _attempt=1, _deadline=None)
+        """Return a fresh copy, so an instance registered more than once counts each registration's attempts.
+
+        The attempts themselves are per-run capability state, kept for each `for_run` copy apart from the others.
+        """
+        return replace_no_init(self)
 
     async def prepare_model_request(
         self,
@@ -199,16 +210,17 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         settings: ModelSettings = merge_model_settings(model.settings, request_context.model_settings) or {}
         updates: ModelSettings = {}
         new_pass = request_context._new_fallback_pass  # pyright: ignore[reportPrivateUsage]
-        if self._step == ctx.run_step and model is self._model and not new_pass:
-            self._attempt += 1
-            if self._deadline is not None:
-                updates['request_timeout'] = max(self._deadline - _now(), 0.0)
+        attempts = self._attempts(ctx)
+        if attempts.step == ctx.run_step and model is attempts.model and not new_pass:
+            attempts.attempt += 1
+            if attempts.deadline is not None:
+                updates['request_timeout'] = max(attempts.deadline - _now(), 0.0)
         else:
-            self._step = ctx.run_step
-            self._model = model
-            self._attempt = 1
+            attempts.step = ctx.run_step
+            attempts.model = model
+            attempts.attempt = 1
             timeout = settings.get('request_timeout')
-            self._deadline = _now() + timeout if timeout is not None else None
+            attempts.deadline = _now() + timeout if timeout is not None else None
         # This capability is the one retry owner, so `max_attempts` is the number of requests sent, unless the
         # application set an SDK retry count of its own. A model that ignores the setting would warn about it.
         if 'max_retries' not in settings and 'max_retries' not in model._unsupported_settings():  # pyright: ignore[reportPrivateUsage]
@@ -224,7 +236,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
         error: Exception,
     ) -> ModelResponse:
-        if isinstance(error, UsageLimitExceeded) or self._attempt >= self.max_attempts:
+        if isinstance(error, UsageLimitExceeded) or self._attempts(ctx).attempt >= self.max_attempts:
             raise error
         if isinstance(error, ModelHTTPError) and error.provider_retry_hint is False:
             # The provider said retrying won't help, as the OpenAI and Anthropic SDKs would have heeded.
@@ -234,7 +246,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         retry_after = error.retry_after if isinstance(error, ModelAPIError) else None
         if (delay := self._delay(ctx, retry_after)) is None:
             raise error
-        await self._retry_later(delay)
+        await self._retry_later(attempt=request_context.attempt, delay=delay)
 
     async def after_model_request(
         self,
@@ -257,35 +269,39 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
             if self._predicates.response_handlers:
                 warn_response_handlers_not_applied('RetryOnModelErrors', 'retry_on')
             return response
-        if self._attempt >= self.max_attempts or not await self._predicates.matches(response):
+        if self._attempts(ctx).attempt >= self.max_attempts or not await self._predicates.matches(response):
             return response
         if (delay := self._delay(ctx, None)) is None:
             return response
         # The core records the rejected response's tokens and cost before the next attempt, and lists the attempt
         # on the response that answers.
-        await self._retry_later(delay)
+        await self._retry_later(attempt=request_context.attempt, delay=delay)
 
     def _delay(self, ctx: RunContext[AgentDepsT], retry_after: float | None) -> float | None:
         """How long to wait before the next attempt, or `None` if the request shouldn't be retried."""
+        attempts = self._attempts(ctx)
         if retry_after is not None:
             if retry_after > self.max_delay:
                 return None
             delay = max(retry_after, 0.0)
         else:
             delay = jittered_backoff(
-                ctx, self._attempt, initial_delay=self.initial_delay, max_delay=self.max_delay, key=str(self._attempt)
+                ctx,
+                attempts.attempt,
+                initial_delay=self.initial_delay,
+                max_delay=self.max_delay,
+                key=str(attempts.attempt),
             )
         if (remaining := ctx.remaining_time()) is not None and delay >= remaining:
             # The run would time out while waiting; raising now lets a `ModelFallback` try another model instead.
             return None
-        if self._deadline is not None and delay >= self._deadline - _now():
+        if attempts.deadline is not None and delay >= attempts.deadline - _now():
             # So would the request; another model gets a fresh deadline.
             return None
         return delay
 
-    async def _retry_later(self, delay: float) -> NoReturn:
-        # Through the agent graph's sleep, which a durable execution engine replaces with its own durable timer.
-        await _agent_graph_sleep(delay)
+    async def _retry_later(self, *, attempt: int, delay: float) -> NoReturn:
+        await _agent_graph_sleep(delay, skip_unrecorded_default=attempt >= _agent_graph.MAX_MODEL_REQUEST_ATTEMPTS)
         raise RetryModelRequest()
 
     @classmethod

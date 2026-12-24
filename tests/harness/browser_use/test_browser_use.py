@@ -1847,6 +1847,13 @@ class TestBrowserUse:
         """A durable engine refuses a leaf toolset without an `id`, since it names the toolset's durable units after it."""
         assert browser.get_toolset().id == toolset_id
 
+    def test_two_that_agree_combine_to_one_and_two_that_differ_raise(self) -> None:
+        """Two under the default `id` are one browser stated twice; a different egress allowlist isn't merged."""
+        first = BrowserUse[None]()
+        assert BrowserUse[None].combine([first, BrowserUse[None]()]) is first
+        with pytest.raises(UserError, match=r"'browser_use' is used by multiple BrowserUse capabilities that disagree"):
+            BrowserUse[None].combine([first, BrowserUse[None](allowed_domains=['example.com'])])
+
     @pytest.mark.parametrize(
         ('lifecycle', 'llm', 'refused'),
         [
@@ -1870,6 +1877,24 @@ class TestBrowserUse:
             "without `llm`, `browse_web` needs the run's model, which the tool's activity doesn't carry"
             if refused
             else None
+        )
+
+    @pytest.mark.parametrize('llm', [TestModel(), None])
+    @pytest.mark.parametrize('lifecycle', ['enter-outside-durable', 'enter-always'])
+    def test_durable_engine_refused_in_agent_scope(
+        self, lifecycle: Literal['enter-outside-durable', 'enter-always'], llm: TestModel | None
+    ) -> None:
+        """A live `'agent'`-scoped browser can't carry across durable units, whatever the engine or `llm`."""
+        spec = DurabilityEngineSpec(
+            engine_name='Engine',
+            durable_unit_noun='activity',
+            durable_container_noun='container',
+            toolset_lifecycles={'function': lifecycle, 'mcp': lifecycle, 'dynamic': 'enter-never'},
+        )
+        reason = BrowserUse[None](llm=llm, session_scope='agent').durable_unsupported_reason(spec)
+        assert reason == (
+            "an `'agent'`-scoped live browser cannot survive activity replay or worker restart,"
+            " so use `session_scope='call'`"
         )
 
 

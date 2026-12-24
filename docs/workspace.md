@@ -130,6 +130,7 @@ workspace as well fails at its start. A capability you write follows the
 | [E2B Sandbox](harness/e2b-sandbox.md) | An E2B cloud sandbox | Yes | An E2B account |
 | [Daytona Sandbox](harness/daytona-sandbox.md) | A Daytona cloud sandbox | Yes | A Daytona account |
 | [Render Sandboxes](harness/render-sandboxes.md) | A Render sandbox | Yes | A Render workspace |
+| [Agent37 Sandbox](harness/agent37-sandbox.md) | An Agent37 instance | Yes | An Agent37 workspace |
 | [Sprites Sandbox](harness/sprites-sandbox.md) | A persistent Fly.io Sprite | Yes | A Sprites API token |
 | [boxd Sandbox](harness/boxd-sandbox.md) | A boxd cloud machine | Yes | A boxd account |
 | [Bedrock AgentCore Sandbox](harness/bedrock-agentcore-sandbox.md) | An Amazon Bedrock AgentCore Code Interpreter session | Yes | An AWS account with AgentCore access |
@@ -187,6 +188,9 @@ agent = Agent(
   [`write_text`][pydantic_ai.workspaces.Workspace.write_text] read and write text.
 - [`read_bytes`][pydantic_ai.workspaces.Workspace.read_bytes] and
   [`write_bytes`][pydantic_ai.workspaces.Workspace.write_bytes] read and write exact bytes.
+- [`read_file`][pydantic_ai.workspaces.Workspace.read_file] reads a file as
+  [`BinaryContent`][pydantic_ai.messages.BinaryContent], with its media type, to hand on to a user or a model.
+  See [Get files out of the workspace](#get-files-out).
 - Writing creates missing parent directories.
 - [`list_dir`][pydantic_ai.workspaces.Workspace.list_dir], [`stat`][pydantic_ai.workspaces.Workspace.stat],
   [`exists`][pydantic_ai.workspaces.Workspace.exists], [`make_dir`][pydantic_ai.workspaces.Workspace.make_dir]
@@ -313,6 +317,56 @@ async def main() -> None:
   strip references from history a client sends you, so a client can't choose where your agent works.
   Save the reference on your server and pass it as `workspace=`.
 
+## Get files out of the workspace {#get-files-out}
+
+A file the agent made, such as a chart or a spreadsheet, stays in the workspace until you read it.
+[`read_file`][pydantic_ai.workspaces.Workspace.read_file] returns it as
+[`BinaryContent`][pydantic_ai.messages.BinaryContent], ready to save, send to a user, or pass to a model.
+Right after the run, read it from the result:
+
+```python {title="get_chart.py" requires="workspace_agent.py" names="defined"}
+from pydantic_ai import BinaryContent
+
+from workspace_agent import agent
+
+
+async def plot_sales() -> BinaryContent:
+    result = await agent.run('Plot the monthly sales in sales.csv to chart.png.')
+    return await result.workspace.read_file('chart.png')
+```
+
+Later, for example when a user clicks a download link, you may have only the reference you stored.
+`backend(ref)` on the capability that created the sandbox, such as `DockerContainer` or `E2BSandbox`,
+attaches to it without starting a run:
+
+```python {title="download.py" names="defined"}
+from pydantic_ai_harness.docker_container import DockerContainer
+
+from pydantic_ai import BinaryContent
+from pydantic_ai.workspaces import Workspace, WorkspaceRef
+
+
+async def download(ref: WorkspaceRef, path: str) -> BinaryContent:
+    workspace = Workspace(DockerContainer().backend(ref))
+    return await workspace.read_file(path)
+```
+
+- The media type comes from the file name's extension, as in
+  [`BinaryContent.from_path`][pydantic_ai.messages.BinaryContent.from_path]. An unknown extension
+  gives `application/octet-stream`, and an image comes back as a
+  [`BinaryImage`][pydantic_ai.messages.BinaryImage].
+- The whole file is read into memory, whatever its size. To refuse large files, check
+  [`stat`][pydantic_ai.workspaces.Workspace.stat]`(path).size` first.
+- Use the capability that created the sandbox, or one configured the same way: `backend(ref)` takes its
+  settings, such as `working_dir` and `env`, from that instance, and relative paths resolve against its
+  `working_dir`. If the sandbox is gone, reading raises
+  [`WorkspaceUnavailableError`][pydantic_ai.workspaces.WorkspaceUnavailableError].
+- Serve only paths your app chose, such as the file name you asked the agent to write. `read_file` doesn't
+  keep a path inside the working directory: an absolute path or `..` can name any file the environment can
+  read, and with [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace] that is the host. A path from the
+  client or from a model response (which the prompt or fetched content can steer) needs a check that
+  `await workspace.realpath(path)` is under `await workspace.working_dir()` before you read it.
+
 ## Cleaning up
 
 Pydantic AI never deletes an environment. A sandbox keeps running, and billing, after the run until you
@@ -431,7 +485,7 @@ When no capability supplies the workspace:
 - `workspace=` with a `WorkspaceRef` or `'new'` raises `UserError`.
 - Without a reference, the run has no workspace, and tools that use it raise `WorkspaceUnavailableError`.
 
-In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every run in that directory,
+In tests, `with agent.override(workspace=LocalWorkspaceBackend(tmp_path)):` puts every non-realtime run in that directory,
 whatever the agent's capability, the history or `workspace=` say. `LocalWorkspaceBackend` is the class that
 does `LocalWorkspace`'s work, without the capability around it.
 
@@ -576,6 +630,8 @@ A tool that builds paths or shell commands itself can read
 - Commands get stdin at EOF, so use non-interactive flags such as `-y`.
 - `LocalWorkspace` background processes outlive the run. Redirect their output to a file so the command
   doesn't wait for them, and stop them before your program exits.
-- Run spans record the workspace id, a `LocalWorkspace`'s directory path included, even with
-  `include_content=False`.
+- Run spans and [workspace spans](logfire.md#workspace-spans) record the workspace id, a `LocalWorkspace`'s
+  directory path included, even with `include_content=False`. With content on, workspace spans also record
+  file paths and the commands tools run, but not a command's `env`. An error's message is recorded as
+  the backend wrote it, so keep secrets out of backend errors.
 - Realtime sessions don't select a workspace yet.

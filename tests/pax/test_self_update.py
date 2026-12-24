@@ -31,7 +31,7 @@ from pydantic_ai import Agent, _display as display, _version_check as version_ch
 from pydantic_ai._version_check import VERSION_CHECK_URL
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax import app, chat, cli, paths
+from pydantic_ai_pax import app, chat, cli, paths, warm_imports
 from pydantic_ai_pax.cli import cli as cli_module, self_update
 from pydantic_ai_pax.cli.cli import relaunch_argv
 from pydantic_ai_pax.cli.self_update import (
@@ -57,7 +57,6 @@ from pydantic_ai_pax.cli.self_update import (
     installed,
     latest,
     powershell,
-    required_extras,
     running,
     tool_build,
     tool_executable,
@@ -229,30 +228,10 @@ def test_install_commands_keep_extras(tmp_path: Path, monkeypatch: pytest.Monkey
     # An override replaces every requirement on its package, extras included, so each names what the extras need.
     assert update.overrides() == (
         f'pydantic-ai-pax[e2b,groq,local] @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
-        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[boxlite,coder,e2b,skills,smol] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,groq,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
     )
-
-
-def test_overrides_skip_packages_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outside its own environment the `pydantic-clai2` shim is not installed, so its requirements add nothing."""
-    requires = metadata.requires
-
-    def installed_only(name: str) -> list[str] | None:
-        if name == 'pydantic-clai2':
-            raise metadata.PackageNotFoundError(name)
-        return requires(name)
-
-    monkeypatch.setattr(self_update.metadata, 'requires', installed_only)
-    assert required_extras({'pydantic-ai-pax': {'groq'}})['pydantic-ai-slim'] == {
-        'anthropic',
-        'google',
-        'groq',
-        'mcp',
-        'openai',
-    }
 
 
 def test_labels() -> None:
@@ -435,7 +414,6 @@ def test_install_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     ]
     assert update.overrides() == (
         f'pydantic-ai-pax @ {release}/pydantic_ai_pax-{NEWER}.tar.gz\n'
-        f'pydantic-clai2 @ {release}/pydantic_clai2-{NEWER}.tar.gz\n'
         f'pydantic-ai-harness[coder,skills] @ {release}/pydantic_ai_harness-{NEWER}.tar.gz\n'
         f'pydantic-ai-slim[anthropic,google,mcp,openai] @ {release}/pydantic_ai_slim-{NEWER}.tar.gz\n'
         f'pydantic-graph @ {release}/pydantic_graph-{NEWER}.tar.gz\n'
@@ -460,8 +438,6 @@ def test_archive_overrides_preserve_declared_extras() -> None:
         for requirement in map(Requirement, Update(channel='main', target=NEWER).overrides().splitlines())
     }
     # Graph is a transitive dependency, so read each overridden package's requirements.
-    # The `pydantic-clai2` shim, which only pins `pydantic-ai-pax`, is not installed in every test cell.
-    del overrides['pydantic-clai2']
     declared_extras: dict[str, set[str]] = {}
     for name in overrides:
         for requirement in map(Requirement, metadata.requires(name) or []):
@@ -1325,8 +1301,19 @@ class _NewBuild(MetaPathFinder):
         return None
 
 
+def _disable_import_warming(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep background import warming from racing with `_NewBuild` on shards that haven't imported `FIRST_USE_MODULES`."""
+    start = warm_imports.start
+
+    def no_warming(modules: Sequence[str] = ()) -> warm_imports.Warming:
+        return start(())
+
+    monkeypatch.setattr(warm_imports, 'start', no_warming)
+
+
 async def test_restart_imports_nothing_after_the_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The new build's modules may need names the old build's, already in memory, lack: restarting imports none."""
+    _disable_import_warming(monkeypatch)
     new_build = _NewBuild()
     monkeypatch.setattr(sys, 'meta_path', [new_build, *sys.meta_path])
     # A session that never served the web UI has not imported its module.
@@ -1353,6 +1340,7 @@ async def test_update_after_another_process_replaced_the_install_imports_nothing
     """Another process updated the install under this Pax: `/update` says to restart, with the resume command
     once the conversation is saved, rather than import the web UI's module from the new files and fail on it.
     """
+    _disable_import_warming(monkeypatch)
     new_build = _NewBuild()
     new_build.installed = True
     monkeypatch.setattr(sys, 'meta_path', [new_build, *sys.meta_path])
@@ -1439,6 +1427,25 @@ def test_relaunch_argv(tmp_path: Path) -> None:
         '5',
         '--database',
         str(tmp_path / 'c.db'),
+        '--resume',
+        'abc',
+    ]
+    # Passing `model=` replaces a launch `--model` with the switched model, and omits `--model` when launch had none.
+    assert relaunch_argv(full, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
+        '--agent',
+        'm:a',
+        '--model',
+        'anthropic:claude-opus-5-5',
+        '--request-limit',
+        '5',
+        '--database',
+        str(tmp_path / 'c.db'),
+        '--resume',
+        'abc',
+    ]
+    assert relaunch_argv(bare, executable='/b/pax', session_id='abc', model='anthropic:claude-opus-5-5') == [
+        '/b/pax',
         '--resume',
         'abc',
     ]
