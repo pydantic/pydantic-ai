@@ -59,6 +59,7 @@ from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._file_input import NamedToolFiles, registered_media_type, unsupported_file_input
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span
+from ..._model_request_attempts import carry_partial_response
 from ..._run_context import RunContext
 from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
@@ -1287,9 +1288,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Process a non-streamed response, and prepare a message to return."""
         response = check_json_response(self.model_name, response)
         if error := response.error:
-            raise response_error(
+            failure = response_error(
                 self.model_name, error.code, error.message, error_type=response_error_type(error), in_stream=False
             )
+            if (failed_usage := self._map_usage(response)).has_values():
+                # The provider billed for the failed response, so carry its usage on the error, like a failed stream.
+                carry_partial_response(failure, ModelResponse(parts=[], usage=failed_usage))
+            raise failure
         timestamp = _now_utc()
         items = self._map_output_items(response, model_settings, model_request_parameters, timestamp)
         refusal_text = response_refusal(response)

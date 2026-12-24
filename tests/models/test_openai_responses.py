@@ -68,6 +68,7 @@ from pydantic_ai import (
     WebCitationSource,
     capture_run_messages,
 )
+from pydantic_ai._model_request_attempts import carried_partial_response
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -16748,6 +16749,65 @@ async def test_response_error_raises_model_api_error(
         assert exc_info.value.in_stream is stream
     # No output retry, re-poll, or cancellation of a background job the provider already marked as failed.
     assert requests_made == 1
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.anyio
+async def test_non_streaming_failed_response_records_usage(allow_model_requests: None):
+    """Usage reported on a failed non-streaming response is carried on the error, like a failed stream."""
+    payload = {
+        **_failed_response_json({'code': 'server_error', 'message': 'The model failed'}),
+        'usage': {
+            'input_tokens': 12,
+            'input_tokens_details': {'cached_tokens': 0},
+            'output_tokens': 0,
+            'output_tokens_details': {'reasoning_tokens': 0},
+            'total_tokens': 12,
+        },
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=json.dumps(payload).encode(), headers={'content-type': 'application/json'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        agent = Agent(OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client)))
+
+        with pytest.raises(ModelServerError) as exc_info:
+            await agent.run('Hello')
+
+    assert exc_info.value.message == 'server_error: The model failed'
+    assert exc_info.value.in_stream is False
+    partial = carried_partial_response(exc_info.value)
+    assert partial is not None
+    assert partial.usage.input_tokens == 12
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.anyio
+async def test_non_streaming_failed_response_without_usage_unchanged(allow_model_requests: None):
+    """A failed response without usage raises exactly as before, carrying no usage."""
+    payload = _failed_response_json({'code': 'server_error', 'message': 'The model failed'})
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=json.dumps(payload).encode(), headers={'content-type': 'application/json'})
+
+    async with AsyncOpenAI(
+        api_key='test',
+        base_url='https://api.openai.com/v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as openai_client:
+        agent = Agent(OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client)))
+
+        with pytest.raises(ModelServerError) as exc_info:
+            await agent.run('Hello')
+
+    assert exc_info.value.message == 'server_error: The model failed'
+    assert exc_info.value.in_stream is False
+    assert carried_partial_response(exc_info.value) is None
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
