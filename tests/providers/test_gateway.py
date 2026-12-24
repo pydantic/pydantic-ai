@@ -1010,6 +1010,19 @@ def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
         gateway_provider('openai', base_url=base_url)
 
 
+def test_gateway_empty_gateway_variable_decides_over_logfire_key(monkeypatch: pytest.MonkeyPatch):
+    """An empty `PYDANTIC_AI_GATEWAY_API_KEY` decides, as `api_key_from_env()` reads it: `LOGFIRE_API_KEY` is not used.
+
+    Unit (not VCR): the provider refuses while it's being built, so no request is sent and there's nothing to record.
+    """
+    for name in _GATEWAY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', '')
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    with pytest.raises(UserError, match=re.escape('Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable')):
+        gateway_provider('openai')
+
+
 def test_gateway_logfire_api_key_without_region_is_not_a_gateway_key(monkeypatch: pytest.MonkeyPatch):
     """A `LOGFIRE_API_KEY` without a region can't name a Gateway, so it gives the missing-key error.
 

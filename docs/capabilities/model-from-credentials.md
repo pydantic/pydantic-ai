@@ -51,7 +51,7 @@ A model ID whose provider has no environment variables to check raises a [`UserE
 
 ## When nothing is usable
 
-When the agent has no model and no candidate is usable, the run raises a `UserError` before any request, listing each candidate and the environment variables checked for it:
+When the agent has no model and no candidate is usable, the run raises a `UserError` before any request, listing each candidate and the environment variables checked for it. The Gateway entry names only the Gateway's own variables (`PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`); `LOGFIRE_API_KEY` is checked too, on the same terms as above:
 
 ```text
 No model has credentials available: checked `gateway/anthropic:...` (`PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`), `anthropic:...` (`ANTHROPIC_API_KEY`), ... Set one of these environment variables, or give the agent a model.

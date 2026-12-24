@@ -369,6 +369,22 @@ async def test_first_set_variable_decides(monkeypatch: pytest.MonkeyPatch):
     assert answered_by(await agent.run('x')) == ['anthropic']
 
 
+async def test_empty_gateway_variable_skips_logfire_key_in_detection(monkeypatch: pytest.MonkeyPatch):
+    # The same empty primary variable decides in detection: the regional `LOGFIRE_API_KEY` does not count either.
+    gateway = FunctionModel(_answer, model_name='gateway')
+    anthropic = FunctionModel(_answer, model_name='anthropic')
+    agent = Agent(
+        capabilities=[
+            ModelFromCredentials('gateway/anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'),
+            ResolveModelId(lambda ctx, model_id: gateway if model_id.startswith('gateway/') else anthropic),
+        ]
+    )
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', '')
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_secret')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'secret')
+    assert answered_by(await agent.run('x')) == ['anthropic']
+
+
 async def test_either_google_variable_is_a_credential(monkeypatch: pytest.MonkeyPatch):
     google = FunctionModel(_answer, model_name='google')
     agent = Agent(
