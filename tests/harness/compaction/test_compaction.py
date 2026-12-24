@@ -4268,6 +4268,13 @@ class TestClampOversizedMessages:
             sent.add(part.args_as_json_str())
         assert len(sent) == 1 and len(sent.pop()) < 1_000
 
+    async def test_args_that_escaping_would_grow_are_left_as_is(self):
+        """Not a VCR test: it needs a limit close to the size of the kept slices, which no recorded exchange has."""
+        call = ToolCallPart('t', {'"' * 100: 1}, tool_call_id='c1')
+        cap = ClampOversizedMessages(max_part_chars=100, keep_head_chars=60, keep_tail_chars=60)
+        messages: list[ModelMessage] = [ModelResponse(parts=[call])]
+        assert (await cap.compact(messages, _make_ctx()))[0] is messages[0]
+
     async def test_only_clamped_parts_lose_their_item_id(self):
         kept_text = TextPart('short', id='msg_1', provider_name='openai')
         kept_call = ToolCallPart('t', '{"a": 1}', tool_call_id='c1', id='fc_1', provider_name='openai')
@@ -4944,7 +4951,7 @@ class TestCompactionSpan:
     async def test_clamp_emits_span_for_oversized_tool_call_args(self, capfire: CaptureLogfire) -> None:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1, clamp_tool_call_args=True)
         messages: list[ModelMessage] = [
-            ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 50}, tool_call_id='tc1')])
+            ModelResponse(parts=[ToolCallPart(tool_name='fn', args={'q': 'x' * 100}, tool_call_id='tc1')])
         ]
         await _process_history(comp, _make_ctx_with_tracer(messages), _make_request_context(messages))
 

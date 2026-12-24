@@ -25,6 +25,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -370,46 +372,51 @@ async def test_continue_after_oversized_tool_call_arguments(interrupted: bool) -
 
 
 @pytest.mark.moves_cache_prefix(reason='the rejected request was never cached; the retry sends a clamped call')
-@pytest.mark.parametrize('fallback', [False, True])
-async def test_a_rejected_string_is_clamped_further_and_sent_again(
-    fallback: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.parametrize('call_tool', [False, True])
+@pytest.mark.parametrize('fallback', [None, 'capability', 'model'])
+async def test_a_rejected_string_is_clamped_further_and_sent_again(fallback: str | None, call_tool: bool) -> None:
     """Not a VCR test: an oversized call would make an unwieldy cassette; `_openai_codex` replays OpenAI's 400 body."""
-
-    @dataclass
-    class LaxClamp(ClampOversizedParts[DepsT]):
-        max_part_chars: int | None = LIMIT * 4
-
-    monkeypatch.setattr('pydantic_ai_pax.runtime.session.ClampOversizedParts', LaxClamp)
     requests: list[str] = []
 
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        requests.append('rejected')
+    async def main(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append('main rejected')
         async for text in _openai_codex(messages, info):
-            requests[-1] = 'accepted'
-            if len(requests) == 2 + fallback:
+            requests[-1] = 'main accepted'
+            if call_tool and requests.count('main accepted') == 1:
                 yield {0: DeltaToolCall(name='look', json_args='{}', tool_call_id='call_2')}
             else:
                 yield text
 
-    model = FunctionModel(stream_function=respond)
+    async def other(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append('other failed')
+        raise ModelHTTPError(400, 'other')
+        yield ''  # pragma: no cover
+
+    model: Model = FunctionModel(stream_function=main)
+    fallback_model = FunctionModel(stream_function=other)
     agent = Agent(
-        model,
+        FallbackModel(model, fallback_model) if fallback == 'model' else model,
         deps_type=type(None),
-        capabilities=[ModelFallback(FunctionModel(stream_function=respond))] if fallback else [],
+        capabilities=[ModelFallback(fallback_model)] if fallback == 'capability' else [],
     )
 
     @agent.tool_plain
     def look() -> str:
         return 'seen'
 
-    session = Session(agent, deps=None, message_history=_history(interrupted=False))
+    call = RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')
+    history = _history(interrupted=False)
+    history[1] = ModelResponse(parts=[call])
+    session = Session(agent, deps=None, message_history=history)
 
     assert (await session.prompt('continue')).output == 'continuing'
-    # Every model of the chain rejects it once; the request after the tool call already has the lower limit.
-    assert requests == ['rejected'] * (1 + fallback) + ['accepted'] * 2
-    calls = [part for message in session.messages for part in message.parts if isinstance(part, RunCodeCallPart)]
-    assert calls and all(len(call.args_as_json_str()) <= LIMIT for call in calls)
+    # A `ModelFallback` never moves on: the model that rejected the string gets the clamped one.
+    rejected = ['main rejected', *(['other failed'] if fallback == 'model' else [])]
+    assert requests == [*rejected, *['main accepted'] * (1 + call_tool)]
+    # The history keeps the clamped call, so the next turn isn't rejected.
+    requests.clear()
+    await session.prompt('again')
+    assert requests == ['main accepted'] * (1 + call_tool)
 
 
 async def test_a_rejected_string_with_nothing_to_clamp_fails_the_turn() -> None:

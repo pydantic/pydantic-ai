@@ -189,7 +189,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         if (clamped := self._cut(raw)) is None:
             return None
         plain = ToolCallPart(**{field.name: getattr(part, field.name) for field in fields(ToolCallPart)})
-        return replace(plain, args={_CLAMP_ARGS_KEY: clamped}, id=None)
+        plain = replace(plain, args={_CLAMP_ARGS_KEY: clamped}, id=None)
+        # Escaping can make the kept slices longer than the args were.
+        return plain if len(plain.args_as_json_str()) < len(raw) else None
 
     def _clamp_part(self, part: ModelResponsePart) -> ModelResponsePart | None:
         """The clamped copy of *part*, or `None` if it is not clamped.

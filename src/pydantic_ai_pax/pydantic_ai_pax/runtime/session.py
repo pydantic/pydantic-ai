@@ -421,8 +421,22 @@ class _RunStarted(AbstractCapability[DepsT]):
         self.started()
 
 
+@dataclass
+class ClampOversizedParts(ClampOversizedMessages[DepsT]):
+    """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
+
+    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
+    """
+
+    max_part_chars: int | None = 1_048_576
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Outermost, so compaction and every other hook sees the clamped history."""
+        return CapabilityOrdering(position='outermost')
+
+
 def _string_too_long(error: Exception) -> bool:
-    """Whether a provider, or one of a failed fallback chain's, rejected a string as over its length limit."""
+    """Whether a provider, or one of a `FallbackModel`'s, rejected a string as over its length limit."""
     if isinstance(error, FallbackExceptionGroup):
         return any(_string_too_long(each) for each in error.exceptions)
     return isinstance(error, ModelAPIError) and error.provider_error_code == 'string_above_max_length'
@@ -434,44 +448,37 @@ class _LoweredLimit:
 
 
 @dataclass
-class ClampOversizedParts(ClampOversizedMessages[DepsT]):
-    """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
-
-    A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
-    If a provider rejects one anyway, the request is sent again with a lower limit, which holds for the rest of the run.
-    """
-
-    max_part_chars: int | None = 1_048_576
+class RetryOversizedParts(AbstractCapability[DepsT]):
+    """Clamp further, and send again, a request a provider rejected for a string over its length limit."""
 
     _lowered: ClassVar[CapabilityState[_LoweredLimit]] = CapabilityState(_LoweredLimit)
 
-    async def compact(self, messages: list[ModelMessage], ctx: RunContext[DepsT]) -> list[ModelMessage]:
-        limit = self._lowered(ctx).max_part_chars or self.max_part_chars
-        return await ClampOversizedMessages[DepsT].compact(replace(self, max_part_chars=limit), messages, ctx)
+    def get_ordering(self) -> CapabilityOrdering:
+        """Innermost, so it sees the rejection before a `ModelFallback` moves to another model."""
+        return CapabilityOrdering(position='innermost')
 
     async def prepare_model_request(
         self, ctx: RunContext[DepsT], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if self._lowered(ctx).max_part_chars is not None:
-            request_context.messages = await self.compact(request_context.messages, ctx)
+        """Clamp the request to the lowered limit, and the history too, so a later turn isn't rejected again."""
+        if (limit := self._lowered(ctx).max_part_chars) is not None:
+            clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
+            request_context.messages = await clamp.compact(request_context.messages, ctx)
+            ctx.messages[:] = await clamp.compact(ctx.messages, ctx)
         return request_context
 
     async def on_model_request_error(
         self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, error: Exception
     ) -> ModelResponse:
-        """Quarter the limit until it clamps something more, and send the request again, or raise `error`."""
-        lowered = self._lowered(ctx)
-        limit = lowered.max_part_chars or self.max_part_chars
-        if limit is not None and _string_too_long(error):
-            while (limit := limit // 4) > 2 * (self.keep_head_chars + self.keep_tail_chars):
-                lowered.max_part_chars = limit
-                if await self.compact(request_context.messages, ctx) != request_context.messages:
+        """Lower the limit until it clamps something in the request, and send it again, or raise `error`."""
+        if _string_too_long(error):
+            lowered = self._lowered(ctx)
+            for limit in (262_144, 65_536, 16_384):
+                clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
+                if await clamp.compact(request_context.messages, ctx) != request_context.messages:
+                    lowered.max_part_chars = limit
                     raise RetryModelRequest() from error
         raise error
-
-    def get_ordering(self) -> CapabilityOrdering:
-        """Outermost, so compaction and every other hook sees the clamped history."""
-        return CapabilityOrdering(position='outermost')
 
 
 def _prompt_content(text: str | None, images: Sequence[BinaryContent]) -> str | Sequence[UserContent]:
@@ -3420,7 +3427,11 @@ class Session(Generic[DepsT, OutputT]):
 
     def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
         # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-        capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+        capabilities[before_workspace:before_workspace] = [
+            self.peer_input,
+            ClampOversizedParts[DepsT](),
+            RetryOversizedParts[DepsT](),
+        ]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:

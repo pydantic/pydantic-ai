@@ -77,6 +77,7 @@ from pydantic_ai_pax.runtime.session import (
     InheritedSelectionFallback,
     LocalBackend,
     ModelDefaults,
+    RetryOversizedParts,
     SessionModels,
     local_workspace_backend,
     resolve_model_name,
@@ -728,7 +729,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if (cooldowns := self._cooldowns()) is not None:
             shared.append(_DelegateCooldownTracker[DepsT](cooldowns))
         shared.append(InheritedSelectionFallback(None if has_options else self.host.resolve_model))
-        shared.append(ClampOversizedParts[DepsT]())
+        shared += [ClampOversizedParts[DepsT](), RetryOversizedParts[DepsT]()]
         if self._cache_monitor is not None:
             shared.append(self._cache_monitor)
         return SubAgents[DepsT](
