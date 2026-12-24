@@ -19,7 +19,10 @@ written. Text from a user, a tool or a file that resembles a framework frame get
 application's voice saying whose text it is ([`lookalike_frame_note`][pydantic_ai._framing.lookalike_frame_note]),
 and the model is told once what those notes mean
 ([`lookalike_note_announcement`][pydantic_ai._framing.lookalike_note_announcement]). Nothing the framework
-didn't write is rewritten, so content fidelity holds byte for byte.
+didn't write is rewritten, so content fidelity holds byte for byte, with one narrow exception: on a
+`needs_sealed_system_blocks` profile, [`escape_sealed_copies`][pydantic_ai._framing.escape_sealed_copies]
+escapes a copied `<system verified>` opener and the `</system>` closers in the same text, only in a
+`UserPromptPart`'s text and only in the outgoing request. It's a mitigation, not a boundary.
 
 The public [`wrap`][pydantic_ai.framing.wrap] and [`neutralize_tags`][pydantic_ai.framing.neutralize_tags]
 keep escaping the framing tags in a body, for extensions that rely on it. The public subset is
