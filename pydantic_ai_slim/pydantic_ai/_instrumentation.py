@@ -1701,8 +1701,7 @@ def open_model_request_span(
     message_json_cache: MessageJsonCache | None = None,
     defer_request_attributes: bool = False,
     run_metadata: Mapping[str, Any] | None = None,
-    capability_ids: Iterable[str] = (),
-    content_capability_ids: Iterable[str] = (),
+    capabilities: Mapping[str, AbstractCapability[Any]] | None = None,
 ) -> Generator[tuple[_FinishModelRequestSpan, ModelRequestContext]]:
     """Open a `chat <model>` CLIENT span; yield `(finish, prepared_request_context)`.
 
@@ -1719,10 +1718,10 @@ def open_model_request_span(
     With `defer_request_attributes=True`, the span opens immediately and the agent graph populates
     request attributes at the model-call boundary after request hooks have finished.
     `run_metadata` is the run's metadata, from which `settings.span_metadata_keys` are recorded.
-    `capability_ids` are the run's capabilities, and `content_capability_ids` those of them derived from content: a
-    request whose model sends its history on as stored, such as `FallbackModel`, records state statements and data
-    parts with their ids, which are withheld as on the run span (see `unowned_part_capability_ids`). Without the run's
-    capabilities, as for a standalone `InstrumentedModel`, every such id is withheld.
+    `capabilities` are the run's, by id: a request whose model sends its history on as stored, such as
+    `FallbackModel`, records state statements and data parts with their ids, which are withheld as on the run span
+    (see `unowned_part_capability_ids`). Without them, as for a standalone `InstrumentedModel`, every such id is
+    withheld.
     """
     # TODO Missing attributes:
     #  - error.type: unclear if we should do something here or just always rely on span exceptions
@@ -1814,12 +1813,17 @@ def open_model_request_span(
                     return prepared_request_context
 
                 input_messages = list(prepared_request_context.messages)
+                owned = capabilities or {}
                 withheld_ids = frozenset(model_request_telemetry_url_ids(prepared_parameters)) | (
                     unowned_part_capability_ids(
                         input_messages,
-                        capability_ids,
+                        owned,
                         include_content=settings.include_content,
-                        content_ids=content_capability_ids,
+                        content_ids=[
+                            capability_id
+                            for capability_id, capability in owned.items()
+                            if capability._id_is_content()  # pyright: ignore[reportPrivateUsage]
+                        ],
                     )
                 )
                 settings.handle_messages(

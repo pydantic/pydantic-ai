@@ -283,10 +283,9 @@ class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
     `pydantic_ai.all_messages` records these keys so a reader of a trace can rebuild a part as the run stored it, such
     as a statement of state, a data capability part or a compaction summary, rather than as the user's own words.
     They're ids, names and flags, so they're recorded whatever `include_content` says, except `state_key`, which can be
-    a path, `source_author`, which can name an agent the model created, and `compaction_provider_name` and
-    `compaction_metadata_keys`, which a client that sends history can set. A key that would only repeat the default,
-    such as `scope='conversation'`, is left out. They're declared here rather than in `_otel_messages`, which keeps to
-    the spec.
+    a path, `source_author`, which can name an agent the model created, and `compaction_metadata_keys`, which a client
+    that sends history can set. A key that would only repeat the default, such as `scope='conversation'`, is left out.
+    They're declared here rather than in `_otel_messages`, which keeps to the spec.
     """
 
     scope: Literal['request']
@@ -305,11 +304,11 @@ class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
     source_author: str
     """The `author` of a `ModelSource` or the `harness` of an `ImportedSource`, recorded only with `include_content`."""
     compaction_kind: CompactionKind
-    """A compaction part's `kind`, which also marks the part as one."""
-    compaction_provider_name: str
-    """A compaction part's `provider_name`, recorded only with `include_content`."""
-    compaction_has_provider_data: bool
-    """Whether a compaction part has a `provider_name`, `id` or `provider_details`."""
+    """A compaction part's `kind`, which also marks the part as one.
+
+    Only a request's compaction parts are recorded as text, and those are summaries no provider produced, never
+    `'opaque'`.
+    """
     compaction_metadata_keys: list[str]
     """The keys of a compaction part's `metadata`, recorded only with `include_content`, and never their values."""
 
@@ -4943,12 +4942,6 @@ class CompactionPart:
         include_content = settings.include_content
         part = _provenance_text_part(self.content, include_content=include_content)
         part['compaction_kind'] = self.kind
-        part['compaction_has_provider_data'] = (
-            self.provider_name is not None or self.id is not None or self.provider_details is not None
-        )
-        # A client that sends history can set the provider name to any text.
-        if self.provider_name is not None and include_content:
-            part['compaction_provider_name'] = self.provider_name
         if self.metadata and include_content:
             # Metadata is the application's data, and a key can be too, such as a user id.
             part['compaction_metadata_keys'] = list(self.metadata)

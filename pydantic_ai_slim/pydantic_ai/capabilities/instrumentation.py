@@ -561,10 +561,7 @@ class Instrumentation(AbstractCapability[Any]):
             message_json_cache=self._message_json_cache,
             defer_request_attributes=True,
             run_metadata=ctx.metadata,
-            capability_ids=list(ctx.capabilities),
-            content_capability_ids=[
-                capability_id for capability_id, capability in ctx.capabilities.items() if capability._id_is_content()
-            ],
+            capabilities=ctx.capabilities,
         ) as (finish, _):
             self._record_step_composition(ctx, request_context)
             captured_response: ModelResponse | None = None
