@@ -57,7 +57,6 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._utils import (
     mark_resolved_output_mode,
     mark_streamed_before_failing,
@@ -2716,9 +2715,9 @@ def _build_replay_patch(hatchet: Hatchet) -> Scenario:
             return DurableTraits(replay_patches=(EARLIER_PATCH, REPLAY_PATCH, RELEASED_PATCH))
 
         async def before_run(self, ctx: RunContext[None]) -> None:
-            calls.append(f'earlier={await replay_patched(ctx, EARLIER_PATCH)}')
-            calls.append(f'gated={await replay_patched(ctx, REPLAY_PATCH)}')
-            if not await replay_patched(ctx, RELEASED_PATCH):  # pragma: no cover
+            calls.append(f'earlier={await ctx.durability.replay_patched(EARLIER_PATCH)}')
+            calls.append(f'gated={await ctx.durability.replay_patched(REPLAY_PATCH)}')
+            if not await ctx.durability.replay_patched(RELEASED_PATCH):  # pragma: no cover
                 calls.append('released patch refused')
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

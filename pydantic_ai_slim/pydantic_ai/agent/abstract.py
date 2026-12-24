@@ -475,10 +475,9 @@ class _FinalResultCut:
         if not self.run_context.pending_messages:
             return False
         from ..durable_exec._base import RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH
-        from ..durable_exec._patches import replay_patched
 
         # A durable engine that recorded this run committing the streamed text replays it that way.
-        return await replay_patched(self.run_context, RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH)
+        return await self.run_context.durability.replay_patched(RUN_STREAM_TEXT_WAITS_FOR_QUEUED_PATCH)
 
     async def _defers_to_handlers(self) -> bool:
         capability, ctx = self.capability, self.run_context

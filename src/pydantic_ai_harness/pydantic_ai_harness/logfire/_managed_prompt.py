@@ -22,7 +22,6 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -332,7 +331,7 @@ class ManagedPrompt(AbstractCapability[AgentDepsT]):
         resolution was recorded, it's Logfire's own resolution.
         """
         dispatched = durable_operation_dispatch(ctx, self, _RESOLVE_OPERATION) is not None
-        if not dispatched or not await replay_patched(ctx, _DURABLE_RESOLVE_PATCH):
+        if not dispatched or not await ctx.durability.replay_patched(_DURABLE_RESOLVE_PATCH):
             return self._variable.get(targeting_key=targeting_key, attributes=attributes, label=self.label)
         recorded = await self._resolve_recorded(ctx, targeting_key, None if attributes is None else dict(attributes))
         return ResolvedVariable(

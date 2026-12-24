@@ -25,7 +25,6 @@ from pydantic_ai import Agent, EndStrategy, ModelRetry, RunCancelled, RunContext
 from pydantic_ai._enqueue import EnqueueGuard
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability, WrapRunHandler
 from pydantic_ai.capabilities.instrumentation import Instrumentation
-from pydantic_ai.durable_exec import _patches
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.external_events import ExternalEventWaiter, external_event_scope, wait_for_external_event
 from pydantic_ai.in_flight import (
@@ -51,7 +50,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunDurability
 from pydantic_ai.usage import RunUsage
 
 from ._timeouts import READINESS_WAIT_TIMEOUT
@@ -1673,11 +1672,11 @@ async def test_a_run_recorded_before_the_change_still_waits_for_drain_work_after
     """
     patches: list[str] = []
 
-    async def patched(ctx: RunContext[None], patch_id: str) -> bool:
+    async def patched(durability: RunDurability, patch_id: str) -> bool:
         patches.append(patch_id)
         return not recorded_before
 
-    monkeypatch.setattr(_patches, 'replay_patched', patched)
+    monkeypatch.setattr(RunDurability, 'replay_patched', patched)
     order: list[str] = []
     asked = asyncio.Event()
     release = asyncio.Event()

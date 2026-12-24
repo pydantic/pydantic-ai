@@ -46,8 +46,6 @@ from pydantic_ai.capabilities import (
     Toolset,
     durable_operation,
 )
-from pydantic_ai.durable_exec import _patches as patches
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRetry, UserError
 from pydantic_ai.mcp import MCPToolset
@@ -68,7 +66,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai.tools import RunContext, ToolDefinition
+from pydantic_ai.tools import RunContext, RunDurability, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability, ReplayDivergenceError
@@ -1719,7 +1717,7 @@ class _AsksReplayPatch(AbstractCapability[None]):
     async def _ask(self, ctx: RunContext[None]) -> None:
         if self.asks:
             assert self.answers is not None
-            self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
+            self.answers.append(await ctx.durability.replay_patched('tests:replay_patch'))
 
 
 def _replay_patch_agent(capability: _AsksReplayPatch) -> Agent[None, str]:
@@ -1798,7 +1796,7 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     marker = 'pydantic_ai:patch:pydantic_ai:model_fallback_judges_streamed_responses'
     unjudged = nullcontext() if started_with_patch else pytest.warns(UserWarning, match='are not applied')
 
-    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+    async def before_the_patch(durability: RunDurability, patch_id: str) -> bool:
         return False
 
     async def two_runs() -> list[str]:
@@ -1809,7 +1807,7 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     async with running_task_context(absurd, 'patched', max_attempts=3) as ctx:
         with monkeypatch.context() as first_run:
             if not started_with_patch:
-                first_run.setattr(patches, 'replay_patched', before_the_patch)
+                first_run.setattr(RunDurability, 'replay_patched', before_the_patch)
             with unjudged:
                 assert await two_runs() == [expected, expected]
     recorded = await checkpoints(absurd, ctx.task_id)

@@ -13,7 +13,6 @@ from pydantic import Field
 
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DurableTraits, Toolset
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import WorkspaceSource
 from pydantic_ai.models import ModelRequestContext
@@ -516,7 +515,7 @@ class Skills(AbstractCapability[AgentDepsT]):
         `SKILL.md` or library path, an overlong description, or unsupported frontmatter. Raises `UserError` when a
         configuration without `workspace=` meets a run without a workspace.
         """
-        if self.is_bundled_default() and not await replay_patched(ctx, _BUNDLED_PATCH):
+        if self.is_bundled_default() and not await ctx.durability.replay_patched(_BUNDLED_PATCH):
             return CombinedCapability([])  # A durable run recorded before `Coder` bundled skills replays without them.
         if any(source.workspace is None for source in self._sources):
             if self.is_bundled_default() and not ctx.workspace.attached:
@@ -743,7 +742,7 @@ async def _operator_wins(ctx: RunContext[object]) -> bool:
 
     `Skills.durable_traits` declares the patch, so the run first asks it before any `for_run`.
     """
-    return await replay_patched(ctx, _OPERATOR_WINS_PATCH)
+    return await ctx.durability.replay_patched(_OPERATOR_WINS_PATCH)
 
 
 async def _takes_name(

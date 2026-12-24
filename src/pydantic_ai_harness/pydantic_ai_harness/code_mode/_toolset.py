@@ -33,7 +33,6 @@ from pydantic_ai._tool_execution import NestedCallContent, NestedCallSegment
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
 from pydantic_ai.function_signature import FunctionSignature
 from pydantic_ai.messages import (
@@ -1621,7 +1620,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if run_state is None:
             return True
         if run_state.async_sequential is None:
-            run_state.async_sequential = await replay_patched(ctx, _ASYNC_SEQUENTIAL_PATCH)
+            run_state.async_sequential = await ctx.durability.replay_patched(_ASYNC_SEQUENTIAL_PATCH)
         return run_state.async_sequential
 
     async def _binds_tool_values(self, ctx: RunContext[AgentDepsT]) -> bool:
@@ -1634,7 +1633,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if run_state is None:
             return True
         if run_state.binds_tool_values is None:
-            run_state.binds_tool_values = await replay_patched(ctx, _TOOL_AS_VALUE_PATCH)
+            run_state.binds_tool_values = await ctx.durability.replay_patched(_TOOL_AS_VALUE_PATCH)
         return run_state.binds_tool_values
 
     @staticmethod

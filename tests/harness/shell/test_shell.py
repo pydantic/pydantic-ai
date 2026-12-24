@@ -853,7 +853,7 @@ class TestCompletedRunCwd:
             async def _patched(self: RunDurability, patch_id: str) -> bool:
                 return patch_id != 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
 
-            monkeypatch.setattr(RunDurability, '_patched', _patched)
+            monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
         saved: list[int] = []
         load: list[tuple[str, dict[str, object]]] = [('load_capability', {'id': 'shell'})] if deferred else []

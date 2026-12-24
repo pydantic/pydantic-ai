@@ -165,7 +165,6 @@ from dbos._error import (
 )
 from dbos._serialization import DefaultSerializer, Serializer
 
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.durable_exec._toolset import unwrap_recorded_tool_call_result, wrap_tool_call_result
 from pydantic_ai.durable_exec.dbos import (
     DBOSAgent,  # pyright: ignore[reportDeprecated]
@@ -11749,7 +11748,7 @@ class _AsksReplayPatch(AbstractCapability[None]):
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         if self.asks:
-            self.answers.append(('run', await replay_patched(ctx, _REPLAY_PATCH)))
+            self.answers.append(('run', await ctx.durability.replay_patched(_REPLAY_PATCH)))
 
 
 _asks_replay_patch = _AsksReplayPatch()
@@ -11776,7 +11775,7 @@ _replay_patch_agent = Agent(
 async def ask_in_unit(ctx: RunContext[None]) -> str:
     # DBOS runs function tools in workflow code, so the tool opens a step of its own to ask from.
     async def ask() -> str:
-        _asks_replay_patch.answers.append(('unit', await replay_patched(ctx, _REPLAY_PATCH)))
+        _asks_replay_patch.answers.append(('unit', await ctx.durability.replay_patched(_REPLAY_PATCH)))
         return 'asked'
 
     return await DBOS.run_step_async({'name': 'ask_in_unit'}, ask)
@@ -11847,7 +11846,7 @@ class _DeclaresReplayPatch(AbstractCapability[None]):
 
     async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
         if self.declares:
-            self.answers.append(await replay_patched(ctx, _DECLARED_PATCH))
+            self.answers.append(await ctx.durability.replay_patched(_DECLARED_PATCH))
         return self
 
 

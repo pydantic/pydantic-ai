@@ -18,10 +18,9 @@ from aws_durable_execution_sdk_python.state import CheckpointedResult
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
-from pydantic_ai.durable_exec import _patches as patches
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.messages import AgentStreamEvent, ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
@@ -43,7 +42,7 @@ class _AsksReplayPatch(AbstractCapability[None]):
 
     async def before_run(self, ctx: RunContext[None]) -> None:
         if self.asks:
-            self.answers.append(await replay_patched(ctx, 'tests:replay_patch'))
+            self.answers.append(await ctx.durability.replay_patched('tests:replay_patch'))
 
 
 def _agent(capability: _AsksReplayPatch) -> Agent[None, str]:
@@ -234,7 +233,7 @@ def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     expected = ANSWER if started_with_patch else ANNOUNCEMENT
     unjudged = nullcontext() if started_with_patch else pytest.warns(UserWarning, match='are not applied')
 
-    async def before_the_patch(ctx: RunContext[None], patch_id: str) -> bool:
+    async def before_the_patch(durability: RunDurability, patch_id: str) -> bool:
         return False
 
     async def two_runs() -> list[str]:
@@ -245,7 +244,7 @@ def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     first = FakeDurableContext()
     with monkeypatch.context() as first_run, unjudged:
         if not started_with_patch:
-            first_run.setattr(patches, 'replay_patched', before_the_patch)
+            first_run.setattr(RunDurability, 'replay_patched', before_the_patch)
         assert run_durable(two_runs, context=first) == [expected, expected]
     assert (MARKER_FALLBACK in first.step_names) == started_with_patch
 

@@ -420,10 +420,7 @@ class ModelFallback(AbstractCapability[AgentDepsT]):
             # A suspended response's continuation, in this run or a later one that resumes it, goes back to the
             # model that started the provider-side job, which the agent records as the response's `model_id`.
             return response
-        # Imported when asked: the module loads `durable_exec`, which the benchmark classifier doesn't track.
-        from pydantic_ai.durable_exec._patches import replay_patched
-
-        if request_context.streaming and not await replay_patched(ctx, _STREAMED_JUDGING_PATCH):
+        if request_context.streaming and not await ctx.durability.replay_patched(_STREAMED_JUDGING_PATCH):
             # A durable run recorded while streamed responses were accepted as is replays that way.
             self._chain.rejected_responses.pop()
             self._chain.warn_if_streamed_responses_unjudged()

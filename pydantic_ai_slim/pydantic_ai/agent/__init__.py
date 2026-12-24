@@ -6589,9 +6589,8 @@ async def _gates_deferred_wrappers(ctx: RunContext[AgentDepsT], run_capability: 
         return True
     # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
     from ..durable_exec._base import DEFERRED_WRAPPER_GATE_PATCH
-    from ..durable_exec._patches import replay_patched
 
-    return await replay_patched(ctx, DEFERRED_WRAPPER_GATE_PATCH)
+    return await ctx.durability.replay_patched(DEFERRED_WRAPPER_GATE_PATCH)
 
 
 async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[AbstractCapability[AgentDepsT]]) -> None:
@@ -6611,11 +6610,8 @@ async def _ask_replay_patches(ctx: RunContext[AgentDepsT], layers: Sequence[Abst
     ]
     if not patch_ids:
         return
-    # Imported here, as `_agent_graph` does, so the agent's import graph stays inside the benchmark inputs.
-    from ..durable_exec._patches import replay_patched
-
     for patch_id in dict.fromkeys(patch_ids):
-        await replay_patched(ctx, patch_id)
+        await ctx.durability.replay_patched(patch_id)
 
 
 def _declared_replay_patches(capability: AbstractCapability[Any], *, deferred: bool) -> tuple[str, ...]:

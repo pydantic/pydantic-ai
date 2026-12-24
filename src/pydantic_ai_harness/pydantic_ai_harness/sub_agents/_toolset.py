@@ -38,7 +38,6 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
 )
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurableRunContext
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -1538,7 +1537,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             or not ctx.durability.runs_function_tools_inline
             # A delegate bound to a durability capability of its own records its steps there, in workflow code.
             or ((sub_agent := self._agents.get(agent_name)) is not None and _bound_to_durability(sub_agent.agent))
-            or not await replay_patched(ctx, PLAIN_DELEGATION_PATCH)
+            or not await ctx.durability.replay_patched(PLAIN_DELEGATION_PATCH)
         ):
             return None
         created = self._created_by_run(ctx).get(agent_name) if self._dynamic_agents is not None else None

@@ -2368,9 +2368,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         versioning does, so the first call for a `patch_id` must come at the same point of the run every time and
         not race other durable units.
 
-        Called in workflow code only: capabilities ask through `pydantic_ai.durable_exec._patches.replay_patched`,
-        which answers `True` anywhere else without calling this. Async because some engines, like DBOS, can only
-        look up a recorded marker asynchronously from workflow code.
+        Called in workflow code only: capabilities ask through `RunDurability.replay_patched`, which answers `True`
+        anywhere else without calling this. Async because some engines, like DBOS, can only look up a recorded marker
+        asynchronously from workflow code.
 
         Engines with no deterministic way to tell a run recorded before the change apart answer `True`.
         """

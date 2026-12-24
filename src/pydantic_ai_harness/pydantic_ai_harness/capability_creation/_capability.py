@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 import anyio.to_thread
 
 from pydantic_ai.capabilities import AbstractCapability, DurableTraits, durable_operation
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
@@ -167,7 +166,7 @@ class CapabilityCreation(AbstractCapability[AgentDepsT]):
         Only a copy with its own `defer_loading` (or a wrapper's) is checked here. A copy inside a deferred group has
         `defer_loading=False` itself, so it's checked at its first authoring call instead.
         """
-        if self.defer_loading and await replay_patched(ctx, _CHECK_ON_ACTIVATE_PATCH):
+        if self.defer_loading and await ctx.durability.replay_patched(_CHECK_ON_ACTIVATE_PATCH):
             await self._check_workspace(ctx.workspace)
 
     async def before_tool_execute(

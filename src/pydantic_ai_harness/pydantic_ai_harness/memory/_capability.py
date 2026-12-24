@@ -12,7 +12,6 @@ from opentelemetry.trace import Span
 
 from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, CapabilityState, DurableTraits, durable_operation
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityPartSource,
@@ -306,7 +305,7 @@ class Memory(AbstractCapability[AgentDepsT]):
     async def _note_run_start(self, ctx: RunContext[AgentDepsT]) -> None:
         run = self._run(ctx)
         # The run asked it as it started, so this reads the recorded answer, before any load.
-        run.loads_in_hook = not await replay_patched(ctx, _STATE_LOAD_PATCH)
+        run.loads_in_hook = not await ctx.durability.replay_patched(_STATE_LOAD_PATCH)
         store, _ = self._resolved_scope if self._resolved_scope is not None else self._resolve_scope(ctx)
         run.continues = _continues_earlier_work(ctx)
         if isinstance(store, FileMemoryStore) and store.workspace is None and not ctx.workspace.attached:

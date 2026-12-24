@@ -17,7 +17,6 @@ from pydantic_ai.capabilities import (
     DurableTraits,
     WrapRunHandler,
 )
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
@@ -226,7 +225,7 @@ class Shell(AbstractCapability[AgentDepsT]):
             return
         if not any(capability is self for capability in ctx.capabilities.values()) or self._run_wrap(ctx).wrapped:
             return
-        if not await replay_patched(ctx, _CLEAR_CWD_ON_DEACTIVATE_PATCH):
+        if not await ctx.durability.replay_patched(_CLEAR_CWD_ON_DEACTIVATE_PATCH):
             return
         with anyio.move_on_after(CONTROL_TIMEOUT, shield=True):
             await self.get_toolset().clear_run_cwd(ctx)

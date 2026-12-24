@@ -22,7 +22,6 @@ from pydantic_ai.capabilities import (
     durable_operation,
     on_event,
 )
-from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, ModelMessage, ModelRequest
 from pydantic_ai.output import PendingModelResponse
@@ -364,7 +363,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             return
         if run_error is not None and _is_durable_suspension(ctx, run_error):
             return
-        if not await replay_patched(ctx, _RELEASE_ON_DEACTIVATE_PATCH):
+        if not await ctx.durability.replay_patched(_RELEASE_ON_DEACTIVATE_PATCH):
             return
         try:
             await self._release_inbox(ctx, self._resolve_address(ctx), ctx.run_id, state.claim_token)

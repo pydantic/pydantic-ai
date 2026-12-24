@@ -751,9 +751,7 @@ class InFlightRegistry:
             # Asked as the wait begins, so at the same point on replay.
             drain_after = False
             if any(not self._is_in_wait(work) for work in self._draining()):
-                from .durable_exec._patches import replay_patched
-
-                drain_after = not await replay_patched(ctx, _NO_DRAIN_AFTER_DURABLE_WAIT_PATCH)
+                drain_after = not await ctx.durability.replay_patched(_NO_DRAIN_AFTER_DURABLE_WAIT_PATCH)
             cancelling = [
                 work for work in self._live.values() if work.on_end == 'cancel' and not self._is_in_wait(work)
             ]

@@ -74,10 +74,10 @@ waited on is left running for the replayed run. An engine without a durable time
 it and keeps plain in-process sleeps: say so in its docs, with what it costs (the process stays up,
 recovery waits again).
 
-Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a
-change that adds or removes durable units asks it through `replay_patched(ctx, patch_id)` from the internal
-`durable_exec/_patches.py`, so a run recorded before the change keeps its old path on replay. An engine with
-no deterministic way to tell a run recorded before the change apart keeps the base answer, `True`.
+Override the private `_patched(patch_id)` with the engine's versioning when it replays container code: a change
+that adds or removes durable units asks it through `ctx.durability.replay_patched(patch_id)`, so a run recorded
+before the change keeps its old path on replay. An engine with no deterministic way to tell a run recorded
+before the change apart keeps the base answer, `True`.
 
 A capability whose `for_run` asks a patch declares it in `DurableTraits.replay_patches`: the run asks each
 declared patch once, in `apply` order, before the `for_run` gather, so the first ask comes at the same point on

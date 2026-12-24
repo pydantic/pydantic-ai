@@ -1014,7 +1014,7 @@ class TestDeferredLoad:
             asked.append(patch_id)
             return False
 
-        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _unpatched)
         root = tmp_path.resolve()
         _write(root / 'AGENTS.md', 'Always answer in haiku.')
         seen: list[str] = []
@@ -1058,7 +1058,7 @@ class TestDeferredLoad:
             asked.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         seen_asked: list[list[str]] = []
 
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -1102,7 +1102,7 @@ class TestDeferredLoad:
             asked.append(patch_id)
             return True
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
         seen: list[str] = []
 
@@ -1137,7 +1137,7 @@ class TestDeferredLoad:
             (after_start if started else before_start).add(patch_id)
             return patch_id in before_start
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         _write(tmp_path / 'AGENTS.md', 'Always answer in haiku.')
         seen: list[str] = []
 
@@ -4213,7 +4213,7 @@ class TestDurableReplayPatch:
             asked.append(patch_id)
             return patched
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         root = tmp_path.resolve()
         for path, text in (
             ('AGENTS.md', 'Root.'),
@@ -4361,7 +4361,7 @@ class TestDurableReplayPatch:
             asked.append(patch_id)
             return patch_id == 'pydantic_ai_harness:repo_context_nested_file_authority'
 
-        monkeypatch.setattr(RunDurability, '_patched', _patched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _patched)
         root = tmp_path.resolve()
         _write(root / '.gitmodules', '[submodule "pkg"]\n\tpath = pkg\n')
         _write(root / 'pkg' / 'AGENTS.md', 'Pkg.')
@@ -4399,7 +4399,7 @@ class TestDurableReplayPatch:
         async def _unpatched(self: RunDurability, patch_id: str) -> bool:
             return False
 
-        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _unpatched)
         _write(tmp_path / 'src' / 'AGENTS.md', 'Src.')
         _write(tmp_path / 'src' / 'pkg' / 'AGENTS.md', 'Pkg.')
         _write(tmp_path / 'src' / 'pkg' / 'a.py', 'a')
@@ -4455,7 +4455,7 @@ class TestDurableReplayPatch:
         async def _unpatched(self: RunDurability, patch_id: str) -> bool:
             return False
 
-        monkeypatch.setattr(RunDurability, '_patched', _unpatched)
+        monkeypatch.setattr(RunDurability, 'replay_patched', _unpatched)
         for directory in ('node_modules', 'generated', 'Build'):
             _write(tmp_path / directory / 'AGENTS.md', directory)
             _write(tmp_path / directory / 'x.py', 'x')
