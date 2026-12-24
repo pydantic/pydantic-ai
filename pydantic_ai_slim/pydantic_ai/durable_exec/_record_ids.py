@@ -10,7 +10,9 @@ An engine that replays container code on a replay-safe clock (installed with `ov
 made from the clock's reading in the context that creates the part and the number of ids made at that reading before,
 so a replay creates the same ids in the same order. Like the clock, it's per context: a clock that advances to a
 child unit's recorded completion time only in the context that awaited it gives parallel tool calls their own
-readings, so their ids don't depend on the order a replay hands their results back in.
+readings, so their ids don't depend on the order a replay hands their results back in. Contexts that create parts at
+the same reading, such as parallel tool calls before any of their units completes, share that reading's sequence, so
+their ids follow the order they're scheduled in, which a replay reproduces as long as none of them is waiting on a unit.
 """
 
 from __future__ import annotations
@@ -42,7 +44,10 @@ class _ReplayStableRecordIds:
     def __init__(self, seed: str) -> None:
         self._seed_hash = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:4], 'big')
         self._sequences: dict[int, int] = {}
-        """How many ids were made at each reading of the clock, in microseconds since the epoch, across contexts."""
+        """How many ids were made at each reading of the clock, in microseconds since the epoch, across contexts.
+
+        One entry per reading a part was created at, kept for the run: a reading can come back in another context.
+        """
 
     def __call__(self) -> str:
         now = now_utc()
