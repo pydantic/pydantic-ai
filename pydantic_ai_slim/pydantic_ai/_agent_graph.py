@@ -2588,6 +2588,49 @@ def final_tool_results_request(
     return request
 
 
+@dataclasses.dataclass(frozen=True)
+class _HistoryBeforeToolCalls:
+    """Where the history stood before the last response's calls ran, to find what's appended to it while they run."""
+
+    response_index: int | None
+    after_response: frozenset[int]
+    """The ids of the messages after the response, such as the requests a run wrote when it paused."""
+
+    @classmethod
+    def of(cls, history: list[_messages.ModelMessage]) -> _HistoryBeforeToolCalls:
+        index = last_response_index(history)
+        after = frozenset(id(message) for message in history[index + 1 :]) if index is not None else frozenset[int]()
+        return cls(index, after)
+
+    def take_appended_requests(self, state: GraphAgentState) -> list[_messages.ModelRequest]:
+        """Take the requests a tool or hook appended to the history while the calls ran out of it.
+
+        `ctx.messages` is the history itself, so such a request lands between the response and the request that will
+        hold its calls' results, and a history stored there reads as one whose calls were interrupted: a run restarted
+        from it closes them out instead of running them. Kept out until the results request is stored, then stored
+        with it (see `ModelRequestNode._appended_during_tool_calls`), the history before that request ends on the
+        response, so a restart runs the calls and their hooks once and sends what the original run sent.
+
+        A history that no longer ends on the response and requests, such as when a hook appended a response, is left
+        as it is.
+        """
+        history = state.message_history
+        index = self.response_index
+        # By identity rather than length: a hook that trimmed a message and appended a request leaves it no longer.
+        if index is None or last_response_index(history) != index:
+            return []
+        requests = [
+            message
+            for message in history[index + 1 :]
+            if isinstance(message, _messages.ModelRequest) and id(message) not in self.after_response
+        ]
+        taken = {id(request) for request in requests}
+        history[:] = [message for message in history if id(message) not in taken]
+        for request in requests:
+            state.appended_messages.replace(request, None)
+        return requests
+
+
 def _resumed_request(request: _messages.ModelRequest) -> _messages.ModelRequest:
     """The request a run resuming from `request` without a new prompt sends, before its instructions are added."""
     return _messages.ModelRequest(
@@ -4231,6 +4274,13 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     suspended tail on the request messages so the continuation loop in the innermost
     `model_request`/`model_request_stream` helpers can echo it back to complete the turn."""
 
+    _appended_during_tool_calls: Sequence[_messages.ModelRequest] = ()
+    """The requests a tool or hook appended to `ctx.messages` while the calls `request` holds the results of ran.
+
+    Set by `CallToolsNode`, which takes them out of the history (see `_HistoryBeforeToolCalls`), and stored right
+    before `request`, together with it. Merged into one request, the results still come first, so the model is sent
+    what it would have been with them left in place."""
+
     _result: (
         CallToolsNode[DepsT, NodeRunEndT]
         | ModelRequestNode[DepsT, NodeRunEndT]
@@ -5501,7 +5551,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         fill_run_metadata(self.request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
         # A run resuming without a new prompt sends the request it was given again.
         ctx.state.appended_messages.append(
-            ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
+            ctx.state.message_history,
+            *self._appended_during_tool_calls,
+            self.request,
+            given=self.is_resuming_without_prompt,
         )
         self._capability_load_records = _deliver_capability_loads(ctx, self.request)
         self._capability_load_records = _keep_loaded_state_across_response_compaction(
@@ -7844,6 +7897,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
 
         output_parts: list[_messages.ModelRequestPart] = []
         output_final_result: deque[result.FinalResult[NodeRunEndT]] = deque(maxlen=1)
+        history_before = _HistoryBeforeToolCalls.of(ctx.state.message_history)
 
         try:
             # When `final_result` is set (schema-validated text or image output already won under
@@ -7888,15 +7942,18 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
             raise
 
+        appended = history_before.take_appended_requests(ctx.state)
         if output_final_result:
             final_result = output_final_result[0]
-            self._next_node = self._handle_final_result(ctx, final_result, output_parts)
+            self._next_node = self._handle_final_result(ctx, final_result, output_parts, appended=appended)
         else:
             # Add user prompt if provided, after all tool return parts
             if self.user_prompt is not None:
                 output_parts.append(_messages.UserPromptPart(self.user_prompt))
 
-            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](_messages.ModelRequest(parts=output_parts))
+            self._next_node = ModelRequestNode[DepsT, NodeRunEndT](
+                _messages.ModelRequest(parts=output_parts), _appended_during_tool_calls=appended
+            )
 
     async def _process_response_output(
         self,
@@ -7995,15 +8052,29 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
         final_result: result.FinalResult[NodeRunEndT],
         tool_responses: list[_messages.ModelRequestPart],
+        *,
+        appended: Sequence[_messages.ModelRequest] = (),
     ) -> End[result.FinalResult[NodeRunEndT]]:
+        """End the run with `final_result`, storing the results of the calls the step ran.
+
+        `appended` are the requests a tool or hook appended to `ctx.messages` while the calls ran, stored right before
+        the results, as `ModelRequestNode._appended_during_tool_calls` are. At a pause for deferred tool calls, they're
+        stored as copies marked as part of the pause, so resuming the history without results pauses again rather
+        than closing out the waiting calls.
+        """
         ctx.deps.final_result_reached = True
 
+        stored = list(appended)
+        if isinstance(final_result.output, DeferredToolRequests):
+            stored = [replace(request) for request in stored]
+            for request in stored:
+                mark_deferred_pause(request)
         # To allow this message history to be used in a future run without dangling tool calls,
         # append a new ModelRequest using the tool returns and retries
         if tool_responses:
-            ctx.state.appended_messages.append(
-                ctx.state.message_history, final_tool_results_request(tool_responses, ctx.state, final_result.output)
-            )
+            stored.append(final_tool_results_request(tool_responses, ctx.state, final_result.output))
+        if stored:
+            ctx.state.appended_messages.append(ctx.state.message_history, *stored)
 
         return End(final_result)
 

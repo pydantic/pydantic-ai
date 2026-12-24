@@ -18,7 +18,7 @@ import pytest
 from _pytest.mark import ParameterSet
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, ModelRequestNode, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -26,6 +26,7 @@ from pydantic_ai.capabilities import (
     NativeTool,
     ProcessHistory,
     ToolSearch,
+    ValidatedToolArgs,
 )
 from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import CallDeferred
@@ -43,6 +44,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _is_deferred_pause_record,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
@@ -273,6 +275,45 @@ def _capability_parts_agent(model: FunctionModel) -> Agent[Any, Any]:
     return Agent(model, instructions='Answer briefly.', capabilities=[_Notes()])
 
 
+# A capability that appends a request to the run's history while a tool call runs.
+
+
+@dataclass
+class _AppendsBeforeTool(AbstractCapability[Any]):
+    """Appends a user request to `ctx.messages` each time the call with `tool_call_id` runs.
+
+    It decides from the call rather than the history, so a restart that ran that call again from a history already
+    holding the request would send it twice.
+    """
+
+    tool_call_id: str = 'lookup-1'
+
+    async def before_tool_execute(
+        self, ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if call.tool_call_id == self.tool_call_id:
+            ctx.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
+        return args
+
+
+def _appends_during_tool_calls_agent(model: FunctionModel) -> Agent[Any, Any]:
+    capability = _AppendsBeforeTool().with_authority('operator')
+    return _with_lookup(Agent(model, instructions='Answer briefly.', capabilities=[capability]))
+
+
+def _appends_during_deferred_tool_calls_agent(model: FunctionModel, tool_call_id: str = 'lookup-1') -> Agent[Any, Any]:
+    agent = Agent(
+        model, output_type=[str, DeferredToolRequests], capabilities=[_AppendsBeforeTool(tool_call_id=tool_call_id)]
+    )
+
+    @agent.tool_plain
+    def fetch_report(name: str) -> str:
+        """Fetch a report, which the application does outside the run."""
+        raise CallDeferred
+
+    return _with_lookup(agent)
+
+
 def _defer_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     returned = _returned(messages)
     if 'lookup' not in returned:
@@ -330,6 +371,24 @@ def _compact_then_lookup(messages: list[ModelMessage], info: AgentInfo) -> Model
         return _call('compact_now', 'compact-1')
     if 'lookup' not in returned:
         return _call('lookup', 'lookup-1', city='Paris')
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _two_lookups_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returned = _returned(messages)
+    if returned.count('lookup') < 2:
+        return _call('lookup', f'lookup-{len(returned) + 1}', city='Paris')
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _lookup_and_report_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if 'fetch_report' not in _returned(messages):
+        return ModelResponse(
+            parts=[
+                ToolCallPart('lookup', {'city': 'Paris'}, tool_call_id='lookup-1'),
+                ToolCallPart('fetch_report', {'name': 'weekly'}, tool_call_id='report-1'),
+            ]
+        )
     return ModelResponse(parts=[TextPart('done')])
 
 
@@ -459,6 +518,13 @@ SCENARIOS = [
         _note_then_answer,
         ['Take notes.', 'Thanks.'],
         exercised=lambda reference: any(isinstance(part, ReplayNotePart) for part in _parts(reference.history)),
+    ),
+    Scenario(
+        'appended-during-tool-calls',
+        _appends_during_tool_calls_agent,
+        _two_lookups_then_answer,
+        ['Weather in Paris?', 'Thanks.'],
+        exercised=lambda reference: _prompts(reference.history).count('APPENDED') == 1,
     ),
 ]
 
@@ -610,3 +676,132 @@ async def test_a_restart_that_loses_a_native_tool_or_changes_a_setting_is_detect
     assert cut.expected.output_object is None
     schema = OutputObjectDefinition(json_schema={'type': 'object'})
     assert replace(cut.expected, output_object=schema).comparable() != cut.expected.comparable()
+
+
+def _shape(messages: Sequence[ModelMessage]) -> list[str]:
+    """Each message as its kind and its parts, a user prompt by its text and a tool call or return by its ID."""
+
+    def part_shape(part: ModelRequestPart | ModelResponsePart) -> str:
+        if isinstance(part, UserPromptPart):
+            return repr(part.content)
+        if isinstance(part, ToolCallPart | ToolReturnPart):
+            return f'{part.part_kind} {part.tool_call_id}'
+        return part.part_kind
+
+    return [f'{message.kind}: {", ".join(part_shape(part) for part in message.parts)}' for message in messages]
+
+
+async def test_a_request_appended_while_tool_calls_run_is_stored_with_their_results():
+    """Until the calls' results are stored, the history ends on the response, so a restart from it runs them (#18841).
+
+    The appended request is then stored right before the results, as a hook appending it would have put it, and a
+    later tool call's hook still sees it in `ctx.messages`.
+    """
+    agent = _appends_during_tool_calls_agent(FunctionModel(_two_lookups_then_answer))
+    boundaries: list[list[str]] = []
+    async with agent.iter('Weather in Paris?') as run:
+        async for node in run:
+            if isinstance(node, ModelRequestNode):
+                boundaries.append(_shape(run.all_messages()))
+    assert run.result is not None
+    assert boundaries == [
+        [],
+        ["request: 'Weather in Paris?'", 'response: tool-call lookup-1'],
+        [
+            "request: 'Weather in Paris?'",
+            'response: tool-call lookup-1',
+            "request: 'APPENDED'",
+            'request: tool-return lookup-1',
+            'response: tool-call lookup-2',
+        ],
+    ]
+    assert _shape(run.result.all_messages()) == [
+        "request: 'Weather in Paris?'",
+        'response: tool-call lookup-1',
+        "request: 'APPENDED'",
+        'request: tool-return lookup-1',
+        'response: tool-call lookup-2',
+        'request: tool-return lookup-2',
+        'response: text',
+    ]
+
+
+async def test_a_request_appended_while_tool_calls_run_before_a_deferred_pause_is_part_of_the_pause():
+    """A run resumed from the paused history without results pauses again, and with them sends the request once."""
+    sent: list[list[ModelMessage]] = []
+
+    def recording(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return _lookup_and_report_then_answer(messages, info)
+
+    paused = await _appends_during_deferred_tool_calls_agent(FunctionModel(recording)).run('Clean up.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert _shape(paused.all_messages()) == [
+        "request: 'Clean up.'",
+        'response: tool-call lookup-1, tool-call report-1',
+        "request: 'APPENDED'",
+        'request: tool-return lookup-1',
+    ]
+    assert len(sent) == 1
+
+    resumed = await _appends_during_deferred_tool_calls_agent(FunctionModel(recording)).run(
+        message_history=paused.all_messages()
+    )
+    assert isinstance(resumed.output, DeferredToolRequests)
+    assert len(sent) == 1
+
+    answered = await _appends_during_deferred_tool_calls_agent(FunctionModel(recording)).run(
+        message_history=resumed.all_messages(), deferred_tool_results=DeferredToolResults(calls={'report-1': 'ok'})
+    )
+    assert answered.output == 'done'
+    assert _shape(sent[-1]) == [
+        "request: 'Clean up.'",
+        'response: tool-call lookup-1, tool-call report-1',
+        "request: tool-return lookup-1, tool-return report-1, 'APPENDED'",
+    ]
+
+
+def _report_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if 'fetch_report' not in _returned(messages):
+        return _call('fetch_report', 'report-1', name='weekly')
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_a_request_appended_while_only_deferred_calls_run_is_the_pause():
+    """With every call deferred there are no results to store it with, so the marked request alone is the pause.
+
+    A run resumed from it without results pauses again rather than closing out the waiting call, and with them sends
+    the request once, after the call's return. (Resumed without results, the waiting call runs again, and so does the
+    hook that appends, so the answer is given to the paused history.)
+    """
+    sent: list[list[ModelMessage]] = []
+
+    def recording(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return _report_then_answer(messages, info)
+
+    def agent() -> Agent[Any, Any]:
+        return _appends_during_deferred_tool_calls_agent(FunctionModel(recording), tool_call_id='report-1')
+
+    paused = await agent().run('Clean up.')
+    assert isinstance(paused.output, DeferredToolRequests)
+    history = paused.all_messages()
+    assert _shape(history) == [
+        "request: 'Clean up.'",
+        'response: tool-call report-1',
+        "request: 'APPENDED'",
+    ]
+    last = history[-1]
+    assert isinstance(last, ModelRequest) and _is_deferred_pause_record(last)
+    assert len(sent) == 1
+
+    resumed = await agent().run(message_history=history)
+    assert isinstance(resumed.output, DeferredToolRequests)
+    assert len(sent) == 1
+
+    answered = await agent().run(
+        message_history=history, deferred_tool_results=DeferredToolResults(calls={'report-1': 'ok'})
+    )
+    assert answered.output == 'done'
+    assert _prompts(sent[-1]).count('APPENDED') == 1
+    assert _shape(sent[-1])[-1] == "request: tool-return report-1, 'APPENDED'"
