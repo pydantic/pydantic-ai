@@ -467,11 +467,14 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
         advance_durable_clock(await durable_ctx.aio_now())
 
+    def _delivers_failed_units(self) -> bool:
+        """Whether this durable task delivers what a failed unit enqueued and emitted, as `wrap_run` asked."""
+        return _patch_answers.get(self._durable_context(), {}).get(_FAILED_UNIT_SIDE_EFFECTS_PATCH, False)
+
     def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
         # Taken off the error either way, so an enclosing unit doesn't carry them again.
         effects = super()._failed_unit_side_effects(error)
-        answers = _patch_answers.get(self._durable_context(), {}) if effects is not None else {}
-        return effects if answers.get(_FAILED_UNIT_SIDE_EFFECTS_PATCH) else None
+        return effects if effects is not None and self._delivers_failed_units() else None
 
     async def _patched(self, patch_id: str) -> bool:
         """Whether this durable task takes the patch, from a marker memo recorded at the point it's first asked.

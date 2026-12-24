@@ -241,8 +241,12 @@ def _rebuild_model_error(model_error: dict[str, Any]) -> BaseException | None:
     return rebuilt
 
 
-def _rebuild_error(error: TaskRunError) -> BaseException | None:
-    """The error a task encoded in its failure message, rebuilt with its original type, if it encoded one."""
+def _rebuild_error(error: TaskRunError, *, failed_units: bool = True) -> BaseException | None:
+    """The error a task encoded in its failure message, rebuilt with its original type, if it encoded one.
+
+    Without `failed_units`, a unit's error that carries what it enqueued and emitted isn't rebuilt: a durable task
+    recorded before they were delivered saw Hatchet's own error, and its replay must see it again.
+    """
     message = error.exc
     if not message.startswith(_ERROR_PREFIX):
         return None
@@ -262,7 +266,12 @@ def _rebuild_error(error: TaskRunError) -> BaseException | None:
     # Only a `_FailedUnitError` carries side effects: any other error's message, which can hold text from outside,
     # such as an upstream response's, isn't trusted to. Hatchet records the raised class by its name alone, so an
     # application class of that name would be trusted too.
-    if kind == 'failed_unit' and error.exc_type == _FailedUnitError.__name__ and isinstance(payload, dict):
+    if (
+        failed_units
+        and kind == 'failed_unit'
+        and error.exc_type == _FailedUnitError.__name__
+        and isinstance(payload, dict)
+    ):
         return _rebuild_failed_unit_error(error, str(encoded.get('message', '')), cast(dict[str, Any], payload))
     return None
 
@@ -413,12 +422,14 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
         name: str,
         config: HatchetTaskConfig,
         agent_name: str,
+        delivers_failed_units: Callable[[], bool],
     ) -> None:
         self._operation = operation
         self.task = task
         self._name = name
         self._config = config
         self._agent_name = agent_name
+        self._delivers_failed_units = delivers_failed_units
 
     @property
     def operation(self) -> DurableOperation[ParamsT, WireT, ResultT]:
@@ -439,7 +450,7 @@ class HatchetBoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Gene
         try:
             output = await run_task(self.task, payload, resolved, agent_name=self._agent_name, metadata=metadata)
         except TaskRunError as error:
-            rebuilt = _rebuild_error(error)
+            rebuilt = _rebuild_error(error, failed_units=self._delivers_failed_units())
             if rebuilt is not None:
                 raise rebuilt from error
             raise
@@ -534,5 +545,12 @@ class HatchetOperationBackend(RegisteredOperationBackend[HatchetTaskConfig]):
 
         task = register_task(self._hatchet, name, operation_task, config)
         runtime._register_task(task)  # pyright: ignore[reportPrivateUsage]
-        bound = HatchetBoundOperation(operation, task=task, name=name, config=config, agent_name=self._agent_name)
+        bound = HatchetBoundOperation(
+            operation,
+            task=task,
+            name=name,
+            config=config,
+            agent_name=self._agent_name,
+            delivers_failed_units=runtime._delivers_failed_units,  # pyright: ignore[reportPrivateUsage]
+        )
         return bound, (cast(Callable[..., object], task),)

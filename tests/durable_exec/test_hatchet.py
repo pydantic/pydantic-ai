@@ -1637,12 +1637,6 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     ]
 
 
-ENQUEUE_THEN_RAISE_RECOVERED = [
-    'Recovered from RuntimeError: first failed',
-    'Recovered from RuntimeError: second failed',
-]
-
-
 async def _replay_to_the_end(app: App, workflow_run_id: str) -> tuple[list[tuple[int, str]], dict[str, Any]]:
     """Reset a durable task to after its last entry: its log, which the replay leaves as is, and what it returns."""
     details = await app.hatchet.runs.aio_get_details(workflow_run_id)
@@ -1692,8 +1686,9 @@ async def test_failed_tool_tasks_recorded_before_delivering_replay_without_it(
 ):
     """A run recorded on code that didn't deliver a failed task's messages replays without them, without errors.
 
-    As in a rolling deploy, a newer worker ran the tool tasks, whose failures carry the messages: the run ignored them,
-    so its replay does too. Not a VCR test: it pins what Hatchet records and replays; the model is a `FunctionModel`.
+    As in a rolling deploy, a newer worker ran the tool tasks, whose failures carry the messages: the run saw
+    Hatchet's own error, encoded message included, so its replay does too, and the hook builds the same result from
+    it. Not a VCR test: it pins what Hatchet records and replays; the model is a `FunctionModel`.
     """
     real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
 
@@ -1709,7 +1704,11 @@ async def test_failed_tool_tasks_recorded_before_delivering_replay_without_it(
         await finished_in_olap(app.hatchet, ref.workflow_run_id)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
-    assert first == {'output': 'done', 'contents': ENQUEUE_THEN_RAISE_RECOVERED}
+    # Earlier code didn't know the encoding, so the hook got Hatchet's own error for each call, and nothing more.
+    assert first['output'] == 'done'
+    assert [content.partition('{')[0] for content in first['contents']] == [
+        'Recovered from _FailedUnitError: pydantic_ai_error:'
+    ] * 2
 
     log, outputs = await _replay_to_the_end(app, ref.workflow_run_id)
     # No marker: the run's start time, the model request, both tool calls and the last model request.
