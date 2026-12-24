@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from io import StringIO
@@ -34,6 +35,7 @@ from pydantic_ai_pax.builtin_plugins.workspaces.registry import (
     workspaces_dir,
 )
 from pydantic_ai_pax.config import private_files
+from pydantic_ai_pax.config.private_files import file_lock
 from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, load_plugin
 from pydantic_ai_pax.plugins.loader import plugin_summary
 from pydantic_ai_pax.plugins.menus import Option
@@ -568,15 +570,25 @@ async def test_a_clone_another_pax_is_using_is_kept(
 ) -> None:
     """Not a VCR test: local Git clones and a file lock, with no model request."""
 
-    def busy(path: Path) -> NoReturn:
+    def busy(path: Path, *, timeout: float) -> NoReturn:
+        assert timeout == 20, 'creating waits for the lock'
         raise sqlite3.OperationalError('database is locked')
 
     workspaces = workspaces_in(directory, clones=WorktreeKind(repo=repository.as_uri()))
     workspace = await workspaces.create(kind='clones')
-    monkeypatch.setattr(backend, 'file_lock', busy)
-    with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
-        await workspaces.create(kind='clones')
-    await workspaces.destroy(workspace.id)
+    [clone] = clones(directory)
+    with monkeypatch.context() as patched:
+        patched.setattr(backend, 'file_lock', busy)
+        with pytest.raises(ValueError, match=r'Another Pax is using .*my-repo-'):
+            await workspaces.create(kind='clones')
+
+    def destroy_while_locked() -> float:
+        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
+            started = time.monotonic()
+            anyio.from_thread.run(workspaces.destroy, workspace.id)
+            return time.monotonic() - started
+
+    assert await anyio.to_thread.run_sync(destroy_while_locked) < 15, 'destroying waited for the lock'
     assert await workspaces.listing() == [] and not workspace.path.exists()
     assert clones(directory), 'the clone another Pax is using stays'
 

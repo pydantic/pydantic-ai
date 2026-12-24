@@ -31,10 +31,13 @@ def write_private(path: Path, value: str, *, replace: bool = True) -> None:
 
 
 @contextmanager
-def file_lock(path: Path) -> Generator[None]:
-    """Hold an exclusive cross-process lock on `path`, an SQLite file that holds nothing; `sqlite3.Error` if it can't."""
+def file_lock(path: Path, *, timeout: float = 20) -> Generator[None]:
+    """Hold an exclusive cross-process lock on `path`, an SQLite file that holds nothing.
+
+    `sqlite3.Error` if it can't, after waiting up to `timeout` seconds for another holder.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=20)) as connection, connection:
+    with closing(sqlite3.connect(path, timeout=timeout)) as connection, connection:
         connection.execute('BEGIN IMMEDIATE')
         yield
 

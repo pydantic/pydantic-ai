@@ -123,7 +123,7 @@ class LocalWorktrees:
 
 def _prune(clone: Path) -> None:
     """Delete `clone` if it holds no work: moved aside first, so a deletion cut short never leaves a broken clone."""
-    with _clone_lock(clone):
+    with _clone_lock(clone, timeout=0):
         if not clone.exists() or holds_work(clone):
             return
         doomed = clone.with_name(f'{clone.name}.deleting-{secrets.token_hex(4)}')
@@ -136,11 +136,11 @@ def _prune(clone: Path) -> None:
 
 
 @contextmanager
-def _clone_lock(clone: Path) -> Generator[None]:
+def _clone_lock(clone: Path, *, timeout: float = 20) -> Generator[None]:
     """Keep other Pax processes from adding a worktree to `clone` or deleting it; `ValueError` when it stays busy."""
     try:
         # Beside the clones, not among them, and kept: a process may be waiting on it when the clone goes.
-        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
+        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock', timeout=timeout):
             yield
     except sqlite3.OperationalError:
         raise ValueError(f'Another Pax is using {clone}. Try again.') from None
