@@ -17,6 +17,7 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, CallToolsNode, ModelRequestNode, RetryModelRequest, RunContext
 from pydantic_ai._run_durability import RunDurability
+from pydantic_ai.durable_exec._workspace import RejectWorkspaceInContainer
 from pydantic_ai.agent import AgentRun
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -1347,6 +1348,25 @@ async def test_a_durable_run_refuses_an_application_change_from_another_thread(m
     assert len(refusals) == 1 and refusals[0] is not None and 'durable run' in refusals[0]
     assert _records(run.all_messages()) == []
     assert _returns(run.all_messages()) == {'c1': 'Worked.'}
+
+
+@pytest.mark.parametrize('method', ['load_capability', 'unload_capability'])
+async def test_a_deprecated_wrapper_run_in_its_container_refuses_an_application_change(method: str) -> None:
+    """A deprecated wrapper agent puts no durability on the run, only the capability it adds inside its container.
+
+    `TemporalAgent`, `DBOSAgent` and `PrefectAgent` add a `RejectWorkspaceInContainer` with their engine's spec to a
+    run inside their workflow or flow, which is what marks the run durable here.
+    """
+    in_container = RejectWorkspaceInContainer[None](spec=JournalDurability.engine_spec, capability='JournalDurability')
+    model = Model([[_call('work', 'c1')]])
+    async with _agent(model, _guard()).iter('Hello', capabilities=[in_container]) as run:
+        change = getattr(run, method)
+        refusals = [_refusal(lambda: change('guard')), _refusal_from_application_thread(lambda: change('guard'))]
+        async for _ in run:
+            pass
+
+    assert all(refusal is not None and 'durable run' in refusal for refusal in refusals)
+    assert _records(run.all_messages()) == []
 
 
 async def test_a_run_with_durability_outside_a_durable_container_loads_from_the_application() -> None:

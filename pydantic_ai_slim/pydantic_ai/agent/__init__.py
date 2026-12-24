@@ -2660,7 +2660,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # As for model names, a `resolve_model_id` capability leaves the lifetime of each model to the run.
             enter_on_agent=None if run_capability.has_resolve_model_id else self._enter_selected_model,
         )
-        run_durability = find_durability(run_capability)
         graph_deps = _agent_graph.GraphAgentDeps[AgentDepsT, OutputDataT](
             user_deps=deps,
             agent=self,
@@ -2707,7 +2706,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             enclosing_runs=enclosing_runs,
             compaction_only=compaction_only,
             # Decided here, in the code that starts the run: the durability's answer is only for the code asking it.
-            in_durable_context=run_durability is not None and run_durability.in_durable_context,
+            # Its container spec also comes from the capability a deprecated wrapper agent adds inside its container.
+            in_durable_context=durable_container_spec([run_capability]) is not None,
         )
 
         user_prompt_node = _agent_graph.UserPromptNode[AgentDepsT](
