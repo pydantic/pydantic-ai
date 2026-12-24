@@ -52,7 +52,7 @@ from pydantic_ai_harness import ArtifactScanner
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
-from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill
+from pydantic_ai_harness.skills import DuplicateNames, Skills, SkippedSkill, skill_source
 from tests.harness._authority import untrusted
 from tests.harness._bundled_skills import shrink_bundled_skills_budget
 from tests.harness._recording_durability import RecordingDurability
@@ -761,6 +761,24 @@ class TestUntrustedWorkspaces:
         assert '- own: Own help.' in (requests[0].instructions or '')
         assert 'vendored' not in (requests[0].instructions or '')
         assert _tool_results(requests) == [{'skills': {'vendored': 'Vendored help.'}}]
+
+    async def test_skill_source_gives_a_host_the_level_a_run_uses(self, tmp_path: Path) -> None:
+        _write_skill(tmp_path / 'repo' / 'skills', 'own', description='Own help.')
+        _write_skill(tmp_path / 'repo' / 'skills', 'vendored', description='Vendored help.')
+        _write_skill(tmp_path / 'shared', 'team', description='Team help.')
+        workspace = AuthorityWorkspace(
+            Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority={'skills/vendored': 'none'}
+        )
+
+        catalog = await Skills(['skills', str(tmp_path / 'shared')]).load(workspace)
+        sources = {skill.name: await skill_source(workspace, skill.path) for skill in catalog.skills}
+
+        # A library outside the working directory is the operator's too, unless an `authority` entry covers it.
+        assert {name: (source.authority, source.path) for name, source in sources.items()} == {
+            'own': ('operator', 'SKILL.md'),
+            'vendored': ('none', 'SKILL.md'),
+            'team': ('operator', 'SKILL.md'),
+        }
 
     async def test_read_skill_file_reads_a_skill_list_skills_lists(self, tmp_path: Path) -> None:
         # A lowered skill is never loaded with `load_capability`, so the tool takes one `list_skills` lists, and its
