@@ -61,7 +61,12 @@ class Script:
     def respond(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         request = messages[-1]
         assert isinstance(request, ModelRequest)
-        part = request.parts[-1]
+        # A resumed turn's prompt is followed by the note that Pax restarted.
+        part = next(
+            part
+            for part in reversed(request.parts)
+            if isinstance(part, UserPromptPart | ToolReturnPart) and not str(part.content).startswith('<system>')
+        )
         if isinstance(part, UserPromptPart):
             assert isinstance(part.content, str)
             self.instructions.append(info.instructions or '')
