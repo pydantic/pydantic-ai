@@ -95,10 +95,12 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         return False
 
     def run_until_idle(self) -> None:
-        for _ in range(200):
-            if not self.step():
-                return
-        pytest.fail('Durable Task fixture did not become idle after 200 turns')  # pragma: no cover
+        # No excluded line here: on Python 3.11, coverage can file lines of the bridge's cleanup, run while a turn is
+        # in progress, under this module's line numbers, which flags an excluded line as covered.
+        turns = 0
+        while self.step():
+            turns += 1
+            assert turns < 200, 'Durable Task fixture did not become idle after 200 turns'
 
     def orchestration_turn(self, instance_id: str) -> None:
         record = self.instances[instance_id]
