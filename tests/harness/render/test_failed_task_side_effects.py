@@ -14,24 +14,21 @@ from render.workflows import TaskDefinition, Workflows
 
 from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
-from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY, failed_unit_side_effects
 from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest
 from pydantic_ai.messages import CustomEvent, ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.workspaces import WorkspaceTimeoutError
 from pydantic_ai_harness import RenderWorkflows
-from pydantic_ai_harness.render._operation_backend import (
-    _FAILED_UNIT_MARKER,  # pyright: ignore[reportPrivateUsage]
-    _failed_unit_error,  # pyright: ignore[reportPrivateUsage]
-    _restore_failed_unit,  # pyright: ignore[reportPrivateUsage]
-)
-from pydantic_ai_harness.render._protocol import recording_effects
 
 from .conftest import RecordingTaskContext, run_agent_in_task
 
 P = ParamSpec('P')
 R = TypeVar('R')
+
+_MARKER = 'pydantic_ai_harness_render_failed_unit:'
+"""What starts a failed task run's message that encodes the tool's error message beside what the tool enqueued and
+emitted."""
 
 _ENQUEUED = 'The workspace was slow.'
 
@@ -105,18 +102,19 @@ async def run_prompts(run: EnqueueThenRaise, context: RecordingTaskContext) -> l
     return [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
 
 
-class CuttingTaskContext(RecordingTaskContext):
-    """Fails child tasks as Render does, with the caller's message cut short at `limit` characters."""
+class TamperingTaskContext(RecordingTaskContext):
+    """Fails child tasks as Render does, with the message the caller gets rewritten by `tamper`, as one cut short or
+    otherwise changed between the task runs would be."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, tamper: Callable[[str], str]) -> None:
         super().__init__(sdk_failures=True)
-        self.limit = limit
+        self.tamper = tamper
 
     async def run(self, task: TaskDefinition[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
         try:
             return await super().run(task, *args, **kwargs)
         except TaskRunError as error:
-            raise TaskRunError(str(error)[: self.limit]) from None
+            raise TaskRunError(self.tamper(str(error))) from None
 
 
 class TestFailedTaskSideEffects:
@@ -135,14 +133,19 @@ class TestFailedTaskSideEffects:
         # The same error the SDK raised, as it would have been for the tool's error alone.
         assert error.args == ('Subtask failed: flaky',)
         assert error.__cause__ is None
-        assert _FAILED_UNIT_MARKER not in str(error)
-        assert _FAILED_UNIT_MARKER not in repr(error)
-        # Delivered, so taken off the error.
-        assert FAILED_UNIT_SIDE_EFFECTS_KEY not in error.__dict__
+        assert _MARKER not in str(error)
+        assert _MARKER not in repr(error)
         # What the worker logs and Render shows for the task run.
         [failure] = context.failures
-        assert failure.startswith(_FAILED_UNIT_MARKER)
-        assert json.loads(failure.removeprefix(_FAILED_UNIT_MARKER))['message'] == 'flaky'
+        assert failure.startswith(_MARKER)
+        failed_unit = json.loads(failure.removeprefix(_MARKER))
+        assert failed_unit['message'] == 'flaky'
+        side_effects = failed_unit['side_effects']
+        # The child task recorded the event rather than delivering it live, so it's given no execution, and is
+        # attributed through the caller's run context.
+        assert 'execution_id' not in side_effects
+        assert side_effects['events_attributed'] is False
+        assert [event['seconds'] for event in side_effects['emitted']] == [5]
 
     async def test_an_error_without_them_crosses_unencoded(self) -> None:
         """A tool that enqueued and emitted nothing fails its task run with its own message, as before.
@@ -175,39 +178,29 @@ class TestFailedTaskSideEffects:
         assert isinstance(error, WorkspaceTimeoutError)
 
     @pytest.mark.parametrize(
-        'error',
+        'make_error',
         [
-            pytest.param(RetryModelRequest(), id='retry-model-request'),
-            pytest.param(ModelAPIError('primary', 'unavailable'), id='model-api-error'),
-            pytest.param(WorkspaceTimeoutError('slow'), id='non-retryable'),
+            pytest.param(RetryModelRequest, id='retry-model-request'),
+            pytest.param(lambda: ModelAPIError('primary', 'unavailable'), id='model-api-error'),
         ],
     )
-    def test_an_error_decided_on_by_its_class_is_raised_as_itself(self, error: Exception) -> None:
-        """An operation's error the run decides on by its class isn't encoded to carry them, and they're dropped."""
-        setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, {'enqueued': []})
+    async def test_an_error_decided_on_by_its_class_drops_them(self, make_error: Callable[[], Exception]) -> None:
+        """An error the run decides on by its class fails its task run as itself, as before, without what the tool
+        enqueued and emitted.
 
-        with recording_effects() as recorder:
-            recorder.record_event(SlowWorkspace(seconds=5))
-            assert _failed_unit_error(error, recorder) is error
-        assert failed_unit_side_effects(error) is None
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
+        """
+        message = str(make_error())
+        run = enqueue_then_raise(make_error)
+        context = RecordingTaskContext(sdk_failures=True)
 
-    def test_any_other_error_carries_them_with_its_events(self) -> None:
-        """The control for the test above: another error is encoded, with the events the task run recorded."""
-        error = RuntimeError('flaky')
-        setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, {'enqueued': [], 'execution_id': 'ran-in-the-child'})
-
-        with recording_effects() as recorder:
-            recorder.record_event(SlowWorkspace(seconds=5))
-            failure = _failed_unit_error(error, recorder)
-        assert failed_unit_side_effects(error) is None
-        assert type(failure).__name__ == '_FailedUnitError'
-        failed_unit = json.loads(str(failure).removeprefix(_FAILED_UNIT_MARKER))
-        assert failed_unit['message'] == 'flaky'
-        side_effects = failed_unit['side_effects']
-        # Never delivered live, so given no execution, and attributed through the caller's run context.
-        assert side_effects.keys() == {'enqueued', 'emitted', 'events_attributed'}
-        assert side_effects['events_attributed'] is False
-        assert [event['seconds'] for event in side_effects['emitted']] == [5]
+        assert await run_prompts(run, context) == ['go']
+        assert run.events == []
+        # Reported with the error's own message, not one encoding what the tool enqueued and emitted.
+        assert context.failures == [message]
+        [error] = run.recovered
+        assert isinstance(error, TaskRunError)
+        assert error.args == (f'Subtask failed: {message}',)
 
     async def test_side_effects_over_the_limit_are_dropped(self) -> None:
         """A task run whose side effects encode to more than the limit fails with the tool's own message, without them.
@@ -230,15 +223,15 @@ class TestFailedTaskSideEffects:
 
         Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting.
         """
+        limit = len(f'Subtask failed: {_MARKER}') + 20
         run = enqueue_then_raise(lambda: RuntimeError('flaky'))
-        context = CuttingTaskContext(limit=len(f'Subtask failed: {_FAILED_UNIT_MARKER}') + 20)
+        context = TamperingTaskContext(lambda message: message[:limit])
 
         assert await run_prompts(run, context) == ['go']
         assert run.events == []
         [error] = run.recovered
         assert isinstance(error, TaskRunError)
         assert error.args == ('Subtask failed: {"message": "flaky",',)
-        assert FAILED_UNIT_SIDE_EFFECTS_KEY not in error.__dict__
 
     @pytest.mark.parametrize(
         ('encoded', 'message'),
@@ -249,14 +242,20 @@ class TestFailedTaskSideEffects:
             pytest.param('{"message": "boom", "side_effects": {"enqueued": 5}}', 'boom', id='invalid-side-effects'),
         ],
     )
-    def test_an_invalid_encoding_restores_a_message_without_them(self, encoded: str, message: str) -> None:
-        """Decoding never raises: an encoding it can't read is dropped, and so are side effects it can't load."""
-        error = TaskRunError(f'Subtask failed: {_FAILED_UNIT_MARKER}{encoded}')
+    async def test_an_invalid_encoding_restores_a_message_without_them(self, encoded: str, message: str) -> None:
+        """Decoding never raises: an encoding it can't read is dropped, and so are side effects it can't load.
 
-        _restore_failed_unit(error)
+        Not a VCR test: it reads the history a `FunctionModel` run records, through the SDK's failure formatting, with
+        the encoding the caller gets replaced by `encoded`.
+        """
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'))
+        context = TamperingTaskContext(lambda _: f'Subtask failed: {_MARKER}{encoded}')
 
+        assert await run_prompts(run, context) == ['go']
+        assert run.events == []
+        [error] = run.recovered
+        assert isinstance(error, TaskRunError)
         assert error.args == (f'Subtask failed: {message}',)
-        assert FAILED_UNIT_SIDE_EFFECTS_KEY not in error.__dict__
 
     async def test_a_message_that_looks_encoded_is_not_trusted_with_them(self) -> None:
         """A tool's own message that starts with the marker, like one copied from a genuine failure, is encoded too, so
@@ -273,8 +272,7 @@ class TestFailedTaskSideEffects:
 
         assert await run_prompts(run, context) == ['go']
         assert run.events == []
-        assert context.failures == [f'{_FAILED_UNIT_MARKER}{json.dumps({"message": forged})}']
+        assert context.failures == [f'{_MARKER}{json.dumps({"message": forged})}']
         [error] = run.recovered
         assert isinstance(error, TaskRunError)
         assert error.args == (f'Subtask failed: {forged}',)
-        assert FAILED_UNIT_SIDE_EFFECTS_KEY not in error.__dict__

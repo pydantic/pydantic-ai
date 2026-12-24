@@ -134,8 +134,9 @@ like that of a tool that enqueued a file, crosses without them, as one that can'
 """
 
 _DECIDED_BY_TYPE = (RetryModelRequest, ModelAPIError)
-"""The errors a task run fails with as themselves, whatever their operation enqueued and emitted, with those
-`is_non_retryable`: the run decides on them by their class, like a model error or a request for another model attempt.
+"""The errors a task run fails with as themselves, whatever their operation enqueued and emitted: the run decides on
+them by their class, like a model error or a request for another model attempt. An error a retry can't fix doesn't fail
+the task run at all, as `_recorded_failure` records it as the task run's result.
 """
 
 
@@ -161,13 +162,13 @@ def _failed_unit_error(error: Exception, recorder: EffectRecorder) -> Exception:
     """The error a task run fails with for its operation's `error`, carrying what the operation enqueued and emitted.
 
     What the error carried is taken off it either way, so an enclosing unit the error goes on to end doesn't carry it
-    too. An error decided on by its class (`_decided_by_type`), or whose encoding is over the limit, fails the task run
+    too. An error decided on by its class (`_DECIDED_BY_TYPE`), or whose encoding is over the limit, fails the task run
     as itself, without them, unless its own message starts with the marker: that one is always encoded, without them,
     so no message, such as one an application error copied from an upstream response, can pass for an encoded one.
     """
     side_effects = failed_unit_side_effects(error)
     message = str(error)
-    if not _decided_by_type(error):
+    if not isinstance(error, _DECIDED_BY_TYPE):
         side_effects = _with_recorded_events(side_effects, recorder)
         if side_effects is not None:
             encoded = _encoded_failed_unit({'message': message, 'side_effects': side_effects})
@@ -176,10 +177,6 @@ def _failed_unit_error(error: Exception, recorder: EffectRecorder) -> Exception:
     if message.startswith(_FAILED_UNIT_MARKER):
         return _FailedUnitError(_encoded_failed_unit({'message': message}))
     return error
-
-
-def _decided_by_type(error: Exception) -> bool:
-    return isinstance(error, _DECIDED_BY_TYPE) or is_non_retryable(error)
 
 
 def _encoded_failed_unit(failed_unit: _FailedUnit) -> str:
