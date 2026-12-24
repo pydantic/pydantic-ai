@@ -107,6 +107,12 @@ from pydantic_ai_harness.shell._limits import parse_exit_code
 
 _logger = logging.getLogger(__name__)
 
+_MAX_QUEUED_TURNS = 32
+"""How many unfinished turns a session holds, the running one included."""
+
+_MAX_QUEUED_PROMPT_BYTES = 64 * 1024 * 1024
+"""The total prompt size of those turns. An idle session takes a prompt of any size."""
+
 
 def _terminal_exit_code(
     tool_call_id: str,
@@ -502,7 +508,9 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             # store if a prior save failed or was cancelled); rebuild config safely first and clear
             # workspace-relative remembered approvals.
             config = await self._build_config(session_id, cwd, mcp_servers)
-            if self._sessions.get(session_id) is not resident:
+            # Another resume may have replaced the state meanwhile, and a close discarded it.
+            resident = self._sessions.get(session_id)
+            if resident is None:
                 raise session_not_found(session_id)
             if any(not task.done() for task in resident.queued_turns):
                 return self._reattach_live_state(resident, config, cwd)
@@ -558,6 +566,13 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         if idempotency_key is not None and (existing_id := state.idempotency_keys.get(idempotency_key)) is not None:
             return v2_schema.PromptResponse(message_id=existing_id)
 
+        prompt_bytes = sum(len(block.model_dump_json().encode()) for block in prompt)
+        if state.queued_turns and (
+            len(state.queued_turns) >= _MAX_QUEUED_TURNS
+            or sum(state.queued_turns.values()) + prompt_bytes > _MAX_QUEUED_PROMPT_BYTES
+        ):
+            raise acp.RequestError.invalid_request({'session_id': session_id, 'reason': 'too many prompts are queued'})
+
         user_content = v2_prompt_blocks_to_user_content(prompt)
         message_id = uuid4().hex
         if idempotency_key is not None:
@@ -567,8 +582,8 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
             self._execute_prompt(state, message_id, prompt, user_content),
             name=f'acp-v2-turn-{state.session_id}-{message_id}',
         )
-        state.queued_turns.append(task)
-        task.add_done_callback(lambda done: _discard_task(state.queued_turns, done))
+        state.queued_turns[task] = prompt_bytes
+        task.add_done_callback(state.queued_turns.pop)
         self.on_turn_started(session_id, task)
         return v2_schema.PromptResponse(message_id=message_id)
 
@@ -642,7 +657,7 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
 
     async def _cancel_all_turns(self, state: V2SessionState[AgentDepsT]) -> None:
         """Cancel and await every queued or active turn task on `state`."""
-        tasks = [task for task in list(state.queued_turns) if not task.done()]
+        tasks = [task for task in state.queued_turns if not task.done()]
         if not tasks:
             return
         for task in tasks:
@@ -1204,11 +1219,6 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
     ):
         option = self._model_option(current_model_id)
         return None if option is None else [option]
-
-
-def _discard_task(tasks: list[asyncio.Task[None]], done: asyncio.Task[None]) -> None:
-    with contextlib.suppress(ValueError):
-        tasks.remove(done)
 
 
 def _exception_to_v2_error(exc: Exception) -> v2_schema.Error:
