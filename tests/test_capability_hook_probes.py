@@ -941,7 +941,6 @@ def _tracked(issue: int, why: str) -> str:
 
 
 _TOOL_HOOK_WRITES = _tracked(18837, 'nothing holds what a tool or output hook writes to the history')
-_PREPARE_TOOLS_WRITES = _tracked(20046, 'nothing holds what `prepare_tools` writes to the history')
 _TOOL_HOOK_CONTENT = _tracked(
     20030, "a tool hook's `ToolReturn.content` is held to the tool owner's authority, not the hook's"
 )
@@ -954,11 +953,6 @@ KNOWN: dict[str, str] = {
         f'{point.id}-{action}-{ceiling}': _TOOL_HOOK_WRITES
         for hook in _TOOL_AND_OUTPUT_HOOKS
         for point in HOOK_DRIVERS[hook].points
-        for action in _WRITES_TO_THE_HISTORY
-        for ceiling in _BELOW_OPERATOR
-    },
-    **{
-        f'prepare_tools-{action}-{ceiling}': _PREPARE_TOOLS_WRITES
         for action in _WRITES_TO_THE_HISTORY
         for ceiling in _BELOW_OPERATOR
     },

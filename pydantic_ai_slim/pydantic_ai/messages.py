@@ -4779,8 +4779,9 @@ class CompactionPart:
     A summary the application or a capability wrote, such as Pydantic AI Harness's
     `SummarizingCompaction`, lives in a [`ModelRequest`][pydantic_ai.messages.ModelRequest] instead,
     with no `provider_name`, `id` or `provider_details`. The assistant continuing the conversation
-    didn't write it, so every provider model sends its `content` as data from the summarization
-    model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
+    didn't write it (or wrote it earlier, as with `InContextCompaction`, which
+    [`own_model`][pydantic_ai.messages.CompactionPart.own_model] records), so every provider model sends its
+    `content` as data from the summarization model, not in the user's voice: in a `<pyai:conversation_summary>` frame on the user channel,
     followed by a note in the application's voice saying the earlier conversation was compacted and
     the summary stands in for it. A `FunctionModel` receives the part itself, a `DecisionModel`
     passes it on as a summary entry, and realtime sessions send it as user text.
@@ -4851,6 +4852,16 @@ class CompactionPart:
     Pydantic AI Harness's `SummarizingCompaction` marks the summaries it writes here.
     """
 
+    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
+    """Whether the model continuing this conversation wrote the summary, as Pydantic AI Harness's
+    `InContextCompaction` has it do, rather than a separate summarization model.
+
+    Carried to [`source`][pydantic_ai.messages.CompactionPart.source] as
+    [`ModelSource.own_model`][pydantic_ai.messages.ModelSource.own_model]; the summary's authority stays `'none'`
+    either way. Left out of the serialized part when `False`, so stored histories that don't set it serialize as
+    before.
+    """
+
     part_kind: Literal['compaction'] = 'compaction'
     """Part type identifier, this is available on all parts as a discriminator."""
 
@@ -4874,16 +4885,17 @@ class CompactionPart:
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Unpickling (DBOS and Prefect records) skips `__post_init__`, which migrates a part pickled before
         # `encrypted_content` and `kind` were fields.
-        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', **state})
+        self.__dict__.update({'encrypted_content': None, 'kind': 'summary', 'own_model': False, **state})
         self.__post_init__()
 
     @property
     def source(self) -> CapabilityPartSource:
         """Where this part's content came from, which gives it its [authority][pydantic_ai.messages.Authority].
 
-        A summary another model wrote of what it replaces.
+        A summary a model wrote of what it replaces: the conversation's own model when
+        [`own_model`][pydantic_ai.messages.CompactionPart.own_model] is set.
         """
-        return ModelSource('summarization model')
+        return ModelSource('summarization model', own_model=self.own_model)
 
     def has_content(self) -> bool:
         """Return `True` if the compaction content is non-empty."""
@@ -5729,12 +5741,21 @@ class UserSource:
 
 @dataclass(frozen=True)
 class ModelSource:
-    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another model wrote, or the conversation's own model earlier ([`own_model`][pydantic_ai.messages.ModelSource.own_model]), such as a judge's assessment, a generated reminder, a summary or a sub-agent's report."""
 
     author: str
     """The model's role, as the notes about its text name it, such as `'trajectory judge'`: "the trajectory judge"."""
 
     _: KW_ONLY
+
+    own_model: Annotated[bool, pydantic.Field(exclude_if=lambda own_model: not own_model)] = False
+    """Whether the model continuing this conversation wrote the content earlier, such as a summary it wrote of its
+    own history, rather than a separate model.
+
+    It records who wrote the text and doesn't change its authority, which stays `'none'`. Notes don't use it yet:
+    they name `author` either way. Left out of the serialized source when `False`, so stored histories that don't set
+    it serialize as before.
+    """
 
     source_kind: Literal['model'] = 'model'
     """Source type identifier, used as a discriminator."""
@@ -8464,6 +8485,7 @@ def sanitize_messages(
     allowed_file_url_schemes: Collection[str] = ('http', 'https'),
     allowed_file_url_force_download: Collection[ForceDownloadMode] = (),
     allow_uploaded_files: bool = False,
+    rejected_files: Literal['drop', 'keep_as_data'] = 'drop',
     strip_workspace_refs: bool = True,
     strip_provider_part_state: bool = False,
     resolved_tool_call_ids: Collection[str] = (),
@@ -8580,12 +8602,19 @@ def sanitize_messages(
       carry the leading [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s: they are
       re-sent to the model even where the provider's own compaction state would normally let them
       be skipped.
+    - [`CompactionPart.own_model`][pydantic_ai.messages.CompactionPart.own_model], resetting it to `False`: only
+      the server knows which model wrote a summary.
     - [`CompactionPart`][pydantic_ai.messages.CompactionPart]s, when `strip_compaction_parts=True`
       (off by default). Everything before a compaction part is hidden from the model, so pass
       `True` whenever you combine the sanitized history with trusted server-side
       `message_history` — a client-supplied compaction part would hide that server-side history.
       The [UI adapters](../ui/overview.md) apply this rule automatically when a run combines
       server-side `message_history` with client-submitted messages.
+
+    The bullets above on file URL schemes, `UploadedFile` items and provider file URLs drop the file by default.
+    Pass `rejected_files='keep_as_data'` to keep each in its place as plain data instead, so a conversation loaded
+    from a source the application doesn't control, such as a saved session file or an imported transcript, still
+    says what it said: the model sees the file's JSON, and no provider fetches it.
 
     It keeps, as sent, the references to state the model provider holds:
     [`ModelResponse.provider_response_id`][pydantic_ai.messages.ModelResponse.provider_response_id], and the
@@ -8667,6 +8696,12 @@ def sanitize_messages(
             [`FileUrl`][pydantic_ai.messages.FileUrl]s naming a file the model provider resolves with the
             application's credentials, from the untrusted input. Off by default, since such a reference names an
             object the model provider fetches using the server-side IAM role.
+        rejected_files: What to do with a file the options above reject: `'drop'` (the default) removes it, and
+            `'keep_as_data'` keeps it in its place as plain data. In tool return content it becomes the dict a
+            serialized file is, with its `kind` and its `url` or `file_id`; in a user prompt it becomes a text item
+            holding that dict as JSON. Either way the model sees the reference as data, and no provider fetches it.
+            Use it for history the application doesn't control but whose contents shouldn't silently change, such as
+            a saved session file or an imported transcript. Keep the default for client input.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
             On by default; pass `False` only for history you trust with the environment it names, so
@@ -8723,6 +8758,7 @@ def sanitize_messages(
         allowed_file_url_schemes=allowed_file_url_schemes,
         allowed_file_url_force_download=allowed_file_url_force_download,
         allow_uploaded_files=allow_uploaded_files,
+        rejected_files=rejected_files,
         strip_workspace_refs=strip_workspace_refs,
         strip_provider_part_state=strip_provider_part_state,
         resolved_tool_call_ids=resolved_tool_call_ids,
@@ -8739,6 +8775,7 @@ def _sanitize_messages(
     allowed_file_url_schemes: Collection[str],
     allowed_file_url_force_download: Collection[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     strip_workspace_refs: bool,
     strip_provider_part_state: bool,
     resolved_tool_call_ids: Collection[str],
@@ -8756,6 +8793,7 @@ def _sanitize_messages(
         allowed_schemes={scheme.lower() for scheme in allowed_file_url_schemes},
         allowed_force_download=set(allowed_file_url_force_download),
         allow_uploaded_files=allow_uploaded_files,
+        rejected_files=rejected_files,
         strip_workspace_refs=strip_workspace_refs,
         strip_provider_part_state=strip_provider_part_state,
     )
@@ -8790,6 +8828,7 @@ class _SanitizeMessagesContext:
     allowed_schemes: set[str]
     allowed_force_download: set[ForceDownloadMode]
     allow_uploaded_files: bool
+    rejected_files: _RejectedFiles
     strip_workspace_refs: bool
     strip_provider_part_state: bool
 
@@ -8823,6 +8862,7 @@ def _sanitize_request(
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
         allow_uploaded_files=context.allow_uploaded_files,
+        rejected_files=context.rejected_files,
         disallowed_schemes=context.disallowed_url_schemes,
         reset_force_download_values=context.reset_force_download_values,
         dropped_uploaded_file_providers=context.dropped_uploaded_file_providers,
@@ -8867,6 +8907,7 @@ def _sanitize_response(context: _SanitizeMessagesContext, message: ModelResponse
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
         allow_uploaded_files=context.allow_uploaded_files,
+        rejected_files=context.rejected_files,
         disallowed_schemes=context.disallowed_url_schemes,
         reset_force_download_values=context.reset_force_download_values,
         dropped_uploaded_file_providers=context.dropped_uploaded_file_providers,
@@ -8916,10 +8957,11 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
             stacklevel=4,
         )
 
+    outcome = 'dropped' if context.rejected_files == 'drop' else 'kept as plain data'
     if context.disallowed_url_schemes:
         warnings.warn(
             f'Client-submitted file URLs with scheme(s) {sorted(context.disallowed_url_schemes)!r} '
-            f'were dropped because those schemes are not in `allowed_file_url_schemes` '
+            f'were {outcome} because those schemes are not in `allowed_file_url_schemes` '
             f'(currently {sorted(context.allowed_schemes)!r}). Non-HTTP schemes like '
             f'`s3://` or `gs://` are fetched by the model provider using the server-side IAM role, '
             f'so they should only be accepted from trusted clients. To allow a scheme, add it to '
@@ -8945,7 +8987,7 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_uploaded_file_providers:
         warnings.warn(
             f'Client-submitted uploaded file(s) for provider(s) {sorted(context.dropped_uploaded_file_providers)!r} '
-            f'were dropped because `allow_uploaded_files` is `False` (the default). Like a non-HTTP file URL, '
+            f'were {outcome} because `allow_uploaded_files` is `False` (the default). Like a non-HTTP file URL, '
             f'an uploaded file references an object the model provider fetches using the server-side IAM role '
             f'or service account, so it should only be accepted from trusted clients. To keep uploaded files '
             f'from the client, set `allow_uploaded_files=True`, or pass them on trusted server-side '
@@ -8958,7 +9000,7 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
         warnings.warn(
             f'{len(context.dropped_provider_file_urls)} client-submitted file URL(s) naming a file the model provider '
             f"resolves with the application's credentials, such as a Gemini Files API, Cloud Storage or YouTube URL, or "
-            f'a URL without a scheme, were dropped because `allow_uploaded_files` is `False` (the default). Like an '
+            f'a URL without a scheme, were {outcome} because `allow_uploaded_files` is `False` (the default). Like an '
             f'uploaded file, such a reference should only be accepted from trusted clients. To keep them, set '
             f'`allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to '
             f'`Agent.run`.',
@@ -9208,6 +9250,7 @@ def _sanitize_request_parts(
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
@@ -9260,12 +9303,15 @@ def _sanitize_request_parts(
                 allowed_file_url_schemes,
                 allowed_file_url_force_download,
                 allow_uploaded_files,
+                rejected_files,
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
                 dropped_provider_file_urls,
             )
             new_parts.append(replace(part, content=_without_text_metadata(filtered_content, stripped_text_metadata)))
+        elif isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolReturnPart):
             new_parts.append(
                 _sanitize_tool_return_part(
@@ -9274,6 +9320,7 @@ def _sanitize_request_parts(
                     allowed_file_url_schemes,
                     allowed_file_url_force_download,
                     allow_uploaded_files,
+                    rejected_files,
                     disallowed_schemes,
                     reset_force_download_values,
                     dropped_uploaded_file_providers,
@@ -9312,6 +9359,22 @@ def _bounded_system_voice(
     return part, False
 
 
+def _client_compaction_part(part: CompactionPart) -> CompactionPart:
+    """`part` without what only the server records on it, which a client could otherwise forge.
+
+    The provenance stamp in `provider_details`, which a client could use to keep the standing system prompt from
+    being sent again, and `own_model`, which a client could set to claim the conversation's own model wrote a summary.
+    """
+    if part.provider_details is not None and STANDING_PROMPT_PLANTED_KEY in part.provider_details:
+        provider_details = {
+            key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
+        }
+        part = replace(part, provider_details=provider_details)
+    if part.own_model:
+        part = replace(part, own_model=False)
+    return part
+
+
 def _without_client_unload(part: ModelRequestPart) -> ModelRequestPart | None:
     """`part` without the unload a client-supplied `CapabilityLoadDeltaPart` records, or `None` if it loads nothing.
 
@@ -9330,6 +9393,7 @@ def _filter_user_content(
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
@@ -9339,7 +9403,8 @@ def _filter_user_content(
 
     Drops file URLs whose scheme isn't in the allowlist, and resets `force_download` values that
     aren't `False` and aren't in `allowed_file_url_force_download` on kept items to `False`. Drops
-    uploaded files and provider file URLs unless `allow_uploaded_files` is set.
+    uploaded files and provider file URLs unless `allow_uploaded_files` is set. With `rejected_files='keep_as_data'`,
+    each one dropped becomes a text item holding its JSON instead.
 
     `disallowed_schemes`, `reset_force_download_values`, `dropped_uploaded_file_providers`, and
     `dropped_provider_file_urls` are updated in place with any disallowed schemes, reset `force_download` values, and
@@ -9351,10 +9416,14 @@ def _filter_user_content(
             if not _keeps_file_url(
                 item, allowed_file_url_schemes, allow_uploaded_files, disallowed_schemes, dropped_provider_file_urls
             ):
+                if rejected_files == 'keep_as_data':
+                    filtered.append(_rejected_file_as_text(item))
                 continue
             item = _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
         elif isinstance(item, UploadedFile) and not allow_uploaded_files:
             dropped_uploaded_file_providers.add(item.provider_name)
+            if rejected_files == 'keep_as_data':
+                filtered.append(_rejected_file_as_text(item))
             continue
         filtered.append(item)
     return filtered
@@ -9417,6 +9486,24 @@ def _keeps_file_url(
     return True
 
 
+_RejectedFiles: TypeAlias = Literal['drop', 'keep_as_data']
+"""What `sanitize_messages` does with a file it rejects: remove it, or keep it as plain data."""
+
+
+def _rejected_file_as_data(item: FileUrl | UploadedFile) -> dict[str, Any]:
+    """The plain JSON-able dict a rejected file is kept as: what serializing it writes, with its `kind`.
+
+    As a dict it is data the model reads and no provider fetches, and loading history back validates it as a mapping,
+    since no tool result recorded it as a file (see `_check_file_provenance`).
+    """
+    return tool_return_ta.dump_python(item, mode='json', by_alias=True)
+
+
+def _rejected_file_as_text(item: FileUrl | UploadedFile) -> str:
+    """A rejected file as the compact JSON text a user prompt holds it as."""
+    return tool_return_ta.dump_json(item, by_alias=True).decode()
+
+
 def _sanitize_file_url(
     file_url: _FileUrlT,
     allowed_file_url_force_download: set[ForceDownloadMode],
@@ -9438,6 +9525,7 @@ def _sanitize_tool_return_part(
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
@@ -9456,6 +9544,7 @@ def _sanitize_tool_return_part(
         allowed_file_url_schemes,
         allowed_file_url_force_download,
         allow_uploaded_files,
+        rejected_files,
         disallowed_schemes,
         reset_force_download_values,
         dropped_uploaded_file_providers,
@@ -9478,6 +9567,7 @@ def _sanitize_tool_return_content(
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
@@ -9506,6 +9596,7 @@ def _sanitize_tool_return_content(
             allowed_file_url_schemes,
             allowed_file_url_force_download,
             allow_uploaded_files,
+            rejected_files,
             disallowed_schemes,
             reset_force_download_values,
             dropped_uploaded_file_providers,
@@ -9523,6 +9614,7 @@ def _sanitize_tool_return_content(
                 allowed_file_url_schemes,
                 allowed_file_url_force_download,
                 allow_uploaded_files,
+                rejected_files,
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
@@ -9541,6 +9633,7 @@ def _sanitize_tool_return_content(
                 allowed_file_url_schemes,
                 allowed_file_url_force_download,
                 allow_uploaded_files,
+                rejected_files,
                 disallowed_schemes,
                 reset_force_download_values,
                 dropped_uploaded_file_providers,
@@ -9558,12 +9651,13 @@ def _sanitize_tool_return_item(
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
     dropped_provider_file_urls: list[FileUrl],
     stripped_text_metadata: list[TextContent],
-) -> tuple[bool, FileUrl | UploadedFile | TextContent]:
+) -> tuple[bool, ToolReturnContent]:
     """Sanitize a file reference or text item in tool return content, as `_sanitize_tool_return_content` describes."""
     if isinstance(item, TextContent):
         sanitized = _text_without_internal_metadata(item)
@@ -9574,11 +9668,11 @@ def _sanitize_tool_return_item(
         if not _keeps_file_url(
             item, allowed_file_url_schemes, allow_uploaded_files, disallowed_schemes, dropped_provider_file_urls
         ):
-            return False, item
+            return (True, _rejected_file_as_data(item)) if rejected_files == 'keep_as_data' else (False, item)
         return True, _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
     if not allow_uploaded_files:
         dropped_uploaded_file_providers.add(item.provider_name)
-        return False, item
+        return (True, _rejected_file_as_data(item)) if rejected_files == 'keep_as_data' else (False, item)
     return True, item
 
 
@@ -9589,6 +9683,7 @@ def _sanitize_response_parts(
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
+    rejected_files: _RejectedFiles,
     disallowed_schemes: set[str],
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
@@ -9597,9 +9692,9 @@ def _sanitize_response_parts(
 ) -> list[ModelResponsePart]:
     """Sanitize unsafe metadata and file references in an untrusted response's parts.
 
-    Strips compaction provenance stamps from `CompactionPart.provider_details`, and resets `ui_visibility`
-    on tool call and return parts. With `strip_provider_part_state`, drops native tool parts and the other
-    parts' provider state, as `sanitize_messages` describes. Drops
+    Strips compaction provenance stamps from `CompactionPart.provider_details`, resets `CompactionPart.own_model`,
+    and resets `ui_visibility` on tool call and return parts. With `strip_provider_part_state`, drops native tool
+    parts and the other parts' provider state, as `sanitize_messages` describes. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
     [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
@@ -9616,15 +9711,8 @@ def _sanitize_response_parts(
         parts = _without_provider_part_state(parts)
     new_parts: list[ModelResponsePart] = []
     for part in parts:
-        if (
-            isinstance(part, CompactionPart)
-            and part.provider_details is not None
-            and STANDING_PROMPT_PLANTED_KEY in part.provider_details
-        ):
-            provider_details = {
-                key: value for key, value in part.provider_details.items() if key != STANDING_PROMPT_PLANTED_KEY
-            }
-            new_parts.append(replace(part, provider_details=provider_details))
+        if isinstance(part, CompactionPart):
+            new_parts.append(_client_compaction_part(part))
         elif isinstance(part, ToolCallPart | NativeToolCallPart) and part.ui_visibility is not None:
             new_parts.append(replace(part, ui_visibility=None))
         elif isinstance(part, NativeToolReturnPart):
@@ -9635,6 +9723,7 @@ def _sanitize_response_parts(
                     allowed_file_url_schemes,
                     allowed_file_url_force_download,
                     allow_uploaded_files,
+                    rejected_files,
                     disallowed_schemes,
                     reset_force_download_values,
                     dropped_uploaded_file_providers,

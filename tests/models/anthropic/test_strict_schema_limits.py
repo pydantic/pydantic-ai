@@ -31,7 +31,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from ..._inline_snapshot import snapshot
 from ...conftest import RequestCapture, try_import
 from ..conftest import message_shape
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic import (

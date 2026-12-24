@@ -411,7 +411,7 @@ prefixes and folder names without opening a session or starting a turn.
 `pax sessions send TARGET TEXT` messages one as a peer, never as you.
 `pax sessions prune --older-than DAYS` deletes the step data of runs that finished more than DAYS ago,
 keeping every saved conversation resumable; conversation search then no longer finds messages compaction
-dropped from those runs. `pax sessions compact` stores the repeated parts of checkpoints saved before 0.81 once, as newer ones do. See
+dropped from those runs. `pax sessions compact` stores the repeated parts of old checkpoints once, as newer ones do, and rewrites a run's earlier snapshots into deltas of later ones. See
 [Sessions](https://github.com/pydantic/pydantic-ai/blob/main/src/pydantic_ai_pax/docs/reference.md#sessions).
 
 ### Forking a conversation: `/fork`
@@ -441,7 +441,7 @@ a turn still running then fails, and the next turn resumes the sandbox with its 
 
 The sandbox's files take the folder trust of the folder you ran `/workspace` from: in an untrusted
 folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
-its agent folders are not loaded, as they would not be on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
+its agent folders' sub-agents are listed to the model only by a tool, and each delegation to one waits for your approval, as on this machine. Once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the rest of that
 conversation, including resumes and forks; `/trust no` lowers it, and a new `/workspace` picks up the new decision.
 
 The sandbox gets your branch, its unpushed commits and your uncommitted changes, untracked files

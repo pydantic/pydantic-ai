@@ -830,6 +830,10 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         ],
         _REPAIR,
     ),
+    'pydantic_ai._agent_graph._history_to_start': (
+        "runs `_clean_message_history` on the history a run starts on, and gives a resumed run's merged trailing "
+        'request the `run_id` its requests share; it adds and drops no content'
+    ),
     **dict.fromkeys(
         [
             'pydantic_ai.ui._utils.client_view',
@@ -855,7 +859,14 @@ TRANSFORM_EXEMPT: dict[str, str] = {
         _BUILDS,
     ),
     **dict.fromkeys(
-        ['pydantic_ai._mcp.map_from_mcp_params', 'pydantic_ai_harness.browser_use._model._map_messages'], _FOREIGN
+        [
+            'pydantic_ai._mcp.map_from_mcp_params',
+            'pydantic_ai_harness.browser_use._model._map_messages',
+            # Rebuilt from the gen_ai OpenTelemetry messages a run's span recorded in Logfire.
+            'pydantic_ai_harness.conversation_search._logfire.LogfireHistorySource.run_history',
+            'pydantic_ai_harness.conversation_search._logfire.otel_to_messages',
+        ],
+        _FOREIGN,
     ),
     **dict.fromkeys(
         [

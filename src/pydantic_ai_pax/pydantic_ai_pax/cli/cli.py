@@ -219,9 +219,11 @@ def _days(value: str) -> int:
 
 
 def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
-    """`pax sessions compact`: store the repeated parts of step checkpoints saved before Pax 0.81 once, as newer ones do.
+    """`pax sessions compact`: store the repeated parts of old step checkpoints once, as newer ones do.
 
-    The sessions are the ones beside the `settings` database, where Pax opens them.
+    Stores the history and long instructions that checkpoints saved before Pax 0.81 kept inline, then rewrites
+    earlier full-reference snapshots of a run into deltas of later ones. The sessions are the ones beside the
+    `settings` database, where Pax opens them.
     """
     import sqlite3
 
@@ -231,23 +233,31 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
 
     parser = argparse.ArgumentParser(
         prog='pax sessions compact',
-        description='Shrink the step checkpoints Pax saved in sessions.db before 0.81. Sessions keep running meanwhile.',
+        description='Shrink the step checkpoints Pax saved in sessions.db before they were stored compactly: store '
+        "each old checkpoint's messages once, and rewrite earlier snapshots of a run as deltas of later ones. "
+        'Sessions keep running meanwhile.',
     )
     parser.add_argument('--database', type=Path, default=settings, help='Settings database the sessions are beside')
     database = SettingsStore(parser.parse_args(arguments).database).path.with_name('sessions.db')
     store = SqliteStepStore(database=database, media_store=None)
     try:
-        compacted = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
+        inline = asyncio.run(store.compact_inline_snapshots()) if database.exists() else 0
+        deltas = asyncio.run(store.compact_snapshot_deltas()) if database.exists() else 0
     except sqlite3.OperationalError as exc:
         if not is_lock_error(exc):
             raise
         raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
-    if not compacted:
+    reported: list[str] = []
+    if inline:
+        reported.append(f'Stored checkpoints and messages compacted: {inline}.')
+    if deltas:
+        reported.append(f'Snapshots rewritten as deltas of later ones: {deltas}.')
+    if not reported:
         print('Nothing to compact.')
         return
     print(
-        f'Stored checkpoints and messages compacted: {compacted}. To return the freed space to the disk, close every Pax '
-        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}."
+        ' '.join(reported) + ' To return the freed space to the disk, close every Pax and run '
+        f"`sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 
 

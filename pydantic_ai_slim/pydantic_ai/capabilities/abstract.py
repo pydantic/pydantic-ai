@@ -1046,10 +1046,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         class attribute lowers every instance of a class: for example, one plugin's capability at `'none'` while
         another instance of its class keeps `'operator'`. It only ever lowers: asking for more authority than the
         capability already has leaves it where it is. Like the class attribute, it covers what the capability sends
-        mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
-        prefix: they're stated in history as framed data at that authority, never in the application's voice. It
-        also covers definitions from `get_toolset`: below `'operator'`, those tools share one gate tool, and their
-        names, descriptions and input schemas are stated in its block as data at that authority (see
+        mid-conversation and its instructions, its own, its toolsets' and its `get_wrapper_toolset` wrapper's, which
+        then never enter the instruction prefix: they're stated in history as framed data at that authority, never in
+        the application's voice. It also covers definitions from `get_toolset`: below `'operator'`, those tools share
+        one gate tool, and their names, descriptions and input schemas are stated in its block as data at that
+        authority (see
         [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
         Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
         Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
@@ -1509,16 +1510,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         For credentials such as an `Authorization` header in `extra_headers`, derived from `ctx.deps`.
         Return `None` to add nothing.
 
-        It's called once per model request, where the request is sent: in the run's own process, or, under
+        It's called once per model request, including the token-counting request `count_tokens_before_request` sends
+        and native compaction's request, where the request is sent: in the run's own process, or, under
         [durable execution](../durable_execution/overview.md#credentials), inside the durable unit on the worker,
         once the settings the unit records are fixed. The result is merged over the request's settings:
         `extra_headers` header by header, other keys replaced. Capabilities are asked in order, and a later one wins
         a conflict. It's not recorded in a durable unit's input or output, in
         [`RunContext.model_settings`][pydantic_ai.tools.RunContext.model_settings], or on spans, and a replayed
         request, whose response is recorded, doesn't call it, except on Prefect, where it's called in the flow before
-        each model request task, cached or not. The token-counting request `count_tokens_before_request` sends and
-        native compaction's request don't get the settings yet
-        ([#18475](https://github.com/pydantic/pydantic-ai/issues/18475)).
+        each model request task, cached or not.
 
         Any agent run started by the run's own steps and hooks, such as a capability's summary or review, or a run a
         history processor or output validator starts, is asked about too, after the capabilities of the runs it was

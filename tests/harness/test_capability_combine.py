@@ -19,7 +19,6 @@ from __future__ import annotations
 import importlib
 from collections import Counter
 from collections.abc import Callable
-from functools import cache
 from importlib.util import find_spec
 from typing import Any
 
@@ -54,6 +53,14 @@ from ..capability_cases import Anonymous, Collides, Narrows, Rejected, shipped_c
 from .capability_cases import CASES, COMBINE_ROOT_A, HARNESS_CAPABILITY_PACKAGES
 
 
+@pytest.fixture(scope='module')
+def shipped_capabilities() -> dict[str, type[AbstractCapability[None]]]:
+    """Import every installed harness capability module once per worker, outside per-test time budgets."""
+    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
+    return shipped
+
+
+@pytest.mark.usefixtures('shipped_capabilities')
 def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
     """The walk may ignore an uninstalled optional group, and must not ignore anything else.
 
@@ -107,15 +114,9 @@ def test_the_capability_walk_hides_a_missing_extra_and_nothing_else(monkeypatch:
         shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
 
 
-@cache
-def _shipped() -> dict[str, type[AbstractCapability[None]]]:
-    shipped, _ = shipped_capability_types(HARNESS_CAPABILITY_PACKAGES)
-    return shipped
-
-
-def test_capability_combine_policy_holds() -> None:
+def test_capability_combine_policy_holds(shipped_capabilities: dict[str, type[AbstractCapability[None]]]) -> None:
     """Each capability composes -- or refuses to -- the way its policy says."""
-    shipped = _shipped()
+    shipped = shipped_capabilities
     for name in sorted(CASES):
         policy = CASES[name].combine
         if isinstance(policy, (Anonymous, Collides, Rejected)):
@@ -143,14 +144,16 @@ def test_capability_combine_policy_holds() -> None:
 @pytest.mark.parametrize(
     'name', sorted(n for n, c in CASES.items() if isinstance(c.combine, Collides) and c.combine.make is not None)
 )
-async def test_two_of_a_colliding_capability_still_raise(name: str, anyio_backend: str) -> None:
+async def test_two_of_a_colliding_capability_still_raise(
+    name: str, anyio_backend: str, shipped_capabilities: dict[str, type[AbstractCapability[None]]]
+) -> None:
     """A `Collides` entry states a fact about the capability, so the fact is checked.
 
     Each pair here is built with *different* configuration -- two roots, two timeouts --
     because that is exactly the shape the reasons in this table used to claim was supported. It is
     not: the toolset's tool names are fixed, so the second registration conflicts with the first.
     """
-    shipped = _shipped()
+    shipped = shipped_capabilities
     if name not in shipped:  # pragma: no cover
         pytest.skip(f'{name} needs an optional dependency group that is not installed')
     policy = CASES[name].combine

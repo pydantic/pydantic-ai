@@ -433,15 +433,21 @@ class _FinalResultCut:
 
     async def events(self, stream: AgentStream[Any, Any]) -> AsyncIterator[_messages.AgentStreamEvent]:
         started_part: _messages.ModelResponsePart | None = None
-        async for event in stream:
-            yield event
-            if isinstance(event, _messages.PartStartEvent):
-                started_part = event.part
-            elif isinstance(event, _messages.FinalResultEvent):
-                if await self._goes_on_past(event, started_part):
-                    continue
-                self.final_result_event = event
-                break
+        stream_events = aiter(stream)
+        # Closed on the way out, also when the stream is cut at the final result, rather than whenever it's garbage
+        # collected.
+        try:
+            async for event in stream_events:
+                yield event
+                if isinstance(event, _messages.PartStartEvent):
+                    started_part = event.part
+                elif isinstance(event, _messages.FinalResultEvent):
+                    if await self._goes_on_past(event, started_part):
+                        continue
+                    self.final_result_event = event
+                    break
+        finally:
+            await _utils.aclose_if_supported(stream_events)
 
     async def _goes_on_past(
         self, event: _messages.FinalResultEvent, started_part: _messages.ModelResponsePart | None

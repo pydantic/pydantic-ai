@@ -185,6 +185,12 @@ The tools offer the skills the run started with, read again on each call. A
 skill skipped on that read, such as one an artifact scan now flags, is reported
 in the tool's result; the run warns about skips only once, at its start.
 
+The run keeps the names of those skills in a
+[`CapabilityState`](https://pydantic.dev/docs/ai/capabilities/custom/#per-run-state-isolation).
+Under durable execution each call gets a copy of it, so a tool that runs in an
+activity of its own, such as on a Temporal worker in another process, offers
+the same skills.
+
 Each skill takes the level of its own file, `Workspace.authority_of(path)`, in
 the workspace its library is read from. So with a run workspace at
 `authority='none'`, `Skills('skills', workspace=LocalWorkspaceBackend('/app'))`
@@ -521,6 +527,16 @@ Code's indexed `$0` or `$ARGUMENTS[0]`, are left unchanged, and do not count as
 `$ARGUMENTS`. `render()` without arguments returns the instructions the model
 gets when it loads the skill, including leaving the directory out for a skill
 read from `workspace=` (`in_run_workspace` is `False`).
+
+A prompt speaks as the user, so check that the skill may before sending it as one.
+`await skill_source(workspace, review.path)` returns the
+`WorkspaceSource` `Skills` gives the skill's file in a run, where
+`workspace` is the `Workspace` the skill was
+read from. When its `authority` is below `'operator'`, such as for a skill in a
+cloned repository, send the text with that source in a
+[capability part](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts) instead, so
+the model gets it as data. The source covers the file only: for a library you
+lowered with `with_authority('none')`, use `source.lowered('none')`.
 
 ## Use an agent spec
 

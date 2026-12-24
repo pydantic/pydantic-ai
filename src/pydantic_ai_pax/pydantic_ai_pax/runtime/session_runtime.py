@@ -2949,8 +2949,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         ]
         if stopping:
             self.interrupts.set_stage('stopping tasks')
-        for task_id in stopping:
-            await self.tasks.owner.cancel(task_id)
+        async with create_task_group() as cancels:
+            for task_id in stopping:
+                cancels.start_soon(self.tasks.router.cancel, task_id)
 
     def _interrupt_changed(self) -> None:
         if self.interrupts.interrupting:

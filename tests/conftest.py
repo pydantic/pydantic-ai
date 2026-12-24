@@ -32,7 +32,6 @@ import pydantic_core
 import pytest
 from _pytest.assertion.rewrite import AssertionRewritingHook
 from cassetter import Cassette, RecordMode
-from coverage import Coverage
 from genai_prices.types import ModelInfo, ModelPrice, PriceContext
 from packaging.version import Version
 from pydantic import JsonValue, TypeAdapter
@@ -92,7 +91,9 @@ from . import (
     import_writer_probe,
     io_reinit_probe,
     main_module_guard,
+    session_telemetry,
     span_schema,
+    worker_coverage,
 )
 from ._inline_snapshot import Builder, Custom, customize
 from ._ports import reserve_loopback_port
@@ -227,6 +228,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
+    config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
+    # After the telemetry, so that its `session finish hooks` step includes saving and checking the coverage.
+    config.pluginmanager.register(worker_coverage, worker_coverage.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',
@@ -248,20 +252,6 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     if collection_path in config.stash[_SHARD_IGNORED_KEY]:
         return True
     return None
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_sessionfinish(session: pytest.Session) -> None:
-    """Save an `xdist` worker's coverage before the controller starts tearing the workers down.
-
-    Coverage saves at interpreter exit, but the worker first runs pytest's unconfigure cleanup, whose
-    repeated full `gc.collect()` takes seconds on a large heap. `pytest-xdist` kills a worker still
-    alive 10 seconds after it reports finishing, so a slow cleanup lost the worker's whole coverage
-    data. This hook runs before the worker reports finishing; the exit-time save still adds whatever
-    runs after it.
-    """
-    if hasattr(session.config, 'workerinput') and (coverage := Coverage.current()) is not None:
-        coverage.save()
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
