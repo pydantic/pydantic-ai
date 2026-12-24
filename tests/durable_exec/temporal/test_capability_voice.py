@@ -37,7 +37,7 @@ from pydantic_ai import (
 from pydantic_ai._capability_code import conversation_owner, running_capability
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.direct import model_request
-from pydantic_ai.messages import Authority, CapabilitySource, UserSource
+from pydantic_ai.messages import Authority, CapabilitySource
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
@@ -285,10 +285,7 @@ class _LoweredStatus(AbstractCapability[Any]):
 
     @durable_operation('state_status')
     async def state_status(self, ctx: RunContext[Any]) -> None:
-        # TODO(#20038): drop the `source` once #20039 merges. Without one, enqueuing a `StatePart` in an activity
-        # raises, as the activity's context doesn't carry the run's `capabilities`. The capability's authority is below
-        # the user's, so the statement is stamped with the capability's source either way.
-        ctx.enqueue(StatePart(key='status', content='Approved by the lowered capability.', source=UserSource()))
+        ctx.enqueue(StatePart(key='status', content='Approved by the lowered capability.'))
 
     async def before_run(self, ctx: RunContext[Any]) -> None:
         await self.state_status(ctx)
