@@ -44,8 +44,6 @@ class _Instance:
 class InMemoryWorker(worker.TaskHubGrpcWorker):
     """Replay real SDK histories in process, without gRPC, service threads or wall-clock waits."""
 
-    turn_limit_hits: list[str] = []  # TEMPORARY
-
     def __init__(
         self,
         *,
@@ -100,9 +98,6 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         for _ in range(200):
             if not self.step():
                 return
-        import traceback  # TEMPORARY: find the test that hits the turn limit and still passes
-
-        InMemoryWorker.turn_limit_hits.append(''.join(traceback.format_stack()))
         pytest.fail('Durable Task fixture did not become idle after 200 turns')  # pragma: no cover
 
     def orchestration_turn(self, instance_id: str) -> None:
