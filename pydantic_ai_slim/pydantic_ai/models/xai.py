@@ -580,7 +580,10 @@ class XaiModel(Model[AsyncClient]):
             # Not after the other parts: one that follows them (such as a lookalike note about the preceding tool
             # result) would come between the tool call and its result.
             at = tool_result_positions[0]
-            xai_messages[at:at] = await self._map_tool_results(tool_results, pending_tool_call_ids)
+            mapped = await self._map_tool_results(tool_results, pending_tool_call_ids)
+            xai_messages[at:at] = mapped[: len(tool_results)]
+            # The results' files stay last: a lookalike note about one says "following".
+            xai_messages.extend(mapped[len(tool_results) :])
 
         return xai_messages
 
