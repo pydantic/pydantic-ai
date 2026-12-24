@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from functools import cache
-from typing import cast
+from typing import Literal, Never
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 
@@ -20,7 +20,7 @@ from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.realtime.settings import RealtimeModelSettings
-from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 
@@ -59,24 +59,35 @@ _INHERITED_RUN_SETTINGS: frozenset[str] = (
 ) | {'extra_headers'}
 
 
-# What a nested request turns off, since the run's model can carry these as its own settings. Merging settings can't
-# remove a key, so each gets the value its adapter reads as unset, which for the IDs is outside their declared type.
-_ISOLATED_SETTINGS = cast(
-    ModelSettings,
-    {
-        # A fixed ID appends to that conversation, or continues that response; `None` sends no ID.
-        'openai_conversation_id': None,
-        'openai_previous_response_id': None,
-        'xai_previous_response_id': None,
-        # A fixed container is sent even without code execution; `False` sends none.
-        'anthropic_container': False,
-        # Sent beside the request's own tools; an empty list adds none.
-        'openai_native_tools': [],
-        'google_interactions_native_tools': [],
-        # Offers the user's own MCP servers unless the request turns tools off; `False` offers none.
-        'claude_agent_inherit_mcp_servers': False,
-    },
-)
+class _IsolatedSettings(ModelSettings, total=False):
+    """What a nested request turns off, since the run's model can carry these as its own settings.
+
+    Merging settings can't remove a key, so each gets the value its adapter reads as unset, which for the IDs is
+    outside their declared type.
+    """
+
+    openai_conversation_id: None
+    openai_previous_response_id: None
+    xai_previous_response_id: None
+    anthropic_container: Literal[False]
+    openai_native_tools: list[Never]
+    google_interactions_native_tools: list[Never]
+    claude_agent_inherit_mcp_servers: Literal[False]
+
+
+_ISOLATED_SETTINGS: _IsolatedSettings = {
+    # A fixed ID appends to that conversation, or continues that response; `None` sends no ID.
+    'openai_conversation_id': None,
+    'openai_previous_response_id': None,
+    'xai_previous_response_id': None,
+    # A fixed container is sent even without code execution; `False` sends none.
+    'anthropic_container': False,
+    # Sent beside the request's own tools; an empty list adds none.
+    'openai_native_tools': [],
+    'google_interactions_native_tools': [],
+    # Offers the user's own MCP servers unless the request turns tools off; `False` offers none.
+    'claude_agent_inherit_mcp_servers': False,
+}
 
 
 @cache
@@ -104,7 +115,8 @@ def inherit_run_model_settings(
 
 def nested_run_settings(inherited: Mapping[str, object] | None) -> ModelSettings:
     """The settings of a nested request on the run's model: `inherited`, without continuation or provider-native tools."""
-    return _ISOLATED_SETTINGS | _inherited_settings_adapter().validate_python(inherited or {})
+    settings = _inherited_settings_adapter().validate_python(inherited or {})
+    return merge_model_settings(_ISOLATED_SETTINGS.copy(), settings) or {}
 
 
 def inherited_run_settings(ctx: RunContext[AgentDepsT]) -> ModelSettings:
