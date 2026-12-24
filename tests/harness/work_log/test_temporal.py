@@ -30,7 +30,7 @@ from tests.temporal_utils import temporal_dev_server_cache_dir
 
 pytestmark = [
     pytest.mark.temporal,
-    pytest.mark.xdist_group(name='harness-temporal'),
+    pytest.mark.xdist_group(name='harness-temporal-work-log'),
     skip_temporal_sandbox_on_314,
     ignore_source_reads_left_open,
 ]
