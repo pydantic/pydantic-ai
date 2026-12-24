@@ -22,24 +22,36 @@ flowchart TB
 
 ## Usage
 
-Save each conversation in a [`ConversationStore`](../conversation_store/) and pass `ConversationStoreHistorySource` with the owner's `conversation_scope`; see [Conversation store](#conversation-store) for what it searches.
+Save each conversation in a [`ConversationStore`](../conversation_store/) and pass a per-run source resolver (or a static `ConversationStoreHistorySource` for a single owner); see [Conversation store](#conversation-store) for what it searches.
 
 ```python
-from pydantic_ai import Agent, Conversation
+from pydantic_ai import Agent, Conversation, RunContext
+from pydantic_ai.exceptions import UserError
 from pydantic_ai_harness import ConversationSearch
 from pydantic_ai_harness.conversation_search import ConversationStoreHistorySource
 from pydantic_ai_harness.conversation_store import SqliteConversationStore
 
 store = SqliteConversationStore(database='chats.db')
-agent = Agent('openai:gpt-5')
+
+
+def resolve_source(ctx: RunContext[str]) -> ConversationStoreHistorySource:
+    if not ctx.deps:
+        raise UserError('An authenticated user_id is required to search conversations.')
+    return ConversationStoreHistorySource(store, conversation_scope=ctx.deps)
+
+
+agent = Agent(
+    'openai:gpt-5',
+    deps_type=str,
+    capabilities=[ConversationSearch(resolve_source, scope='all')],
+)
 
 
 async def ask(question: str, user_id: str, chat_id: str) -> str:
+    if not user_id:
+        raise UserError('An authenticated user_id is required.')
     conversation = await store.load(chat_id, scope=user_id) or Conversation(conversation_id=chat_id)
-    source = ConversationStoreHistorySource(store, conversation_scope=user_id)
-    result = await agent.run(
-        question, conversation=conversation, capabilities=[ConversationSearch(source, scope='all')]
-    )
+    result = await agent.run(question, deps=user_id, conversation=conversation)
     await store.save(result, scope=user_id)
     return result.output
 ```
@@ -196,6 +208,9 @@ What the source is responsible for:
 - **Failures.** An exception from `search` propagates like any other tool error.
 - **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 
+- **Per-run source resolution.** Pass a sync or async callable `(ctx: RunContext) -> HistorySource | SearchableHistorySource` as `source` to share one `Agent` across concurrent tenants (including under durable engines that fix capabilities at startup). The resolver runs inside the durable `search` operation on each call.
+- **Date filtering (`since`) and recency listing.** Over a `HistorySource`, a `ConversationStoreHistorySource`, a callable resolver, or any `SearchableHistorySource` whose `search` accepts `since: datetime | None = None`, the tool also accepts `since` (an ISO 8601 date `YYYY-MM-DD` or timestamp, normalized to UTC). Passing `since` with an empty `query` lists the newest entries from `since` onward. `HistoryMatch` also accepts optional `title` and `timestamp` fields, shown in the excerpt header when set.
+
 The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`. A source that bounds its own search can return `HistoryMatches(matches, searched_messages=..., total_messages=...)`, and the tool result then says that older messages were not searched. A source that stops before it reaches every message, such as one with a time limit, passes `total_messages=None`.
 
 A source counts as searchable when it has a `search` method, even if it also implements `HistorySource`.
@@ -268,7 +283,7 @@ Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a cus
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `source` | (required) | Where results come from. Use `SnapshotHistorySource(store)` over the store `StepPersistence` writes to, a [`ConversationStoreHistorySource`](#conversation-store), or another [searchable source](#indexed-search). |
+| `source` | (required) | Where results come from. Pass a `HistorySource` (such as `SnapshotHistorySource(store)`), a [`ConversationStoreHistorySource`](#conversation-store), another [searchable source](#indexed-search), or a per-run callable `(ctx: RunContext) -> source` resolved inside the durable search operation. |
 | `scope` | `'conversation'` | Restricts search to the calling run's `conversation_id`. Use `'all'` only when the source is limited to one principal: a step store holding one principal's history, or a `ConversationStoreHistorySource` built with that principal's `conversation_scope`. Any other value raises `ValueError`. |
 | `max_matches` | `10` | Maximum matching excerpts the search tool returns. |
 | `context_lines` | `5` | Messages shown around each match (over a `HistorySource`, within the match's run). |

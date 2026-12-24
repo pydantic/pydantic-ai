@@ -5,6 +5,7 @@ Not VCR tests: the behavior is what the source reads from a store and how it ran
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -254,3 +255,33 @@ def test_max_scanned_messages_belongs_to_the_source() -> None:
     source = ConversationStoreHistorySource(store, conversation_scope=None)
     with pytest.raises(UserError, match='cannot be set with a `SearchableHistorySource`'):
         ConversationSearch(source, scope='all', max_scanned_messages=5).get_toolset()
+
+
+async def test_store_source_since_and_empty_query_listing() -> None:
+    store = InMemoryConversationStore()
+    t_old = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    t_mid = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    t_new = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    await _save(
+        store,
+        'chat',
+        [
+            ModelRequest(parts=[UserPromptPart('mid zebra', timestamp=t_mid)], timestamp=t_mid),
+            ModelRequest(parts=[UserPromptPart('old zebra', timestamp=t_old)], timestamp=t_old),
+            ModelRequest(parts=[UserPromptPart('new zebra', timestamp=t_new)]),
+            ModelResponse(parts=[TextPart('new reply')], timestamp=t_new),
+        ],
+    )
+    await _save(store, 'all-old', [ModelRequest(parts=[UserPromptPart('ancient', timestamp=t_old)], timestamp=t_old)])
+    source = ConversationStoreHistorySource(store, conversation_scope=None, max_scanned_messages=2)
+
+    # Naive `since` is normalized to UTC, and slice order within a conversation is preserved (keeps new, not mid)
+    found = await source.search(
+        'zebra', conversation_id=None, run_id=None, limit=10, context_lines=0, since=datetime(2026, 12, 15)
+    )
+    assert _texts(found) == [('chat', 2, ['new zebra'])]
+
+    listed = await source.search(
+        '', conversation_id=None, run_id=None, limit=1, context_lines=0, since=datetime(2026, 12, 15, tzinfo=UTC)
+    )
+    assert _texts(listed) == [('chat', 3, ['new reply'])]

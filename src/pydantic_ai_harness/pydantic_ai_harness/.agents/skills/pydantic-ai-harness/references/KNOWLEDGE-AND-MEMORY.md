@@ -213,8 +213,8 @@ and callable namespaces need Python. Keep the default `id='memory'` for durable 
 
 ## ConversationSearch
 
-Adds one tool, `search_conversation_history(query, run_id=None)`, that BM25-ranks history a
-persistence capability already stored. It persists nothing itself. Pair it with `StepPersistence`
+Adds one tool, `search_conversation_history(query='', run_id=None, since=None)`, that BM25-ranks history a
+persistence capability already stored (or delegates to a `SearchableHistorySource`). It persists nothing itself. Pair it with `StepPersistence`
 on the same store instance via `SnapshotHistorySource`.
 
 ```python
@@ -241,9 +241,10 @@ agent = Agent(
 )
 ```
 
-Key parameters: `source` (required; a `HistorySource` or a `SearchableHistorySource`), `scope` (`'conversation'` or `'all'`),
+Key parameters: `source` (required; a `HistorySource`, a `SearchableHistorySource`, or a per-run sync/async callable `(ctx: RunContext) -> source` resolved inside the durable search operation), `scope` (`'conversation'` or `'all'`),
 `max_matches=10`, `context_lines=5`, `bm25_k1=1.5`, `bm25_b=0.75`, `add_instructions=True`,
 `tool_id='conversation-search'`, `max_scanned_messages=2000`, `search_when='when_needed'`, `domain=None` (the last three keyword-only).
+`since` (ISO 8601 date or timestamp, UTC) is exposed on `HistorySource`, `ConversationStoreHistorySource`, callable resolvers, and any `SearchableHistorySource` whose `search` accepts `since: datetime | None = None`; an empty `query` with `since` lists the newest entries from `since` onward. `HistoryMatch` also accepts optional `title` and `timestamp` fields.
 
 `search_when` picks the instruction: `'when_needed'` searches when the task depends on earlier work; `'always'` searches
 before acting and costs more, and only it takes `domain=` (what the past runs are about). For models your evals show

@@ -27,11 +27,11 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import chain, takewhile
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 import anyio
 
@@ -46,6 +46,7 @@ from pydantic_ai.messages import (
     ModelRequestPart,
     SystemPromptPart,
 )
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness.compaction._receipts import is_receipt_part
 from pydantic_ai_harness.compaction._reset_compaction import is_reset_part
 from pydantic_ai_harness.compaction._summary import is_legacy_summary, is_summary_part
@@ -95,6 +96,12 @@ class HistoryMatch:
     first_index: int | None = None
     """The position of `messages[0]` in its history, to number the excerpt. `None` leaves it unnumbered."""
 
+    title: str | None = None
+    """Optional human-readable title for the matched conversation, shown in the excerpt header when set."""
+
+    timestamp: datetime | None = None
+    """Optional timestamp for the match, shown in UTC in the excerpt header when set."""
+
 
 class HistoryMatches(list[HistoryMatch]):
     """The matches of a search that may have left messages out, such as one bounded to the newest messages.
@@ -138,14 +145,25 @@ class SearchableHistorySource(Protocol):
     ) -> Sequence[HistoryMatch]:
         """Return up to `limit` matches for `query`, best first, without repeating a message across matches.
 
+        Implementations may also accept an optional keyword argument `since: datetime | None = None`
+        (UTC-normalized lower bound). When accepted, `ConversationSearch` exposes a `since` parameter
+        on the tool and allows an empty `query` with `since` to list the newest entries from `since` onward.
+
         Args:
-            query: The model's query, at most 1,000 characters and 32 unique terms.
+            query: The model's query, at most 1,000 characters and 32 unique terms (may be `''` when `since` is set).
             conversation_id: Search only this conversation. `None` only under `scope='all'`.
             run_id: Search only this run, when not `None`.
             limit: The most matches to return.
             context_lines: How many messages to include before and after each matching message.
         """
         ...  # pragma: no cover
+
+
+HistorySourceResolver: TypeAlias = Callable[
+    [RunContext[AgentDepsT]],
+    HistorySource | SearchableHistorySource | Awaitable[HistorySource | SearchableHistorySource],
+]
+"""Per-run resolver returning a `HistorySource` or `SearchableHistorySource` for the active run context."""
 
 
 @runtime_checkable

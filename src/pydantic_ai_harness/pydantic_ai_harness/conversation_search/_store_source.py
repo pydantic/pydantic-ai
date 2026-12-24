@@ -5,6 +5,8 @@ It reads through the store's public methods, so it works with every backend and 
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import anyio.to_thread
 
 from pydantic_ai._state_parts import drop_rewritten_state
@@ -20,8 +22,11 @@ from pydantic_ai_harness.conversation_search._toolset import (
     DEFAULT_BM25_B,
     DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
+    filter_messages_since,
     newest_sections,
+    normalize_utc,
     rank_windows,
+    recent_windows,
 )
 
 _Loaded = list[tuple[str, list[ModelMessage], int]]
@@ -49,6 +54,14 @@ def _unclaimed_messages(
             messages.append(message)
     seen.update(entry.id for entry in entries)
     return messages, first_index
+
+
+def _conversation_slices(
+    conversation_id: str, messages: list[ModelMessage], first_index: int, since: datetime | None
+) -> _Loaded:
+    if since is None:
+        return [(conversation_id, messages, first_index)]
+    return [(conversation_id, kept, start) for kept, start in filter_messages_since(messages, first_index, since)]
 
 
 class ConversationStoreHistorySource:
@@ -88,33 +101,57 @@ class ConversationStoreHistorySource:
         run_id: str | None,
         limit: int,
         context_lines: int,
+        since: datetime | None = None,
     ) -> HistoryMatches:
-        """Return up to `limit` BM25-ranked matches for `query` from the newest in-scope messages."""
-        loaded = await self._load(conversation_id, run_id)
+        """Return up to `limit` BM25-ranked matches for `query` (or newest entries when `query` is blank and `since` is set)."""
+        since_utc = normalize_utc(since) if since is not None else None
+        loaded = await self._load(conversation_id, run_id, since=since_utc)
         # Rendering and ranking are CPU work, so they run off the event loop.
-        return await anyio.to_thread.run_sync(self._rank, query, loaded, limit, context_lines)
+        return await anyio.to_thread.run_sync(self._rank, query, loaded, limit, context_lines, since_utc)
 
-    async def _load(self, conversation_id: str | None, run_id: str | None) -> _Loaded:
+    async def _load(self, conversation_id: str | None, run_id: str | None, *, since: datetime | None = None) -> _Loaded:
         if conversation_id is None:
             records = await self._store.list_conversations(scope=self._conversation_scope)
             conversation_ids = [record.conversation_id for record in records]
         else:
             conversation_ids = [conversation_id]
 
-        loaded: _Loaded = []
+        per_conversation: list[_Loaded] = []
         # A fork shares its entries with the conversation it came from. The most recently saved one keeps them.
         seen: set[str] = set()
         for current_id in conversation_ids:
             # `None` for another owner's conversation, as for one the store doesn't have.
             entries = await self._store.load_entries(current_id, scope=self._conversation_scope) or []
             messages, first_index = _unclaimed_messages(entries, seen, run_id)
-            if messages:
-                loaded.append((current_id, messages, first_index))
-        loaded.reverse()
-        return loaded
+            if not messages:
+                continue
+            slices = _conversation_slices(current_id, messages, first_index, since)
+            if slices:
+                per_conversation.append(slices)
+        per_conversation.reverse()
+        return [item for group in per_conversation for item in group]
 
-    def _rank(self, query: str, loaded: _Loaded, limit: int, context_lines: int) -> HistoryMatches:
-        sections, total_messages = newest_sections(loaded, self._max_scanned_messages)
+    def _rank(
+        self, query: str, loaded: _Loaded, limit: int, context_lines: int, since: datetime | None = None
+    ) -> HistoryMatches:
+        sections, total_messages = newest_sections(
+            loaded, self._max_scanned_messages, include_timestamps=since is not None
+        )
+        if not query.strip() and since is not None:
+            recent = recent_windows(sections, limit=limit, context_lines=context_lines)
+            return HistoryMatches(
+                (
+                    HistoryMatch(
+                        messages=section.messages[window.start : window.stop],
+                        conversation_id=section.label,
+                        run_id=section.messages[match].run_id,
+                        first_index=section.first_index + window.start,
+                    )
+                    for section, window, match in recent
+                ),
+                searched_messages=sum(len(section.messages) for section in sections),
+                total_messages=total_messages,
+            )
         params = Bm25Params(k1=DEFAULT_BM25_K1, b=DEFAULT_BM25_B)
         _, windows = rank_windows(query, sections, params, limit=limit, context_lines=context_lines)
         return HistoryMatches(
