@@ -570,7 +570,14 @@ class PydanticAIACPv2Agent(Generic[AgentDepsT, OutputDataT]):
         )
         state.queued_turns.append(task)
         task.add_done_callback(lambda done: _discard_task(state.queued_turns, done))
+        self.on_turn_started(session_id, task)
         return v2_schema.PromptResponse(message_id=message_id)
+
+    def on_turn_started(self, session_id: str, task: asyncio.Task[None]) -> None:
+        """Called with the task of each turn `prompt` starts, before it runs; a replayed prompt starts none.
+
+        Override it to track a session's queued turns. Does nothing by default.
+        """
 
     def turn_context(self, session_id: str) -> AbstractContextManager[None]:
         """Entered in a turn's task around its run, once the turns queued before it have ended.
