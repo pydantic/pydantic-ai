@@ -3,19 +3,19 @@
 `SandboxClient.exec` blocks until exit and accepts no timeout, environment, stdin, or cancel signal (and
 `start_exec_session`'s `close()` guarantees only WebSocket cleanup, not remote process termination). Each command
 therefore runs in its own session (`setsid -f`), with a mode-700 launcher script that unlinks itself before `exec`
-(removing env values from the long-lived supervisor's argv and preserving `SIGINT = SIG_DFL` and the original umask;
-the brief launch `exec` call itself still carries the encoded script over HTTPS), polled until exit, supervisor
-death, or output-limit breach, and stopped with a verified `SIGKILL` to its process group.
+(keeping env values out of the long-lived supervisor's argv while preserving `SIGINT = SIG_DFL` and the original
+umask; the brief launch `exec` call itself still carries the encoded script over HTTPS), polled until exit,
+supervisor death, or output-limit breach, and stopped with a verified `SIGKILL` to its process group.
 """
 
 from __future__ import annotations
 
 import base64
-import re
 import shlex
+import time
 import uuid
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 
@@ -39,13 +39,15 @@ from ._lifecycle import (
 
 if TYPE_CHECKING:
     from azure.containerapps.sandbox.aio import SandboxClient
-    from azure.containerapps.sandbox.models import ExecResult
 
     from pydantic_ai.workspaces import WorkspaceCommand
+
+_T = TypeVar('_T')
 
 # How long one poll waits in the sandbox for a command to exit before reporting `running`.
 _WAIT_SECONDS = 10
 _WAIT_TRANSIENT_RETRIES = 3
+_STARTUP_TIMEOUT = 30.0
 _STOP_GRACE = 15
 
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
@@ -53,7 +55,6 @@ _OUTPUT_PREVIEW_BYTES = 64 * 1024
 _PARTIAL_OUTPUT_BYTES = 4096
 
 _NO_SETSID = 'the sandbox image has no `setsid`, which stopping a command on timeout or cancellation needs'
-_SHELL_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 # A process's start time, which with its PID names it uniquely so a stop never kills a reused PID.
 # `/proc/<pid>/stat` is read whole because a command name may hold spaces; starttime is the 20th field after `)`.
@@ -78,23 +79,15 @@ _JOB = (
 
 
 def _runner_script(argv: Sequence[str], *, shell: bool, env: Mapping[str, str], cwd: str) -> str:
-    """Self-deleting mode-700 script inside `$D` that exports env and execs the target."""
-    exports: list[str] = []
-    extra_assignments: list[str] = []
-    for name, value in env.items():
-        if _SHELL_IDENT_RE.match(name):
-            exports.append(f'export {name}={shlex.quote(value)}')
-        else:
-            extra_assignments.append(f'{name}={value}')
+    """Self-deleting mode-700 script inside `$D` that chdirs, applies env via `env --`, and execs the target."""
+    assignments = [f'{name}={value}' for name, value in env.items()]
     if not shell and argv and '=' not in argv[0] and not argv[0].startswith('-'):
         target_argv = list(argv)
     else:
         target_argv = ['/bin/sh', '-c', EXEC_SCRIPT, 'sh', *argv]
-    exec_cmd = (
-        shlex.join(['env', '--', *extra_assignments, *target_argv]) if extra_assignments else shlex.join(target_argv)
-    )
-    export_lines = ''.join(f'{line}\n' for line in exports)
-    return f'#!/bin/sh\nrm -f -- "$0"\n{export_lines}cd -- {shlex.quote(cwd)} || exit 1\nexec {exec_cmd}\n'
+    # Run `cd -P` before `env --` so caller `PWD` overlays survive and `env` resolves on the sandbox's original PATH.
+    exec_cmd = shlex.join(['env', '--', *assignments, *target_argv]) if assignments else shlex.join(target_argv)
+    return f'#!/bin/sh\nrm -f -- "$0"\ncd -P -- {shlex.quote(cwd)} || exit 1\nexec {exec_cmd}\n'
 
 
 def _launch_script(directory: str, runner_script: str, cwd: str) -> str:
@@ -102,7 +95,7 @@ def _launch_script(directory: str, runner_script: str, cwd: str) -> str:
     encoded = base64.b64encode(runner_script.encode()).decode('ascii')
     return (
         f'command -v setsid >/dev/null 2>&1 || {{ echo {shlex.quote(_NO_SETSID)} >&2; exit 1; }}; '
-        f'cd -- {shlex.quote(cwd)} || exit 1; '
+        f'cd -P -- {shlex.quote(cwd)} || exit 1; '
         f'_u=$(umask); umask 077; mkdir -m 700 -- {quoted} || exit 1; '
         f'printf %s {shlex.quote(encoded)} | base64 -d > {quoted}/run && chmod 700 {quoted}/run || exit 1; '
         f'setsid -f /bin/sh -c {shlex.quote(_JOB)} sh {quoted} "$_u" </dev/null >/dev/null 2>&1'
@@ -137,6 +130,33 @@ def _decode_tails(printed: str) -> tuple[str, str]:
     return decoded[0], decoded[1]
 
 
+async def _run_repeatable(
+    session: SandboxSession,
+    sandbox: SandboxClient,
+    call: Callable[[SandboxClient], Awaitable[_T]],
+    *,
+    stopped_message: str,
+) -> tuple[SandboxClient, _T]:
+    """Run an idempotent poll or capture read, recovering once on 409 and retrying transient transport errors."""
+    attempt = 0
+    resumed = False
+    while True:
+        try:
+            return sandbox, await call(sandbox)
+        except NotRunningError as error:
+            if not resumed:
+                resumed = True
+                sandbox = await session.resume()
+                continue
+            raise WorkspaceError(stopped_message.format(sandbox_id=sandbox.sandbox_id)) from error
+        except Exception as error:
+            if attempt < _WAIT_TRANSIENT_RETRIES and is_transient_error(error):
+                attempt += 1
+                await anyio.sleep(0.5 * attempt)
+                continue
+            raise
+
+
 async def _send_launch(session: SandboxSession, sandbox: SandboxClient, launch: str) -> None:
     result = await session.exec(sandbox, launch)
     if result.exit_code != 0:
@@ -159,34 +179,8 @@ async def _launch_with_resume(session: SandboxSession, sandbox: SandboxClient, l
         return sandbox
 
 
-async def _exec_wait(session: SandboxSession, sandbox: SandboxClient, script: str) -> tuple[SandboxClient, ExecResult]:
-    """Run one wait poll, recovering once on a mid-command 409 and retrying transient transport errors."""
-    attempt = 0
-    resumed = False
-    while True:
-        try:
-            return sandbox, await session.exec(sandbox, script)
-        except NotRunningError as error:
-            if not resumed:
-                resumed = True
-                sandbox = await session.resume()
-                continue
-            raise WorkspaceError(
-                f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} stopped while the command was running; '
-                'its outcome is unknown.'
-            ) from error
-        except Exception as error:
-            if attempt < _WAIT_TRANSIENT_RETRIES and is_transient_error(error):
-                attempt += 1
-                await anyio.sleep(0.5 * attempt)
-                continue
-            raise
-
-
-async def _wait_once(
-    session: SandboxSession, sandbox: SandboxClient, directory: str
-) -> tuple[SandboxClient, str | None]:
-    """Poll up to `_WAIT_SECONDS`, enforcing the live output cap and recovering once on a mid-command 409."""
+async def _wait_once(session: SandboxSession, sandbox: SandboxClient, directory: str) -> tuple[SandboxClient, str]:
+    """Poll up to `_WAIT_SECONDS`, enforcing the live output cap and detecting supervisor death."""
     quoted = shlex.quote(directory)
     polls = _WAIT_SECONDS * 10
     script = (
@@ -198,8 +192,9 @@ async def _wait_once(
         'if [ ! -e "$D/rc" ]; then '
         'if [ -s "$D/pid" ]; then read p t < "$D/pid"; '
         'if [ -n "$t" ] && [ "$(_pydantic_ai_start "$p")" != "$t" ]; then '
-        '[ -e "$D/rc" ] || { echo dead; exit 0; }; fi; fi; '
-        '[ -e "$D/rc" ] || { echo running; exit 0; }; fi; '
+        '[ -e "$D/rc" ] || { echo dead; exit 0; }; fi; '
+        '[ -e "$D/rc" ] || { echo running; exit 0; }; '
+        'else [ -e "$D/rc" ] || { echo starting; exit 0; }; fi; fi; '
         'os=$(wc -c < "$D/out" 2>/dev/null || echo 0); os=$((os + 0)); '
         'es=$(wc -c < "$D/err" 2>/dev/null || echo 0); es=$((es + 0)); '
         f'if [ $((os + es)) -le {_MAX_OUTPUT_BYTES} ]; then '
@@ -207,15 +202,23 @@ async def _wait_once(
         'if [ "$es" -gt 0 ]; then head -c "$es" "$D/err" > "$D/err.cap" || exit 1; fi; fi; '
         'echo "done $(head -c 32 "$D/rc") $os $es"'
     )
-    sandbox, result = await _exec_wait(session, sandbox, script)
+    sandbox, result = await _run_repeatable(
+        session,
+        sandbox,
+        lambda s: session.exec(s, script),
+        stopped_message=(
+            'The Azure Container Apps sandbox {sandbox_id!r} stopped while the command was running; '
+            'its outcome is unknown.'
+        ),
+    )
     if result.exit_code != 0:
         raise WorkspaceError(
             f'Could not snapshot command output in Azure Container Apps sandbox {sandbox.sandbox_id}: '
             f'{result.stderr.strip()}'
         )
     line = result.stdout.strip()
-    if line == 'running':
-        return sandbox, None
+    if line in ('running', 'starting'):
+        return sandbox, line
     if line == 'gone':
         raise WorkspaceError(
             f'The command in Azure Container Apps sandbox {sandbox.sandbox_id} removed {directory}, where its '
@@ -232,12 +235,21 @@ async def _wait_once(
 
 
 async def _raise_output_limit(session: SandboxSession, sandbox: SandboxClient, directory: str) -> None:
-    previews = await session.exec(
-        sandbox,
+    """Stop any runaway output preview errors from replacing `WorkspaceOutputLimitError`."""
+    preview_cmd = (
         f'D={shlex.quote(directory)}; head -c {_OUTPUT_PREVIEW_BYTES} "$D/out" 2>/dev/null | base64 | tr -d "\\n"; '
-        f'echo; head -c {_OUTPUT_PREVIEW_BYTES} "$D/err" 2>/dev/null | base64 | tr -d "\\n"; echo',
+        f'echo; head -c {_OUTPUT_PREVIEW_BYTES} "$D/err" 2>/dev/null | base64 | tr -d "\\n"; echo'
     )
-    stdout, stderr = _decode_tails(previews.stdout)
+    try:
+        _, previews = await _run_repeatable(
+            session,
+            sandbox,
+            lambda s: session.exec(s, preview_cmd),
+            stopped_message='The Azure Container Apps sandbox {sandbox_id!r} stopped before preview could be read.',
+        )
+        stdout, stderr = _decode_tails(previews.stdout)
+    except Exception:
+        stdout, stderr = '', ''
     raise WorkspaceOutputLimitError(
         'Azure Container Apps command output exceeded the 10 MiB limit; redirect it to a file and read part '
         'of it instead',
@@ -247,30 +259,21 @@ async def _raise_output_limit(session: SandboxSession, sandbox: SandboxClient, d
     )
 
 
-async def _read_capture(session: SandboxSession, sandbox: SandboxClient, path: str) -> tuple[SandboxClient, bytes]:
-    """Read an immutable output snapshot, retrying transient errors and resuming once on 409."""
-    attempt = 0
-    resumed = False
-    while True:
-        try:
-            data = await session.call_file(
-                sandbox, path, lambda: sandbox.read_file(path, read_timeout=REQUEST_TIMEOUT, retry_total=0)
-            )
-            return sandbox, data
-        except NotRunningError as error:
-            if not resumed:
-                resumed = True
-                sandbox = await session.resume()
-                continue
-            raise WorkspaceError(
-                f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} stopped before command output could be read.'
-            ) from error
-        except Exception as error:
-            if attempt < _WAIT_TRANSIENT_RETRIES and is_transient_error(error):
-                attempt += 1
-                await anyio.sleep(0.5 * attempt)
-                continue
-            raise
+async def _read_capture(
+    session: SandboxSession, sandbox: SandboxClient, path: str, expected_size: int
+) -> tuple[SandboxClient, bytes]:
+    sandbox, data = await _run_repeatable(
+        session,
+        sandbox,
+        lambda s: session.call_file(s, path, lambda: s.read_file(path, read_timeout=REQUEST_TIMEOUT, retry_total=0)),
+        stopped_message='The Azure Container Apps sandbox {sandbox_id!r} stopped before command output could be read.',
+    )
+    if len(data) != expected_size:
+        raise WorkspaceError(
+            f'Command output download was incomplete in Azure Container Apps sandbox {sandbox.sandbox_id}: '
+            f'expected {expected_size} bytes, got {len(data)}.'
+        )
+    return sandbox, data
 
 
 async def _read_result(session: SandboxSession, sandbox: SandboxClient, directory: str, status: str) -> CommandResult:
@@ -281,19 +284,39 @@ async def _read_result(session: SandboxSession, sandbox: SandboxClient, director
         exit_code, out_size, err_size = (int(field) for field in fields)
     except ValueError:
         raise WorkspaceError(f'The command recorded an exit status that is not a number: {status!r}') from None
+    if out_size < 0 or err_size < 0:
+        raise WorkspaceError(f'The command recorded negative output sizes: {status!r}')
     if out_size + err_size > _MAX_OUTPUT_BYTES:
         await _raise_output_limit(session, sandbox, directory)
     stdout = b''
     if out_size > 0:
-        sandbox, stdout = await _read_capture(session, sandbox, f'{directory}/out.cap')
+        sandbox, stdout = await _read_capture(session, sandbox, f'{directory}/out.cap', out_size)
     stderr = b''
     if err_size > 0:
-        sandbox, stderr = await _read_capture(session, sandbox, f'{directory}/err.cap')
+        sandbox, stderr = await _read_capture(session, sandbox, f'{directory}/err.cap', err_size)
     return CommandResult(
         exit_code=exit_code,
-        stdout=stdout[:out_size].decode(errors='replace'),
-        stderr=stderr[:err_size].decode(errors='replace'),
+        stdout=stdout.decode(errors='replace'),
+        stderr=stderr.decode(errors='replace'),
     )
+
+
+async def _poll_until_done(
+    session: SandboxSession, sandbox: SandboxClient, directory: str
+) -> tuple[SandboxClient, str]:
+    startup_deadline = time.monotonic() + _STARTUP_TIMEOUT
+    while True:
+        sandbox, state = await _wait_once(session, sandbox, directory)
+        session.mark_used()
+        if state == 'starting':
+            if time.monotonic() >= startup_deadline:
+                raise WorkspaceError(
+                    f'The command in Azure Container Apps sandbox {sandbox.sandbox_id} did not publish its process '
+                    'identity in time.'
+                )
+            continue
+        if state != 'running':
+            return sandbox, state
 
 
 async def run_command(
@@ -327,21 +350,20 @@ async def run_command(
         result = await sandbox.exec(_stop_script(directory, remove=started), read_timeout=_STOP_GRACE, retry_total=0)
         partial = _decode_tails(result.stdout)
 
-    status: str | None = None
     try:
         async with command_deadline(timeout, stop=stop, output=lambda: partial, grace=_STOP_GRACE):
             sandbox = await _launch_with_resume(session, sandbox, launch)
             started = True
-            while status is None:
-                sandbox, status = await _wait_once(session, sandbox, directory)
-                session.mark_used()
-        if status.startswith('limit '):
-            # Stop the runaway process group before collecting the preview so it stops writing immediately.
-            await stop_shielded(
-                lambda: sandbox.exec(_stop_script(directory, remove=False), read_timeout=_STOP_GRACE, retry_total=0),
-                grace=_STOP_GRACE,
-            )
-        return await _read_result(session, sandbox, directory, status)
+            sandbox, status = await _poll_until_done(session, sandbox, directory)
+            if status.startswith('limit '):
+                # Stop the runaway process group before collecting the preview so it stops writing immediately.
+                await stop_shielded(
+                    lambda: sandbox.exec(
+                        _stop_script(directory, remove=False), read_timeout=_STOP_GRACE, retry_total=0
+                    ),
+                    grace=_STOP_GRACE,
+                )
+            return await _read_result(session, sandbox, directory, status)
     finally:
         if started and not stopped:
             await stop_shielded(

@@ -256,16 +256,22 @@ class FakeSandboxClient(SandboxClient):
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('get')
         state = self._state()
-        reported = state.pending_states.pop(0) if state.pending_states else state.state
-        return Sandbox({'id': state.id, 'state': reported})
+        return Sandbox({'id': state.id, 'state': state.state})
 
     async def ensure_running(self, *, timeout: int = 300, **kwargs: Any) -> None:
         await anyio.lowlevel.checkpoint()
         self._fake.raise_queued('ensure_running')
         state = self._state()
-        if state.state in ('Suspended', 'Stopped', 'Idle'):  # pragma: no branch
+        reported = state.pending_states.pop(0) if state.pending_states else state.state
+        if reported == 'Running':
+            return
+        if reported in ('Suspended', 'Stopped', 'Idle'):
             state.state = 'Running'
             state.resumes += 1
+            return
+        if reported in ('Deleting', 'Failed'):
+            raise RuntimeError(f"Sandbox {state.id} is in '{reported}' state and cannot be resumed.")
+        raise RuntimeError(f"Sandbox {state.id} is in unexpected state '{reported}'.")
 
     async def exec(self, command: str, *, working_directory: str | None = None, **kwargs: Any) -> ExecResult:
         self._running('exec')

@@ -9,6 +9,7 @@ import shlex
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, TypeVar
 
@@ -42,7 +43,7 @@ try:
         HttpResponseError,
         ResourceNotFoundError,
         ServiceRequestError as ServiceRequestError,
-        ServiceResponseError,
+        ServiceResponseError as ServiceResponseError,
     )
     from azure.identity.aio import DefaultAzureCredential
 except ImportError as _import_error:
@@ -86,7 +87,6 @@ REQUEST_TIMEOUT = 60
 TEARDOWN_TIMEOUT = 10
 
 _TRANSITIONAL_STATES = frozenset({'creating', 'starting', 'stopping'})
-_RESUMABLE_STATES = frozenset({'stopped', 'suspended', 'idle'})
 _TERMINAL_STATES = frozenset({'deleting', 'failed'})
 
 
@@ -98,51 +98,90 @@ class _Missing(Exception):
     """Internal signal that the file API returned 404 on a running sandbox."""
 
 
-def _check_non_empty_strings(options: Mapping[str, str | None]) -> None:
-    for name, value in options.items():
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise ValueError(f'{name} must be a non-empty string or None, got {value!r}.')
+@dataclass(frozen=True, kw_only=True)
+class CreateOptions:
+    """Validated sandbox creation options and defaults."""
 
+    disk: str | None = None
+    disk_id: str | None = None
+    snapshot_id: str | None = None
+    cpu: str | None = None
+    memory: str | None = None
+    auto_suspend_seconds: int | None = None
+    auto_suspend_mode: AutoSuspendMode | None = None
 
-def _check_snapshot_compatibility(options: Mapping[str, object]) -> None:
-    incompatible = [f'`{name}`' for name, value in options.items() if value is not None]
-    if incompatible:
-        names = ', '.join(incompatible)
-        raise ValueError(
-            f'Cannot combine `snapshot_id` with {names}: a sandbox restored from a snapshot keeps the '
-            "snapshot's size and suspend policy."
-        )
+    def __post_init__(self) -> None:
+        self._check_strings()
+        if sum(source is not None for source in (self.disk, self.disk_id, self.snapshot_id)) > 1:
+            raise ValueError(
+                'Pass at most one of `disk`, `disk_id` and `snapshot_id`: a sandbox starts from one source.'
+            )
+        if self.auto_suspend_seconds is not None and (
+            type(self.auto_suspend_seconds) is not int or self.auto_suspend_seconds < 1
+        ):
+            raise ValueError(
+                f'auto_suspend_seconds must be an integer of at least 1, got {self.auto_suspend_seconds!r}.'
+            )
+        if self.auto_suspend_mode is not None and self.auto_suspend_mode not in _AUTO_SUSPEND_MODES:
+            raise ValueError(f"auto_suspend_mode must be 'Memory' or 'Disk', got {self.auto_suspend_mode!r}.")
+        if self.snapshot_id is not None:
+            self._check_snapshot_compatibility()
 
+    def _check_strings(self) -> None:
+        for name, value in (
+            ('disk', self.disk),
+            ('disk_id', self.disk_id),
+            ('snapshot_id', self.snapshot_id),
+            ('cpu', self.cpu),
+            ('memory', self.memory),
+        ):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f'{name} must be a non-empty string or None, got {value!r}.')
 
-def check_create_options(
-    *,
-    disk: str | None,
-    disk_id: str | None,
-    snapshot_id: str | None,
-    cpu: str | None,
-    memory: str | None,
-    auto_suspend_seconds: int | None,
-    auto_suspend_mode: AutoSuspendMode | None,
-) -> None:
-    """Validate sandbox creation options; raises `ValueError` on invalid or conflicting values."""
-    _check_non_empty_strings(
-        {'disk': disk, 'disk_id': disk_id, 'snapshot_id': snapshot_id, 'cpu': cpu, 'memory': memory}
-    )
-    if sum(source is not None for source in (disk, disk_id, snapshot_id)) > 1:
-        raise ValueError('Pass at most one of `disk`, `disk_id` and `snapshot_id`: a sandbox starts from one source.')
-    if auto_suspend_seconds is not None and (type(auto_suspend_seconds) is not int or auto_suspend_seconds < 1):
-        raise ValueError(f'auto_suspend_seconds must be an integer of at least 1, got {auto_suspend_seconds!r}.')
-    if auto_suspend_mode is not None and auto_suspend_mode not in _AUTO_SUSPEND_MODES:
-        raise ValueError(f"auto_suspend_mode must be 'Memory' or 'Disk', got {auto_suspend_mode!r}.")
-    if snapshot_id is not None:
-        _check_snapshot_compatibility(
-            {
-                'cpu': cpu,
-                'memory': memory,
-                'auto_suspend_seconds': auto_suspend_seconds,
-                'auto_suspend_mode': auto_suspend_mode,
-            }
-        )
+    def _check_snapshot_compatibility(self) -> None:
+        incompatible = [
+            f'`{name}`'
+            for name, value in (
+                ('cpu', self.cpu),
+                ('memory', self.memory),
+                ('auto_suspend_seconds', self.auto_suspend_seconds),
+                ('auto_suspend_mode', self.auto_suspend_mode),
+            )
+            if value is not None
+        ]
+        if incompatible:
+            raise ValueError(
+                f'Cannot combine `snapshot_id` with {", ".join(incompatible)}: a sandbox restored from a snapshot '
+                "keeps the snapshot's size and suspend policy."
+            )
+
+    @property
+    def idle_seconds(self) -> int:
+        return self.auto_suspend_seconds if self.auto_suspend_seconds is not None else DEFAULT_AUTO_SUSPEND_SECONDS
+
+    def create_kwargs(self, create_name: str | None) -> dict[str, object]:
+        resolved_disk = self.disk if self.disk_id is None and self.snapshot_id is None else None
+        if resolved_disk is None and self.disk_id is None and self.snapshot_id is None:
+            resolved_disk = DEFAULT_DISK
+        kwargs: dict[str, object] = {
+            'disk': resolved_disk,
+            'disk_id': self.disk_id,
+            'snapshot_id': self.snapshot_id,
+            'retry_total': 0,
+            'read_timeout': _CREATE_TIMEOUT,
+        }
+        if self.snapshot_id is None:
+            assert create_name is not None
+            kwargs.update(
+                cpu=self.cpu if self.cpu is not None else DEFAULT_CPU,
+                memory=self.memory if self.memory is not None else DEFAULT_MEMORY,
+                auto_suspend_seconds=self.idle_seconds,
+                auto_suspend_mode=(
+                    self.auto_suspend_mode if self.auto_suspend_mode is not None else DEFAULT_AUTO_SUSPEND_MODE
+                ),
+                labels={'pydantic-ai-create': create_name},
+            )
+        return kwargs
 
 
 def auth_error(error: ClientAuthenticationError) -> WorkspaceUnavailableError:
@@ -195,11 +234,14 @@ def _error_detail_text(error: HttpResponseError) -> str:
     return ' '.join(parts)
 
 
+_NOT_RUNNING_PHRASES = ('not running', 'is suspended', 'is stopped', 'is idle')
+
+
 def is_not_running_error(error: HttpResponseError) -> bool:
     if error.status_code != 409:
         return False
     lowered = _error_detail_text(error).lower()
-    return any(marker in lowered for marker in ('not running', 'suspended', 'stopped', 'idle'))
+    return any(phrase in lowered for phrase in _NOT_RUNNING_PHRASES)
 
 
 def is_transient_error(error: BaseException) -> bool:
@@ -280,6 +322,13 @@ async def destroy_sandbox(client: SandboxGroupClient | None, sandbox_id: str) ->
         return
     except ClientAuthenticationError as error:
         raise auth_error(error) from error
+    except HttpResponseError as error:
+        status = error.status_code
+        if status is None or status == 429 or not 400 <= status < 500:
+            raise
+        raise WorkspaceError(
+            f'Could not delete Azure Container Apps sandbox {sandbox_id!r}: {error.message}'
+        ) from error
     finally:
         if owned is not None:
             await owned.close()
@@ -294,26 +343,14 @@ class SandboxSession:
         *,
         client: SandboxGroupClient | None,
         ref: WorkspaceRef | None,
-        disk: str | None,
-        disk_id: str | None,
-        snapshot_id: str | None,
-        cpu: str,
-        memory: str,
-        auto_suspend_seconds: int,
-        auto_suspend_mode: AutoSuspendMode,
+        options: CreateOptions,
         working_dir: str | None,
     ) -> None:
         self._backend = backend
         self.client = client
         self._owned: _OwnedClient | None = None
         self.ref = ref
-        self._disk = disk
-        self._disk_id = disk_id
-        self._snapshot_id = snapshot_id
-        self._cpu = cpu
-        self._memory = memory
-        self._auto_suspend_seconds = auto_suspend_seconds
-        self._auto_suspend_mode: AutoSuspendMode = auto_suspend_mode
+        self._options = options
         self._configured_working_dir = working_dir
         self._sandbox: SandboxClient | None = None
         self._create_name: str | None = None
@@ -381,10 +418,11 @@ class SandboxSession:
                 sandbox = self._sandbox
                 ref = self.ref
                 assert sandbox is not None and ref is not None
-                if self._last_used is None or time.monotonic() - self._last_used >= self._auto_suspend_seconds:
+                if self._last_used is None or time.monotonic() - self._last_used >= self._options.idle_seconds:
                     await self._wait_until_running(sandbox, ref.id)
                     self._last_used = time.monotonic()
-                await self._ensure_working_dir(sandbox)
+                if self._working_dir_pending:
+                    await self._prepare_working_dir(sandbox, create=True)
         await anyio.lowlevel.checkpoint_if_cancelled()
         return sandbox
 
@@ -402,7 +440,8 @@ class SandboxSession:
         await self._wait_until_running(sandbox, ref.id)
         self._ready = True
         self._last_used = time.monotonic()
-        await self._ensure_working_dir(sandbox)
+        if self._working_dir_pending:
+            await self._prepare_working_dir(sandbox, create=True)
         return sandbox
 
     async def run_with_resume(self, fn: Callable[[SandboxClient], Awaitable[_T]]) -> _T:
@@ -411,9 +450,7 @@ class SandboxSession:
         try:
             result = await fn(sandbox)
         except NotRunningError:
-            async with self._lock:
-                self._last_used = None
-            sandbox = await self.acquire()
+            sandbox = await self.resume()
             try:
                 result = await fn(sandbox)
             except NotRunningError as error:
@@ -432,53 +469,49 @@ class SandboxSession:
     async def working_dir(self) -> str:
         """Return the canonical physical working directory (`pwd -P`), resolved once per attachment."""
         if self._resolved_working_dir is None:
-
-            async def resolve(sandbox: SandboxClient) -> str:
-                return await self._resolve_working_dir(sandbox)
-
-            self._resolved_working_dir = await self.run_with_resume(resolve)
+            # Acquire first so a newly created sandbox with `working_dir=` resolves and caches it in one request.
+            await self.acquire()
+        if self._resolved_working_dir is None:
+            self._resolved_working_dir = await self.run_with_resume(
+                lambda sandbox: self._prepare_working_dir(sandbox, create=False)
+            )
         return self._resolved_working_dir
 
-    async def _ensure_working_dir(self, sandbox: SandboxClient) -> None:
-        if not self._working_dir_pending:
-            return
-        await anyio.lowlevel.checkpoint_if_cancelled()
+    async def _prepare_working_dir(self, sandbox: SandboxClient, *, create: bool) -> str:
+        """Optionally create and physically resolve (`cd -P && pwd -P`) the working directory."""
         directory = self._configured_working_dir
-        assert directory is not None
-        # Create and resolve the canonical path in one short command; retry once if Azure reports 409.
-        cmd = f'mkdir -p -- {shlex.quote(directory)} && cd -- {shlex.quote(directory)} && pwd -P'
-        try:
-            result = await run_to_completion(lambda: self.exec(sandbox, cmd))
-        except NotRunningError as error:
-            assert self.ref is not None
-            await self._wait_until_running(sandbox, self.ref.id)
+        if create:
+            assert directory is not None
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            cmd = f'mkdir -p -- {shlex.quote(directory)} && cd -P -- {shlex.quote(directory)} && pwd -P'
             try:
                 result = await run_to_completion(lambda: self.exec(sandbox, cmd))
-            except NotRunningError:
-                raise WorkspaceError(
-                    f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} is not running.'
-                ) from error
-        printed = result.stdout.removesuffix('\n')
-        if result.exit_code != 0 or not posixpath.isabs(printed):
-            raise WorkspaceError(
-                f'Could not create working_dir {directory!r} in Azure Container Apps sandbox '
-                f'{sandbox.sandbox_id}: {result.stderr.strip() or result.stdout!r}'
-            )
-        self._resolved_working_dir = printed
-        self._working_dir_pending = False
-
-    async def _resolve_working_dir(self, sandbox: SandboxClient) -> str:
-        if self._configured_working_dir is None:
-            cmd = 'pwd -P'
+            except NotRunningError as error:
+                assert self.ref is not None
+                await self._wait_until_running(sandbox, self.ref.id)
+                try:
+                    result = await run_to_completion(lambda: self.exec(sandbox, cmd))
+                except NotRunningError:
+                    raise WorkspaceError(
+                        f'The Azure Container Apps sandbox {sandbox.sandbox_id!r} is not running.'
+                    ) from error
         else:
-            cmd = f'cd -- {shlex.quote(self._configured_working_dir)} && pwd -P'
-        result = await self.exec(sandbox, cmd)
+            cmd = 'pwd -P' if directory is None else f'cd -P -- {shlex.quote(directory)} && pwd -P'
+            result = await self.exec(sandbox, cmd)
         printed = result.stdout.removesuffix('\n')
         if result.exit_code != 0 or not posixpath.isabs(printed):
+            if create:
+                raise WorkspaceError(
+                    f'Could not create working_dir {directory!r} in Azure Container Apps sandbox '
+                    f'{sandbox.sandbox_id}: {result.stderr.strip() or result.stdout!r}'
+                )
             raise WorkspaceError(
                 f'Could not determine the working directory of Azure Container Apps sandbox '
                 f'{sandbox.sandbox_id}: {result.stderr.strip() or f"`pwd -P` exited {result.exit_code} ({result.stdout!r})"}'
             )
+        self._resolved_working_dir = printed
+        if create:
+            self._working_dir_pending = False
         return printed
 
     async def _find_created_sandbox(self, group: SandboxGroupClient, create_name: str) -> SandboxClient | None:
@@ -497,7 +530,7 @@ class SandboxSession:
     async def _create(self, group: SandboxGroupClient) -> WorkspaceRef:
         sandbox: SandboxClient | None = None
         with anyio.fail_after(_CREATE_TIMEOUT):
-            if self._snapshot_id is None:
+            if self._options.snapshot_id is None:
                 reconcile = self._create_ambiguous or workspace_create_token() is not None
                 self._create_name = self._create_name or new_create_name()
                 if reconcile:
@@ -512,22 +545,7 @@ class SandboxSession:
         return ref
 
     async def _post_create(self, group: SandboxGroupClient) -> SandboxClient:
-        kwargs: dict[str, object] = {
-            'disk': self._disk,
-            'disk_id': self._disk_id,
-            'snapshot_id': self._snapshot_id,
-            'retry_total': 0,
-            'read_timeout': _CREATE_TIMEOUT,
-        }
-        if self._snapshot_id is None:
-            assert self._create_name is not None
-            kwargs.update(
-                cpu=self._cpu,
-                memory=self._memory,
-                auto_suspend_seconds=self._auto_suspend_seconds,
-                auto_suspend_mode=self._auto_suspend_mode,
-                labels={'pydantic-ai-create': self._create_name},
-            )
+        kwargs = self._options.create_kwargs(self._create_name)
         # Mark ambiguous before the POST so an outer `fail_after` cancellation still triggers label reconciliation.
         self._create_ambiguous = True
         try:
@@ -544,17 +562,7 @@ class SandboxSession:
                 f'Could not create an Azure Container Apps sandbox: {error.message}'
             ) from error
 
-    async def _poll_state(self, sandbox: SandboxClient, sandbox_id: str, remaining: float) -> tuple[str, object]:
-        try:
-            info = await sandbox.get(retry_total=0, read_timeout=min(REQUEST_TIMEOUT, remaining))
-        except ResourceNotFoundError as error:
-            raise WorkspaceUnavailableError(gone_message(sandbox_id)) from error
-        except ClientAuthenticationError as error:
-            raise auth_error(error) from error
-        raw_state = info.state.value if isinstance(info.state, Enum) else info.state
-        return (raw_state or '').lower(), raw_state
-
-    async def _resume_sandbox(self, sandbox: SandboxClient, sandbox_id: str, remaining: float) -> bool:
+    async def _ensure_running_once(self, sandbox: SandboxClient, sandbox_id: str, remaining: float) -> bool:
         try:
             await sandbox.ensure_running(timeout=max(1, int(remaining)))
             return True
@@ -562,12 +570,18 @@ class SandboxSession:
             raise WorkspaceUnavailableError(gone_message(sandbox_id)) from error
         except ClientAuthenticationError as error:
             raise auth_error(error) from error
+        except HttpResponseError as error:
+            status = error.status_code
+            if status is None or status == 429 or not 400 <= status < 500:
+                raise
+            raise WorkspaceError(f'The Azure Container Apps sandbox refused the request: {error.message}') from error
         except RuntimeError as error:
             if any(f"'{state}'" in str(error).lower() for state in _TRANSITIONAL_STATES):
                 return False
             raise WorkspaceUnavailableError(f'{gone_message(sandbox_id)} Azure reported: {error}') from error
 
     async def _wait_until_running(self, sandbox: SandboxClient, sandbox_id: str) -> None:
+        """Delegate readiness/resume to the SDK's `ensure_running()`, polling through transitional states."""
         deadline = time.monotonic() + _LIFECYCLE_TIMEOUT
         while True:
             remaining = deadline - time.monotonic()
@@ -575,17 +589,8 @@ class SandboxSession:
                 raise TimeoutError(
                     f'Azure Container Apps sandbox {sandbox_id!r} did not reach Running within {_LIFECYCLE_TIMEOUT}s.'
                 )
-            state, raw_state = await self._poll_state(sandbox, sandbox_id, remaining)
-            if state == 'running':
+            if await self._ensure_running_once(sandbox, sandbox_id, remaining):
                 return
-            if state in _TERMINAL_STATES:
-                raise WorkspaceUnavailableError(f'{gone_message(sandbox_id)} Azure reported state {raw_state!r}.')
-            if state in _RESUMABLE_STATES and await self._resume_sandbox(sandbox, sandbox_id, remaining):
-                return
-            if state not in _TRANSITIONAL_STATES and state not in _RESUMABLE_STATES:
-                raise WorkspaceUnavailableError(
-                    f'{gone_message(sandbox_id)} Azure reported unexpected state {raw_state!r}.'
-                )
             await anyio.sleep(min(_STATE_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
 
     async def exec(self, sandbox: SandboxClient, line: str, *, read_timeout: float = REQUEST_TIMEOUT) -> ExecResult:
@@ -617,10 +622,10 @@ class SandboxSession:
                 raise
             if is_not_running_error(error):
                 raise NotRunningError from error
-            message = error.message or str(error)
-            if path is not None and (builtin := path_error(message, path)) is not None:
+            detail = _error_detail_text(error)
+            if path is not None and (builtin := path_error(detail, path)) is not None:
                 raise builtin from error
-            raise WorkspaceError(f'The Azure Container Apps sandbox refused the request: {message}') from error
+            raise WorkspaceError(f'The Azure Container Apps sandbox refused the request: {detail}') from error
 
     async def _sandbox_exists(self, sandbox: SandboxClient) -> bool:
         try:

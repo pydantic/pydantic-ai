@@ -24,7 +24,7 @@ from pydantic_ai_harness.azure_container_apps_sandbox._backend import (
     PROVIDER,
     AutoSuspendMode,
     AzureContainerAppsSandboxBackend,
-    check_create_options,
+    CreateOptions,
     destroy_sandbox,
 )
 
@@ -124,7 +124,7 @@ class AzureContainerAppsSandbox(AbstractCapability[AgentDepsT]):
         self.path_authority = None
         check_integer('auto_suspend_seconds', self.auto_suspend_seconds, optional=True)
         try:
-            check_create_options(
+            CreateOptions(
                 disk=self.disk,
                 disk_id=self.disk_id,
                 snapshot_id=self.snapshot_id,
