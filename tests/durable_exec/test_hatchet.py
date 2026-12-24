@@ -117,7 +117,7 @@ with try_import() as imports_successful:
         TTLBasedIdempotencyConfig,
     )
     from hatchet_sdk.contracts import workflows_pb2
-    from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
+    from hatchet_sdk.exceptions import NonDeterminismError, NonRetryableError, RetryAfterError, TaskRunError
     from hatchet_sdk.features.streams import StreamEvent
     from hatchet_sdk.runnables.workflow import TaskRunRef
     from opentelemetry.sdk.trace import TracerProvider
@@ -2692,6 +2692,30 @@ def test_failed_unit_side_effects_cross_in_the_task_failure_up_to_a_size(size: i
     assert isinstance(rebuilt, TaskRunError)
     assert (rebuilt.exc, rebuilt.exc_type, rebuilt.trace) == ('failed', 'RuntimeError', 'trace')
     assert getattr(rebuilt, FAILED_UNIT_SIDE_EFFECTS_KEY) == side_effects
+
+
+@pytest.mark.parametrize(
+    'make_error',
+    [
+        pytest.param(lambda: NonRetryableError('do not retry'), id='non-retryable'),
+        pytest.param(lambda: RetryAfterError('wait', after=timedelta(seconds=5)), id='retry-after'),
+    ],
+)
+def test_hatchet_retry_errors_cross_as_themselves(make_error: Callable[[], Exception]):
+    """A tool's own `NonRetryableError` or `RetryAfterError` reaches Hatchet as itself, which decides by its class.
+
+    What the unit carried is dropped with it. A unit test: what it checks is the error the task raises to Hatchet.
+    """
+    error = make_error()
+    setattr(error, FAILED_UNIT_SIDE_EFFECTS_KEY, {'enqueued': [], 'emitted': []})
+
+    def fail() -> None:
+        with _failed_unit_side_effects_in_message():
+            raise error
+
+    with pytest.raises(type(error)) as raised:
+        fail()
+    assert raised.value is error
 
 
 @pytest.mark.parametrize(

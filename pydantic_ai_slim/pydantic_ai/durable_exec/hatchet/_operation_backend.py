@@ -338,11 +338,13 @@ def _failed_unit_side_effects_in_message() -> Generator[None]:
     """Raise a unit's error that carries what its body enqueued and emitted as a `_FailedUnitError` with both encoded.
 
     Hatchet keeps a failed task's message as its only record of the error, and retries the `_FailedUnitError` like the
-    error itself. The errors `run_operation_in_task` encodes otherwise are left to it.
+    error itself. The errors `run_operation_in_task` encodes otherwise are left to it, and so are Hatchet's own
+    `NonRetryableError` and `RetryAfterError`, which Hatchet decides on by their class: they drop what the unit
+    carried, as before.
     """
     try:
         yield
-    except (RetryModelRequest, ModelAPIError, *NON_RETRYABLE_ERRORS):
+    except (RetryModelRequest, ModelAPIError, NonRetryableError, RetryAfterError, *NON_RETRYABLE_ERRORS):
         raise
     except Exception as error:
         if (side_effects := failed_unit_side_effects(error)) is None:
