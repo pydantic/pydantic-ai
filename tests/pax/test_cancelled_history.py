@@ -442,6 +442,37 @@ async def test_a_rejected_string_the_clamp_leaves_alone_fails_the_turn_and_keeps
     assert session.messages[: len(history)] == history
 
 
+@pytest.mark.moves_cache_prefix(reason='the rejected request was never cached; the fallback gets the whole call')
+@pytest.mark.parametrize('retry_code', ['string_above_max_length', None])
+async def test_a_clamp_that_did_not_help_is_not_kept_for_the_fallback_model(retry_code: str | None) -> None:
+    """Not a VCR test: it pins what the fallback model is sent, and the error the clamped retry gets."""
+    codes = ['string_above_max_length', retry_code]
+    sent: list[ModelMessage] = []
+
+    async def reject(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError(400, 'gpt-6.3-astra', provider_error_code=codes.pop(0))
+        yield ''  # pragma: no cover
+
+    async def accept(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        sent.extend(messages)
+        yield 'continuing'
+
+    history = _history(interrupted=False)
+    call = RunCodeCallPart('run_code', {'code': 'x' * 20_000}, tool_call_id='call_1')
+    history[1] = ModelResponse(parts=[call])
+    agent = Agent(
+        FunctionModel(stream_function=reject),
+        deps_type=type(None),
+        capabilities=[ModelFallback(FunctionModel(stream_function=accept))],
+    )
+    session = Session(agent, deps=None, message_history=history)
+
+    assert (await session.prompt('x' * 15_000)).output == 'continuing'
+    assert not codes
+    assert sent[1].parts == [call]
+    assert session.messages[: len(history)] == history
+
+
 @pytest.mark.usefixtures('small_limit')
 @pytest.mark.parametrize('rejects', [False, True])
 async def test_compact_after_oversized_tool_call_arguments(rejects: bool, monkeypatch: pytest.MonkeyPatch) -> None:

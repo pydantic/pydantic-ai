@@ -437,9 +437,10 @@ class ClampOversizedParts(ClampOversizedMessages[DepsT]):
 
 
 def _string_too_long(error: Exception) -> bool:
-    """Whether a provider, or one of a `FallbackModel`'s, rejected a string as over its length limit."""
+    """Whether OpenAI, or an OpenAI-compatible provider, rejected a string as over its length limit."""
     if isinstance(error, FallbackExceptionGroup):
         return any(_string_too_long(each) for each in error.exceptions)
+    # The `code` of OpenAI's 400 error, as seen from the Responses API in https://github.com/pydantic/pydantic-ai/issues/18312.
     return isinstance(error, ModelAPIError) and error.provider_error_code == 'string_above_max_length'
 
 
@@ -450,7 +451,7 @@ class _LoweredLimit:
 
 @dataclass
 class RetryOversizedParts(AbstractCapability[DepsT]):
-    """Clamp further, and send again, a request a provider rejected for a string over its length limit."""
+    """Clamp further, and send again, a request OpenAI rejected for a string over its length limit."""
 
     _lowered: ClassVar[CapabilityState[_LoweredLimit]] = CapabilityState(_LoweredLimit)
 
@@ -479,13 +480,15 @@ class RetryOversizedParts(AbstractCapability[DepsT]):
         self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, error: Exception
     ) -> ModelResponse:
         """Lower the limit until it clamps something in the request, and send it again, or raise `error`."""
+        lowered = self._lowered(ctx)
         if _string_too_long(error):
-            lowered = self._lowered(ctx)
             for limit in (262_144, 65_536, 16_384):
                 clamp = ClampOversizedMessages[DepsT](max_part_chars=limit)
                 if await clamp.compact(request_context.messages, ctx) != request_context.messages:
                     lowered.max_part_chars = limit
                     raise RetryModelRequest() from error
+        # A fallback model starts from the whole history.
+        lowered.max_part_chars = None
         raise error
 
 
