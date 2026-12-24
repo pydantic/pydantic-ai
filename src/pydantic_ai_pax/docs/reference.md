@@ -443,7 +443,8 @@ not loaded while it is untrusted; your personal ones are.
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
-session folder up to the repository root. If you haven't
+session folder up to the repository root, or in the session folder alone outside a Git
+repository. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
 and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
