@@ -3,15 +3,16 @@
 Where a provider has no channel for something, Pydantic AI says it in prompt text and frames it in a
 tag: a mid-conversation instruction as `<system>`, a tool's file on the user channel as `<tool_result>`.
 A capability that puts its own data into prompt text, such as a memory or a reviewer's feedback, frames
-it the same way, with a tag it registers with [`register_tag`][pydantic_ai.framing.register_tag] and
-renders with [`wrap`][pydantic_ai.framing.wrap], or with [`open_tag`][pydantic_ai.framing.open_tag] and
-[`close_tag`][pydantic_ai.framing.close_tag] around a body that isn't a string.
+it the same way: it registers a tag with [`register_tag`][pydantic_ai.framing.register_tag] and renders
+its text with [`wrap`][pydantic_ai.framing.wrap]. For a body that isn't a string, such as a file, or for
+a Pydantic AI frame whose text must stay as written, use
+[`open_tag`][pydantic_ai.framing.open_tag] and [`close_tag`][pydantic_ai.framing.close_tag] instead.
 
 `<system>` is the one voice tag: it means the application is speaking. Only Pydantic AI renders it, so
 these functions take data tags only: Pydantic AI's own [`DataTag`][pydantic_ai.framing.DataTag]s and
-registered tags. A body you frame with these can't open or close any framing tag, so it can't close your
-frame or forge a `<system>` block. The frames Pydantic AI renders itself send their content as written instead;
-text in them that resembles one of its voice tags gets a note
+registered tags. A body framed with `wrap` can't open or close any framing tag, so it can't close your
+frame or forge a `<system>` block. Pydantic AI's own frames send their text as written instead; text in
+them that resembles a framework tag gets a note
 ([details](../message-history.md#framework-frames-and-content-fidelity)).
 
 See [Framing data in prompt text](../capabilities/custom.md#framing-data-in-prompt-text).
@@ -44,6 +45,9 @@ def wrap(tag: DataTag | RegisteredTag, body: str, /, **attrs: str | None) -> str
     [`neutralize_tags`][pydantic_ai.framing.neutralize_tags]. The rest of the body goes in exactly as
     written.
 
+    Use this for capability or other extension text; Pydantic AI's own frames send their text as written
+    and give text that resembles a framework tag a lookalike note instead of escaping it.
+
     Attributes are rendered as by [`open_tag`][pydantic_ai.framing.open_tag]: names must be lowercase
     snake_case (other names the looser earlier rule took are deprecated), values are HTML-escaped,
     attributes whose value is `None` are left off, and the rest keep the order they're given in, so the
@@ -74,13 +78,14 @@ def wrap(tag: DataTag | RegisteredTag, body: str, /, **attrs: str | None) -> str
 
 
 def open_tag(tag: DataTag | RegisteredTag, /, **attrs: str | None) -> str:
-    """Render the opening data tag `tag`, for a frame whose body isn't a string, such as a file.
+    """Render the opening data tag `tag`.
 
-    Put the body between this and [`close_tag`][pydantic_ai.framing.close_tag] yourself; nothing in it is
-    escaped, so a text body goes through [`wrap`][pydantic_ai.framing.wrap] instead. Attribute names
-    must be lowercase snake_case, like `tool_name` (other names the looser earlier rule took are
-    deprecated); values are HTML-escaped, attributes whose value is `None` are left off, and the rest
-    keep the order they're given in, so the same call always renders the same bytes.
+    Put the body between this and [`close_tag`][pydantic_ai.framing.close_tag] yourself. Unlike [`wrap`][pydantic_ai.framing.wrap],
+    this escapes nothing in the body: use `wrap` to frame text that could contain framing tags, and use
+    this for a body that isn't a string, such as a file, or for a Pydantic AI frame whose text must stay
+    as written. Attribute names must be lowercase snake_case, like `tool_name` (other names the looser
+    earlier rule took are deprecated); values are HTML-escaped, attributes whose value is `None` are left
+    off, and the rest keep the order they're given in, so the same call always renders the same bytes.
 
     ```python
     from pydantic_ai.framing import close_tag, open_tag
