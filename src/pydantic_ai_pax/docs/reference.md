@@ -3394,6 +3394,15 @@ the prompt cache, and replaces it with an opaque compaction, keeping only the tu
 `protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
 
+#### In-context compaction
+
+With `in_context` set to `true`, automatic compaction next asks the model running the conversation for the summary
+itself, with harness [`InContextCompaction`](../../../docs/harness/compaction.md): the request is the conversation's
+own history and settings plus one message asking for a record, so on a warm prompt cache only that message and the
+record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping the turn
+being answered. It's cheaper only while the cache is warm, and it ignores `summarization_model`. When the record
+request fails or its record can't be read, the summary above is written instead. `/compact` always summarizes.
+
 The chain runs automatically before requests above `threshold` (85% of the context
 window by default). While automatic compaction runs, the status row shows `compacting` and both the
 terminal and web UI show `Compacting history (<reason>)...`, then update in place to a collapsed
@@ -3466,6 +3475,7 @@ You can also redeclare the plugin with your own settings;
 | `summarization_model` | unset | a cheaper model to write the summary; unset uses the one in use. A `claude-agent:` model is built when the plugin loads: if that fails, Pax warns and compacts with the sliding window alone until the plugin reloads |
 | `search_history` | `false` | give the model a tool that searches what compaction dropped from this conversation ([below](#searching-what-compaction-dropped)) |
 | `native` | `true` | with `summarization`, a model that compacts on demand (OpenAI Responses, Azure OpenAI, Anthropic) compacts the history itself first, into the provider's opaque compaction instead of a visible summary; `/compact` with a focus still summarizes |
+| `in_context` | `false` | with `summarization`, the model running the conversation writes the summary first, as one more request on the conversation's own, so it reads the prompt cache ([below](#in-context-compaction)); automatic compaction only |
 
 The status row shows compact used/max context tokens, such as `128k/1m`.
 The maximum comes from the request's model or the `context_window` override.

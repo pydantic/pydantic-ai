@@ -54,6 +54,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    InContextCompaction,
     RelevanceCompaction,
     ResetCompaction,
     ResetNoticePart,
@@ -943,6 +944,51 @@ async def test_automatic_compaction_is_native_first(
     assert model.summaries == int(contents == ['the gist'])
 
 
+class RecordModel(NativeModel):
+    """Writes an in-context compaction record when asked for one, `the gist` for any other summary."""
+
+    def __init__(self, *, record: str = '<summary>the record</summary>') -> None:
+        super().__init__(native=False)
+        self.record = record
+        self.records = 0
+
+    def _summarize(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and '<summary>' in str(last.parts):
+            self.records += 1
+            return ModelResponse(parts=[TextPart(self.record)])
+        return super()._summarize(messages, info)
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize(
+    ('model', 'settings', 'summary', 'records', 'summaries'),
+    [
+        pytest.param(RecordModel(), {'in_context': True}, 'the record', 1, 0, id='in-context'),
+        pytest.param(RecordModel(record='no record'), {'in_context': True}, 'the gist', 1, 1, id='unusable-record'),
+        pytest.param(RecordModel(), {}, 'the gist', 0, 1, id='off'),
+    ],
+)
+async def test_in_context_compaction_writes_the_summary_with_the_conversations_model_first(
+    model: RecordModel, settings: dict[str, JsonValue], summary: str, records: int, summaries: int
+) -> None:
+    """With `in_context`, the conversation's model writes the record; an unusable one falls back (#19165)."""
+    session = Session(Agent(model), deps=None)
+    plugin = make_plugin(session, context_window=1000, protected_tokens=0, **settings)
+    session.plugins = plugin.capabilities
+    session.replace_messages(
+        [
+            ModelRequest.user_text_prompt('first'),
+            ModelResponse(parts=[TextPart('reply')]),
+            ModelRequest.user_text_prompt('old ' * 1000),
+            ModelResponse(parts=[TextPart('reply')]),
+        ]
+    )
+    await session.prompt('new')
+    assert any(summary in (content or '') for content in compaction_contents(session.messages))
+    assert (model.records, model.summaries) == (records, summaries)
+
+
 @pytest.mark.parametrize(
     ('model', 'command', 'settings', 'contents'),
     [
@@ -1010,6 +1056,18 @@ async def test_compact_falls_to_the_chain_when_native_compaction_has_nothing_to_
         ({}, True, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'native': False}, False, [SummarizingCompaction, SlidingWindowCompaction]),
         ({'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
+        (
+            {'in_context': True},
+            False,
+            [NativeFirst, InContextCompaction, SummarizingCompaction, SlidingWindowCompaction],
+        ),
+        ({'in_context': True}, True, [SummarizingCompaction, SlidingWindowCompaction]),
+        (
+            {'in_context': True, 'native': False},
+            False,
+            [InContextCompaction, SummarizingCompaction, SlidingWindowCompaction],
+        ),
+        ({'in_context': True, 'strategy': 'sliding_window'}, False, [SlidingWindowCompaction]),
     ],
 )
 def test_native_compaction_leads_only_the_automatic_summarizing_chain(
@@ -1751,12 +1809,14 @@ async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> N
                 threshold_tokens=150_000,
                 search_history=True,
                 native=False,
+                in_context=True,
             )
         )
         assert store.plugin_requirements('compaction') == {
             'threshold_tokens': ['compaction-threshold-tokens'],
             'search_history': ['compaction-search-history'],
             'native': ['compaction-native'],
+            'in_context': ['compaction-in-context'],
         }
     finally:
         await plugins.close('exit')

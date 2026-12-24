@@ -10,7 +10,8 @@ which raises a summary the model got wrong instead, so the user sees the summari
 The `reset` strategy runs `ResetCompaction` alone instead, with a `WorkLog` the plugin also registers.
 With `summarization`, core `NativeCompaction` leads the chain, and `/compact`
 runs it through the conversation first: on a model that compacts on demand, the provider compacts; elsewhere,
-or with a focus, it declines to the chain.
+or with a focus, it declines to the chain. With `in_context` on too, harness `InContextCompaction` comes before the
+summary in the automatic chain, writing the record with the conversation's own model so it reads the prompt cache.
 """
 
 import re
@@ -58,6 +59,7 @@ from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
     FallbackCompaction,
+    InContextCompaction,
     RelevanceCompaction,
     ReportContextUsage,
     ResetCompaction,
@@ -161,6 +163,12 @@ class CompactionSettings(BaseModel):
         "Anthropic) compact the history itself first, into the provider's opaque compaction instead of a visible "
         'summary. `/compact` with a focus still summarizes.',
     )
+    in_context: bool = Field(
+        default=False,
+        description='With `summarization`, have the model running the conversation write the summary first, from '
+        "the conversation's own request, so it reads the prompt cache; a failed or unusable one falls back to "
+        '`summarization_model`. Only automatic compaction tries it, and it is cheaper only while the cache is warm.',
+    )
     search_history: bool = Field(
         default=False,
         description="Search this conversation's saved history for what compaction dropped. Needs saved sessions; "
@@ -191,6 +199,9 @@ SEARCH_HISTORY_FEATURE = 'compaction-search-history'
 
 NATIVE_COMPACTION_FEATURE = 'compaction-native'
 """Builds without it would reject a saved `native`, so they drop it."""
+
+IN_CONTEXT_COMPACTION_FEATURE = 'compaction-in-context'
+"""Builds without it would reject a saved `in_context`, so they drop it."""
 
 RESET_STRATEGY_FEATURE = 'compaction-reset'
 """Builds without it would reject a saved `strategy` of `reset`, so they drop it and summarize."""
@@ -242,6 +253,7 @@ class CompactionSource(ModelFieldSource[CompactionSettings]):
             row('summarization_model', 'Summarization model'),
             row('search_history', 'Search history', ('true', 'false'), note=recall_note),
             row('native', 'Native compaction', ('true', 'false')),
+            row('in_context', 'In-context compaction', ('true', 'false')),
         )
 
     def _yielded_to(self) -> str | None:
@@ -406,7 +418,9 @@ def build_chain(
     fits its target, which would leave `/compact` nothing to do below the threshold.
 
     With `native` on and `summarization`, `NativeCompaction` leads, except for
-    `/compact`, which asks the conversation for it first. A `summarization_model` the caller resolved
+    `/compact`, which asks the conversation for it first. With `in_context` on, `InContextCompaction` comes just
+    before the summarizer in the automatic chain only: `/compact` summarizes, so a focus it is given is honoured.
+    A `summarization_model` the caller resolved
     replaces the configured string; `drop_summarizer` leaves the sliding window alone.
 
     The `reset` strategy is `ResetCompaction` alone, pointing at `work_log`, the `WorkLog` registered on
@@ -432,6 +446,8 @@ def build_chain(
             )
         sliding = SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)
         chain = [sliding] if summarizer is None else [summarizer, sliding]
+        if summarizer is not None and config.in_context and not explicit:
+            chain = [InContextCompaction[None](), *chain]
         if judge is not None:
             relevance = RelevanceCompaction[None](
                 judge,
@@ -580,6 +596,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         'threshold_tokens': [THRESHOLD_TOKENS_FEATURE],
         'search_history': [SEARCH_HISTORY_FEATURE],
         'native': [NATIVE_COMPACTION_FEATURE],
+        'in_context': [IN_CONTEXT_COMPACTION_FEATURE],
     }
 
     @classmethod
