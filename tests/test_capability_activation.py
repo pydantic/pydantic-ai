@@ -949,25 +949,31 @@ async def test_a_cancelled_load_by_the_model_exits_the_toolsets_it_entered() -> 
 async def test_a_failing_rollback_of_a_cancelled_load_by_the_model_is_noted_on_the_cancellation() -> None:
     """A load cancelled after its capability activated deactivates it; what that raised is in the cancellation's notes."""
     log: list[str] = []
-    raised: list[BaseException] = []
+    scope = anyio.CancelScope()
+    cancelled: list[BaseException] = []
 
     class _CancelsRelisting(_Toolset):
         async def get_tools(self, ctx: RunContext[None]):
             tools = await super().get_tools(ctx)
             if self.listings == 2:
-                # The load lists the tools again once the capability activated.
-                cancellation = anyio.get_cancelled_exc_class()()
-                raised.append(cancellation)
-                raise cancellation
+                # The load lists the tools again once the capability activated. The listing runs in a task group,
+                # which drops a cancellation a task raises itself, so the run's scope is cancelled instead.
+                scope.cancel()
+                await anyio.lowlevel.checkpoint()
             return tools
 
     capability = _recorder('billing', log, deferred=True, fail_deactivate=True)
     capability.toolset = _CancelsRelisting(log, 'billing')
     agent = Agent(FunctionModel(_loads(log, 'billing')), capabilities=[capability], deps_type=type(None))
 
-    with pytest.raises(anyio.get_cancelled_exc_class()):
-        await agent.run('hi')
+    with scope:
+        try:
+            await agent.run('hi')
+        except anyio.get_cancelled_exc_class() as error:
+            cancelled.append(error)
+            raise
 
+    assert scope.cancelled_caught
     assert log == snapshot(
         [
             'model request',
@@ -977,7 +983,7 @@ async def test_a_failing_rollback_of_a_cancelled_load_by_the_model_is_noted_on_t
             'billing: toolset exit',
         ]
     )
-    assert raised[0].__notes__ == ["Rolling back the load also failed: RuntimeError('billing cannot deactivate')"]
+    assert cancelled[0].__notes__ == ["Rolling back the load also failed: RuntimeError('billing cannot deactivate')"]
 
 
 async def test_every_on_deactivate_callback_of_one_hooks_runs_when_one_fails() -> None:
