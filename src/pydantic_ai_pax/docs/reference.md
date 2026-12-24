@@ -1067,6 +1067,10 @@ list and the `add`, `decision`, `settings`, and `chains` subcommands. Model name
 provider (`openai:gpt-5`), so no real model is called `add`, `decision`, `settings`, or `chains`.
 The currently configured model is kept in the list when upgrading.
 
+After a switch, the next request tells the model which model the session moved from
+and to. The note is saved in the conversation. A one-prompt `$MODEL` override, or
+the same model on another account, isn't a switch.
+
 | Command | What it does |
 | --- | --- |
 | `/model` | Pick a saved model or chain, add one, or edit or delete one |
@@ -4201,6 +4205,10 @@ or execute pending tools. Background naming, unless turned off, may make a separ
 tool-free model request. Your current model, working directory, credentials, and
 approved plugins remain in effect, except that a Claude Code or Codex session
 moves Pax into its own directory (see below). The saved model name is shown for reference.
+
+Your next prompt in a session another Pax process last ran, as after `/update`, a
+crash, or `pax --resume`, tells the model that it now runs in a new process, so it
+checks work that was in progress. The note is saved in the conversation.
 
 Resuming shows the restored conversation in the terminal: the last 10 prompts
 with their answers, reasoning, and tool calls, drawn the way they streamed.
