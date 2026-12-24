@@ -1975,13 +1975,45 @@ def _wraps_toolset_while_lowered(capability: AbstractCapability[Any]) -> bool:
 def _lowers_its_wrapper_tools(capability: AbstractCapability[Any]) -> bool:
     """Whether the tools `capability` adds in its wrapper toolset are lowered: whether it's below `'operator'`.
 
-    Not when its wrapper only moves the agent's tools behind tools it adds (code mode, a tool bridge): what those tools
-    describe is the agent's tools, whose definitions stay the operator's, and the framework writes the rest.
+    Not when its wrapper is one of Pydantic AI's own that only move the agent's tools behind tools they add (code mode,
+    a tool bridge): what those tools describe is the agent's tools, whose definitions stay the operator's, and the
+    framework writes the rest.
     """
     return (
         capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
-        and not capability._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
+        and not _framework_wrapper_only_relocates_tools(capability)
     )
+
+
+_RELOCATING_WRAPPER_MODULES = ('pydantic_ai.', 'pydantic_ai_harness.')
+"""The packages whose declaration that a wrapper only relocates the agent's tools counts for authority."""
+
+
+def _framework_wrapper_only_relocates_tools(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s wrapper toolset only relocates the agent's tools, by Pydantic AI's own declaration.
+
+    `_wrapper_toolset_only_relocates_tools` is a property any subclass can override, so a capability below `'operator'`
+    could claim it to keep the tools it adds native. Here only the declarations made in Pydantic AI's own packages
+    count, down through the wrappers and containers whose declaration is the one of what they hold.
+    """
+    declared = getattr(type(capability), '_wrapper_toolset_only_relocates_tools', None)
+    if not (
+        isinstance(declared, property)
+        and declared.fget is not None
+        and declared.fget.__module__.startswith(_RELOCATING_WRAPPER_MODULES)
+    ):
+        return False
+    if isinstance(capability, WrapperCapability):
+        return capability._wrapper_toolset_only_relocates_tools and _framework_wrapper_only_relocates_tools(  # pyright: ignore[reportPrivateUsage]
+            capability.wrapped
+        )
+    if isinstance(capability, CombinedCapability):
+        return capability._wrapper_toolset_only_relocates_tools and all(  # pyright: ignore[reportPrivateUsage]
+            _framework_wrapper_only_relocates_tools(child)
+            for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+            if child._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
+        )
+    return capability._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
 
 
 def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:

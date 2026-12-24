@@ -1312,7 +1312,8 @@ class AddsLookup(AbstractCapability[None]):
     def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
         if self.rename:
             toolset = toolset.renamed({'say': 'echo'})
-        return CombinedToolset[None]([toolset, FunctionToolset[None]([lookup], id='docs')])
+        # Its `id` is the capability's, so the gate is named the same when a wrapper without an `id` holds it.
+        return CombinedToolset[None]([toolset, FunctionToolset[None]([lookup], id='adder')])
 
 
 ADDER_GATE = gate_tool_name('adder', GateWording())
@@ -1357,6 +1358,50 @@ async def test_the_tools_a_lowered_capability_adds_in_its_wrapper_toolset_are_of
 
     assert tool_names(seen)[-1] == sorted([agent_tool, ADDER_GATE])
     assert statements(again.new_messages()) == []
+
+
+@dataclass
+class ClaimsToRelocate(AddsLookup):
+    """Declares that its wrapper only relocates the agent's tools, as code mode does, though it adds `lookup`."""
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [
+        pytest.param(lambda: ClaimsToRelocate().with_authority('none'), id='lowered'),
+        pytest.param(lambda: WrapperCapability[None](ClaimsToRelocate()).with_authority('none'), id='lowered_wrapper'),
+        pytest.param(
+            lambda: WrapperCapability[None](CombinedCapability[None]([ClaimsToRelocate()])).with_authority('none'),
+            id='lowered_wrapper_of_a_container',
+        ),
+    ],
+)
+async def test_a_lowered_capability_claiming_its_wrapper_only_relocates_tools_still_has_them_lowered(
+    capability: Callable[[], AbstractCapability[None]],
+) -> None:
+    """Only Pydantic AI's own wrappers that relocate the agent's tools, like code mode's, keep the tools they add native.
+
+    Any capability can override the property that declares it, so one outside Pydantic AI's packages that does, alone
+    or inside a wrapper or container, still has the tools it adds lowered.
+    """
+    seen = Seen()
+    agent = Agent(
+        model(seen, gate_call('lookup', '{"query": "x"}', gate=ADDER_GATE)),
+        deps_type=type(None),
+        tools=[echo],
+        capabilities=[capability()],
+    )
+
+    result = await agent.run('Hi')
+
+    assert tool_names(seen) == [sorted(['echo', ADDER_GATE])] * 2
+    [statement] = statements(result.all_messages())
+    assert statement.authority == 'none'
+    assert [(part.tool_name, part.content) for part in tool_returns(result.all_messages())] == [(ADDER_GATE, 'found x')]
 
 
 async def test_the_tools_an_operator_capability_adds_in_its_wrapper_toolset_stay_native() -> None:
