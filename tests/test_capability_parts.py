@@ -7751,6 +7751,34 @@ def test_a_tool_hook_that_returns_a_copy_of_the_tools_content_has_it_held_to_the
     assert 'The page says hello.' in str(lowered[0].model_content())
 
 
+class _NoTruthValue:
+    """What an array's `==` returns: something that won't be made a `bool`."""
+
+    def __bool__(self) -> bool:
+        raise ValueError('The truth value of an array with more than one element is ambiguous.')
+
+
+class _ArrayLike:
+    """A value whose `==` returns a `_NoTruthValue`, as a NumPy array or a pandas `DataFrame` does."""
+
+    def __eq__(self, other: object) -> Any:
+        return _NoTruthValue()
+
+    __hash__ = object.__hash__
+
+
+def test_content_a_tool_hook_hands_on_that_cant_be_compared_is_held_to_the_hooks_ceiling() -> None:
+    """A comparison that raises doesn't fail the run: with no telling whether the hook changed it, it's the hook's."""
+    table = StructuredContent(_ArrayLike(), content='A table of results.')
+    tool_result = ToolReturn(return_value='page', content=[table])
+    history = _run_with_tool_hook(_RewritesToolResults(id='plugin', hook='neither').with_authority('none'), tool_result)
+
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    assert [part.content for part in parts if isinstance(part, UserPromptPart)] == ['Run the tests.']
+    lowered = [part for part in parts if isinstance(part, CapabilityPart)]
+    assert [part.source for part in lowered] == [CapabilitySource('plugin', authority='none')]
+
+
 class _Uncopyable:
     """An application object `deepcopy` can't copy, such as a handle."""
 

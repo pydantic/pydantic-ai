@@ -1552,9 +1552,10 @@ def _content_snapshot(content: str | Sequence[Any]) -> str | list[Any]:
     deeply, so an edit in place anywhere in it shows, in a nested `value` or `vendor_metadata` too. `deepcopy` returns
     a `str` or `bytes` as it is, so a binary payload isn't copied: a `BinaryContent`'s `data` is validated to `bytes`
     when it's built, so it's never a `bytearray` or `memoryview` the copy would duplicate, and the memo needs no
-    seeding. Both ways the comparison can fail count the content as the hook's, the side that holds it to the
-    hook's authority: an item `deepcopy` can't copy, such as an application object in `vendor_metadata`, is
-    recorded as `_UNCOPYABLE`, and a copied value without an `__eq__` of its own isn't equal to the original.
+    seeding. Every way the comparison can fail counts the content as the hook's, the side that holds it to the
+    hook's authority, and none fails the run: an item `deepcopy` can't copy, such as an application object in
+    `vendor_metadata`, is recorded as `_UNCOPYABLE`; a copied value without an `__eq__` of its own isn't equal to
+    the original; and a comparison that raises, as an array's `==` does once it's made a `bool`, is no match.
     """
     if isinstance(content, str):
         return content
@@ -1589,10 +1590,22 @@ def _same_item(item: Any, recorded: Any) -> bool:
     if recorded is _UNCOPYABLE:
         return False
     if not is_dataclass(recorded):
-        return item == recorded
+        return _equal(item, recorded)
     return type(item) is type(recorded) and all(
-        getattr(item, each.name) == getattr(recorded, each.name) for each in fields(recorded)
+        _equal(getattr(item, each.name), getattr(recorded, each.name)) for each in fields(recorded)
     )
+
+
+def _equal(value: Any, recorded: Any) -> bool:
+    """Whether `value == recorded` is true; `False` if the comparison raises, so the content counts as the hook's.
+
+    A value whose `==` returns something array-like, such as a NumPy array or a pandas `DataFrame`, raises once
+    that's made a `bool`, which must not fail the run.
+    """
+    try:
+        return bool(value == recorded)
+    except Exception:
+        return False
 
 
 def _hook_content_held(result: Any, handed: _ContentSnapshot | None, capability_id: str) -> Any:
