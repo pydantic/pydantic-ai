@@ -212,7 +212,8 @@ a notice, instead of failing to load `mcp`.
 ### Project servers and trust
 
 A repository can commit either or both of these project files. Each is found by
-looking in the session's directory, then each parent up to the git root:
+looking in the session's directory, then each parent up to the git root (outside a
+Git repository, only in the session's directory):
 
 | Path | Shape |
 | --- | --- |
@@ -280,13 +281,13 @@ field means `"operator"`. A server from a project file is capped at what
 [folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
 in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.json` and
 `.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
-up to the repository root, Pax uses the session
-folder's trust level, even when a `/workspace` conversation runs in a sandbox.
-Outside a Git repository, a file Pax finds in a parent
-folder is also capped by that folder's own trust decision. Trusting a subfolder
-doesn't extend trust to its parents. If you omit `authority`, the server gets the
-maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
-run; it doesn't raise the cap. A server that asks for more than its folder allows
+up to the repository root, or in the session folder alone outside a Git repository,
+Pax uses the session folder's trust level, even when a `/workspace` conversation runs
+in a sandbox. A project file never gets more trust than its own folder's: with your
+home folder under Git, its file gets `"none"` in a session below it, since trust is
+never kept for your home folder. If you omit `authority`, the server gets the maximum
+its folder allows. Accepting a file with `/mcp trust accept` lets its servers run; it
+doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
 
@@ -811,29 +812,32 @@ two is not caught, unless a list command sets `"pin": true`. Its program, or
 else the script written right after a shell, Python, Node, Ruby, Perl, PHP,
 PowerShell or Lua program, as in `["sh", "scripts/guard.sh"]`, then runs from a
 copy of the bytes checked, made with the rest of its folder and its
-subfolders (keep a pinned script in a small folder of its own) unless that is
-the project's top folder. Pinning holds or refuses: a pinned command does not
-run, refused like a changed file, when it has no such program or script, as with
-an option before its script (`["bash", "-e", "guard.sh"]`; use `set -e` inside
-instead), or when its program or script is a symlink. The copies are in Pax's
-state folder under `hooks/`, removed once the command ends; one left by a Pax
-that was killed mid-run can be deleted. The agent's shell runs as you, so it
-could rewrite a copy before it runs: outside `/permissions full`, a file write
-to that folder, or a shell command that names it other than to read it, asks you
-first, as for Pax's settings, but one reaching it another way, such as a path a
-script builds, is not caught. A pinned script's `$0` or `__file__` is
-its copy's path, so a script that finds the project or a top-level sibling from
-its own path, or a program that finds files beside it, such as
-`.venv/bin/python`, breaks when pinned. Nor does the approval cover a program
-outside the project,
-such as `sh` or `/usr/bin/python3`, a file such a program reads without naming
-it, such as a module it imports, or a path a shell string builds at run time. A
-table cannot be approved while one of the project files its commands run is
-missing or unreadable. Pax remembers one approved project table at a time, and
-it runs only in sessions whose project file declares that very table. Headless
-runs use the same approval, so they only run a project table you already
-approved. A project cannot list the hooks plugin's module in its `plugins`,
-under any id.
+subfolders unless that is the project's top folder. Pinning holds or refuses: a
+pinned command does not run, refused like a changed file, when it has no such
+program or script, as with an option before its script
+(`["bash", "-e", "guard.sh"]`; use `set -e` inside instead), when its program or
+script is a symlink, when it names another project file, as in
+`["./bin/run", "scripts/guard.sh"]`, or when the copied folder holds more than
+1,000 files and folders, 10 MiB, or 10 levels of subfolders, or anything but
+files, folders and symlinks. Files the script finds beside itself are copied
+unchecked, so keep a pinned script whole, in a small folder of its own. The
+copies are in Pax's state folder under `hooks/`, removed once the command ends;
+one left by a Pax that was killed mid-run can be deleted. The agent's shell
+runs as you, so it could rewrite a copy before it runs: outside
+`/permissions full`, a file write to that folder, or a shell command that names
+it other than to read it, asks you first, as for Pax's settings, but one
+reaching it another way, such as a path a script builds, is not caught. A
+pinned script's `$0` or `__file__` is its copy's path, so a script that finds
+the project or a top-level sibling from its own path, or a program that finds
+files beside it, such as `.venv/bin/python`, breaks when pinned. Nor does the
+approval cover a program outside the project, such as `sh` or
+`/usr/bin/python3`, a file such a program reads without naming it, such as a
+module it imports, or a path a shell string builds at run time. A table cannot
+be approved while one of the project files its commands run is missing or
+unreadable. Pax remembers one approved project table at a time, and it runs
+only in sessions whose project file declares that very table. Headless runs use
+the same approval, so they only run a project table you already approved. A
+project cannot list the hooks plugin's module in its `plugins`, under any id.
 
 ## Observability: default agent tracing
 
@@ -1414,8 +1418,9 @@ A plugin loaded before a conversation's first request, at startup or by `/plugin
 have sent anything, is part of the instructions every request carries. One that loads once the
 conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
 session's change) is bound as an [on-demand
-capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
-loads from code on the next prompt: its instructions are appended to the conversation. On
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `pax_plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. Capability
+ids that start with `pax_plugin_` are reserved for these groups. On
 `--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
 conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
 this conversation was closed, Pax has no record of its load here. Resuming can then add its
@@ -1656,10 +1661,16 @@ covering this conversation (including messages dropped by compaction) and every 
 saved session, whatever its repository, through harness `SqliteIndexedHistorySource`'s FTS5 index in
 `sessions.db` (`PaxProcess.search_index`). The index is built in the background from session start,
 by one Pax process at a time (`sessions.db.search-index.lock`), committing as it goes, so a build cut
-short resumes; until this process's build finishes, search scans this conversation and the sessions in
-the same repository and its verified worktrees (or the exact directory outside Git) as before,
-loading runs newest first for at most 30 seconds and ranking what it loaded, with the result
-saying older messages were not searched (`HistoryMatches(total_messages=None)`).
+short resumes. Before competing for that lock, each session's process warms the index for its own
+repository (the newest sessions `RepoHistorySource` selects, for any model), so repository recall is
+served from the index for those conversations, and the current one, once that scoped pass finishes,
+while the full build of every other repository's sessions goes on (in this process or another holding the
+lock). A search reaching past the repository, and the whole repository until its scoped pass finishes,
+scans this conversation and the sessions in the same repository and its verified worktrees (or the exact
+directory outside Git) as before, loading runs newest first for at most 30 seconds and ranking what it
+loaded, with the result saying older messages were not searched (`HistoryMatches(total_messages=None)`).
+An empty repository stays scoped to the current conversation rather than becoming a whole-store search,
+and a scoped warm-up that is cancelled or fails leaves its repository scanning until a later build warms it.
 Sessions with no step records (imports that were never continued) are only reached by that scan.
 While it is on only by default, earlier sessions are restricted to those held with the current model
 (excluding imported sessions with no recorded model), matching background naming's privacy default;
@@ -1818,7 +1829,7 @@ Three global user-only `/set` keys control autoload boundaries and user-global f
 |---|---|---|
 | `repo_context.walk_up_roots` | `["~"]` | JSON string list of inclusive stops, resolved through symlinks, used only when `walk_up` is `true`; the nearest one containing the workspace applies, and with none, the walk stops at the repository root |
 | `repo_context.autoload_symlink_roots` | `[]` | JSON string list of authorized external instruction-symlink target directories |
-| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off; `~/.codex/AGENTS.override.md`, when it exists, loads in place of `~/.codex/AGENTS.md`, as in Codex |
+| `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off; `~/.codex/AGENTS.override.md`, when it exists, loads in place of `~/.codex/AGENTS.md`, as in Codex; with an absolute `CODEX_HOME`, a `~/.codex/AGENTS.md` entry loads that folder's file instead |
 
 These keys are rejected in `.pax/settings.json` and plugin JSON. Changes apply
 next run. See [Repository instructions](docs/reference.md#repository-instructions)
@@ -1882,7 +1893,10 @@ which every build reads. With `summarization` and `native` on (the default, tagg
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
 through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
 prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
-and a provider error falls back to the summary. With `search_history` on and saved sessions, it also binds
+and a provider error falls back to the summary. With `summarization` and `in_context` on (off by default, tagged
+`compaction-in-context`), harness `InContextCompaction` comes just before the summary in the automatic chain, so the
+conversation's model writes the record from its own cached request; `/compact` leaves it out, so a focus still
+reaches the summary. With `search_history` on and saved sessions, it also binds
 harness `ConversationSearch(<session step store's search index>, scope='conversation')`, which indexes the
 current conversation's changed runs on each search, so the model can search what compaction dropped from the
 current conversation only; it starts no build of every conversation's index, which only `coder`'s search needs.
@@ -3112,10 +3126,9 @@ Pax builds the advisor model at the start of every prompt the way `/model` build
 a `/keys` entry saved for it in `/model settings`, a `/login` sign-in, an account (`@work`), a
 plugin's model prefix, or a saved chain all work, and a change to any of them applies to the next
 prompt. What `/model settings` saved for that model, such as its effort, temperature, or a
-`custom_params` entry like `store: false`, applies to every consultation, beneath the advisor's own
-`max_tokens`. An `anthropic:` or `openrouter:` advisor with no key, endpoint, or account saved for
-it is the exception: Pax leaves that name to core, so the provider's own advisor tool can run, and
-when it is consulted as a separate request instead, its saved settings don't apply yet (#18177).
+`custom_params` entry like `store: false`, applies to every consultation Pax sends as a separate
+request. The exception is an `anthropic:` or `openrouter:` advisor the provider's own advisor tool
+runs (see below), which takes none of them.
 A name Pax cannot build, such as a chain that no longer exists, fails the prompt with an error
 that names the model and `/plugins configure advisor`. `/plugins add` with
 `pydantic_ai_harness.advisor:Advisor` would instead build the model from environment variables

@@ -4588,6 +4588,40 @@ def test_compaction_part_replace_clears_the_payload_only_with_its_mirror():
     assert replace(opaque, content='summary', kind='summary').kind == 'summary'
 
 
+def test_a_summary_by_the_conversations_own_model_says_so_in_its_source():
+    """Unit test: `own_model` reaches the summary's source, keeps `'none'` authority, round-trips through JSON and
+    pickle, and is left out of the JSON when unset, so a stored history serializes as before; no request is involved.
+    """
+    own = CompactionPart('summary', own_model=True)
+    separate = CompactionPart('summary')
+
+    assert own.source == ModelSource('summarization model', own_model=True)
+    assert separate.source == ModelSource('summarization model')
+    assert own.source.authority == separate.source.authority == 'none'
+
+    adapter = TypeAdapter(ModelSource)
+    assert adapter.dump_python(ModelSource('judge'), mode='json') == {'author': 'judge', 'source_kind': 'model'}
+    assert adapter.dump_python(ModelSource('judge', own_model=True), mode='json') == {
+        'author': 'judge',
+        'own_model': True,
+        'source_kind': 'model',
+    }
+
+    dumped = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[own, separate])], mode='json')
+    own_dumped, separate_dumped = dumped[0]['parts']
+    assert own_dumped['own_model'] is True
+    assert 'own_model' not in separate_dumped
+    assert ModelMessagesTypeAdapter.validate_python(dumped)[0].parts == [own, separate]
+    assert pickle.loads(pickle.dumps(own)) == own
+
+    # A part pickled before the field existed loads as a separate model's summary.
+    old = CompactionPart.__new__(CompactionPart)
+    old.__dict__.update(
+        content='summary', id=None, provider_name=None, provider_details=None, metadata=None, part_kind='compaction'
+    )
+    assert pickle.loads(pickle.dumps(old)) == separate
+
+
 @pytest.mark.parametrize(
     'part,kind',
     [

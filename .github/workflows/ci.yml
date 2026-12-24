@@ -1142,7 +1142,7 @@ jobs:
             # would compile our declared minimums from source on 3.15.
             if [[ "$python" != 3.15 ]]; then
               baselines+=(--prefix "test-durations-$python-lowest-versions-"
-                --shards 4 --output "test-durations/$python-lowest-versions.json")
+                --shards 6 --output "test-durations/$python-lowest-versions.json")
             fi
           done
           for leg in 3.11-durable-exec-locked 3.12-durable-exec-locked 3.12-durable-exec-lowest; do
@@ -1387,6 +1387,7 @@ jobs:
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
+      # The background `free`/`df` log below shows how close a shard gets to the runner's limits.
       - name: run tests
         shell: bash
         run: |
@@ -1397,6 +1398,9 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           # On 3.11 and 3.14, `tests/test_examples.py` runs in parallel in `test-examples` instead.
           # On 3.12 and 3.15 (non-coverage, non-budget legs), 3.11/3.13/3.14 already cover doc
           # examples, so only 3.13 runs `tests/test_examples.py` here (under the 8s test/collect budgets).
@@ -1521,8 +1525,8 @@ jobs:
         harness_only: ["${{ needs.classify.outputs.harness_only }}"]
         # A pull request runs only the Python and resolution pairs whose legs carry a check: the pairs
         # that collect coverage (see `COLLECT_COVERAGE`), which include one `lowest` pair (see the
-        # `test` job's matrix), the 3.13 `locked` pair, whose `durable-exec` leg runs the Render local
-        # runtime tests (see `RENDER_LOCAL_RUNTIME`), and the 3.15 `locked` pair below, the newest
+        # `test` job's matrix), the 3.13 `locked` pair, the newest Python that runs the Temporal tests
+        # (they skip on 3.14 and later), and the 3.15 `locked` pair below, the newest
         # Python, whose `durable-exec` leg runs the manifest freshness test of a
         # `pydantic-ai-harness`-only change (see `DURABLE_EXEC_MANIFEST_FRESHNESS`). Each pair it keeps
         # runs both suites.
@@ -1572,9 +1576,6 @@ jobs:
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-durable-exec-${{ matrix.resolution }}.json
       # Blocking detection already runs in the Python 3.13 slim, evals, and standard jobs.
       BLOCKBUSTER_ENABLED: false
-      # The one leg that runs the Render local runtime tests (see that step).
-      RENDER_LOCAL_RUNTIME: >-
-        ${{ matrix.suite == 'durable-exec' && matrix.python-version == '3.13' && matrix.resolution == 'locked' }}
       # The one leg that runs the contract manifest freshness test of a `pydantic-ai-harness`-only
       # change (see the run tests step). On the full path, every `durable-exec` leg runs it within
       # `tests/durable_exec`.
@@ -1778,27 +1779,6 @@ jobs:
         if: steps.postgres.outcome == 'success'
         run: test ! -e ~/.embedded-postgres-go
 
-      # The Render Workflows integration runs nested agents in separate worker processes on the
-      # keyless local runtime from the Render CLI. It adds about a minute, so one leg runs it; the
-      # live files are omitted from coverage.
-      - name: run Render local runtime tests
-        if: env.RENDER_LOCAL_RUNTIME == 'true'
-        shell: bash
-        run: |
-          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
-            "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
-          echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
-          unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
-          mv "$RUNNER_TEMP/render-cli/cli_v${RENDER_CLI_VERSION}" "$RUNNER_TEMP/render-cli/render"
-          chmod +x "$RUNNER_TEMP/render-cli/render"
-          export PATH="$RUNNER_TEMP/render-cli:$PATH"
-          uv run --all-packages --all-extras --no-extra sentence-transformers \
-            pytest --durations=5 tests/harness/render/test_local_runtime_live.py
-        env:
-          RENDER_CLI_VERSION: 2.28.0
-          RENDER_CLI_SHA256: 00d1ca6f3c31b1f4bc7316837b8ee24acbeb11cf372b7593c7d2c3106a1987b4
-          PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME: '1'
-
       # See the matching step in the `test` job.
       - name: combine coverage files
         if: env.COLLECT_COVERAGE == 'true'
@@ -1816,11 +1796,58 @@ jobs:
           path: .coverage
           include-hidden-files: true
 
+  # The Render Workflows integration runs nested agents in separate worker processes on the keyless
+  # local runtime from the Render CLI. It collects no coverage (the live files are omitted from it), so
+  # the `coverage` job doesn't wait for it.
+  test-render-local-runtime:
+    name: test Render local runtime
+    needs: classify
+    if: >-
+      needs.classify.outputs.content_only != 'true'
+      && needs.classify.outputs.clai2_only != 'true'
+      && needs.classify.outputs.harness_only != 'true'
+      && needs.classify.outputs.reuse != 'true'
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    env:
+      CI: true
+      # Blocking detection already runs in the Python 3.13 slim, evals, and standard jobs.
+      BLOCKBUSTER_ENABLED: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Restores the cache of `test-durable-exec`'s 3.13 `locked` legs, which install the same environment.
+      - uses: $/.github/actions/setup-uv
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-suffix: durable-exec-locked
+          save-cache: false
+
+      - name: run Render local runtime tests
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/render-cli.zip" \
+            "https://github.com/render-oss/cli/releases/download/v${RENDER_CLI_VERSION}/cli_${RENDER_CLI_VERSION}_linux_amd64.zip"
+          echo "${RENDER_CLI_SHA256}  $RUNNER_TEMP/render-cli.zip" | sha256sum --check --quiet
+          unzip -q "$RUNNER_TEMP/render-cli.zip" "cli_v${RENDER_CLI_VERSION}" -d "$RUNNER_TEMP/render-cli"
+          mv "$RUNNER_TEMP/render-cli/cli_v${RENDER_CLI_VERSION}" "$RUNNER_TEMP/render-cli/render"
+          chmod +x "$RUNNER_TEMP/render-cli/render"
+          export PATH="$RUNNER_TEMP/render-cli:$PATH"
+          uv run --all-packages --all-extras --no-extra sentence-transformers \
+            pytest --durations=5 tests/harness/render/test_local_runtime_live.py
+        env:
+          RENDER_CLI_VERSION: 2.28.0
+          RENDER_CLI_SHA256: 00d1ca6f3c31b1f4bc7316837b8ee24acbeb11cf372b7593c7d2c3106a1987b4
+          PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME: '1'
+
   # The harness declares minimum bounds for its own dependencies, so a `pydantic-ai-harness`-only
-  # change still proves them here, running just `tests/harness` and `tests/pax`, in four shards like
-  # the full suite: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
+  # change still proves them here, running just `tests/harness` and `tests/pax`, in the same
+  # shards as a full run of this job: as one shard, the 3.14 leg took a median 19.5 and up to 24 minutes of its 30.
   test-lowest-versions:
-    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/4)
+    name: test on ${{ matrix.python-version }} (lowest-versions, shard ${{ matrix.shard }}/6)
     needs: [classify, test-durations-baseline]
     if: >-
       needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_only != 'true'
@@ -1834,7 +1861,7 @@ jobs:
       matrix:
         # No 3.15: our declared minimums (pydantic-core 2.41, numpy 2.3, tiktoken 0.12, ...) have no 3.15 wheels.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
         # A pull request runs only 3.14, the version that collects coverage (see the `test` job's
         # matrix).
         pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
@@ -1860,7 +1887,7 @@ jobs:
       DURATIONS_BASELINE: test-durations-baseline/${{ matrix.python-version }}-lowest-versions.json
       # Computed from `classify`'s output, so passed to the shell through the environment.
       SHARD: ${{ matrix.shard }}
-      SPLITS: 4
+      SPLITS: 6
       TEST_PATHS: ${{ needs.classify.outputs.harness_only == 'true' && 'tests/harness tests/pax' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1921,10 +1948,11 @@ jobs:
           name: test-durations-baseline
           path: ${{ runner.temp }}/test-durations-baseline
 
-      # `-n logical` (see note on the `test` job). Split into 4 shards by test module (see the
+      # `-n logical` (see note on the `test` job). Split into `SPLITS` shards by test module (see the
       # matching note in `test-all-extras` for why and how). The runner's memory grows through a
       # shard: with 2 shards the 16 GB 3.14 runners were lost late in a shard, and 3 shards still
-      # peaked at 15 GB (https://github.com/pydantic/pydantic-ai/issues/18659). The background
+      # peaked at 15 GB (https://github.com/pydantic/pydantic-ai/issues/18659). 4 fit in
+      # memory; it is 6 because the `coverage` job waits for the slowest 3.14 shard. The background
       # `free`/`df` log below shows how close a shard gets.
       # The durable-execution suites and harness `temporal` tests run in `test-durable-exec`
       # (its `lowest` leg covers this resolution), keeping their grouped xdist chains off this
@@ -2915,22 +2943,46 @@ jobs:
       # for its source and tests; a `pydantic-ai-harness`-only change ran the harness and Pax suites,
       # which vouch for those and the harness and Pax source. The rest of the workspace is covered on
       # the full path.
-      - name: coverage report
+      # Each check only reads the combined data file, so they all run at once, and the full-path report
+      # runs as one process per file set. The last set omits what the others include, so each measured
+      # file is reported once and every set must reach `fail_under`. A set that matches no file fails
+      # with "No data to report.". `--include` and `--omit` replace only `[tool.coverage.report]`'s
+      # include and omit, which `pyproject.toml` leaves unset: `[tool.coverage.run]`'s apply only while
+      # measuring.
+      - name: coverage report and strict-no-cover
         env:
           CLAI2_ONLY: ${{ needs.classify.outputs.clai2_only }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
-        run: |
-          if [ "$CLAI2_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='src/pydantic_ai_pax/*,tests/pax/*'
-          elif [ "$HARNESS_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='src/pydantic_ai_harness/*,src/pydantic_ai_pax/*,tests/harness/*,tests/pax/*'
-          else
-            uv run --no-sync coverage report
-          fi
-
-      - run: uv run --no-sync strict-no-cover
-        env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage
+        run: |
+          names=() pids=()
+          check() {
+            "${@:2}" > "$RUNNER_TEMP/check-${#pids[@]}.log" 2>&1 &
+            names+=("$1") pids+=($!)
+          }
+          harness='src/pydantic_ai_harness/*,tests/harness/*'
+          pax='src/pydantic_ai_pax/*,tests/pax/*'
+          check strict-no-cover uv run --no-sync strict-no-cover
+          if [ "$CLAI2_ONLY" = true ]; then
+            check 'coverage report' uv run --no-sync coverage report --include="$pax"
+          elif [ "$HARNESS_ONLY" = true ]; then
+            check 'coverage report' uv run --no-sync coverage report --include="$harness,$pax"
+          else
+            check 'coverage report: harness' uv run --no-sync coverage report --include="$harness"
+            check 'coverage report: pax' uv run --no-sync coverage report --include="$pax"
+            check 'coverage report: rest' uv run --no-sync coverage report --omit="$harness,$pax"
+          fi
+          failed=()
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}" || failed+=("${names[$i]}")
+            echo "::group::${names[$i]}"
+            cat "$RUNNER_TEMP/check-$i.log"
+            echo '::endgroup::'
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            printf '::error::%s failed; its log group lists why.\n' "${failed[@]}"
+            exit 1
+          fi
 
   # A merge group's `check` waits for every job it needs, so a failure would otherwise hold the queue
   # until the slowest job ends, and the queue keeps every build slot until then. Each job `check`
@@ -3007,6 +3059,13 @@ jobs:
   cancel-after-test-durable-exec:
     needs: test-durable-exec
     if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-durable-exec.result == 'failure' || needs.test-durable-exec.result == 'cancelled') }}
+    runs-on: *cancel-runner
+    permissions: *cancel-permissions
+    steps: *cancel-steps
+
+  cancel-after-test-render-local-runtime:
+    needs: test-render-local-runtime
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-render-local-runtime.result == 'failure' || needs.test-render-local-runtime.result == 'cancelled') }}
     runs-on: *cancel-runner
     permissions: *cancel-permissions
     steps: *cancel-steps
@@ -3151,6 +3210,7 @@ jobs:
       - test
       - test-all-extras
       - test-durable-exec
+      - test-render-local-runtime
       - test-lowest-versions
       - test-temporal-latest
       - test-examples
@@ -3187,21 +3247,21 @@ jobs:
             ${{
               needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
+              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
               || needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed != 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
+              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
-              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'content-checks,mypy,test-render-local-runtime,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
-              && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-render-local-runtime,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || github.ref_type == 'tag'
               && 'docs-only,content-checks,test-pax-clipboard,harness-integration-changes,harness-localstack-integration'
               || needs.classify.outputs.reuse == 'true'
-              && 'complexity,mypy,docs-assets,docs-only,content-checks,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage'
+              && 'complexity,mypy,docs-assets,docs-only,content-checks,test,test-all-extras,test-durable-exec,test-render-local-runtime,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage'
               || 'docs-only,content-checks,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
             }}
           jobs: ${{ toJSON(needs) }}
