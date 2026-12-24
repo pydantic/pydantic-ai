@@ -2915,22 +2915,44 @@ jobs:
       # for its source and tests; a `pydantic-ai-harness`-only change ran the harness and Pax suites,
       # which vouch for those and the harness and Pax source. The rest of the workspace is covered on
       # the full path.
-      - name: coverage report
+      # Each check only reads the combined data file, so they all run at once, and the full-path report
+      # runs as one process per file set. The last set omits what the others include, so each measured
+      # file is reported once and every set must reach `fail_under`. A set that matches no file fails
+      # with "No data to report.".
+      - name: coverage report and strict-no-cover
         env:
           CLAI2_ONLY: ${{ needs.classify.outputs.clai2_only }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
-        run: |
-          if [ "$CLAI2_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='src/pydantic_ai_pax/*,tests/pax/*'
-          elif [ "$HARNESS_ONLY" = true ]; then
-            uv run --no-sync coverage report --include='src/pydantic_ai_harness/*,src/pydantic_ai_pax/*,tests/harness/*,tests/pax/*'
-          else
-            uv run --no-sync coverage report
-          fi
-
-      - run: uv run --no-sync strict-no-cover
-        env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage
+        run: |
+          names=() pids=()
+          check() {
+            "${@:2}" > "$RUNNER_TEMP/check-${#pids[@]}.log" 2>&1 &
+            names+=("$1") pids+=($!)
+          }
+          harness='src/pydantic_ai_harness/*,tests/harness/*'
+          pax='src/pydantic_ai_pax/*,tests/pax/*'
+          check strict-no-cover uv run --no-sync strict-no-cover
+          if [ "$CLAI2_ONLY" = true ]; then
+            check 'coverage report' uv run --no-sync coverage report --include="$pax"
+          elif [ "$HARNESS_ONLY" = true ]; then
+            check 'coverage report' uv run --no-sync coverage report --include="$harness,$pax"
+          else
+            check 'coverage report: harness' uv run --no-sync coverage report --include="$harness"
+            check 'coverage report: pax' uv run --no-sync coverage report --include="$pax"
+            check 'coverage report: rest' uv run --no-sync coverage report --omit="$harness,$pax"
+          fi
+          failed=()
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}" || failed+=("${names[$i]}")
+            echo "::group::${names[$i]}"
+            cat "$RUNNER_TEMP/check-$i.log"
+            echo '::endgroup::'
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            printf '::error::%s failed; its log group lists why.\n' "${failed[@]}"
+            exit 1
+          fi
 
   # A merge group's `check` waits for every job it needs, so a failure would otherwise hold the queue
   # until the slowest job ends, and the queue keeps every build slot until then. Each job `check`
