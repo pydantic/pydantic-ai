@@ -2778,7 +2778,7 @@ def test_task_failure_that_cannot_be_rebuilt_crosses_as_itself(message: str):
     A unit test: every task encodes its errors in full, with a kind this version rebuilds.
     """
     error = TaskRunError(message, 'NonRetryableError', '', None)
-    assert _rebuild_error(error, failed_units=True)
+    assert _rebuild_error(error, failed_units=True) is None
 
 
 @pytest.mark.parametrize(
