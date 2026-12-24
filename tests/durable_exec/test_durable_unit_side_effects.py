@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import anyio
 import pytest
+from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
 from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
@@ -586,24 +587,28 @@ async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error(
     assert cause.__dict__ == {}
 
 
-@dataclass(kw_only=True)
-class _OpaqueProgress(CustomEvent, name='durable_unit_opaque_progress'):
-    payload: Any
+@pytest.mark.parametrize(
+    'dump_error',
+    [PydanticSerializationError('Unable to serialize unknown type'), ValueError('Circular reference detected')],
+    ids=['unserializable', 'circular'],
+)
+def test_error_with_side_effects_that_dont_dump_keeps_its_own_type(
+    monkeypatch: pytest.MonkeyPatch, dump_error: Exception
+):
+    """A body's error stays the error it raised when what it emitted can't be dumped as JSON, without them.
 
+    Not a VCR test: it calls the helper directly, with a dump that fails, as which values fail to dump, such as one
+    that refers to itself or a field holding an arbitrary object, varies with the Pydantic version.
+    """
 
-def _circular() -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    value['self'] = value
-    return value
+    def failing_dump(tp: Any, value: Any) -> Any:
+        raise dump_error
 
-
-@pytest.mark.parametrize('payload', [object(), _circular()], ids=['arbitrary-object', 'circular'])
-def test_error_with_side_effects_that_arent_json_keeps_its_own_type(payload: Any):
-    """A body's error stays the error it raised when what it emitted can't be carried as JSON, without them."""
+    monkeypatch.setattr(JSON_CODEC, 'dump', failing_dump)
 
     def fail() -> None:
         with carrying_unit_side_effects() as effects:
-            effects.emitted.append(_OpaqueProgress(payload=payload))
+            effects.emitted.append(SyncProgress(done=1, total=1))
             raise RuntimeError('failed')
 
     with pytest.raises(RuntimeError, match='failed') as raised:
