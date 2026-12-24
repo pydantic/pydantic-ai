@@ -41,6 +41,7 @@ from pydantic_ai_harness.step_persistence import (
     SqliteStepStore,
     StepPersistence,
 )
+from pydantic_ai_harness.step_persistence._store import _rewrite_run_deltas  # pyright: ignore[reportPrivateUsage]
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.step_persistence._histories import CountingMediaStore, growing_histories, lookup_twice
 
@@ -1002,6 +1003,32 @@ class TestCompactSnapshotDeltas:
         await _assert_reads_match(full, incremental.mirror)
         # Idempotent: a second pass finds every run already stored as deltas.
         assert await full.compact_snapshot_deltas() == 0
+
+    async def test_snapshots_saved_whole_after_a_rewrite_are_rewritten_next_time(self, tmp_path: Path) -> None:
+        incremental = _mirrored(tmp_path / 'incremental.db')
+        await _run(incremental, steps=8, history=growing_histories(3)[-1])
+        saved = await _saved(incremental)
+
+        full_db = tmp_path / 'full.db'
+        full = await _full(full_db, saved[:4])
+        assert await full.compact_snapshot_deltas()
+        # An older build keeps saving the run whole, after deltas it has already been rewritten into.
+        for snapshot in saved[4:]:
+            await full.save_snapshot(snapshot)
+        before = _ref_count(full_db)
+
+        assert await full.compact_snapshot_deltas()
+        assert _ref_count(full_db) < before
+        assert all(_whole_snapshots(full_db)[seq] for seq in _newest_seqs(full_db))
+        await _assert_reads_match(full, incremental.mirror)
+        assert await full.compact_snapshot_deltas() == 0
+
+    async def test_a_run_pruned_before_its_rewrite_is_skipped(self, tmp_path: Path) -> None:
+        """A run deleted between finding it and rewriting it rewrites nothing; the race can't be timed in-process."""
+        db = tmp_path / 'full.db'
+        await SqliteStepStore(database=db, media_store=None).compact_snapshot_deltas()
+        with closing(sqlite3.connect(db)) as conn:
+            assert _rewrite_run_deltas(conn, 'pruned') == 0
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_a_snapshot_sharing_no_prefix_with_its_successor_stays_whole(self, tmp_path: Path) -> None:

@@ -653,10 +653,9 @@ def _rewrite_run_deltas(conn: sqlite3.Connection, run_id: str) -> int:
     """
     snapshots = conn.execute('SELECT seq, state, base_seq FROM snapshots WHERE run_id = ? ORDER BY seq', (run_id,))
     rows = snapshots.fetchall()
-    if len(rows) < 2:
-        return 0
     seqs = [seq for seq, _, _ in rows]
-    keep = {seqs[-1], max((seq for seq, state, _ in rows if state == 'complete'), default=seqs[-1])}
+    # Empty when the run was pruned since it was found.
+    keep = {*seqs[-1:], *[seq for seq, state, _ in rows if state == 'complete'][-1:]}
     histories = snapshot_references(conn, seqs)
     rewritten = 0
     for index, (seq, _state, base_seq) in enumerate(rows[:-1]):
