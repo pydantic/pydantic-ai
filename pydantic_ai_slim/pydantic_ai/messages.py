@@ -298,8 +298,8 @@ class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
     state_withdrawn: bool
     record_id: str
     """A statement's `CapabilityPart.record_id`, which tells a redacted copy from the statement it copies."""
-    source_kind: str
-    """The `source_kind` of a data capability part's source."""
+    source_kind: Literal['operator', 'workspace', 'tool-result', 'user', 'model', 'imported', 'capability']
+    """The `source_kind` of a data capability part's source, one per `CapabilityPartSource` member."""
     source_authority: Authority
     source_author: str
     """The `author` of a `ModelSource` or the `harness` of an `ImportedSource`, recorded only with `include_content`."""
