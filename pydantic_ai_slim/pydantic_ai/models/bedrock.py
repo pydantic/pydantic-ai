@@ -390,8 +390,9 @@ _THREAD_LIMITERS: RunVar[WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityL
 def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | None:
     """What limits `client`'s worker threads on this event loop, or `None` for AnyIO's default limiter.
 
-    A request takes its token from this limiter only, replacing the default. A client gets a limiter of size
-    `max_pool_connections` when that is above 40 and above the default limiter's size. The default's size is read on
+    A call and each stream read take their token from this limiter, replacing the default; closing a stream or an
+    abandoned result still takes one from the default. A client gets a limiter of size `max_pool_connections` when
+    that is above 40 and above the default limiter's size. The default's size is read on
     every call, so lowering it below 40, or raising it to the pool size, puts the client back on the shared limiter
     from the next request; a stream keeps the limiter it opened with. Limiters are kept per client and per event loop.
     """

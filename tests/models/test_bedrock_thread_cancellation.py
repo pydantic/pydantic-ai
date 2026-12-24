@@ -700,7 +700,7 @@ async def test_concurrent_requests_stay_on_default_limiter(
 
 
 async def test_cancelled_large_pool_cleanup_runs_on_shared_limiter(allow_model_requests: None):
-    """Cleanup for 41 blocked streams on a large-pool client runs on the shared limiter, as on main.
+    """Cleanup for 41 blocked streams on a large-pool client runs on the shared limiter, not the client's.
 
     The streams' reads and calls use the client's own limiter, but closing a cancelled stream runs on
     AnyIO's default limiter: with every shared thread borrowed, the cleanups queue there, and all of them
