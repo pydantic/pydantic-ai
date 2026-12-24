@@ -6141,10 +6141,12 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
+                if ending_error is not None and not isinstance(ending_error, Exception):
+                    # A cancellation while the run ends is what it leaves with, even when the run had failed.
+                    run_error = ending_error
                 if run_error is not None:
-                    # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
-                    node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
-                    teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
+                    # The error `on_run_error` gets: the node's own, unless the run is leaving with a cancellation.
+                    teardown_ctx._run_error = _run_error(run_error, agent_run, [])  # pyright: ignore[reportPrivateUsage]
                 else:
                     teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
                 await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
@@ -6177,8 +6179,11 @@ def _run_error(
     # error mustn't hide it.
     if any(error is failure for failure in deactivation_errors):
         return error
-    # Use the original node error if available, since context manager __aexit__ chains
-    # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
+    # A cancellation, or another error that isn't an `Exception`, is what the run leaves with even when a node failed
+    # before it: handing on the node error would hide it from the scope that cancelled the run.
+    if not isinstance(error, Exception):
+        return error
+    # Otherwise the node's own error, even when the body raised another error in its place.
     return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
 
 
