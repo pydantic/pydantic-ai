@@ -205,9 +205,14 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `CompactionThreshold` / `WarnNearLimits` next to `Coder` run as well (no id clash), each at its
   own threshold. Only `Coder`'s `ClearToolResults` serves its 70% threshold. It waits until clearing
-  frees at least a quarter of the history or the history passes 90% of the window. To give your
-  `TieredCompaction` or `SummarizingCompaction` the first turn at a threshold both can serve, list it
-  before `Coder`. `WrapUpAtLimits` runs inside compactions that make model requests (such as
+  frees at least a quarter of the history or the history passes 90% of the window.
+  - By default, with `Coder` alone, its `ClearToolResults` also serves your threshold, `/compact` and
+    model-requested compaction.
+  - With your own `TieredCompaction` or `SummarizingCompaction` bound, that strategy takes those over.
+    `Coder` still clears at its own threshold and on a context overflow.
+  - Order decides what happens when your strategy declines: listed after `Coder`, `Coder` doesn't clear
+    in its place; listed before, `Coder` clears there.
+- `WrapUpAtLimits` runs inside compactions that make model requests (such as
   `SummarizingCompaction`) wherever they are listed, so it counts what they spent. List your
   `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's spill
   marker for a result over 64,000 chars. For `shell`, bands must sit under ~16,000 chars.
@@ -419,7 +424,7 @@ watcher = ShellJobWatcher(
 | `ShellJobWatcher` | Host-owned watcher polling `status()` and throttled `is_alive()`, queuing notices per conversation and calling `wake()`. |
 | `ShellJobFinishedPart` | `InstructionCapabilityPart` (`namespace='shell'`, `name='job_finished'`) naming the finished job and where to read its output. |
 | `ShellLaunchTool` | `Literal['shell', 'start_command']` naming the launching tool. |
-| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them on `EnqueuedMessagesEvent`, settles jobs on `CommandCollectedEvent`. |
+| `ShellJobReports` | `ShellJobWatcher.reports()` delivery capability: enqueues job notices as `'asap'` at run start and `'when_idle'` before a run ends, acknowledges them once the model answers the request that carries them or the run ends without failing, settles jobs on `CommandCollectedEvent`. |
 
 ## AnnounceWorkingDirectory
 
@@ -861,9 +866,11 @@ Two on one agent, such as one of your own beside `Coder`'s, share the default `i
 Tells the model when a file a `FileSystem` tool read or wrote has since changed or been deleted in the
 workspace, by someone else (a user, another agent, a build step). It records each file's content hash from
 `FileReadEvent` / `FileWrittenEvent` and, before each model request, reads the recorded files through
-`ctx.workspace`; a mismatch is named in a request-scoped `StaleFilesPart` (`.report_stale_files`, with the
-workspace's authority), on every request until the model reads the file again (a deleted file once). The model's
-own writes and edits refresh the record. Records are per conversation and workspace, in memory on the instance, so
+`ctx.workspace`; the mismatches are stated as a `StaleFilesState` (a `StatePart` under the key `stale_files`, with
+the workspace's authority, its kind's `description` telling the model what the files are), listed under
+`Changed:` and `Deleted:`, sent when the set of stale files changes and withdrawn once none is, and stated again
+after a compaction. A file stays stale until the model reads or writes it again. The model's own writes and edits
+refresh the record. Records are per conversation and workspace, in memory on the instance, so
 a continued run hears about changes made between runs.
 
 ```python

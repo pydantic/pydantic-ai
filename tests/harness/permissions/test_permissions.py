@@ -862,7 +862,7 @@ def _outcome(output: str | DeferredToolRequests) -> str:
 
 
 def _rules_agent(
-    model: FunctionModel, rules: Sequence[PermissionRule], mode: PermissionMode = 'full', *tools: Tool[None]
+    model: FunctionModel, rules: Sequence[PermissionRule[None]], mode: PermissionMode = 'full', *tools: Tool[None]
 ) -> Agent[None, str | DeferredToolRequests]:
     return Agent[None, 'str | DeferredToolRequests'](
         model,
@@ -1063,9 +1063,9 @@ class TestPermissionRules:
         """Every simple command must be allowed for the whole to run; one asked or denied decides it."""
         assert await _verdict(command) == verdict
 
-    @pytest.mark.parametrize(
-        ('command', 'rules', 'verdict'),
-        [
+    async def test_unsplittable_commands_ask_when_command_rules_apply(self) -> None:
+        """With ask or deny rules for the tool, a command they cannot split asks unless one denies it; else the mode decides."""
+        cases: tuple[tuple[str, Sequence[PermissionRule[object]], str], ...] = (
             ('echo $(date)', [], 'allow'),
             ('ls $(pwd)', [PermissionRule('allow', command='git status')], 'allow'),
             ('echo $(date)', [PermissionRule('deny', command='rm -rf')], 'ask'),
@@ -1120,17 +1120,13 @@ class TestPermissionRules:
                 [PermissionRule('deny', command='kubectl delete --namespace=production')],
                 'deny',
             ),
-        ],
-    )
-    async def test_unsplittable_commands_ask_when_command_rules_apply(
-        self, command: str, rules: list[PermissionRule], verdict: str
-    ) -> None:
-        """With ask or deny rules for the tool, a command they cannot split asks unless one denies it; else the mode decides."""
-        assert await _verdict(command, rules, 'full') == verdict
+        )
+        for command, rules, verdict in cases:
+            assert await _verdict(command, rules, 'full') == verdict, (command, rules)
 
-    @pytest.mark.parametrize(
-        ('command', 'rules', 'verdict'),
-        [
+    async def test_ask_and_deny_rules_ignore_case_and_windows_suffixes(self) -> None:
+        """macOS and Windows find `RM` and `rm.exe` as `rm` by default, so ask and deny rules match those spellings."""
+        cases: tuple[tuple[str, Sequence[PermissionRule[object]], str], ...] = (
             ('RM -rf build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('/BIN/Rm -RF build', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('ls; Git Push origin', [PermissionRule('ask', command='git push')], 'ask'),
@@ -1144,13 +1140,9 @@ class TestPermissionRules:
             ('rm.sh -rf build', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ('rmdir build', [PermissionRule('deny', command='rm')], 'allow'),
             ('git status', [PermissionRule('ask', command='git push')], 'allow'),
-        ],
-    )
-    async def test_ask_and_deny_rules_ignore_case_and_windows_suffixes(
-        self, command: str, rules: list[PermissionRule], verdict: str
-    ) -> None:
-        """macOS and Windows find `RM` and `rm.exe` as `rm` by default, so ask and deny rules match those spellings."""
-        assert await _verdict(command, rules, 'full') == verdict
+        )
+        for command, rules, verdict in cases:
+            assert await _verdict(command, rules, 'full') == verdict, (command, rules)
 
     async def test_allow_rules_keep_case(self) -> None:
         """Ignoring case only adds asks and denies: an allow rule still needs its words as written."""
@@ -1159,22 +1151,18 @@ class TestPermissionRules:
         assert await _verdict('git status', rules) == 'allow'
         assert await _verdict('GIT status', rules) == 'ask'
 
-    @pytest.mark.parametrize(
-        ('command', 'rules', 'verdict'),
-        [
+    async def test_a_hash_after_an_escaped_space_is_no_comment(self) -> None:
+        """The shell reads `a\\ #` as one word, so what follows it runs and is checked; after a real space it's a comment."""
+        cases: tuple[tuple[str, Sequence[PermissionRule[object]], str], ...] = (
             ('echo a\\ #; gi{t,} push', [PermissionRule('ask', command='git push')], 'ask'),
             ('echo a\\ #$(x)', [PermissionRule('deny', command='rm -rf')], 'ask'),
             ('echo a\\ #$(r\\m -rf x)', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('true a\\ #; rm -rf x', [PermissionRule('deny', command='rm -rf')], 'deny'),
             ('echo a #$(x)', [PermissionRule('deny', command='rm -rf')], 'allow'),
             ("echo hi # don't", [PermissionRule('deny', command='rm -rf')], 'allow'),
-        ],
-    )
-    async def test_a_hash_after_an_escaped_space_is_no_comment(
-        self, command: str, rules: list[PermissionRule], verdict: str
-    ) -> None:
-        """The shell reads `a\\ #` as one word, so what follows it runs and is checked; after a real space it's a comment."""
-        assert await _verdict(command, rules, 'full') == verdict
+        )
+        for command, rules, verdict in cases:
+            assert await _verdict(command, rules, 'full') == verdict, (command, rules)
 
     @pytest.mark.parametrize(
         ('rule', 'command', 'verdict'),
@@ -1812,9 +1800,9 @@ class TestPermissionRules:
 
         assert result.output == 'A permission rule denied this tool call, so it did not run. Do not retry it.'
 
-    @pytest.mark.parametrize(
-        ('rule', 'mode', 'call', 'expected'),
-        [
+    async def test_ask_and_deny_rules_match_unknown_and_path_arguments(self) -> None:
+        """An ask or deny rule never misses a call for a misspelled name or a value validation turned into a non-string."""
+        cases: tuple[tuple[PermissionRule[None], PermissionMode, tuple[str, Mapping[str, object]], str], ...] = (
             # An argument the tool doesn't take, such as a misspelled name, matches for ask and deny rules naming it.
             (PermissionRule('deny', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'deny'),
             (PermissionRule('ask', tools=['save'], args={'pth': 'secrets/*'}), 'full', _SAVE_NOTES, 'ask'),
@@ -1875,12 +1863,7 @@ class TestPermissionRules:
             (PermissionRule('deny', tools=['fetch'], args={'url': '*public*'}), 'full', _FETCH_INTERNAL, 'ran'),
             (PermissionRule('allow', tools=['save'], args={'dest': 'notes/*'}), 'read-only', _SAVE_NOTES, 'ask'),
             (PermissionRule('allow', tools=['save'], args={'env': 'dev*'}), 'read-only', _SAVE_NOTES, 'ask'),
-        ],
-    )
-    async def test_ask_and_deny_rules_match_unknown_and_path_arguments(
-        self, rule: PermissionRule, mode: PermissionMode, call: tuple[str, dict[str, object]], expected: str
-    ) -> None:
-        """An ask or deny rule never misses a call for a misspelled name or a value validation turned into a non-string."""
+        )
 
         def save(
             path: str,
@@ -1911,11 +1894,10 @@ class TestPermissionRules:
         )
         loose = Tool.from_schema(tag, 'loose', None, {'type': 'object', 'properties': {'opt': {'type': 'string'}}})
         tools = [Tool(save, tool_kind=WRITE_FILE_KIND), Tool(read), Tool(tag), Tool(fetch), raw, loose]
-        agent = _rules_agent(_calls(call), [rule], mode, *tools)
-
-        output = (await agent.run('go')).output
-
-        assert _outcome(output) == expected
+        for rule, mode, call, expected in cases:
+            agent = _rules_agent(_calls(call), [rule], mode, *tools)
+            output = (await agent.run('go')).output
+            assert _outcome(output) == expected, (rule, mode, call)
 
     async def test_allow_rule_overrides_the_mode_and_ask_rule_names_the_written_path(self, tmp_path: Path) -> None:
         rules = [
