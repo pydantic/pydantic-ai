@@ -902,7 +902,9 @@ async def test_the_scoped_search_joins_the_current_conversation_outside_the_repo
     repo = _init_repo(tmp_path / 'repo')
     await _save(store, steps, 'here', repo)
     # A step run for the current conversation, with no saved catalog entry, so it falls outside `scope()`.
-    await _record_step_run(steps, run_id='run-current', conversation_id='current', messages=_exchange('garnet-now', 'ok'))
+    await _record_step_run(
+        steps, run_id='run-current', conversation_id='current', messages=_exchange('garnet-now', 'ok')
+    )
     index = search_index(steps)
     assert index is not None
 
