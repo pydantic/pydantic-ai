@@ -676,13 +676,9 @@ async def test_falls_back_to_saved_sessions_for_missing_or_incomplete_snapshots_
     }
     assert await source.run_history(run_id='session:unauthorized') == []
 
-    # Simulate a conversation deleted between `listing()` and `saved()`.
-    original_saved = catalog.saved
-
+    # Simulate a conversation deleted between `listing()` and `saved()`; only `conv-imported` is read below.
     async def vanished(conversation_id: str) -> SavedConversation:
-        if conversation_id == 'conv-imported':
-            raise LookupError(conversation_id)
-        return await original_saved(conversation_id)
+        raise LookupError(conversation_id)
 
     monkeypatch.setattr(catalog, 'saved', vanished)
     fresh_source = RepoHistorySource(
