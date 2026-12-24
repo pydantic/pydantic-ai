@@ -312,6 +312,7 @@ def _clock_agent(api_key: str, capture: RequestCapture) -> Agent[None, ClockRead
     model = OpenAIResponsesModel('gpt-6.3-astra', provider=provider)
     agent = Agent(model, output_type=ClockReading, model_settings=DEADLINE | {'openai_store': False})
 
+    # Without a function tool, `tool_choice='none'` is sent as `'required'`, which leaves the clock callable.
     @agent.tool_plain
     def get_weather(city: str) -> str:  # pragma: no cover
         return f'Sunny and 21C in {city}.'
@@ -323,7 +324,10 @@ def _clock_agent(api_key: str, capture: RequestCapture) -> Agent[None, ClockRead
 async def test_persistent_reasoning_restricted_tool_choice(
     allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
 ):
-    """With the clock left out of `tool_choice`, the turn answers from the time in a `current_time_reminder`."""
+    """With the clock left out of `tool_choice`, the turn answers from the time in a `current_time_reminder`.
+
+    `'none'` with a function tool and only tool output forces `final_result`, so the clock can't be called.
+    """
     result = await _clock_agent(openai_api_key, request_capture).run(
         'Check the clock, then report the current UTC time.', model_settings={'tool_choice': 'none'}
     )
