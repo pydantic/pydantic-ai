@@ -6394,6 +6394,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.name"
       ]
     },
+    "DeferredToolRequestsEvent": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::<module>"
+      ]
+    },
     "DeferredToolRequestsEvent.event_kind": {
       "engines": [
         "temporal"
