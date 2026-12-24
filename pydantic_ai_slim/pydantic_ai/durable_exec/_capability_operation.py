@@ -767,10 +767,18 @@ def _accepts_model_request_context_return(annotation: object, seen_aliases: froz
     type parameter) admits it: only a return type that provably excludes the context is rejected.
     """
     annotation = unwrap_annotated(annotation)
-    if annotation is Any or annotation is object or annotation is ModelRequestContext:
+    if annotation is Any or annotation is object:
         return True
     if isinstance(annotation, (str, ForwardRef, TypeVar)):
         return True
+    if typing_objects.is_newtype(annotation):
+        return _accepts_model_request_context_return(cast(object, annotation.__supertype__), seen_aliases)
+    if isinstance(annotation, type):
+        # A protocol's structural members can't be checked against the context, so it admits it, like
+        # the other annotations this function cannot decide.
+        return issubclass(annotation, ModelRequestContext) or (
+            getattr(cast(object, annotation), '_is_protocol', False) is True
+        )
     alias = get_origin(annotation) or annotation
     if typing_objects.is_typealiastype(alias):
         if id(alias) in seen_aliases:

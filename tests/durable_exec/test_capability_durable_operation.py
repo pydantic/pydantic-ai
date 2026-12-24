@@ -21,7 +21,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, NewType, Optional, Protocol, TypeVar, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -1188,6 +1188,48 @@ class TypeAliasContextReturningCustomModelRequestOperation(CustomModelRequestOpe
     async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, ctx: RunContext[Any], request: ModelRequestContext
     ) -> OptionalModelRequestContextAlias:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class MyRequestContext(ModelRequestContext):
+    """A subclass of `ModelRequestContext` used as a declared return annotation."""
+
+
+ContextNewType = NewType('ContextNewType', ModelRequestContext)
+
+
+class RequestContextLike(Protocol):
+    """A protocol the request context satisfies structurally."""
+
+    messages: list[ModelMessage]
+
+
+class SubclassContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a `ModelRequestContext` subclass."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> MyRequestContext:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request  # pyright: ignore[reportReturnType]
+
+
+class NewTypeContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a `NewType` of `ModelRequestContext`."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> ContextNewType:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request  # pyright: ignore[reportReturnType]
+
+
+class ProtocolContextReturningCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation annotated as returning a protocol the request context satisfies."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, ctx: RunContext[Any], request: ModelRequestContext
+    ) -> RequestContextLike:
         request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
         return request
 
@@ -3160,6 +3202,9 @@ async def test_decorated_model_request_hook_sees_the_model_before_capabilities_w
         ForwardRefAliasContextReturningCustomModelRequestOperation,
         GenericMaybeContextReturningCustomModelRequestOperation,
         TypeAliasContextReturningCustomModelRequestOperation,
+        SubclassContextReturningCustomModelRequestOperation,
+        NewTypeContextReturningCustomModelRequestOperation,
+        ProtocolContextReturningCustomModelRequestOperation,
     ],
 )
 async def test_custom_model_request_operation_round_trips_request_only_projection(
@@ -3207,9 +3252,11 @@ async def test_custom_model_request_operation_round_trips_request_only_projectio
         ),
         pytest.param(
             GenericDictReturningCustomModelRequestOperation,
-            snapshot(
-                "Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its return is annotated as tests.durable_exec.test_capability_durable_operation.NamedContextAlias[int]. Return the request context, modified in place or copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return another value, take the fields the operation needs, such as `messages`, instead of the whole `ModelRequestContext`."
-            ),
+            f"Durable operation 'rewrite_request' takes a `ModelRequestContext`, so it must return one, but its "
+            f'return is annotated as {NamedContextAlias[int]!r}. Return the request context, modified in place or '
+            'copied with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return '
+            'another value, take the fields the operation needs, such as `messages`, instead of the whole '
+            '`ModelRequestContext`.',
         ),
         pytest.param(
             ModelResponseReturningCustomModelRequestOperation,
