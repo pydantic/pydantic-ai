@@ -578,6 +578,9 @@ class TestCapabilityLoadsAcrossCompaction:
         Only the load is marked as a client's would be, as which capabilities only application code can load is
         unknown outside a run. The reveal is the model's own, so a later run that doesn't define its tool tells the
         model the tool was removed, as it does for the history before the compaction.
+
+        The later run starts with a prompt of its own: resumed without one, the records would merge into the request it
+        sends, which then counts as this run's, whose reveals aren't ones an earlier run gave the model.
         """
         next_prompt = ModelRequest(parts=[UserPromptPart('And in Oslo?')])
         history: list[ModelMessage] = [*await _first_turn_history(), next_prompt]
@@ -594,7 +597,9 @@ class TestCapabilityLoadsAcrossCompaction:
             seen.append(messages)
             return ModelResponse(parts=[TextPart('No forecast.')])
 
-        await _agent(FunctionModel(answer)).run(message_history=history)
+        await _agent(FunctionModel(answer)).run(
+            'Thanks', message_history=[*history, ModelResponse(parts=[TextPart('Checking Oslo.')])]
+        )
 
         # The removal of the other tools the model had, like `load_capability`, may share the note.
         removal = TOOL_REMOVAL_ANNOUNCEMENT.format(names='')
