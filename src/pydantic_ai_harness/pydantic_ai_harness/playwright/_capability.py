@@ -180,11 +180,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     interception checks redirect hops and worker HTTP requests the route guard
     misses.
 
-    When a function is supplied, it is resolved lazily on the first browser tool
-    call of a run and frozen for that run (`navigation_timeout_ms` bounds an
-    async call; make the function async if it performs I/O). Returning `None` or
-    a non-list/sequence of strings fails closed with `UserError`; return `[]` to
-    block every domain.
+    Also accepts a sync/async `(ctx: RunContext) -> list[str]` resolved lazily once
+    per run (bounded by `navigation_timeout_ms`; `[]` denies all, invalid returns
+    raise `UserError`).
 
     For anything this does not express -- a denylist, apex-only matching, locking
     down every request type, a rule of your own -- pass an `EgressPolicy` as
@@ -199,10 +197,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     override `refuse` for a decision the fields do not cover. Absent from
     `from_spec`, since a policy can carry arbitrary code.
 
-    When a function is supplied, it is resolved lazily on the first browser tool
-    call of a run and frozen for that run (`navigation_timeout_ms` bounds an
-    async call; make the function async if it performs I/O). Returning `None` or
-    anything other than an `EgressPolicy` fails closed with `UserError`.
+    Also accepts a sync/async `(ctx: RunContext) -> EgressPolicy` resolved lazily
+    once per run (bounded by `navigation_timeout_ms`; invalid returns raise
+    `UserError`).
     """
 
     block_private_addresses: bool = True
@@ -267,12 +264,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     session material equivalent to the account: keep it out of source control
     and out of logs, and discard it when the session expires.
 
-    When a sync or async function of the run context is supplied, it is resolved
-    lazily on the first browser tool call of a run and frozen for that run
-    (`navigation_timeout_ms` bounds an async call; make the function async if it
-    performs I/O). Returning `None` launches the context with no saved cookies or
-    storage; returning anything other than a `dict` or `None` fails closed with
-    `UserError`.
+    Also accepts a sync/async `(ctx: RunContext) -> StorageState | None` resolved
+    lazily once per run (bounded by `navigation_timeout_ms`; `None` skips saved
+    state, any other non-`dict` raises `UserError`).
 
     An object rather than a path so the capability never assumes a filesystem it
     can read: agents often run where the local disk is neither durable nor
