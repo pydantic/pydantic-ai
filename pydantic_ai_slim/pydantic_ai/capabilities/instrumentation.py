@@ -47,7 +47,7 @@ from pydantic_ai._instrumentation import (
     serialize_any,
     tool_result_otel_value,
     track_top_level_conversation,
-    unowned_state_capability_ids,
+    unowned_part_capability_ids,
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
@@ -458,7 +458,7 @@ class Instrumentation(AbstractCapability[Any]):
                 else None
             ),
         )
-        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_state_capability_ids(
+        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids) | unowned_part_capability_ids(
             message_history,
             ctx.capabilities,
             include_content=settings.include_content,

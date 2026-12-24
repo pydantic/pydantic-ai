@@ -53,6 +53,8 @@ from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DataCapabilityPart,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionDeltaPart,
@@ -71,8 +73,10 @@ from pydantic_ai.messages import (
     SpeechPart,
     StatePart,
     ToolAvailabilityDeltaPart,
+    ToolResultSource,
     ToolSearchCallPart,
     ToolSearchReturnPart,
+    UserSource,
 )
 from pydantic_ai.models import Model, ModelProfile, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -3258,11 +3262,14 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
         [
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris, then Oslo?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request'}]},
             ],
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris, then Oslo?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3275,11 +3282,14 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_0', 'name': 'get_weather', 'result': 'Paris: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.', 'scope': 'request'}]},
             ],
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris, then Oslo?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3292,7 +3302,10 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_0', 'name': 'get_weather', 'result': 'Paris: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 2.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3305,7 +3318,7 @@ async def test_later_request_spans_mark_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather', 'result': 'Oslo: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.', 'scope': 'request'}]},
             ],
         ]
     )
@@ -3320,13 +3333,13 @@ async def test_answered_request_scoped_prompt_marker_without_content(capfire: Ca
     assert _chat_span_input_messages(capfire)[-1] == snapshot(
         [
             {'role': 'user', 'parts': [{'type': 'text'}]},
-            {'role': 'system', 'parts': [{'type': 'text', 'visible': False}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'scope': 'request', 'visible': False}]},
             {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': 'call_0', 'name': 'get_weather'}]},
             {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'call_0', 'name': 'get_weather'}]},
-            {'role': 'system', 'parts': [{'type': 'text', 'visible': False}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'scope': 'request', 'visible': False}]},
             {'role': 'assistant', 'parts': [{'type': 'tool_call', 'id': 'call_1', 'name': 'get_weather'}]},
             {'role': 'user', 'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather'}]},
-            {'role': 'system', 'parts': [{'type': 'text'}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'scope': 'request'}]},
         ]
     )
 
@@ -3360,7 +3373,7 @@ async def test_answered_request_scoped_prompts_are_absent_from_later_spans(capfi
                 'role': 'user',
                 'parts': [{'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather', 'result': 'Oslo: 18C'}],
             },
-            {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.'}]},
+            {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 3.', 'scope': 'request'}]},
         ]
     )
 
@@ -3391,7 +3404,10 @@ async def test_instrumented_model_marks_answered_request_scoped_prompts(capfire:
         [
             [
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Weather in Paris?'}]},
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'visible': False}]},
+                {
+                    'role': 'system',
+                    'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request', 'visible': False}],
+                },
                 {
                     'role': 'assistant',
                     'parts': [
@@ -3404,7 +3420,7 @@ async def test_instrumented_model_marks_answered_request_scoped_prompts(capfire:
                         {'type': 'tool_call_response', 'id': 'call_1', 'name': 'get_weather', 'result': 'Paris: 18C'}
                     ],
                 },
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 2.', 'scope': 'request'}]},
             ]
         ]
     )
@@ -3435,12 +3451,15 @@ async def test_messages_to_otel_messages_override_applies_to_marked_spans(capfir
         for messages in _chat_span_input_messages(capfire)
     ] == snapshot(
         [
-            [{'type': 'text', 'content': 'REMINDER 1.'}],
-            [{'type': 'text', 'content': 'REMINDER 1.', 'visible': False}, {'type': 'text', 'content': 'REMINDER 2.'}],
+            [{'type': 'text', 'content': 'REMINDER 1.', 'scope': 'request'}],
             [
-                {'type': 'text', 'content': 'REMINDER 1.', 'visible': False},
-                {'type': 'text', 'content': 'REMINDER 2.', 'visible': False},
-                {'type': 'text', 'content': 'REMINDER 3.'},
+                {'type': 'text', 'content': 'REMINDER 1.', 'scope': 'request', 'visible': False},
+                {'type': 'text', 'content': 'REMINDER 2.', 'scope': 'request'},
+            ],
+            [
+                {'type': 'text', 'content': 'REMINDER 1.', 'scope': 'request', 'visible': False},
+                {'type': 'text', 'content': 'REMINDER 2.', 'scope': 'request', 'visible': False},
+                {'type': 'text', 'content': 'REMINDER 3.', 'scope': 'request'},
             ],
         ]
     )
@@ -3476,7 +3495,7 @@ async def test_answered_request_scoped_prompt_left_unmarked_when_an_override_res
     assert _chat_span_input_messages(capfire) == snapshot(
         [
             [
-                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.'}]},
+                {'role': 'system', 'parts': [{'type': 'text', 'content': 'Reminder 1.', 'scope': 'request'}]},
                 {'role': 'assistant', 'parts': [{'type': 'text', 'content': 'Sunny.'}]},
             ]
         ]
@@ -3821,3 +3840,185 @@ async def test_instrumented_model_excludes_message_history(capfire: CaptureLogfi
     assert attrs['gen_ai.input.messages'] == snapshot(
         [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
     )
+
+
+@dataclass(kw_only=True)
+class _ReportPart(DataCapabilityPart[str], namespace='test_instrumented', name='report', tag='report'):
+    """A report a capability records as data, such as a sub-agent's."""
+
+
+@dataclass(kw_only=True)
+class _AttachmentPart(DataCapabilityPart, namespace='test_instrumented', name='attachment', tag='attachment'):
+    """Data with files in it, which render as OTel parts of their own."""
+
+
+@dataclass
+class _Researcher(AbstractCapability[Any]):
+    """A capability the run has, so the parts recorded under its id keep it."""
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+def test_otel_parts_record_their_provenance(include_content: bool):
+    """Each part records where it came from, so a reader of `pydantic_ai.all_messages` can rebuild it as it was stored.
+
+    The keys are ids, names and flags, so they're recorded without content too, except a state key, which can be a
+    path. Unit test because it checks each part's OTel rendering, which no provider request carries.
+    """
+    settings = InstrumentationSettings(include_content=include_content)
+
+    def text(content: str) -> dict[str, Any]:
+        return {'type': 'text', 'content': content} if include_content else {'type': 'text'}
+
+    assert SystemPromptPart('Be brief.').otel_message_parts(settings) == [text('Be brief.')]
+    assert SystemPromptPart('3 requests left.', scope='request').otel_message_parts(settings) == [
+        {**text('3 requests left.'), 'scope': 'request'}
+    ]
+    assert SystemPromptPart('Catalog v1.', context_id='system_prompt:catalog').otel_message_parts(settings) == [
+        {**text('Catalog v1.'), 'context_id': 'system_prompt:catalog'}
+    ]
+
+    report = _ReportPart(content='Done.', source=ModelSource('research agent'), capability_id='research')
+    assert report.otel_message_parts(settings) == [
+        {
+            **text('Done.'),
+            'capability_kind': 'test_instrumented.report',
+            'capability_id': 'research',
+            'source_kind': 'model',
+            'source_authority': 'none',
+            'source_author': 'research agent',
+        }
+    ]
+    imported = _ReportPart(content='Reminder.', source=ImportedSource('Claude Code'))
+    assert imported.otel_message_parts(settings) == [
+        {
+            **text('Reminder.'),
+            'capability_kind': 'test_instrumented.report',
+            'source_kind': 'imported',
+            'source_authority': 'none',
+            'source_author': 'Claude Code',
+        }
+    ]
+    fetched = _ReportPart(content='Page.', source=ToolResultSource(tool_name='fetch'))
+    assert fetched.otel_message_parts(settings) == [
+        {
+            **text('Page.'),
+            'capability_kind': 'test_instrumented.report',
+            'source_kind': 'tool-result',
+            'source_authority': 'none',
+        }
+    ]
+    # A file isn't a text part, so it carries no provenance of its own: the text parts beside it do.
+    attachment = _AttachmentPart(
+        content=['The chart:', ImageUrl('https://example.com/chart.png')], source=ToolResultSource(tool_name='plot')
+    )
+    text_part, file_part = attachment.otel_message_parts(settings)
+    assert text_part == {
+        **text('The chart:'),
+        'capability_kind': 'test_instrumented.attachment',
+        'source_kind': 'tool-result',
+        'source_authority': 'none',
+    }
+    assert file_part['type'] != 'text' and 'capability_kind' not in file_part
+
+    state = StatePart(key='cart', content='2 items', source=UserSource(), capability_id='shop', on_change='rewrite')
+    withdrawal = StatePart(key='cart', content='', source=UserSource(), withdrawn=True)
+    key = {'state_key': 'cart'} if include_content else {}
+    assert [*state.otel_message_parts(settings), *withdrawal.otel_message_parts(settings)] == [
+        {
+            **text('2 items'),
+            'capability_kind': 'pydantic_ai.state',
+            'state_statement': 'baseline',
+            'state_on_change': 'rewrite',
+            'state_withdrawn': False,
+            'record_id': state.record_id,
+            'capability_id': 'shop',
+            **key,
+        },
+        {
+            **text(''),
+            'capability_kind': 'pydantic_ai.state',
+            'state_statement': 'withdrawal',
+            'state_on_change': 'append',
+            'state_withdrawn': True,
+            'record_id': withdrawal.record_id,
+            **key,
+        },
+    ]
+
+    truncation = CompactionPart(
+        '3 messages were left out.', kind='truncation', metadata={'summarized': True, 'note': 'SECRET-metadata'}
+    )
+    assert truncation.otel_message_parts(settings) == [
+        {
+            **text('3 messages were left out.'),
+            'compaction_kind': 'truncation',
+            'compaction_has_provider_data': False,
+            'compaction_metadata_keys': ['summarized', 'note'],
+        }
+    ]
+    assert 'SECRET-metadata' not in repr(truncation.otel_message_parts(settings))
+    native = CompactionPart('Summary.', id='c1', provider_name='anthropic')
+    assert native.otel_message_parts(settings) == [
+        {
+            **text('Summary.'),
+            'compaction_kind': 'summary',
+            'compaction_provider_name': 'anthropic',
+            'compaction_has_provider_data': True,
+        }
+    ]
+
+
+async def test_run_span_withholds_the_id_of_a_data_part_from_a_capability_the_run_lacks(capfire: CaptureLogfire):
+    """A data part in history from a capability the run doesn't have is recorded with its id masked, as state is.
+
+    Nothing says whether that id was derived from an MCP server's URL. An id of a capability the run has is kept, and
+    the part's source is recorded either way. Unit test because it checks the run span, which no provider request
+    carries.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Research both.'),
+                _ReportPart(content='First.', source=ModelSource('research agent'), capability_id='docs.example'),
+                _ReportPart(content='Second.', source=ModelSource('research agent'), capability_id='research'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    settings = InstrumentationSettings(include_content=False)
+    agent = Agent(TestModel(), capabilities=[_Researcher(id='research'), Instrumentation(settings=settings)])
+
+    await agent.run('Summarize.', message_history=history)
+
+    [run] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        if 'pydantic_ai.all_messages' in span['attributes']
+    ]
+    reports = [
+        part
+        for message in run['attributes']['pydantic_ai.all_messages']
+        for part in message['parts']
+        if part.get('capability_kind') == 'test_instrumented.report'
+    ]
+    assert reports == snapshot(
+        [
+            {
+                'type': 'text',
+                'capability_kind': 'test_instrumented.report',
+                'source_kind': 'model',
+                'source_authority': 'none',
+                'capability_id': '[REDACTED]',
+                'source_author': 'research agent',
+            },
+            {
+                'type': 'text',
+                'capability_kind': 'test_instrumented.report',
+                'source_kind': 'model',
+                'source_authority': 'none',
+                'capability_id': 'research',
+                'source_author': 'research agent',
+            },
+        ]
+    )
+    assert 'docs.example' not in str(run['attributes'])

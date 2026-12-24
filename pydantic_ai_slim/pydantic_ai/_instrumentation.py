@@ -1220,23 +1220,23 @@ def mcp_telemetry_history_ids(messages: Iterable[ModelMessage], known_ids: froze
     return frozenset(ids)
 
 
-def unowned_state_capability_ids(
+def unowned_part_capability_ids(
     messages: Iterable[ModelMessage],
     owned_ids: Iterable[str],
     *,
     include_content: bool,
     content_ids: Iterable[str] = (),
 ) -> frozenset[str]:
-    """The `capability_id`s of `StatePart`s in `messages` a trace withholds.
+    """The `capability_id`s of `StatePart`s and `DataCapabilityPart`s in `messages` a trace withholds.
 
-    A statement stays in history after the capability that made it is gone, and so does its id, which may be
-    URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says whether it
-    is, so the trace withholds an id no capability in `owned_ids` produced, as `withhold_unowned_toolset_ids` does for
-    toolset instruction ids. Framework ids starting with `:` or `<` can include a class name or a state key. As with
+    A statement or data part stays in history after the capability that made it is gone, and so does its id, which
+    may be URL-derived, as an `MCP` capability takes its server's hostname. With the capability gone, nothing says
+    whether it is, so the trace withholds an id no capability in `owned_ids` produced, as
+    `withhold_unowned_toolset_ids` does for toolset instruction ids. Framework ids starting with `:` or `<` can include a class name or a state key. As with
     `recorded_capability_ids`, the trace keeps them only with `include_content`. The same goes for an owned id in
     `content_ids`, which a capability derived from content.
     """
-    from pydantic_ai.messages import ModelRequest, StatePart
+    from pydantic_ai.messages import DataCapabilityPart, ModelRequest, StatePart
 
     owned, content = set(owned_ids), set(content_ids)
 
@@ -1250,7 +1250,9 @@ def unowned_state_capability_ids(
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, StatePart) and part.capability_id is not None and withheld(part.capability_id)
+        if isinstance(part, StatePart | DataCapabilityPart)
+        and part.capability_id is not None
+        and withheld(part.capability_id)
     )
 
 

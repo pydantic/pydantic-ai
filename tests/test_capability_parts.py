@@ -2477,7 +2477,15 @@ def test_otel_role_and_parts() -> None:
     assert _otel_message_role(_lowered_budget(3), version=6) == 'user'
     assert nudge().otel_message_parts(settings) == [{'type': 'text', 'content': 'Be brief.'}]
     page = FetchedPagePart(content=['Page text'], source=OperatorSource(), url='https://example.com')
-    assert page.otel_message_parts(settings) == [{'type': 'text', 'content': 'Page text'}]
+    assert page.otel_message_parts(settings) == [
+        {
+            'type': 'text',
+            'content': 'Page text',
+            'capability_kind': page.kind,
+            'source_kind': 'operator',
+            'source_authority': 'operator',
+        }
+    ]
 
 
 @dataclass

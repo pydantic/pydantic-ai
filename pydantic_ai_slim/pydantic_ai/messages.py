@@ -267,9 +267,53 @@ class SystemPromptPart:
         return OperatorSource()
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
-        return [_otel_messages.text_part(self.content, include_content=settings.include_content)]
+        part = _provenance_text_part(self.content, include_content=settings.include_content)
+        if self.scope == 'request':
+            part['scope'] = 'request'
+        if self.context_id is not None:
+            part['context_id'] = self.context_id
+        return [part]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
+    """An OTel text part with where the part it records came from, which the GenAI spec doesn't define.
+
+    `pydantic_ai.all_messages` records these keys so a reader of a trace can rebuild a part as the run stored it, such
+    as a statement of state, a data capability part or a compaction summary, rather than as the user's own words.
+    They're ids, names and flags, so they're recorded whatever `include_content` says, except `state_key`, which can be
+    a path. A key that would only repeat the default, such as `scope='conversation'`, is left out. They're declared here
+    rather than in `_otel_messages`, which keeps to the spec.
+    """
+
+    scope: Literal['request']
+    """Set on a request-scoped system prompt: see `SystemPromptPart.scope`."""
+    context_id: str
+    """A system prompt's `context_id`: a later prompt with the same one replaces it."""
+    state_key: str
+    """A statement's `StatePart.key`, recorded only with `include_content`."""
+    state_on_change: Literal['append', 'rewrite']
+    state_withdrawn: bool
+    record_id: str
+    """A statement's `CapabilityPart.record_id`, which tells a redacted copy from the statement it copies."""
+    source_kind: str
+    """The `source_kind` of a data capability part's source."""
+    source_authority: Authority
+    source_author: str
+    """The `author` of a `ModelSource` or the `harness` of an `ImportedSource`."""
+    compaction_kind: CompactionKind
+    """A compaction part's `kind`, which also marks the part as one."""
+    compaction_provider_name: str
+    compaction_has_provider_data: bool
+    """Whether a compaction part has a `provider_name`, `id` or `provider_details`."""
+    compaction_metadata_keys: list[str]
+    """The keys of a compaction part's `metadata`, never their values, which can be the application's data."""
+
+
+def _provenance_text_part(content: str, *, include_content: bool) -> _ProvenanceTextPart:
+    """A text part to record provenance on, with its `content` only when content is included."""
+    return _ProvenanceTextPart(type='text', content=content) if include_content else _ProvenanceTextPart(type='text')
 
 
 _MULTI_MODAL_CONTENT_IDENTIFIER_SHAPE: Final = re.compile(r'[0-9a-f]{6}')
@@ -4890,12 +4934,18 @@ class CompactionPart:
         return bool(self.content)
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
-        """The OTel message parts of a request-side summary: its text."""
+        """The OTel message parts of a request-side summary: its text, marked as a compaction part."""
         if not self.content:
             return []
-        part = _otel_messages.TextPart(type='text')
-        if settings.include_content:
-            part['content'] = self.content
+        part = _provenance_text_part(self.content, include_content=settings.include_content)
+        part['compaction_kind'] = self.kind
+        if self.provider_name is not None:
+            part['compaction_provider_name'] = self.provider_name
+        part['compaction_has_provider_data'] = (
+            self.provider_name is not None or self.id is not None or self.provider_details is not None
+        )
+        if self.metadata:
+            part['compaction_metadata_keys'] = list(self.metadata)
         return [part]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
@@ -6511,6 +6561,30 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
     def model_content(self) -> str | StructuredContent | Sequence[UserContent]:
         return self.content
 
+    def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
+        """The OTel message parts of the content, with each text part marked with the part's kind and source."""
+        return [
+            self._otel_provenance_part(part) if part['type'] == 'text' else part
+            for part in super().otel_message_parts(settings)
+        ]
+
+    def _otel_provenance_part(self, part: _otel_messages.TextPart) -> _ProvenanceTextPart:
+        marked = _ProvenanceTextPart(
+            type='text',
+            capability_kind=self.kind,
+            source_kind=self.source.source_kind,
+            source_authority=self.source.authority,
+        )
+        if 'content' in part:
+            marked['content'] = part['content']
+        if self.capability_id is not None:
+            marked['capability_id'] = self.capability_id
+        if isinstance(source := self.source, ModelSource):
+            marked['source_author'] = source.author
+        elif isinstance(source, ImportedSource):
+            marked['source_author'] = source.harness
+        return marked
+
     def frame_overhead(self) -> int:
         """The number of characters the frame around this part's content adds when it reaches the model.
 
@@ -7019,9 +7093,15 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         return default_change(previous, self.content)
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
-        part = _otel_messages.text_part(self.text or '', include_content=settings.include_content)
+        part = _provenance_text_part(self.text or '', include_content=settings.include_content)
         part['capability_kind'] = self.kind
         part['state_statement'] = self.statement_type
+        part['state_on_change'] = self.on_change
+        part['state_withdrawn'] = self.withdrawn
+        part['record_id'] = self.record_id
+        if settings.include_content:
+            # A key can be a path, such as a workspace file's, which is content.
+            part['state_key'] = self.key
         if self.capability_id is not None:
             part['capability_id'] = self.capability_id
         return [part]
