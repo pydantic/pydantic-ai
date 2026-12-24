@@ -8536,9 +8536,7 @@ async def test_closing_an_agent_stream_iterator_closes_its_event_pull(
                         items = getattr(stream, method)(debounce_by=None)
                         await anext(items)
                         await items.aclose()
-                assert {reader, 'AgentStream._pull_shared'} <= {
-                    agen.ag_code.co_qualname for agen in started
-                }
+                assert {reader, 'AgentStream._pull_shared'} <= {agen.ag_code.co_qualname for agen in started}
                 assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
                 break
 
