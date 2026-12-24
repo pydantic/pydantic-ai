@@ -13,8 +13,9 @@ The search capabilities ([Exa Search](exa-search.md), [You.com](youdotcom.md),
 [Keenable Search](keenable-search.md) and [Firecrawl Search](firecrawl-search.md))
 each return a [`ToolReturn`][pydantic_ai.messages.ToolReturn] whose
 `metadata['sources']` is a list of `{'url': ..., 'title': ...}` records, with
-`title` being `None` when the source has none. A user-defined tool returns
-sources in that same shape:
+absolute `http`/`https` URLs and `title` being `None` when the source has none.
+A user-defined tool returns sources in that same shape. The example uses an
+OpenAI model, so set `OPENAI_API_KEY`:
 
 ```python
 from pydantic_ai import Agent, ToolReturn
@@ -48,8 +49,9 @@ for message in result.all_messages():
 The loop reads [`ToolReturnPart.metadata`][pydantic_ai.messages.ToolReturnPart]'s
 `'sources'`, so it renders sources from your tools and from the search
 capabilities alike, for tools the model calls directly. Under
-[Code Mode](code-mode.md), a tool called from `run_code` returns its result
-nested in that call's `metadata['tool_returns']`, which this loop does not read.
+[Code Mode](code-mode.md) or [IPython Code Mode](ipython-code-mode.md), a tool
+called from `run_code` returns its result nested in that call's
+`metadata['tool_returns']`, which this loop does not read.
 
 A [`ToolReturn`][pydantic_ai.messages.ToolReturn]'s `metadata` is never sent to
 the model, so put any source text or URLs you want the model to cite in its

@@ -2463,7 +2463,12 @@ async def model_logic(  # noqa: C901
                 )
             ]
         )
-    elif isinstance(m, ToolReturnPart) and m.tool_name == 'search_docs':
+    elif (
+        isinstance(m, ToolReturnPart)
+        and m.tool_name == 'search_docs'
+        and isinstance(m.metadata, dict)
+        and 'sources' in m.metadata
+    ):
         return ModelResponse(parts=[TextPart('Returns are accepted within 30 days of purchase.')])
     elif isinstance(m, ToolReturnPart) and m.tool_name == 'calculate_answer':
         return ModelResponse(
