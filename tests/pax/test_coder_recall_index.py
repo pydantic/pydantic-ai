@@ -760,7 +760,7 @@ async def test_an_empty_scope_stays_scoped_and_never_searches_every_conversation
 async def test_a_cancelled_scoped_warm_up_leaves_the_scope_unready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cancelling the build mid-warm-up leaves the scope unready, so recall keeps scanning until a later build warms it."""
+    """Cancelling the build mid-warm-up leaves the scope unready: recall scans until a later build warms it."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
     catalog = _StoreCatalog(store)
@@ -797,8 +797,6 @@ async def test_a_failing_scoped_warm_up_does_not_hold_up_the_full_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A scoped warm-up that keeps failing leaves its scope unready, and the full build still runs.
-
-    Not a VCR test: indexing local SQLite state makes no model request.
     """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = _indexed_steps(store)
@@ -830,8 +828,6 @@ async def test_a_failed_scoped_warm_up_is_retried_and_then_warms_the_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A scoped warm-up that fails leaves the scope unready; while another process builds, the retry warms it.
-
-    Not a VCR test: indexing local SQLite state makes no model request.
     """
     import fcntl
 
