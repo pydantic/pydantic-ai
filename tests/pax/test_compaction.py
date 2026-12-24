@@ -993,7 +993,10 @@ async def test_in_context_compaction_writes_the_summary_with_the_conversations_m
 
 
 def test_in_context_compaction_stays_when_the_summarization_model_is_dropped() -> None:
-    """It doesn't use `summarization_model`, so a `claude-agent:` one that couldn't be built leaves it in the chain."""
+    """It doesn't use `summarization_model`, so a `claude-agent:` one that couldn't be built leaves it in the chain.
+
+    Not a VCR test: it checks which strategies the chain is built from, before any model request.
+    """
     built = build_chain(CompactionSettings(in_context=True, native=False), drop_summarizer=True)
     assert [type(strategy) for strategy in built.fallback_chain] == [InContextCompaction, SlidingWindowCompaction]
 
@@ -1488,6 +1491,7 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
 
 @pytest.mark.parametrize('strategy', ['sliding_window', 'reset'])
 def test_the_in_context_row_says_it_applies_only_to_summarization(strategy: str) -> None:
+    """Not a VCR test: the settings menu row is built from saved settings, with no model request."""
     host = PluginHost[None](name='compaction', console=Console(file=io.StringIO()), settings={'strategy': strategy})
     [row] = [row for row in CompactionSource(host).rows() if row.key == 'in_context']
     assert row.description.endswith('Inactive: it applies only to the summarization strategy.')
