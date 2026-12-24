@@ -101,6 +101,7 @@ from pydantic_ai_harness._usage import run_with_count_tokens_fallback
 from pydantic_ai_harness.deny_unanswered._capability import find_deny_unanswered
 from pydantic_ai_harness.permissions._capability import (
     CarriedLayer,
+    approved_by,
     carried_layers,
     carrying_managed_layer,
     inherited_managed_permissions,
@@ -445,6 +446,9 @@ CONTROL_TOOL_NAMES = frozenset(
 """The tools `SubAgents(task_control=...)` adds next to the delegate tool."""
 CREATE_AGENT_TOOL_NAME = 'create_agent'
 
+LIST_REPOSITORY_AGENTS_TOOL_NAME = 'list_repository_agents'
+"""The tool that lists the disk sub-agents defined at `'none'` authority."""
+
 
 @dataclass(kw_only=True, frozen=True)
 class DelegationWorkspaceRequest:
@@ -647,6 +651,87 @@ class UserSubAgent(SubAgent[AgentDepsT]):
     """A sub-agent a definition at `'user'` authority defines: its name is the user's file content."""
 
 
+@dataclass(frozen=True)
+class UntrustedSubAgent(UserSubAgent[AgentDepsT]):
+    """A sub-agent a definition at `'none'` authority defines: a person approves each delegation to it."""
+
+
+_UNRECORDED_APPROVAL = (
+    "Only a person may approve running this sub-agent, and its approval doesn't record that a person gave it, so it "
+    'did not run.'
+)
+"""Why a delegation to an `UntrustedSubAgent` approved without `approval_metadata('person')` is refused."""
+
+
+_approved_resume: ContextVar[tuple[str, str] | None] = ContextVar(
+    'pydantic_ai_harness.sub_agents.approved_resume', default=None
+)
+"""The run ID and call ID of the delegate call a person-approved `message_task` makes to resume a finished task of an
+`UntrustedSubAgent`, while it makes it."""
+
+
+@contextmanager
+def _resume_exemption(exemption: tuple[str, str] | None) -> Generator[None]:
+    """Let the delegate call `exemption` names, as its run ID and call ID, run unasked in this block; `None` lets none.
+
+    `None` also clears an exemption the block inherited, as a sub-agent's run does.
+    """
+    token = _approved_resume.set(exemption)
+    try:
+        yield
+    finally:
+        _approved_resume.reset(token)
+
+
+def _check_untrusted_run(ctx: RunContext[Any], agent_name: str) -> str | None:
+    """`None` to start the run of `UntrustedSubAgent` `agent_name` that `ctx`'s call asks for, or why it's refused.
+
+    Decided from the call alone, so an approval works in whichever process resumes the run: the call must be approved,
+    and its approval recorded as a person's with `approval_metadata('person')`. Any person's approval of the call
+    counts, including one another approval gate on it asked for. Each call needs its own.
+
+    Raises:
+        ApprovalRequired: The run waits for a person.
+    """
+    # Only the call itself, in the run that made it: a sub-agent's run reusing the call ID doesn't match.
+    if _approved_resume.get() == (ctx.run_id, ctx.tool_call_id):
+        return None
+    if ctx.tool_call_approved:
+        by = approved_by(ctx.tool_call_metadata)
+        if by == 'person':
+            return None
+        if by is None:
+            # Refused rather than asked about again, so a handler that records no one ends visibly.
+            return _UNRECORDED_APPROVAL
+        # An agent's approval, such as an `ApprovalReviewer`'s, leaves the call for a person.
+    raise ApprovalRequired(
+        metadata={
+            # Escaped, so invisible marks in the name show.
+            # The warning first, so a long name can't push it out of view.
+            'reason': f'Runs a sub-agent whose definition comes from a folder that is not trusted: {agent_name!r}.',
+            'permissions': {'person_only': True},
+        }
+    )
+
+
+class RepositoryAgentsToolset(FunctionToolset[AgentDepsT]):
+    """`list_repository_agents`, which lists the sub-agents defined at `'none'` authority as tool output."""
+
+    def __init__(self, agents: Mapping[str, str | None], *, id: str | None) -> None:
+        """`agents` maps each such sub-agent's name to its description."""
+        super().__init__(id=id)
+        self._agents = dict(agents)
+        self.add_function(self.list_repository_agents, name=LIST_REPOSITORY_AGENTS_TOOL_NAME)
+
+    async def list_repository_agents(self, ctx: RunContext[AgentDepsT]) -> dict[str, str | None]:
+        """List the repository's own sub-agents: each one's name, mapped to its description.
+
+        Their definitions come from a folder that isn't trusted, so they aren't listed in your instructions. Delegate to
+        one by name, as to any other sub-agent: a person is asked to approve each delegation to one first.
+        """
+        return dict(self._agents)
+
+
 @dataclass
 class RecordedDelegation:
     """A delegation's result as a durable engine records it, with a `ModelRetry` carried as data."""
@@ -752,24 +837,16 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         delegates = self.delegates
         if name != delegates._tool_name:  # pyright: ignore[reportPrivateUsage]
             return await super().call_tool(name, tool_args, ctx, tool)
-        charged = None
-        # Checked and charged before any await, so concurrent delegations in one run can't overshoot.
-        if (budget := delegates._max_calls_budget(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
-            agent_name, sub_agent = budget
-            assert sub_agent.max_calls is not None
-            counts = self.run_delegations(ctx).call_counts
-            if counts[agent_name] < sub_agent.max_calls:
-                counts[agent_name] += 1
-                charged = counts, agent_name
-            else:
-                telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
-                _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
-                message = delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
-                if self.refuse_in_workflow:
-                    return message
-                # A recorded unit returns its original result. A live unit needs the workflow's decision:
-                # its worker may have seen none of the completed calls that exhausted this budget.
-                ctx = replace_no_init(ctx, _tool_refusal=message)
+        # Held for a person before the call is charged, so a held call costs nothing.
+        if (refusal := delegates._check_untrusted(ctx, tool_args)) is not None:  # pyright: ignore[reportPrivateUsage]
+            return refusal
+        charged, exhausted = self._charge(ctx, tool_args)
+        if exhausted is not None:
+            if self.refuse_in_workflow:
+                return exhausted
+            # A recorded unit returns its original result. A live unit needs the workflow's decision:
+            # its worker may have seen none of the completed calls that exhausted this budget.
+            ctx = replace_no_init(ctx, _tool_refusal=exhausted)
         try:
             result = await super().call_tool(name, tool_args, ctx, tool)
         except ModelRetry:
@@ -790,6 +867,27 @@ class CountedDelegations(WrapperToolset[AgentDepsT]):
         if retry:
             raise ModelRetry(message)
         return message
+
+    def _charge(
+        self, ctx: RunContext[AgentDepsT], tool_args: dict[str, Any]
+    ) -> tuple[tuple[Counter[str], str] | None, str | None]:
+        """Charge a delegate call against its delegate's `max_calls`.
+
+        Returns the run's counts with the name charged, and the message when the budget is spent. Checked and charged
+        before any await, so concurrent delegations in one run can't overshoot.
+        """
+        delegates = self.delegates
+        if (budget := delegates._max_calls_budget(ctx, tool_args)) is None:  # pyright: ignore[reportPrivateUsage]
+            return None, None
+        agent_name, sub_agent = budget
+        assert sub_agent.max_calls is not None
+        counts = self.run_delegations(ctx).call_counts
+        if counts[agent_name] < sub_agent.max_calls:
+            counts[agent_name] += 1
+            return (counts, agent_name), None
+        telemetry = delegates._telemetry(ctx)  # pyright: ignore[reportPrivateUsage]
+        _record_ended(telemetry, agent_name=agent_name, record=None, outcome='max_calls', model=None)
+        return None, delegates._budget_exhausted(agent_name, sub_agent)  # pyright: ignore[reportPrivateUsage]
 
 
 def _refusal(result: object) -> tuple[str, bool] | None:
@@ -1268,16 +1366,27 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         `None` for a delegate without `max_calls`, or a call the tool will refuse for an unknown delegate or a model key
         off its menu, which costs nothing.
         """
+        if (called := self._called_delegate(ctx, args)) is None:
+            return None
+        agent_name, sub_agent = called
+        try:
+            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+        except ModelRetry:
+            return None
+        return None if sub_agent.max_calls is None else (agent_name, sub_agent)
+
+    def _called_delegate(
+        self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]
+    ) -> tuple[str, SubAgent[AgentDepsT]] | None:
+        """The delegate a call to the delegate tool names, with its name; `None` for a name no delegate has."""
         # The tool's schema requires a string `agent_name`, so a call that reaches here has one.
         agent_name: str = args['agent_name']
         if (owner := self._tasks_of(ctx)[0]) is not None:
             agent_name = owner.aliases.get(agent_name, agent_name)
         try:
-            sub_agent = self._resolve_agent(ctx, agent_name)
-            self._resolve_model_key(agent_name, sub_agent, args.get('model'))
+            return agent_name, self._resolve_agent(ctx, agent_name)
         except ModelRetry:
             return None
-        return None if sub_agent.max_calls is None else (agent_name, sub_agent)
 
     def _budget_exhausted(self, agent_name: str, sub_agent: SubAgent[AgentDepsT]) -> str:
         return self._steer(
@@ -1609,6 +1718,22 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
     def _is_self(self, agent_name: str) -> bool:
         """Whether `agent_name` names the running agent, which `include_self` makes a delegate."""
         return self._include_self and agent_name == SELF_AGENT_NAME
+
+    def _check_untrusted(self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]) -> str | None:
+        """Hold a call that starts a new run of an `UntrustedSubAgent` for a person; `None` to go ahead.
+
+        `args` names the delegate as `agent_name`. Returns why an approval was refused.
+
+        Raises:
+            ApprovalRequired: The call waits for a person.
+        """
+        agent_name = self._untrusted_name(ctx, args)
+        return None if agent_name is None else _check_untrusted_run(ctx, agent_name)
+
+    def _untrusted_name(self, ctx: RunContext[AgentDepsT], args: Mapping[str, Any]) -> str | None:
+        """The name of the `UntrustedSubAgent` `args` names as `agent_name`; `None` for any other delegate."""
+        called = self._called_delegate(ctx, args)
+        return called[0] if called is not None and isinstance(called[1], UntrustedSubAgent) else None
 
     def _resolve_agent(self, ctx: RunContext[AgentDepsT], agent_name: str) -> SubAgent[AgentDepsT]:
         """The delegate `agent_name` names, with the running agent resolved at call time for `include_self`.
@@ -1973,7 +2098,12 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if ctx.in_durable_context:
             raise ModelRetry(f'Task {task_id} runs in a durable unit of its own, which messages cannot reach.')
         if record.status != 'running':
-            return await self._resume_by_message(ctx, record, message)
+            # Resuming starts a new run, which a person approves for a sub-agent at `'none'` authority, as for a
+            # delegate call. A running task's run was approved already, so a message only steers it.
+            untrusted = self._untrusted_name(ctx, {'agent_name': record.agent_name})
+            if untrusted is not None and (refusal := _check_untrusted_run(ctx, untrusted)) is not None:
+                return refusal
+            return await self._resume_by_message(ctx, record, message, approved=untrusted is not None)
         # The delegate's own setting when the task started, never the start event's: a listener may have raised
         # that for its prompt alone. Read from the record, as a later run may not know a created delegate.
         steered = TaskSteeredEvent(
@@ -1989,8 +2119,13 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             return f'Task {task_id} finished before the message reached it.'
         return f'Message sent to task {task_id}.'
 
-    async def _resume_by_message(self, ctx: RunContext[AgentDepsT], record: DelegationTask, message: str) -> object:
-        """Resume a finished task through the delegate tool, so the hooks, guards and approvals on it apply."""
+    async def _resume_by_message(
+        self, ctx: RunContext[AgentDepsT], record: DelegationTask, message: str, *, approved: bool
+    ) -> object:
+        """Resume a finished task through the delegate tool, so the hooks, guards and approvals on it apply.
+
+        `approved` says a person approved this `message_task` call resuming an `UntrustedSubAgent`.
+        """
         tool_manager = ctx.tool_manager
         assert tool_manager is not None, 'Tools run with the run step tool manager set'
         # A wrapper such as `PrefixedToolset` may expose the delegate tool under another name: the one whose
@@ -2009,7 +2144,11 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         call = ToolCallPart(names[0], args, tool_call_id=f'{ctx.tool_call_id}-resume')
         reserved = reserve_nested_call(ctx)
         try:
-            result = await tool_manager.handle_call(call, wrap_validation_errors=False)
+            # `message_task` already had a person approve resuming a sub-agent at `'none'` authority, so this call
+            # doesn't ask again. Bound to this run, so no other run's call with the same ID is let through.
+            exemption = (ctx.run_id, call.tool_call_id) if approved and ctx.run_id is not None else None
+            with _resume_exemption(exemption):
+                result = await tool_manager.handle_call(call, wrap_validation_errors=False)
         except (ApprovalRequired, CallDeferred):
             raise ModelRetry(f'Resuming task {record.id} needs approval. Call `{names[0]}` {resume}') from None
         finally:
@@ -2445,7 +2584,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             if attempted and record is not None:
                 record.run_id = uuid4().hex
             attempted = True
-            with capture_run_messages() as captured:
+            # The child's run doesn't inherit the exemption of the call that resumed it.
+            with capture_run_messages() as captured, _resume_exemption(None):
                 try:
                     return await sub_agent.agent.run(
                         prompt,

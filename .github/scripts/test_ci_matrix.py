@@ -329,7 +329,7 @@ def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
         for step in _list(job.get('steps', []))
         if _mapping(_mapping(step).get('with') or {}).get('cache-suffix') == 'all-extras'
     }
-    assert {'test-all-extras', 'test-examples', 'quality'} <= sharing
+    assert {'test-all-extras', 'test-examples', 'quality', 'workflow-checks'} <= sharing
     assert {name: jobs[name]['runs-on'] for name in sharing} == {
         name: jobs['test-all-extras']['runs-on'] for name in sharing
     }
@@ -564,7 +564,8 @@ def test_check_allows_the_reuse_skips_only_when_reusing():
     assert allowed_skips('true') == gated | dependents | {'docs-only', 'content-checks'}
     for job_name in gated:
         assert "needs.classify.outputs.reuse != 'true'" in str(_job(job_name)['if'])
-    assert not {'quality', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
-    assert 'quality' not in allowed_skips('true')
-    # These feed later runs, so they run on every `main` push.
-    assert not {'warm-douwebot-tools', 'classify', 'quality', 'test-durations-baseline'} & gated
+    assert not {'quality', 'workflow-checks', 'coverage', 'test', 'test-all-extras'} & allowed_skips('')
+    assert not {'quality', 'workflow-checks'} & allowed_skips('true')
+    # These feed later runs, or check against a file that changes outside this repository, so they run on every
+    # `main` push.
+    assert not {'warm-douwebot-tools', 'classify', 'quality', 'workflow-checks', 'test-durations-baseline'} & gated

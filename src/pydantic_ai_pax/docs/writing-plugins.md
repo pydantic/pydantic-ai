@@ -90,6 +90,7 @@ contributes nothing:
 | `render(event)` | a drawing for a main-run stream event, or `None` for the default |
 | `render_task(event)` | a drawing for a delegated task's stream event (`TaskProgress`), or `None` to leave it out |
 | `get_status_segments()` | text or links in the main footer's configurable `plugins` group |
+| `background_work()` | work Pax lists after Esc, and stops on Ctrl+X |
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_logins()` | sign-ins added to `/login` |
@@ -480,9 +481,12 @@ prompt the keyboard does:
   through the session's model providers, without changing its selected model. Use this for an
   independent agent that needs the same credentials and chain rules. A standalone host without
   `resolve_model=` returns the name unchanged for core to resolve.
+- `await self.host.expand_model(NAME)` lists the models a chain or account pool runs on, in order,
+  each on one account; any other name is returned alone. It raises `UserError` for an unknown chain,
+  as `resolve_model` does. A standalone host without `expand_model=` returns the name alone.
 - `self.host.model_settings(NAME)` returns defaults and saved settings for that model or chain,
   excluding the parent's run overrides. A standalone host without `model_settings=` returns `None`.
-  A process-scoped host resolves both services in the session being handled.
+  A process-scoped host resolves these three services in the session being handled.
 - `self.host.interrupt()` cancels the running turn or command as Esc does, and returns
   `False` when nothing was running. A menu open over the cancelled turn or command closes with
   it, as it does for Ctrl+C; a headless `-p` run is not cancelled. As after Esc, automated
@@ -1420,6 +1424,31 @@ class Docs(Plugin):
         return (lambda: StatusLink(text='docs', url='https://pydantic.dev/docs/ai/'),)
 ```
 
+### Let the user stop background work: `background_work()`
+
+Return a `BackgroundWork` for each thing the plugin has running or scheduled for the current conversation. After Esc,
+Pax lists them with its own background tasks and shell jobs, and [Ctrl+X](reference.md#interrupting-a-turn) awaits
+each one's `stop`. Pax calls the method for the list and for each Ctrl+X, so read live state and don't block. The same
+work must keep its `id` between calls. The built-in `timers` plugin lists its pending timers this way.
+
+```python
+from collections.abc import Sequence
+
+from pydantic_ai_pax.plugins import BackgroundWork, Plugin
+
+
+class Watch(Plugin):
+    watching = False
+
+    def background_work(self) -> Sequence[BackgroundWork]:
+        if not self.watching:
+            return ()
+        return (BackgroundWork(id='watch', kind='file watch', plural='file watches', name='src/', stop=self.stop),)
+
+    async def stop(self) -> None:
+        self.watching = False
+```
+
 ### Show a page beside the conversation: `get_side_panels()`
 
 The [web UI](../PLUGINS.md#web-this-session-in-your-browser) shows each `SidePanel` as a button at the top
@@ -1840,7 +1869,7 @@ What changes for a process-scoped plugin:
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `directory`,
   `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`,
-  `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` act on
+  `idle`, `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, `expand_model`, and `model_settings` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
   that session. Outside one, they act on the session that loaded the plugin; a status

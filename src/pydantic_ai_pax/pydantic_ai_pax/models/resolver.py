@@ -24,6 +24,7 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.menus import Dialogs, SettingsMenu
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
     from pydantic_ai_pax.auth import CodexAuth
     from pydantic_ai_pax.models.accounts import Account
@@ -327,6 +328,14 @@ def model_has_credentials(
     )
 
 
+def fallback_model(first: Model | str, *rest: Model | str) -> 'FallbackModel':
+    """A `FallbackModel` that also falls back on a refusal, for running a chain or pool outside a session."""
+    from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
+    from pydantic_ai.models.fallback import FallbackModel
+
+    return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError))
+
+
 class CodexProviderHold:
     """Hold one entry on each cached Codex provider until closed, so turns exiting a model leave it open."""
 
@@ -441,16 +450,13 @@ class ModelResolver:
     async def resolve(self, name: str) -> Model | str:
         """Build `PROVIDER[@PROFILE]:NAME` or `chain:NAME`; a core model without a profile stays a string.
 
-        A name that runs on several models, as `expand` lists them, is a `FallbackModel` that also falls
-        back on a refusal, for running outside a session, whose runs use the `ModelFallback` capability.
+        A name that runs on several models, as `expand` lists them, is a `fallback_model`, for running outside a
+        session, whose runs use the `ModelFallback` capability.
         """
-        from pydantic_ai.exceptions import ContentFilterError, ModelAPIError
-        from pydantic_ai.models.fallback import FallbackModel
-
         probed: dict[str, Model | str] = {}
         names = await self._expand(name, probed)
         first, *rest = [probed.pop(model, None) or await self._one_account(model) for model in names]
-        return FallbackModel(first, *rest, fallback_on=(ModelAPIError, ContentFilterError)) if rest else first
+        return fallback_model(first, *rest) if rest else first
 
     async def expand(self, name: str) -> list[str]:
         """The models `name` runs on in order, each on one account: a chain's, or every pooled account's.
