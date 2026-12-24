@@ -79,6 +79,7 @@ from pydantic_ai.messages import (
     UserSource,
 )
 from pydantic_ai.models import Model, ModelProfile, ModelRequestContext, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
@@ -547,8 +548,8 @@ def test_input_messages_json_refreshes_when_message_parts_are_replaced():
 def test_input_messages_json_withholds_ids_with_and_without_cache():
     """`withheld_ids` mask a state statement's `capability_id`, including in a fragment cached before they were given.
 
-    Unit test: the agent run that passes a cache never withholds state ids, as the messages it records have the
-    statements rendered as text, so a cached fragment the ids reach later isn't observable through the public API.
+    Unit test: an agent run withholds the ids of the statements in its history from its first request on, so a cached
+    fragment the ids reach later isn't observable through the public API.
     """
     settings = InstrumentationSettings()
     cache: MessageJsonCache = {}
@@ -3862,12 +3863,16 @@ def test_otel_parts_record_their_provenance(include_content: bool):
     """Each part records where it came from, so a reader of `pydantic_ai.all_messages` can rebuild it as it was stored.
 
     The keys are ids, names and flags, so they're recorded without content too, except a state key, which can be a
-    path. Unit test because it checks each part's OTel rendering, which no provider request carries.
+    path, a source's author, which can name an agent the model created, and a compaction part's metadata keys. Unit
+    test because it checks each part's OTel rendering, which no provider request carries.
     """
     settings = InstrumentationSettings(include_content=include_content)
 
     def text(content: str) -> dict[str, Any]:
         return {'type': 'text', 'content': content} if include_content else {'type': 'text'}
+
+    def author(name: str) -> dict[str, str]:
+        return {'source_author': name} if include_content else {}
 
     assert SystemPromptPart('Be brief.').otel_message_parts(settings) == [text('Be brief.')]
     assert SystemPromptPart('3 requests left.', scope='request').otel_message_parts(settings) == [
@@ -3885,7 +3890,7 @@ def test_otel_parts_record_their_provenance(include_content: bool):
             'capability_id': 'research',
             'source_kind': 'model',
             'source_authority': 'none',
-            'source_author': 'research agent',
+            **author('research agent'),
         }
     ]
     imported = _ReportPart(content='Reminder.', source=ImportedSource('Claude Code'))
@@ -3895,7 +3900,7 @@ def test_otel_parts_record_their_provenance(include_content: bool):
             'capability_kind': 'test_instrumented.report',
             'source_kind': 'imported',
             'source_authority': 'none',
-            'source_author': 'Claude Code',
+            **author('Claude Code'),
         }
     ]
     fetched = _ReportPart(content='Page.', source=ToolResultSource(tool_name='fetch'))
@@ -3953,7 +3958,7 @@ def test_otel_parts_record_their_provenance(include_content: bool):
             **text('3 messages were left out.'),
             'compaction_kind': 'truncation',
             'compaction_has_provider_data': False,
-            'compaction_metadata_keys': ['summarized', 'note'],
+            **({'compaction_metadata_keys': ['summarized', 'note']} if include_content else {}),
         }
     ]
     assert 'SECRET-metadata' not in repr(truncation.otel_message_parts(settings))
@@ -4009,7 +4014,6 @@ async def test_run_span_withholds_the_id_of_a_data_part_from_a_capability_the_ru
                 'source_kind': 'model',
                 'source_authority': 'none',
                 'capability_id': '[REDACTED]',
-                'source_author': 'research agent',
             },
             {
                 'type': 'text',
@@ -4017,8 +4021,48 @@ async def test_run_span_withholds_the_id_of_a_data_part_from_a_capability_the_ru
                 'source_kind': 'model',
                 'source_authority': 'none',
                 'capability_id': 'research',
-                'source_author': 'research agent',
             },
         ]
     )
     assert 'docs.example' not in str(run['attributes'])
+
+
+async def test_fallback_model_request_span_withholds_the_id_of_a_data_part_from_a_capability_the_run_lacks(
+    capfire: CaptureLogfire,
+):
+    """A `FallbackModel` request span withholds a data part's id as the run span does.
+
+    `FallbackModel` leaves the history for the model that serves the request to render, so its `chat` span records the
+    data parts themselves, with their ids. Unit test because it checks the span's message attributes, which no provider
+    request carries.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Research both.'),
+                _ReportPart(content='First.', source=ModelSource('research agent'), capability_id='docs.example'),
+                _ReportPart(content='Second.', source=ModelSource('research agent'), capability_id='research'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    settings = InstrumentationSettings(include_content=False)
+    agent = Agent(
+        FallbackModel(TestModel()), capabilities=[_Researcher(id='research'), Instrumentation(settings=settings)]
+    )
+
+    await agent.run('Summarize.', message_history=history)
+
+    [chat] = [
+        span
+        for span in capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        if 'gen_ai.input.messages' in span['attributes']
+    ]
+    reports = [
+        part
+        for message in chat['attributes']['gen_ai.input.messages']
+        for part in message['parts']
+        if part.get('capability_kind') == 'test_instrumented.report'
+    ]
+    assert [part['capability_id'] for part in reports] == ['[REDACTED]', 'research']
+    assert 'docs.example' not in str(chat['attributes'])

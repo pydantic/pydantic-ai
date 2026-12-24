@@ -83,7 +83,9 @@ from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     DataCapabilityPart,
+    ImportedSource,
     InstructionCapabilityPart,
+    ModelSource,
     NativeToolCallPart,
     NativeToolReturnPart,
     OperatorSource,
@@ -164,6 +166,11 @@ SECRETS = {
     'prompted_output_template': 'SENTINEL-prompted-output-template',
     'capability_instruction': 'SENTINEL-capability-instruction',
     'capability_data': 'SENTINEL-capability-data',
+    'source_author': 'SENTINEL-source-author',
+    'imported_harness': 'SENTINEL-imported-harness',
+    'compaction_summary': 'SENTINEL-compaction-summary',
+    'compaction_metadata_key': 'SENTINEL-compaction-metadata-key',
+    'compaction_metadata_value': 'SENTINEL-compaction-metadata-value',
     'capability_description': 'SENTINEL-capability-description',
     'state': 'SENTINEL-state',
     'enqueued_state': 'SENTINEL-enqueued-state',
@@ -1478,6 +1485,52 @@ async def test_no_content_reaches_telemetry_from_capability_parts(include_conten
     assert SECRETS['capability_instruction'] in str(received) and SECRETS['capability_data'] in str(received)
 
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'capability_data', 'model_text'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_no_content_reaches_telemetry_from_part_provenance(include_content: bool) -> None:
+    """A compaction summary and data parts in history, whose provenance `pydantic_ai.all_messages` records.
+
+    A data part's author can be a name the model chose, such as a sub-agent's, and a compaction part's metadata is the
+    application's data, keys included. Its values aren't recorded even with content, so they aren't a driven channel.
+    """
+    settings, exporter = redacted_setup(include_content)
+    received: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        received.append(messages)
+        return ModelResponse(parts=[TextPart(SECRETS['model_text'])])
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                CompactionPart(
+                    SECRETS['compaction_summary'],
+                    metadata={SECRETS['compaction_metadata_key']: SECRETS['compaction_metadata_value']},
+                ),
+                _RedactedPagePart(content='By a sub-agent.', source=ModelSource(SECRETS['source_author'])),
+                _RedactedPagePart(content='From elsewhere.', source=ImportedSource(SECRETS['imported_harness'])),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Noted.')]),
+    ]
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation(settings=settings)])
+    await agent.run(SECRETS['user_prompt'], message_history=history)
+    # The parts have to have reached the model, or their sentinels prove nothing.
+    assert SECRETS['compaction_summary'] in str(received) and 'By a sub-agent.' in str(received)
+
+    check(
+        exporter,
+        include_content,
+        {
+            'user_prompt',
+            'model_text',
+            'compaction_summary',
+            'compaction_metadata_key',
+            'source_author',
+            'imported_harness',
+        },
+    )
 
 
 @pytest.mark.parametrize('include_content', [True, False])

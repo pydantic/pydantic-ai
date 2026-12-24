@@ -283,8 +283,9 @@ class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
     `pydantic_ai.all_messages` records these keys so a reader of a trace can rebuild a part as the run stored it, such
     as a statement of state, a data capability part or a compaction summary, rather than as the user's own words.
     They're ids, names and flags, so they're recorded whatever `include_content` says, except `state_key`, which can be
-    a path. A key that would only repeat the default, such as `scope='conversation'`, is left out. They're declared here
-    rather than in `_otel_messages`, which keeps to the spec.
+    a path, `source_author`, which can name an agent the model created, and `compaction_metadata_keys`, which can be
+    the application's data. A key that would only repeat the default, such as `scope='conversation'`, is left out.
+    They're declared here rather than in `_otel_messages`, which keeps to the spec.
     """
 
     scope: Literal['request']
@@ -301,14 +302,14 @@ class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
     """The `source_kind` of a data capability part's source."""
     source_authority: Authority
     source_author: str
-    """The `author` of a `ModelSource` or the `harness` of an `ImportedSource`."""
+    """The `author` of a `ModelSource` or the `harness` of an `ImportedSource`, recorded only with `include_content`."""
     compaction_kind: CompactionKind
     """A compaction part's `kind`, which also marks the part as one."""
     compaction_provider_name: str
     compaction_has_provider_data: bool
     """Whether a compaction part has a `provider_name`, `id` or `provider_details`."""
     compaction_metadata_keys: list[str]
-    """The keys of a compaction part's `metadata`, never their values, which can be the application's data."""
+    """The keys of a compaction part's `metadata`, recorded only with `include_content`, and never their values."""
 
 
 def _provenance_text_part(content: str, *, include_content: bool) -> _ProvenanceTextPart:
@@ -4944,7 +4945,8 @@ class CompactionPart:
         part['compaction_has_provider_data'] = (
             self.provider_name is not None or self.id is not None or self.provider_details is not None
         )
-        if self.metadata:
+        if self.metadata and settings.include_content:
+            # Metadata is the application's data, and a key can be too, such as a user id.
             part['compaction_metadata_keys'] = list(self.metadata)
         return [part]
 
@@ -6563,12 +6565,13 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """The OTel message parts of the content, with each text part marked with the part's kind and source."""
+        include_content = settings.include_content
         return [
-            self._otel_provenance_part(part) if part['type'] == 'text' else part
+            self._otel_provenance_part(part, include_content=include_content) if part['type'] == 'text' else part
             for part in super().otel_message_parts(settings)
         ]
 
-    def _otel_provenance_part(self, part: _otel_messages.TextPart) -> _ProvenanceTextPart:
+    def _otel_provenance_part(self, part: _otel_messages.TextPart, *, include_content: bool) -> _ProvenanceTextPart:
         marked = _ProvenanceTextPart(
             type='text',
             capability_kind=self.kind,
@@ -6579,10 +6582,17 @@ class DataCapabilityPart(CapabilityPart, Generic[_DataContentT], _register=False
             marked['content'] = part['content']
         if self.capability_id is not None:
             marked['capability_id'] = self.capability_id
-        if isinstance(source := self.source, ModelSource):
-            marked['source_author'] = source.author
-        elif isinstance(source, ImportedSource):
-            marked['source_author'] = source.harness
+        source = self.source
+        author = (
+            source.author
+            if isinstance(source, ModelSource)
+            else source.harness
+            if isinstance(source, ImportedSource)
+            else None
+        )
+        # An author can be content, such as the name of a sub-agent the model created.
+        if author is not None and include_content:
+            marked['source_author'] = author
         return marked
 
     def frame_overhead(self) -> int:
