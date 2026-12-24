@@ -1378,15 +1378,19 @@ async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
         async with wire_router_v2(router) as (conn, _client):
             await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
             session = await conn.new_session(cwd=str(tmp_path))
-            await asyncio.wait_for(
-                conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)), timeout=READINESS_WAIT_TIMEOUT
-            )
-            assert events == ['load', 'load']
-            received = _signal_resumes(monkeypatch)
-            resume = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)))
-            await asyncio.wait_for(received.acquire(), timeout=READINESS_WAIT_TIMEOUT)
-            assert events == ['load', 'load']
-            release.set()
+            try:
+                await asyncio.wait_for(
+                    conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)),
+                    timeout=READINESS_WAIT_TIMEOUT,
+                )
+                assert events == ['load', 'load']
+                received = _signal_resumes(monkeypatch)
+                resume = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)))
+                await asyncio.wait_for(received.acquire(), timeout=READINESS_WAIT_TIMEOUT)
+                assert events == ['load', 'load']
+            finally:
+                # Closing waits for this with cancellation shielded, so a failure above would hang.
+                release.set()
             await resume
             assert events[:4] == ['load', 'load', 'close:exit', 'load']
             await conn.close_session(session_id=session.session_id)
