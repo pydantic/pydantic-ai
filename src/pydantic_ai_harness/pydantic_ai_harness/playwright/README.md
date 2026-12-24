@@ -600,6 +600,9 @@ These paths stay outside the policy:
   over `cdp_url`. A browser the session launches under an enforced policy sends
   no such reports, unless the session cannot read Playwright's own
   `--disable-features` list from its installed driver.
+- **Links to desktop apps**, such as `mailto:`, in a browser reached over
+  `cdp_url`. In a browser the session launches under an enforced policy, such a
+  link leads to an error page.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

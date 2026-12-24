@@ -296,6 +296,8 @@ turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do 
 off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
 reach a host the policy refuses. Use Chrome or Chromium.
 
+A link to a desktop app, such as `mailto:`, leads to an error page, whatever the policy, so a page cannot open one.
+
 What the guard does not cover:
 
 - Speculative connections: Chrome can open a TCP connection to a host the domain lists refuse before the request is

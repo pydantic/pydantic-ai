@@ -213,6 +213,20 @@ def request_kind(resource_type: str, *, is_navigation: bool, top_level: bool) ->
     return 'subresource'
 
 
+DESKTOP_APP_BLOCK: dict[str, object] = {
+    'policy': {
+        'url_blocklist': ['*'],
+        'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+    }
+}
+"""Chrome profile preferences that stop a page from opening a desktop app, such as with a `mailto:` link.
+
+Chrome has no launch switch for this. These are the preferences behind its `URLBlocklist` and `URLAllowlist` enterprise
+policies, which it also reads from a profile's own `Preferences` file. Verified 2026-12-24 against Chromium 159;
+`test_a_page_opens_no_desktop_app` in `tests/harness/playwright/test_playwright_chromium.py` checks it.
+"""
+
+
 @dataclass(frozen=True)
 class EgressRequest:
     """One request the browser is about to make, as the policy sees it.

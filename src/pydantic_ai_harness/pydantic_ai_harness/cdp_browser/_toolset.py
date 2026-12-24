@@ -26,6 +26,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import host_realpath
 from pydantic_ai_harness._browser_egress import (
     DEFAULT_ALLOWLIST_REACH,
+    DESKTOP_APP_BLOCK,
     EgressPolicy,
     EgressRequest,
     refusal_reason,
@@ -170,7 +171,7 @@ GUARD_ARGS = ('--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayment
 Chrome keeps only the last `--disable-features` it is given, so every feature goes in this one.
 """
 
-GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}}
+GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}, **DESKTOP_APP_BLOCK}
 """Profile preferences `CDPBrowser` always launches with, so Chrome matches the egress policy.
 
 `chrome-headless-shell` does not read them.

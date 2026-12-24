@@ -197,6 +197,7 @@ from pydantic_ai_harness._browser_egress import (
     BLANK_PAGE as _BLANK_PAGE,
     DEFAULT_ALLOWLIST_REACH as DEFAULT_ALLOWLIST_REACH,
     DEFAULT_RESOLVED_KINDS as DEFAULT_RESOLVED_KINDS,
+    DESKTOP_APP_BLOCK,
     EgressPolicy as EgressPolicy,
     EgressRequest as EgressRequest,
     RequestKind as RequestKind,
@@ -1191,7 +1192,7 @@ class PlaywrightBrowserSession:
         self._pending_child_replies: dict[int, anyio.Event] = {}
         self._message_ids = itertools.count(1)
         self._context: PlaywrightBrowserContext | None = None
-        self._proxy_stack = AsyncExitStack()
+        self._launch_stack = AsyncExitStack()
         self._proxy: ProxySettings | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
@@ -1509,11 +1510,21 @@ class PlaywrightBrowserSession:
             # On before the page exists, so the page's own requests are paused from the start.
             await self._check_every_request([])
             pages = [await self._bounded(context.new_page())]
+            await self._close_startup_window(browser)
             await self._track_pages(pages)
         for page in pages:
             self._wire_page(page)
             self.pages.append(page)
         self.page = pages[0]
+
+    async def _close_startup_window(self, browser: PlaywrightBrowserHandle) -> None:
+        """Close the window a launched browser opened in a context of its own, now that the session has one open."""
+        if self._cdp_url is not None:
+            return
+        for context in browser.contexts:
+            if context is not self._context:
+                for page in context.pages:
+                    await self._bounded(page.close())
 
     @staticmethod
     def _off_web_tab_message(urls: Sequence[str]) -> str:
@@ -1943,13 +1954,7 @@ class PlaywrightBrowserSession:
             except PlaywrightError as exc:
                 raise PlaywrightError(_without_endpoint_credentials(str(exc), self._cdp_url)) from exc
         if await anyio.Path(pw.chromium.executable_path).exists():
-            return await pw.chromium.launch(
-                headless=self._headless,
-                chromium_sandbox=self._chromium_sandbox,
-                timeout=self._launch_timeout_ms,
-                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
-                proxy=await self._launch_proxy(),
-            )
+            return await self._launch_chromium(pw)
         # Binary genuinely absent: raise a clear install hint, or fetch it when
         # opted in. A launch failure with the binary present (sandbox, missing
         # system libs, no display) is left to surface as its own error rather than
@@ -1962,6 +1967,39 @@ class PlaywrightBrowserSession:
             # the failed operation. Neither reaches a developer reading a terminal.
             warnings.warn(self.launch_error, BrowserUnavailableWarning, stacklevel=2)
         return browser
+
+    async def _launch_chromium(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle:
+        """Launch Chromium, with a window on a profile holding `DESKTOP_APP_BLOCK` under an enforced policy.
+
+        Only `launch_persistent_context` takes a profile, and the context it opens is left unused. A headless launch runs
+        `chrome-headless-shell`, which opens no desktop apps.
+        """
+        args = await _enforced_policy_launch_args() if self.policy.enforced() else ()
+        proxy = await self._launch_proxy()
+        if self._headless or not self.policy.enforced():
+            return await pw.chromium.launch(
+                headless=self._headless,
+                chromium_sandbox=self._chromium_sandbox,
+                timeout=self._launch_timeout_ms,
+                args=args,
+                proxy=proxy,
+            )
+        profile = await self._launch_stack.enter_async_context(
+            anyio.TemporaryDirectory(prefix='pydantic-ai-chromium-', ignore_cleanup_errors=True)
+        )
+        settings = anyio.Path(profile) / 'Default'
+        await settings.mkdir()
+        await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
+        context = await pw.chromium.launch_persistent_context(
+            profile,
+            headless=False,
+            chromium_sandbox=self._chromium_sandbox,
+            timeout=self._launch_timeout_ms,
+            args=args,
+            proxy=proxy,
+        )
+        assert context.browser is not None
+        return context.browser
 
     async def _launch_proxy(self) -> ProxySettings | None:
         """The proxy a launched Chromium connects through, started on first use, or `None` to keep its own settings.
@@ -1995,7 +2033,7 @@ class PlaywrightBrowserSession:
         if proxies:
             return None
         if self._proxy is None:
-            port = await self._proxy_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
+            port = await self._launch_stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
             self._proxy = {'server': f'socks5://127.0.0.1:{port}', 'bypass': '<-loopback>'}
         return self._proxy
 
@@ -2008,13 +2046,7 @@ class PlaywrightBrowserSession:
         """
         install_output = await _auto_install_chromium()
         if install_output is None:
-            return await pw.chromium.launch(
-                headless=self._headless,
-                chromium_sandbox=self._chromium_sandbox,
-                timeout=self._launch_timeout_ms,
-                args=await _enforced_policy_launch_args() if self.policy.enforced() else (),
-                proxy=await self._launch_proxy(),
-            )
+            return await self._launch_chromium(pw)
         self.launch_error = f'{_CHROMIUM_MISSING_MESSAGE}\nAuto-install failed:\n{install_output[-300:]}'
         return None
 
@@ -2317,7 +2349,7 @@ class PlaywrightBrowserSession:
                     raise
             finally:
                 self._proxy = None
-                await self._proxy_stack.aclose()
+                await self._launch_stack.aclose()
 
 
 async def _moved_through_history(page: _Page, traverse: Callable[[], Awaitable[object]]) -> bool:

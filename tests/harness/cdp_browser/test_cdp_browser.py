@@ -213,7 +213,15 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert chrome.preferences == [{'net': {'network_prediction_options': 2}}]
+        assert chrome.preferences == [
+            {
+                'net': {'network_prediction_options': 2},
+                'policy': {
+                    'url_blocklist': ['*'],
+                    'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+                },
+            }
+        ]
 
     async def test_devtools_skips_a_proxy_from_the_environment(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -1588,6 +1596,10 @@ class TestCDPBrowserProfile:
             'profile': {'content_settings': {}},
             'protocol_handler': {},
             'net': {'network_prediction_options': 2},
+            'policy': {
+                'url_blocklist': ['*'],
+                'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+            },
         }
         assert sorted(path.name for path in (profile / 'Default').iterdir()) == [
             'Cookies',

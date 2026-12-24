@@ -464,7 +464,9 @@ class _FakeBrowserContext:
         storage_state: StorageState | None = None,
         service_workers: str | None = None,
         accept_downloads: bool | None = None,
+        browser: _FakePlaywrightBrowser | None = None,
     ) -> None:
+        self.browser = browser
         self.page = page
         self.opened: list[_FakePage] = []
         self.storage_state = storage_state
@@ -969,6 +971,8 @@ class _FakeChromium:
         self.launch_timeouts: list[int] = []
         self.launch_args: list[list[str]] = []
         self.proxies: list[ProxySettings | None] = []
+        self.profiles: list[tuple[str, object]] = []
+        """Each profile a browser was launched on, and the preferences it held then."""
         self.browser: _FakePlaywrightBrowser | None = None
         self.browsers: list[_FakePlaywrightBrowser] = []
 
@@ -995,6 +999,26 @@ class _FakeChromium:
         self.browser = _FakePlaywrightBrowser(self._page, close_error=self._close_error)
         self.browsers.append(self.browser)
         return self.browser
+
+    async def launch_persistent_context(
+        self,
+        user_data_dir: str,
+        *,
+        headless: bool,
+        chromium_sandbox: bool = False,
+        timeout: int | None = None,
+        args: Sequence[str] | None = None,
+        proxy: ProxySettings | None = None,
+    ) -> _FakeBrowserContext:
+        preferences = await (anyio.Path(user_data_dir) / 'Default' / 'Preferences').read_text('utf-8')
+        self.profiles.append((user_data_dir, json.loads(preferences)))
+        browser = await self.launch(
+            headless=headless, chromium_sandbox=chromium_sandbox, timeout=timeout, args=args, proxy=proxy
+        )
+        context = _FakeBrowserContext(_FakePage(), browser=browser)
+        await context.new_page()
+        browser.contexts.append(context)
+        return context
 
     async def connect_over_cdp(
         self, endpoint_url: str, *, timeout: int | None = None, no_defaults: bool | None = None
@@ -5126,6 +5150,38 @@ class TestEnforcedPolicyPageApis:
             await agent.run('screenshot the page')
         assert len(record) == 1
         assert cm.driver.chromium.launch_args == [[_BLINK_SWITCH], [_BLINK_SWITCH]]
+
+    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['enforced', 'nothing-enforced'])
+    async def test_a_browser_with_a_window_launches_on_a_profile_that_opens_no_desktop_app(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, block_private_addresses: bool
+    ) -> None:
+        _use_bundle(monkeypatch, tmp_path, _BUNDLE)
+        cm = _install_fake_driver(monkeypatch, _FakePage())
+        agent = Agent(
+            TestModel(call_tools=['screenshot']),
+            capabilities=[PlaywrightBrowser(headless=False, block_private_addresses=block_private_addresses)],
+        )
+        await agent.run('screenshot the page')
+        chromium = cm.driver.chromium
+        assert chromium.launched == [False]
+        if not block_private_addresses:
+            assert chromium.profiles == []
+            return
+        assert chromium.launch_args == [
+            [_BLINK_SWITCH, '--disable-features=First,Second,Reporting,NetworkErrorLogging']
+        ]
+        [(profile, preferences)] = chromium.profiles
+        assert preferences == {
+            'policy': {
+                'url_blocklist': ['*'],
+                'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+            }
+        }
+        assert not await anyio.Path(profile).exists()
+        assert chromium.browser is not None
+        startup, own = chromium.browser.contexts
+        assert [page.closed for page in startup.pages] == [True]
+        assert own.service_workers == 'block'
 
     async def test_a_browser_installed_on_demand_gets_the_launch_switches(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
