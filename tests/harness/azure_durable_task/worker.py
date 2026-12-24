@@ -143,9 +143,8 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         elif action.HasField('completeOrchestration'):
             completed = action.completeOrchestration
             if completed.orchestrationStatus == pb.ORCHESTRATION_STATUS_CONTINUED_AS_NEW:
-                self.schedule(
-                    record.name, input=self._data_converter.deserialize(completed.result.value), instance_id=instance_id
-                )
+                # A sub-orchestration that continues as new keeps its parent, which its final run reports to.
+                self._start(record.name, completed.result.value, instance_id, parent=record.parent)
                 self.instances[instance_id].new_events.extend(completed.carryoverEvents)
                 return
             record.output = completed.result.value

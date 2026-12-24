@@ -171,8 +171,10 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
         return self._operation
 
     def _failed_activity_model_error(self, failed: task.TaskFailedError) -> Exception | None:
-        """The model error a failed model activity raised, if any, else `None` with `failed` carrying what the
-        activity's body enqueued and emitted, for `AzureDurableTaskDurability` to deliver.
+        """The model error a failed model activity raised, if any.
+
+        Otherwise `failed` carries what the activity's body enqueued and emitted, for `AzureDurableTaskDurability` to
+        deliver.
         """
         side_effects = _take_failed_unit_side_effects(failed)
         # A model activity raised a `ModelErrorCrossing`, whose message the failure keeps.

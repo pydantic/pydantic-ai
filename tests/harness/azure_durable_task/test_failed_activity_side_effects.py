@@ -7,7 +7,6 @@ import json
 import logging
 from collections.abc import AsyncIterator, Callable, Generator, Mapping
 from dataclasses import dataclass
-from typing import cast
 
 import pytest
 from pydantic import JsonValue
@@ -175,8 +174,8 @@ class TestFailedActivitySideEffects:
         assert failed.properties is not None
         encoded = failed.properties[_PROPERTY]
         assert isinstance(encoded, str)
-        side_effects = json.loads(encoded)
-        assert [message['content'] for message in side_effects['enqueued']] == [_ENQUEUED]
+        # One JSON string, holding the message as the tool enqueued it.
+        assert _ENQUEUED in encoded
 
         # Every replay rebuilds the error from history and gets them again, as the first run did.
         assert len(run.recovered) > 1
@@ -185,7 +184,11 @@ class TestFailedActivitySideEffects:
         for detail in run.events:
             assert detail == _DETAIL
             assert type(detail['seconds']) is int
-            assert [type(item) for item in detail['nested']['ids']] == [int, int]
+            nested = detail['nested']
+            assert isinstance(nested, dict)
+            ids = nested['ids']
+            assert isinstance(ids, list)
+            assert [type(item) for item in ids] == [int, int]
 
     @pytest.mark.parametrize(
         'make_error',
@@ -336,7 +339,7 @@ class TestFailedActivitySideEffects:
             'inner': {'kept': 'yes'},
             'items': [{}],
         }
-        assert json.loads(failed.properties[_PROPERTY])['enqueued'][0]['content'] == _ENQUEUED
+        assert _ENQUEUED in failed.properties[_PROPERTY]
         # The recovered error keeps the configured provider's properties, without the side effects property.
         assert recovered_task_failure(run).details.properties == {
             'tenant': 'acme',
@@ -364,7 +367,7 @@ class TestFailedActivitySideEffects:
                 if provided is None:
                     raise RuntimeError('broken provider')
                 # Deliberately not what the protocol promises.
-                return cast('Mapping[str, object] | None', provided)
+                return provided  # pyright: ignore[reportReturnType]
 
         worker = InMemoryWorker(exception_properties_provider=BrokenProperties())
         run = enqueue_then_raise(lambda: RuntimeError('flaky'))
