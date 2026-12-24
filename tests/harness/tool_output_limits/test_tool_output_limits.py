@@ -2327,6 +2327,11 @@ class TestDispatchedTools:
         )
         assert len((await self._run(dispatcher, limits, 'x' * 500)).model_response_str()) < 500
 
+    async def test_a_dispatchers_own_bands_apply_when_the_real_tool_has_none(self, dispatcher: str):
+        bands = [Band(over=100, action=Truncate(max_chars=50))]
+        limits = ToolOutputLimits[None](bands=[], per_tool={'tool_call': bands, 'call_toolset_7f26104f_tool': bands})
+        assert len((await self._run(dispatcher, limits, 'x' * 500)).model_response_str()) < 500
+
 
 async def test_a_spill_read_through_the_gate_tool_is_not_reduced(tmp_path: Path):
     store = LocalFileOverflowStore(tmp_path)
