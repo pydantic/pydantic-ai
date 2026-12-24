@@ -144,7 +144,8 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
             completed = action.completeOrchestration
             if completed.orchestrationStatus == pb.ORCHESTRATION_STATUS_CONTINUED_AS_NEW:
                 # A sub-orchestration that continues as new keeps its parent, which its final run reports to.
-                self._start(record.name, completed.result.value, instance_id, parent=record.parent)
+                encoded = self._data_converter.serialize(self._data_converter.deserialize(completed.result.value))
+                self._start(record.name, encoded, instance_id, parent=record.parent)
                 self.instances[instance_id].new_events.extend(completed.carryoverEvents)
                 return
             record.output = completed.result.value

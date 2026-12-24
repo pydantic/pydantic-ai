@@ -302,6 +302,28 @@ class TestFailedActivitySideEffects:
         # Taken off the error all the same.
         recovered_task_failure(run)
 
+    def test_the_property_is_taken_off_at_every_depth(self, durable_worker: InMemoryWorker) -> None:
+        """A property in an inner failure, such as one another worker recorded, is taken off the error too.
+
+        The history keeps it where it was recorded, so a replay reads the same failure.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
+        """
+
+        def nest_the_property(name: str, details: pb.TaskFailureDetails) -> None:
+            inner = pb.TaskFailureDetails(errorType='InnerError', errorMessage='inner')
+            inner.properties[_PROPERTY].CopyFrom(details.properties[_PROPERTY])
+            details.innerFailure.CopyFrom(inner)
+
+        durable_worker.tamper_failure = nest_the_property
+        run = enqueue_then_raise(lambda: RuntimeError('flaky'))
+        with registered_agent(durable_worker, run.agent):
+            assert user_prompts(durable_worker, run) == ['go', _ENQUEUED]
+        [failed] = failed_activities(durable_worker)
+        assert property_paths(failed) == [[_PROPERTY], [_PROPERTY]]
+        # Checks every recovered error has it at no depth.
+        recovered_task_failure(run)
+
     def test_a_configured_provider_is_kept_without_the_property(self) -> None:
         """The worker's own provider's properties are merged in, without the side effects property at any depth.
 
