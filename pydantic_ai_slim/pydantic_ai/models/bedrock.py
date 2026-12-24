@@ -279,7 +279,7 @@ def _map_client_error(
     # exception has before the stream opens.
     in_stream = not isinstance(status_code, int)
     if in_stream:
-        status_code = _STREAM_EXCEPTION_STATUS_CODES.get((provider_error_code or '').lower())
+        status_code = _model_errors.BEDROCK_STREAM_EXCEPTION_STATUS_CODES.get((provider_error_code or '').lower())
     if isinstance(status_code, int):
         suggested_model_id = None
         if message == 'The provided model identifier is invalid.':
@@ -308,22 +308,6 @@ def _map_client_error(
         provider_error_code=provider_error_code,
         in_stream=in_stream,
     )
-
-
-_STREAM_EXCEPTION_STATUS_CODES: dict[str, int] = {
-    'throttlingexception': 429,
-    'serviceunavailableexception': 503,
-    'internalserverexception': 500,
-    'validationexception': 400,
-    'modelstreamerrorexception': 424,
-    'modeltimeoutexception': 408,
-}
-"""The HTTP status Bedrock documents for each exception event in a response stream.
-
-See https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStreamOutput.html and
-https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ResponseStream.html. A
-`modelStreamErrorException` also has an `originalStatusCode`, but botocore leaves it out of the error it raises.
-"""
 
 
 class _BotocoreRequestParams(TypedDict):
