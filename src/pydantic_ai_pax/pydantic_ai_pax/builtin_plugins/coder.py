@@ -325,8 +325,8 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
 
     That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
     (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
-    Codex's global `AGENTS.override.md`, in `CODEX_HOME` or `~/.codex`. The folders between the repository and
-    `home` are not on it: they belong to whoever put them there.
+    Codex's global `AGENTS.override.md`, which `codex_sessions.home()` locates, not `home`. The folders between the
+    repository and `home` are not on it: they belong to whoever put them there.
     """
     # The skill and agent folders under `home`, which are yours whatever the folder you work in.
     skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]

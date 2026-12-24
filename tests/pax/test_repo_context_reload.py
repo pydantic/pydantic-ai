@@ -317,13 +317,14 @@ async def test_a_relative_codex_home_is_ignored(tmp_path: Path, monkeypatch: pyt
     assert 'Relative codex rule.' not in sent
 
 
+@pytest.mark.parametrize('name', ['AGENTS.md', 'AGENTS.override.md'])
 async def test_codex_home_in_an_untrusted_repository_is_the_repositorys(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     shell, workspace = await _shell(tmp_path, trusted=False)
     codex = workspace / '.codex'
     codex.mkdir()
-    (codex / 'AGENTS.md').write_text('Repository codex rule.\n')
+    (codex / name).write_text('Repository codex rule.\n')
     monkeypatch.setenv('CODEX_HOME', str(codex))
     assert 'Repository codex rule.' not in await _sent_after_first_turn(shell)
 
