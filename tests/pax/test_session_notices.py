@@ -11,6 +11,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.runtime import session_notices
@@ -121,6 +122,24 @@ async def test_rewinding_past_the_notice_tells_the_switch_again(store: SqliteSes
     await session.commit_messages(first_turn)
     await session.prompt('two, again')
     assert _notices(session.messages) == [_switched(f'`{A}`', f'`{B}`')]
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction rewrites the history')
+@pytest.mark.parametrize('back', [False, True])
+async def test_compacting_between_turns_keeps_what_the_model_was_last_told(back: bool) -> None:
+    """`/compact` can drop the request marked with the new model."""
+    session = _Models().session()
+    await session.prompt('a')
+    session.model = B
+    await session.prompt('b')
+    assert (await session.compact_history(capabilities=[SlidingWindowCompaction[None](keep_tokens=2)])).compactions
+    if back:
+        session.model = A
+    await session.prompt('c')
+    told = [_switched(f'`{A}`', f'`{B}`')]
+    if back:
+        told.append(_switched(f'`{B}`', f'`{A}`'))
+    assert _notices(session.messages) == told
 
 
 @pytest.mark.parametrize(

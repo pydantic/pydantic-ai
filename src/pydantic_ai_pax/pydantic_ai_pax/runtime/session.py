@@ -146,7 +146,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.search_index import SearchIndex
-from pydantic_ai_pax.runtime.session_notices import SessionNotices
+from pydantic_ai_pax.runtime.session_notices import SessionNotices, with_marks
 from pydantic_ai_pax.runtime.sessions_db import is_lock_error
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
 from pydantic_ai_pax.runtime.workspace_trust import (
@@ -2427,6 +2427,7 @@ class Session(Generic[DepsT, OutputT]):
             return True
 
     async def _persist_messages(self, messages: Sequence[ModelMessage]) -> None:
+        messages = with_marks(messages, self._messages)
         if self.conversations is not None:
             summary = await self._with_checkout(replace(self.summary, outcome='ready', run_id=None, model=self.model))
             # Cancelled once the store committed, the session keeps that revision, so its next save, of the history

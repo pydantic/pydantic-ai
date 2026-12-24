@@ -1,8 +1,13 @@
-"""Pax's notes telling the model that its session changed model or moved to a new process."""
+"""Pax's notes telling the model that its session changed model or moved to a new process.
+
+Probed live on 2026-12-24 after a resume on another model, once each on GPT-6 Luna, GPT-6.1 Sol, GPT-6.2 Sol and
+GPT-6.2 Astra: asked whether anything had changed, each reported both changes. Luna and both Sols answered an
+unrelated question without mentioning them. Not probed on Claude or Gemini.
+"""
 
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -71,8 +76,27 @@ class SessionNotices(AbstractCapability[AgentDepsT]):
         return request_context
 
 
+def with_marks(messages: Sequence[ModelMessage], previous: Sequence[ModelMessage]) -> Sequence[ModelMessage]:
+    """`messages`, which replace `previous`, keeping its latest marks if compaction dropped them; a rewind takes them back."""
+    marks = _latest_marks(previous)
+    if marks is None or marks == _latest_marks(messages) or messages == previous[: len(messages)]:
+        return messages
+    return [*messages[:-1], replace(messages[-1], metadata={**(messages[-1].metadata or {}), **marks})]
+
+
+def _latest_marks(messages: Sequence[ModelMessage]) -> dict[str, str] | None:
+    return next(
+        (
+            {key: m.metadata[key] for key in (MODEL, PROCESS)}
+            for m in reversed(messages)
+            if m.metadata and PROCESS in m.metadata
+        ),
+        None,
+    )
+
+
 def _notices(previous: Sequence[ModelMessage], model: str) -> Iterator[ModelSwitchPart | NewProcessPart]:
-    marks = next((m.metadata for m in reversed(previous) if m.metadata and PROCESS in m.metadata), None)
+    marks = _latest_marks(previous)
     if marks is None:
         return
     if marks[MODEL] != model:

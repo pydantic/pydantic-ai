@@ -111,8 +111,10 @@ async def test_multi_turn_restart_new_and_compaction(tmp_path: Path) -> None:
     assert restored.summary.id == first_id
     third = await restored.prompt('third')
     assert third.all_messages()[0] == result.all_messages()[0]
-    compacted = [ModelRequest(parts=[UserPromptPart('summary')])]
-    await restored.commit_messages(compacted)
+    summary = ModelRequest(parts=[UserPromptPart('summary')])
+    await restored.commit_messages([summary])
+    compacted = restored.messages
+    assert [message.parts for message in compacted] == [summary.parts]
     restarted = saved_session(tmp_path)
     await restarted.resume(first_id)
     assert restarted.messages == compacted
