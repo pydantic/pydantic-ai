@@ -1935,7 +1935,12 @@ def _who_holds(obj: object) -> str:  # pragma: no cover
     def describe(ref: object) -> str:
         if inspect.isframe(ref):
             return f'frame {ref.f_code.co_qualname} ({ref.f_code.co_filename}:{ref.f_lineno})'
-        return f'{type(ref).__qualname__}: {repr(ref)[:160]}'
+        try:
+            text = repr(ref)[:160]
+        except Exception as error:
+            # One bad `__repr__` mustn't replace the report with an unrelated traceback.
+            text = f'<repr failed: {error!r}>'
+        return f'{type(ref).__qualname__}: {text}'
 
     def walk(target: object, depth: int, indent: str) -> None:
         referrers = gc.get_referrers(target)
