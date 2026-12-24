@@ -67,7 +67,7 @@ _ConvCacheKey = tuple[int, datetime, str, str | None]
 _StepCacheEntry = tuple[_ConvCacheKey | None, list[ModelMessage]]
 _SavedCacheEntry = tuple[_ConvCacheKey, list[ModelMessage]]
 _StepRunSpec = tuple[bool, _ConvCacheKey | None]
-_SavedRunSpec = tuple[ConversationSummary, bool, _ConvCacheKey]
+_SavedRunSpec = tuple[ConversationSummary, bool]
 
 REPO_RECALL_INSTRUCTIONS = (
     'A `search_conversation_history` tool searches earlier turns of this conversation '
@@ -253,9 +253,8 @@ class RepoHistorySource:
             del self._step_cache[stale]
         return scoped, specs, latest_step_time
 
-    async def _saved_messages(
-        self, entry: ConversationSummary, *, cacheable: bool, key: _ConvCacheKey
-    ) -> list[ModelMessage]:
+    async def _saved_messages(self, entry: ConversationSummary, *, cacheable: bool) -> list[ModelMessage]:
+        key = _conv_cache_key(entry)
         if cacheable:
             cached = self._saved_cache.get(entry.id)
             if cached is not None and cached[0] == key:
@@ -292,7 +291,7 @@ class RepoHistorySource:
             if cacheable:
                 cached_saved_ids.add(entry.id)
             synthetic_id = f'{_SESSION_RUN_PREFIX}{entry.id}'
-            session_runs[synthetic_id] = (entry, cacheable, _conv_cache_key(entry))
+            session_runs[synthetic_id] = (entry, cacheable)
             step_time = latest_step_time.get(entry.id)
             started_at = (
                 max(_utc(entry.updated_at), step_time + timedelta(microseconds=1))
@@ -342,8 +341,8 @@ class RepoHistorySource:
     async def run_history(self, *, run_id: str) -> list[ModelMessage]:
         """Durable message record for an authorized run in scope; returns `[]` for anything else."""
         if (saved := self._session_runs.get(run_id)) is not None:
-            entry, cacheable, key = saved
-            return list(await self._saved_messages(entry, cacheable=cacheable, key=key))
+            entry, cacheable = saved
+            return list(await self._saved_messages(entry, cacheable=cacheable))
         if (spec := self._step_runs.get(run_id)) is None:
             return []
         cacheable, key = spec
