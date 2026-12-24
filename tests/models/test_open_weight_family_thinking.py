@@ -23,15 +23,16 @@ from ..conftest import RequestCapture, try_import
 
 with try_import() as imports_successful:
     from openai.types.chat import ChatCompletionMessage
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings, OpenAIResponsesModel
     from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.litellm import LiteLLMProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
     from pydantic_ai.providers.together import TogetherProvider
     from pydantic_ai.providers.vercel import VercelProvider
 
-    from .mock_openai import completion_message
+    from .mock_openai import MockOpenAIResponses, completion_message, get_mock_responses_kwargs, response_message
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai not installed')
 
@@ -368,3 +369,23 @@ async def test_dashscope_forced_tool_choice_with_thinking(
         'enable_thinking': thinking,
         'tool_choice': expected_tool_choice,
     }
+
+
+@pytest.mark.parametrize('model_name', [pytest.param(_ALWAYS_ON, id='always-on'), pytest.param(_HYBRID, id='hybrid')])
+async def test_dashscope_responses_thinking_sends_no_reasoning(allow_model_requests: None, model_name: str):
+    """DashScope doesn't document `reasoning.effort` for these models, so unified `thinking` adds no `reasoning`
+    to a Responses API request, as on main."""
+    output_item = ResponseOutputMessage(
+        id='msg_123',
+        type='message',
+        role='assistant',
+        status='completed',
+        content=[ResponseOutputText(text='hello', type='output_text', annotations=[])],
+    )
+    mock_client = MockOpenAIResponses.create_mock(response_message([output_item]))
+    model = OpenAIResponsesModel(model_name, provider=AlibabaProvider(openai_client=mock_client))
+
+    result = await Agent(model).run('hello', model_settings={'thinking': True})
+
+    assert result.output == 'hello'
+    assert 'reasoning' not in get_mock_responses_kwargs(mock_client)[0]
