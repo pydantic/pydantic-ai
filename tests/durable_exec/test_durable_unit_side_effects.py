@@ -20,7 +20,7 @@ import pytest
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
 from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
 from pydantic_ai.capabilities import AbstractCapability, Hooks, durable_operation
-from pydantic_ai.capabilities.abstract import ValidatedToolArgs
+from pydantic_ai.capabilities.abstract import RawToolArgs, ValidatedToolArgs, WrapToolValidateHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._codec import (
@@ -62,6 +62,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 
 from .._inline_snapshot import snapshot
@@ -403,6 +404,65 @@ async def test_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_
     replay_messages, _ = await _run(build(JournalDurability(journal)))
     assert tool_runs == ['look_up', 'look_up', 'look_up']
     assert _shape(replay_messages) == _shape(plain_messages)
+
+
+@dataclass
+class _RecoverValidation(AbstractCapability[Any]):
+    """Turns an unexpected error from a tool's argument validation into the arguments it was given."""
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        handler: WrapToolValidateHandler,
+    ) -> ValidatedToolArgs:
+        try:
+            return await handler(args)
+        except RuntimeError:
+            return {'count': 0}
+
+
+@pytest.mark.parametrize('kind', ['function', 'dynamic'])
+async def test_args_validator_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(kind: str):
+    """A validator that raises after it enqueued leaves its message, as in a plain run, when a hook recovers (#19681).
+
+    Not a VCR test: it compares the history a `FunctionModel` run records with and without the journaling engine.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('sync_files', {'count': 2}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('summarized')])
+
+    async def check_count(ctx: RunContext[None], count: int) -> None:
+        ctx.enqueue('The file index is stale.')
+        raise RuntimeError('index lookup failed')
+
+    async def sync_files(ctx: RunContext[None], count: int) -> str:
+        return f'synced {count}'
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        tool = Tool(sync_files, args_validator=check_count)
+        toolset: AbstractToolset[None] = FunctionToolset([tool], id='validate_then_raise')
+        if kind == 'dynamic':
+            toolset = DynamicToolset(lambda ctx: FunctionToolset([tool]), id='validate_then_raise_dynamic')
+        return Agent(
+            FunctionModel(model),
+            name=f'validate_then_raise_{kind}',
+            deps_type=type(None),
+            toolsets=[toolset],
+            capabilities=[_RecoverValidation(), *durability],
+        )
+
+    plain = await build().run('Sync the repo')
+    durable = await build(JournalDurability({})).run('Sync the repo')
+
+    prompts = [part[1] for message in _shape(plain.all_messages()) for part in message if part[0] == 'user-prompt']
+    assert prompts == ['Sync the repo', 'The file index is stale.']
+    assert _shape(durable.all_messages()) == _shape(plain.all_messages())
 
 
 class _ForgetfulJournal(JournalDurability):
