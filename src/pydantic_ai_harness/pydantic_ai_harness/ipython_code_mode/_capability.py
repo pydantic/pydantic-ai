@@ -10,6 +10,7 @@ from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch
 from pydantic_ai.tools import AgentDepsT, ToolSelector
 from pydantic_ai_harness._code_tools import check_native_capabilities
+from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness.ipython_code_mode._kernel import IPythonKernel
@@ -96,8 +97,16 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     """A kernel to keep across agent runs, with its state.
 
     Unset, each run starts its own kernel when the model first runs code and shuts it down when the
-    run ends. Pass an `IPythonKernel` to share one kernel across the runs of a conversation; you own
-    it and shut it down.
+    run ends. With a `LocalWorkspace` or `WindowsWorkspace`, that kernel runs in the workspace's working
+    directory with the environment the workspace gives commands, not the agent process's. Pass an
+    `IPythonKernel` to share one kernel across the runs of a conversation; you own it and shut it down,
+    and it keeps the `cwd` and `env` you give it.
+    """
+
+    id: str | None = field(default='ipython_code_mode', kw_only=True)
+    """Fixed, so two `IPythonCodeMode` on one agent that agree are one, and two that differ raise when it's built.
+
+    Both register `run_code`. To keep two, give each its own `id` and wrap them in `PrefixTools`.
     """
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core falls back to the variadic base
@@ -110,7 +119,7 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         max_retries: int = 3,
         *,
-        id: str | None = None,
+        id: str | None = 'ipython_code_mode',
         description: str | None = None,
         defer_loading: bool = False,
         native_capabilities: tuple[()] = (),
@@ -130,6 +139,15 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
             timeout=timeout,
             kernel=kernel,
         )
+
+    @classmethod
+    def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
+        """Two under one `id` are one configuration stated twice; two that disagree raise rather than merge.
+
+        Merging field by field would keep one of two `kernel`s silently, and union what two `tools` selectors move
+        behind `run_code`.
+        """
+        return one_per_id(capabilities)
 
     def __post_init__(self) -> None:
         check_native_capabilities(self.native_capabilities)

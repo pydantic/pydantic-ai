@@ -137,7 +137,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   serves, from the next step, the tools of a capability `is_plain` accepts that has
   operator authority, no `id`, isn't deferred and has no `requires`; everything else
   waits for the next prompt, where plain instruction-only capabilities join the
-  deferred `plugin_<name>` group. Other eligible plain capabilities keep
+  deferred `pax_plugin_<name>` group. Other eligible plain capabilities keep
   `AppendedInstructions`; one that hooks the run binds as itself, and its instructions
   rewrite the prompt. `load_plugin` won't reload a plugin this turn didn't load itself
   that hooks the run or handles `turn_start`; that's left to `/plugins reload`. Served
@@ -291,13 +291,16 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Outside `full`,
   `runtime/permissions.py`'s `protected_paths` and `PROTECTED_COMMANDS` make every change to
   Pax's own settings and the web orchestrator's state ask; extend them when Pax keeps either somewhere new. Unapproved `instructions` go to the model as
-  `ProjectInstructions` user-channel data, never as `Session.instructions`.
+  `ProjectInstructions` keyed state (a `ProjectInstructionsState` per project file path, at the file's
+  `'none'` authority, so user-channel data), never as `Session.instructions`. Approval moves the text to
+  the instructions through the store, never by raising a state key; the key is then withdrawn because the
+  run no longer has the capability.
   The launch folder's `.env` is Pax's own configuration, not repository content: `dotenv_loading.py`
   loads that folder's own `.env` once (no parent walk, never a folder `--worktree` or `--resume` moves
   to), and only when the folder is trusted, whatever the workspace is: saved as trusted, at startup;
   undecided, after Yes at a trust question about its trust scope; otherwise not at all, with a notice.
   `cli/cli.py` reads the trust decision before loading, and a `.env` never sets the variables that locate
-  Pax's own folders, pick its browser or set its telemetry export (`dotenv_loading.IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`). [Environment variables](docs/reference.md#environment-variables)
+  Pax's own folders, pick its browser, set its telemetry export or hand `/update` a web UI port and token (`dotenv_loading.IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`). [Environment variables](docs/reference.md#environment-variables)
   documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared

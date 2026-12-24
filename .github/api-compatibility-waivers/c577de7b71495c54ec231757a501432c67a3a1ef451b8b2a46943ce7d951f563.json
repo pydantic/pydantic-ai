@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 1.0 removes `PluginInfo.has_menu`: with `Plugin.configure()` overrides gone, a declared menu is the only kind, so it always equalled `PluginInfo.settings_menu`, which stays.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19633"
+}

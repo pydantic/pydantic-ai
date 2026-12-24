@@ -4,6 +4,7 @@ import asyncio
 import base64
 import copy
 import functools
+import json
 import os
 import re
 import ssl
@@ -32,7 +33,7 @@ from urllib.parse import urlsplit
 import anyio
 import httpx2
 import pydantic_core
-from pydantic import AnyUrl, Field, TypeAdapter
+from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
@@ -95,7 +96,16 @@ else:
 
 # after mcp imports so any import error maps to this file, not _mcp.py
 from . import _mcp, _run_user, _usage_attribution, _utils, exceptions, messages, models
-from ._mcp_apps import MCP_APP_METADATA_KEY, MCPAppToolResult, app_resource_uri
+from ._mcp_apps import (
+    MCP_APP_METADATA_KEY,
+    MCP_RESULT_METADATA_KEY,
+    MCPAppToolResult,
+    MCPContentBlockType,
+    MCPContentMetaWire,
+    MCPResultMetadataWire,
+    MCPUserBlockWire,
+    app_resource_uri,
+)
 from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_field, mcp_validated_field
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -150,6 +160,8 @@ class _MCPSDKServer(Protocol):
 _JSON_SCHEMA_ADAPTER = TypeAdapter(dict[str, Any])
 _STOP_SEQUENCES_ADAPTER = TypeAdapter(list[str])
 _EXTENSIONS_ADAPTER = TypeAdapter(dict[str, dict[str, Any]])
+_MCP_RESULT_METADATA_WIRE_ADAPTER: TypeAdapter[MCPResultMetadataWire] = TypeAdapter(MCPResultMetadataWire)
+_MCP_CONTENT_BLOCK_ADAPTER: TypeAdapter[mcp_types.ContentBlock] = TypeAdapter(mcp_types.ContentBlock)
 
 
 class _ToolTask(Protocol):
@@ -192,6 +204,10 @@ __all__ = (
     'ContentBlock',
     'PromptRole',
     'MCPAppToolResult',
+    'MCPContentMeta',
+    'MCPUserContent',
+    'MCPToolResultMetadata',
+    'get_mcp_tool_result_metadata',
 )
 
 
@@ -738,8 +754,116 @@ ToolResult = (
     | dict[str, Any]
     | list[Any]
     | Sequence[str | messages.BinaryContent | dict[str, Any] | list[Any]]
+    | messages.ToolReturn[Any]
 )
 """The result type of an MCP tool call."""
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class MCPContentMeta:
+    """Per-block `_meta` from an assistant-visible MCP tool-result content block."""
+
+    index: int
+    """Zero-based index of this block in `CallToolResult.content`."""
+
+    assistant_index: int
+    """Zero-based index of this block among the assistant-visible blocks."""
+
+    type: MCPContentBlockType
+    """The MCP content block type."""
+
+    meta: dict[str, Any] | None = None
+    """`_meta` attached to the content block itself (excluding MCP-reserved prefixes and `'fastmcp'`)."""
+
+    resource_meta: dict[str, Any] | None = None
+    """`_meta` attached to the nested resource of an `EmbeddedResource` (`type == 'resource'`), excluding MCP-reserved prefixes and `'fastmcp'`."""
+
+    uri: str | None = None
+    """The resource URI when `type` is `'resource'` or `'resource_link'`."""
+
+    @property
+    def merged_meta(self) -> dict[str, Any] | None:
+        """Shallow merge of `meta` and `resource_meta` (`resource_meta` wins on shared keys)."""
+        if self.meta and self.resource_meta:
+            return {**self.meta, **self.resource_meta}
+        return self.resource_meta or self.meta
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class MCPUserContent:
+    """An `annotations.audience == ['user']` content block from an MCP tool result."""
+
+    index: int
+    """Zero-based index of this block in `CallToolResult.content`."""
+
+    content: str | messages.BinaryContent | ResourceLink | EmbeddedResource
+    """Mapped Pydantic AI content: `str`, `BinaryImage`/`BinaryContent`, `ResourceLink`, or `EmbeddedResource`."""
+
+    annotations: ResourceAnnotations | None = None
+    """MCP annotations on the block (`audience`, `priority`, `last_modified`)."""
+
+    meta: dict[str, Any] | None = None
+    """`_meta` on the block, excluding MCP-reserved prefixes and `'fastmcp'` (for `EmbeddedResource`, inner resource `_meta` is on `content.resource_metadata`, likewise filtered)."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class MCPToolResultMetadata:
+    """Typed MCP metadata and user-only content extracted from a tool return."""
+
+    meta: dict[str, Any] | None = None
+    """Cleaned top-level `CallToolResult._meta` (excluding MCP-reserved prefixes and `'fastmcp'`)."""
+
+    content_meta: tuple[MCPContentMeta, ...] = ()
+    """Per-block application `_meta` for assistant-visible content blocks that carried any."""
+
+    user_content: tuple[MCPUserContent, ...] = ()
+    """Content blocks restricted to `annotations.audience == ['user']`, excluded from model prompts."""
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def get_mcp_tool_result_metadata(
+    result: ToolResult | messages.BaseToolReturnPart[Any, Any],
+) -> MCPToolResultMetadata | None:
+    """Return typed MCP metadata and user-only content from a `ToolResult` or `ToolReturnPart`, or `None`.
+
+    Safe to pass the raw return value of [`MCPToolset.direct_call_tool`][pydantic_ai.mcp.MCPToolset.direct_call_tool]
+    or [`CallToolFunc`][pydantic_ai.mcp.CallToolFunc] directly: a bare `dict` tool return value (not wrapped in
+    [`ToolReturn`][pydantic_ai.messages.ToolReturn]) is model-facing tool output, not metadata, so this returns
+    `None` for it rather than inspecting its keys.
+    """
+    if not isinstance(result, (messages.ToolReturn, messages.BaseToolReturnPart)):
+        return None
+    metadata = result.metadata
+    if not _utils.is_str_dict(metadata) or not isinstance(encoded := metadata.get(MCP_RESULT_METADATA_KEY), str):
+        return None
+    try:
+        # Not `validate_json`: its parser stops at 200 nested levels, fewer than a stored record can hold.
+        wire = _MCP_RESULT_METADATA_WIRE_ADAPTER.validate_python(json.loads(encoded))
+        if not wire:
+            return None
+        content_meta = tuple(
+            MCPContentMeta(
+                index=entry['index'],
+                assistant_index=entry['assistant_index'],
+                type=entry['type'],
+                meta=entry.get('meta'),
+                resource_meta=entry.get('resource_meta'),
+                uri=entry.get('uri'),
+            )
+            for entry in wire.get('content_meta', ())
+        )
+        user_content = tuple(
+            _map_mcp_user_block(entry['index'], _MCP_CONTENT_BLOCK_ADAPTER.validate_python(entry['block']))
+            for entry in wire.get('user_content', ())
+        )
+    except (ValidationError, ValueError, RecursionError):
+        return None
+    return MCPToolResultMetadata(meta=wire.get('meta'), content_meta=content_meta, user_content=user_content)
 
 
 class CallToolFunc(Protocol):
@@ -997,8 +1121,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     _calling_run_contexts: list[RunContext[object] | None] | None = None
     _warned_ambiguous_sampling_run: bool = False
     # The lowest authority of a capability below `'operator'` that has contributed this toolset, which only ever
-    # lowers. A sampling request served outside any run, or in a durable execution activity, can't find the capability
-    # to hold its system prompt to, so with this set it's refused (see `_sampling_request`).
+    # lowers. A sampling request that can't be attributed to the run that sent it — outside any run, in a durable
+    # execution activity, in a run that doesn't connect this toolset, or on a kept-alive connection amid several
+    # callers — can't find a capability to hold its system prompt to, so with this set it's refused (see
+    # `_sampling_request`).
     _lowest_owner_authority: messages.Authority | None = None
     _client_options: _ClientOptions | None = None
     _auth_func: MCPAuthFunc[AgentDepsT] | None = None
@@ -1385,7 +1511,12 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             init_timeout=options['init_timeout'],
             timeout=options['read_timeout'],
             roots=options['roots'],
+            **({'extensions': extensions} if (extensions := self._client_extensions()) else {}),
         )
+
+    def _client_extensions(self) -> list[Any]:
+        """The FastMCP client extensions the client built here declares when it connects; a subclass adds its own."""
+        return []
 
     @property
     def _resolves_per_run(self) -> bool:
@@ -1757,6 +1888,14 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         The agent's calls to tools with an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
         UI don't go through this method, because they need the raw result, so an override doesn't see them.
 
+        When the result carries application-level `_meta` (at the result or content-block level) or
+        content blocks restricted to `annotations.audience == ['user']`, this returns a
+        [`ToolReturn`][pydantic_ai.messages.ToolReturn] with an opaque record in `metadata` so they stay
+        accessible to application code without reaching the model. Read the typed
+        [`MCPToolResultMetadata`][pydantic_ai.mcp.MCPToolResultMetadata] view with
+        [`get_mcp_tool_result_metadata`][pydantic_ai.mcp.get_mcp_tool_result_metadata]. Otherwise this
+        returns the mapped return value directly.
+
         Args:
             name: The name of the tool to call.
             args: The arguments to pass to the tool.
@@ -1828,55 +1967,63 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
 
         return result
 
-    def _sampling_run_context(self) -> RunContext[object] | None:
-        """The run a sampling request on a kept-alive stdio session is served in.
+    def _sampling_run_context(self) -> tuple[RunContext[object] | None, bool]:
+        """The run a sampling request on a kept-alive stdio session is served in, and whether that pick was ambiguous.
 
         stdio doesn't link a server's sampling request to the request it was sent during, so this is the run making
         requests when it's the only caller with requests in flight, and otherwise the run that opened the session.
-        When requests from several callers are in flight, that may not be the caller whose request sent it, so the
-        first time it happens the toolset warns.
+        The second element is `True` whenever that pick may be the wrong run: no caller had a request in flight, the
+        only caller was outside a run, or several callers did. The first time several callers are in flight, the
+        toolset warns.
         """
         calling = self._calling_run_contexts or []
         # A run's requests can each carry their own `RunContext`, all with the run's `run_id`.
         calling_runs = {run_context.run_id for run_context in calling if run_context is not None}
         callers = len(calling_runs) + any(run_context is None for run_context in calling)
         if callers == 1 and calling_runs:
-            return calling[-1]
+            return calling[-1], False
         if callers > 1 and not self._warned_ambiguous_sampling_run:
             self._warned_ambiguous_sampling_run = True
             warnings.warn(
                 f'{self.label} got a sampling request while more than one agent run, or an agent run and code outside '
                 "any run, had requests in flight over one kept-alive stdio connection, which doesn't say which "
-                'request sent it, so it was served in the run that opened the connection. Give each concurrent run '
-                'its own stdio `MCPToolset`, or connect over Streamable HTTP.',
+                'request sent it, so it may be served in the run that opened the connection, or refused if it '
+                "carries a system prompt and a capability below `'operator'` connects to the server. Give each "
+                'concurrent run its own stdio `MCPToolset`, or connect over Streamable HTTP.',
                 UserWarning,
                 stacklevel=2,
             )
-        return self._session_run_context
+        return self._session_run_context, True
 
     def _note_lowered_owner(self, authority: messages.Authority) -> None:
         lowest = self._lowest_owner_authority
         self._lowest_owner_authority = authority if lowest is None else _lower_authority(lowest, authority)
 
-    def _sampling_owner(self, run_context: RunContext[object]) -> tuple[str, messages.Authority] | None:
-        """The capability connecting this toolset in `run_context`'s run, and its authority if below `'operator'`.
+    def _sampling_owner(self, run_context: RunContext[object]) -> tuple[bool, tuple[str, messages.Authority] | None]:
+        """Whether `run_context`'s run connects this toolset, and the capability below `'operator'` that does, if any.
 
         A sampling request's system prompt is the server's text, so it reaches the sampling model with no more authority
         than that capability's. It's looked up in the run's toolsets for each request rather than stored on the toolset,
         which more than one capability can share, such as a capability and the copy `with_authority()` makes of it. When
         several do, the lowest authority wins, and of those the last one in the run's toolset tree, which is the
-        innermost when they nest. A durable unit's run context, such as a Temporal activity's, has no `tool_manager`,
-        so there's nothing to look in: `_sampling_request` refuses such a request once a capability below `'operator'`
-        has connected this toolset.
+        innermost when they nest. The first value says whether the run's tree holds this toolset at all, under any
+        capability or none: a run that doesn't, such as another agent's run whose tool calls it directly, has no
+        capability to hold the system prompt to. Nor does a durable unit's run context, such as a Temporal activity's,
+        which has no `tool_manager` to look in. `_sampling_request` refuses a request in either case once a capability
+        below `'operator'` has connected this toolset — as it does a request on a kept-alive connection that the
+        fallback couldn't attribute to the run that sent it.
         """
         if (tool_manager := run_context.tool_manager) is None:
-            return None
+            return False, None
+        connected = False
         owner: tuple[str, messages.Authority] | None = None
 
         def visit(toolset: AbstractToolset[Any]) -> None:
-            nonlocal owner
+            nonlocal connected, owner
             if not isinstance(toolset, CapabilityOwnedToolset):
+                connected = connected or toolset is self
                 return
+            # Its live leaves are visited after it too (`CapabilityOwnedToolset.apply`), which sets `connected`.
             capability = toolset.capability
             authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
             if authority == 'operator':
@@ -1889,7 +2036,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 owner = (resolve_capability_id(run_context, capability), authority)
 
         tool_manager.toolset.apply(visit)
-        return owner
+        return connected, owner
 
     def _tool_error_in_group(
         self, eg: _utils.BaseExceptionGroup[BaseException]
@@ -1936,8 +2083,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             return await self.direct_call_tool(name, tool_args, use_task=use_task)
 
         # Tools without a UI keep calling `direct_call_tool`, which subclasses and tests may replace. App tools
-        # take the same steps, but also keep the raw result of this tool's call: a hook only sees the value mapped
-        # for the model, and the mapping drops `_meta` and sometimes the content blocks, which the app needs.
+        # take the same steps, but also keep the raw result of this tool's call: the app needs the full wire
+        # `CallToolResult`, including content blocks alongside `structuredContent` and SDK `_meta` keys.
         tool_name = name
         sent: CallToolResult | None = None
 
@@ -1968,6 +2115,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             # Only an `id` chosen for the server identifies it to the app, as before ids were derived.
             toolset_id=self._explicit_id,
         )
+        if isinstance(return_value, messages.ToolReturn):
+            base = dict(return_value.metadata) if isinstance(return_value.metadata, Mapping) else {}
+            return replace(return_value, metadata={**base, MCP_APP_METADATA_KEY: app})
         return messages.ToolReturn(return_value=return_value, metadata={MCP_APP_METADATA_KEY: app})
 
     async def list_prompts(self) -> list[Prompt]:
@@ -2299,7 +2449,9 @@ def _tool_error_result_message(name: str, result: CallToolResult) -> str:
     """The message a tool result the server flagged as an error is raised with."""
     if result.structured_content is None and not result.content:
         return f'Tool {name!r} returned an error'
-    mapped_error = _map_mcp_call_tool_result(result, prefer_structured=True)
+    indexed_assistant, _ = _partition_mcp_content(result.content)
+    assistant_parts = [part for _, part in indexed_assistant]
+    mapped_error = _select_mcp_return_value(result, assistant_parts, prefer_structured=True)
     message = messages.ToolReturnPart(tool_name=name, content=mapped_error).model_response_str(wrap_if_error=False)
     if not message:
         message = f'Tool {name!r} returned an error'
@@ -2477,32 +2629,70 @@ def _sampling_request(
     holds. The server wrote the system prompt, so it gets no more authority than the capability that connects to it.
     """
     run_context = get_current_run_context()
+    ambiguous = False
     if run_context is None and toolset is not None:
-        run_context = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
-    # Outside any run, or in a durable execution activity, whose run context has no `tool_manager`, there's no
-    # capability to hold the server's system prompt to, so a request with one from a server that a capability below
-    # `'operator'` connects to isn't served at all. One without a system prompt has nothing to hold: its messages go
-    # out as the server wrote them, as they do in a run. FastMCP sends the error to the server.
-    if (
-        toolset is not None
-        and mcp_optional_field(params, 'system_prompt', str)
-        and (run_context is None or run_context.tool_manager is None)
-        and (authority := toolset._lowest_owner_authority) is not None  # pyright: ignore[reportPrivateUsage]
-    ):
-        raise exceptions.UserError(
-            f'{toolset.label} refused a sampling request from its server: it arrived outside any agent run, or in a '
-            "durable execution activity, which the run's toolsets aren't attached to, and a capability with "
-            f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
-            "Call the server's tools from an agent run, without durable execution or under DBOS or Prefect, and don't "
-            "open its connection outside one, as `async with agent:` does, or keep the capability at `'operator'` if "
-            'you trust the server.'
-        )
+        run_context, ambiguous = toolset._sampling_run_context()  # pyright: ignore[reportPrivateUsage]
+    # Refused only where the request couldn't be attributed to the run that sent it and a capability below
+    # `'operator'` connects to the server, so no authority can be found to hold the server's system prompt to:
+    # outside any run, in a durable execution activity whose run context has no `tool_manager`, or in a run that
+    # doesn't connect this toolset, where there's no capability to hold it to, and on a kept-alive connection where
+    # the fallback above picked the run that opened the session amid several callers, where even that run's lowered
+    # owner may not be the sender's — unless that owner is already at the lowest authority any capability on this
+    # toolset has, in which case holding it there is safe whoever sent it. A request attributed to its own run, even
+    # one connecting only at `'operator'`, is served as before, and one without a system prompt has nothing to hold:
+    # its messages go out as the server wrote them either way. FastMCP sends the error to the server.
+    connected = False
+    owner: tuple[str, messages.Authority] | None = None
+    if run_context is not None and toolset is not None:
+        connected, owner = toolset._sampling_owner(run_context)  # pyright: ignore[reportPrivateUsage]
+    if refusal := _sampling_refusal(toolset, params, run_context, ambiguous, connected, owner):
+        raise exceptions.UserError(refusal)
     pai_messages = _mcp.map_from_mcp_params(params)
-    if (
-        run_context is not None and toolset is not None and (owner := toolset._sampling_owner(run_context)) is not None  # pyright: ignore[reportPrivateUsage]
-    ):
+    if owner is not None:
         pai_messages = _held_system_prompts(pai_messages, *owner)
     return run_context, pai_messages
+
+
+def _sampling_refusal(
+    toolset: MCPToolset[Any] | None,
+    params: mcp_types.CreateMessageRequestParams,
+    run_context: RunContext[object] | None,
+    ambiguous: bool,
+    connected: bool,
+    owner: tuple[str, messages.Authority] | None,
+) -> str | None:
+    """The refusal for a sampling request that can't be attributed to its run, with the remedy for its case, or `None` to serve it."""
+    if toolset is None or not mcp_optional_field(params, 'system_prompt', str):
+        return None
+    if (authority := toolset._lowest_owner_authority) is None:  # pyright: ignore[reportPrivateUsage]
+        return None
+    # Attributed to its own run, or picked by the fallback from a run already held at the lowest authority any
+    # capability on this toolset has: holding it there is safe whoever sent it, so it's served.
+    if connected and (not ambiguous or (owner is not None and owner[1] == authority)):
+        return None
+    kept_alive = ambiguous and run_context is not None
+    where = (
+        "it arrived on a kept-alive connection where the run that sent it couldn't be told apart from the run "
+        'that opened it'
+        if kept_alive
+        else "it arrived outside any agent run, or in a durable execution activity, which the run's toolsets aren't "
+        'attached to'
+        if run_context is None or run_context.tool_manager is None
+        else "it arrived in an agent run whose toolsets don't include it, such as another agent's"
+    )
+    remedy = (
+        'Give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over '
+        "Streamable HTTP, or keep the capability at `'operator'` if you trust the server."
+        if kept_alive
+        else "Call the server's tools from an agent run that connects to it, without durable execution or under "
+        "DBOS or Prefect, and don't open its connection outside one, as `async with agent:` does, or keep the "
+        "capability at `'operator'` if you trust the server."
+    )
+    return (
+        f'{toolset.label} refused a sampling request from its server: {where}, and a capability with '
+        f"{authority!r} authority connects to the server, so its system prompt can't be held to that authority. "
+        f'{remedy}'
+    )
 
 
 def _held_system_prompts(
@@ -2620,14 +2810,126 @@ def _call_tool_result_to_wire(result: CallToolResult) -> dict[str, Any]:
     return wire
 
 
-def _map_mcp_call_tool_result(result: CallToolResult, *, prefer_structured: bool = False) -> Any:
-    """Map a FastMCP result without discarding structured content on the error path."""
-    # Prefer structured content if all parts are text (per the docs they contain the JSON-encoded
-    # structured content for backward compatibility).
+def _is_ignored_result_meta_key(key: str) -> bool:
+    """Whether an MCP `_meta` key (on a result, content block or embedded resource) is protocol- or SDK-internal rather than application metadata.
+
+    Per the [MCP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta),
+    `_meta` prefixes whose second dot-separated label is `'modelcontextprotocol'` or `'mcp'` (such as
+    `'io.modelcontextprotocol/serverInfo'` or `'io.modelcontextprotocol/related-task'`) are reserved for the
+    protocol. `'fastmcp'` is the FastMCP SDK's internal result-wrapping namespace.
+    """
+    if key == 'fastmcp':
+        return True
+    prefix, sep, _ = key.partition('/')
+    if not sep:
+        return False
+    labels = prefix.split('.')
+    return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
+
+
+def _application_meta(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """`meta` without protocol-reserved or FastMCP-internal keys, or `None` when nothing application-level remains."""
+    if not meta:
+        return None
+    return {key: value for key, value in meta.items() if not _is_ignored_result_meta_key(key)} or None
+
+
+def _without_ignored_meta_keys(container: dict[str, Any]) -> dict[str, Any]:
+    """`container` with ignored keys removed from its `_meta`, dropping `_meta` when nothing application-level remains."""
+    meta = container.get('_meta')
+    if not _utils.is_str_dict(meta):
+        return container
+    cleaned = _application_meta(meta)
+    if cleaned is not None:
+        return {**container, '_meta': cleaned}
+    return {key: value for key, value in container.items() if key != '_meta'}
+
+
+def _clean_user_block_wire(block: dict[str, Any]) -> dict[str, Any]:
+    """A user-only block in wire form with ignored `_meta` keys removed (including its resource's)."""
+    cleaned = _without_ignored_meta_keys(block)
+    resource = cleaned.get('resource')
+    if _utils.is_str_dict(resource):
+        cleaned = {**cleaned, 'resource': _without_ignored_meta_keys(resource)}
+    return cleaned
+
+
+def _build_mcp_content_meta_wire(
+    index: int, assistant_index: int, part: mcp_types.ContentBlock
+) -> MCPContentMetaWire | None:
+    """Build a per-block application `_meta` wire entry for an assistant-visible MCP block, if it carries any."""
+    meta = _application_meta(part.meta)
+    resource_meta = _application_meta(part.resource.meta) if isinstance(part, mcp_types.EmbeddedResource) else None
+    if meta is None and resource_meta is None:
+        return None
+    entry: MCPContentMetaWire = {'index': index, 'assistant_index': assistant_index, 'type': part.type}
+    if meta is not None:
+        entry['meta'] = meta
+    if resource_meta is not None:
+        entry['resource_meta'] = resource_meta
+    if isinstance(part, mcp_types.EmbeddedResource):
+        entry['uri'] = str(part.resource.uri)
+    elif isinstance(part, mcp_types.ResourceLink):
+        entry['uri'] = str(part.uri)
+    return entry
+
+
+def _map_mcp_user_block(index: int, part: mcp_types.ContentBlock) -> MCPUserContent:
+    """Map a validated user-only MCP `ContentBlock` into a typed `MCPUserContent`."""
+    annotations = ResourceAnnotations.from_mcp_sdk(part.annotations) if part.annotations else None
+    content: str | messages.BinaryContent | ResourceLink | EmbeddedResource
+    if isinstance(part, mcp_types.TextContent):
+        content = part.text
+    elif isinstance(part, mcp_types.ImageContent):
+        content = messages.BinaryContent.narrow_type(
+            messages.BinaryContent(data=base64.b64decode(part.data), media_type=mcp_field(part, 'mime_type', str))
+        )
+    elif isinstance(part, mcp_types.AudioContent):
+        content = messages.BinaryContent(data=base64.b64decode(part.data), media_type=mcp_field(part, 'mime_type', str))
+    elif isinstance(part, mcp_types.EmbeddedResource):
+        content = EmbeddedResource.from_mcp_sdk(part, _resource_content_to_pai(part.resource))
+    elif isinstance(part, mcp_types.ResourceLink):
+        content = ResourceLink.from_mcp_sdk(part)
+    else:
+        assert_never(part)
+    return MCPUserContent(index=index, content=content, annotations=annotations, meta=part.meta or None)
+
+
+def _partition_mcp_content(
+    content: Sequence[mcp_types.ContentBlock],
+) -> tuple[list[tuple[int, mcp_types.ContentBlock]], list[tuple[int, mcp_types.ContentBlock]]]:
+    """Split MCP content blocks by `annotations.audience` into indexed `(assistant_parts, user_parts)`.
+
+    Blocks with no audience annotation or whose audience includes `'assistant'` go to `assistant_parts`.
+    Blocks whose audience excludes `'assistant'` and includes `'user'` go to `user_parts`.
+    Blocks with an empty audience list (`[]`) are omitted from both.
+    """
+    assistant_parts: list[tuple[int, mcp_types.ContentBlock]] = []
+    user_parts: list[tuple[int, mcp_types.ContentBlock]] = []
+    for index, part in enumerate(content):
+        audience = part.annotations.audience if part.annotations is not None else None
+        if audience is None or 'assistant' in audience:
+            assistant_parts.append((index, part))
+        elif 'user' in audience:
+            user_parts.append((index, part))
+    return assistant_parts, user_parts
+
+
+def _select_mcp_return_value(
+    result: CallToolResult,
+    assistant_parts: Sequence[mcp_types.ContentBlock],
+    *,
+    prefer_structured: bool = False,
+) -> Any:
+    """Pick the model-visible return value from a `CallToolResult` and its assistant-visible parts."""
+    # Prefer structured content if all assistant-visible parts are text (per the docs they contain the
+    # JSON-encoded structured content for backward compatibility). When every content block was excluded
+    # by `annotations.audience`, `all(...)` holds vacuously and explicit `structured_content` still serves
+    # as the machine-readable return value (per MCP spec, `structuredContent` has no annotations).
     # See https://github.com/modelcontextprotocol/python-sdk#structured-output
     structured = result.structured_content
     if structured is not None and (
-        prefer_structured or all(isinstance(part, mcp_types.TextContent) for part in result.content)
+        prefer_structured or all(isinstance(part, mcp_types.TextContent) for part in assistant_parts)
     ):
         # The MCP SDK wraps primitives and generic types like list in a `result` key, but we want
         # the raw value returned by the tool function.
@@ -2635,7 +2937,51 @@ def _map_mcp_call_tool_result(result: CallToolResult, *, prefer_structured: bool
             return structured['result']
         return structured
 
-    return _map_mcp_tool_results(result.content)
+    return _map_mcp_tool_results(assistant_parts)
+
+
+def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
+    """Map an MCP `CallToolResult` to a Pydantic AI tool return, preserving `_meta` and `audience`."""
+    indexed_assistant, indexed_user = _partition_mcp_content(result.content)
+    assistant_parts = [part for _, part in indexed_assistant]
+    return_value = _select_mcp_return_value(result, assistant_parts)
+
+    wire: MCPResultMetadataWire = {}
+    if (cleaned := _application_meta(result.meta)) is not None:
+        wire['meta'] = cleaned
+
+    content_meta = [
+        entry
+        for assistant_index, (index, part) in enumerate(indexed_assistant)
+        if (entry := _build_mcp_content_meta_wire(index, assistant_index, part)) is not None
+    ]
+    if content_meta:
+        wire['content_meta'] = content_meta
+
+    if indexed_user:
+        wire['user_content'] = [
+            # A Python-mode dump, as a JSON-mode one raises on values nested past pydantic-core's serialization limit.
+            MCPUserBlockWire(
+                index=index, block=_clean_user_block_wire(part.model_dump(by_alias=True, exclude_none=True))
+            )
+            for index, part in indexed_user
+        ]
+
+    if not wire:
+        return return_value
+    try:
+        # The server controls how deep `_meta` and, on MCP SDK v1, a block's extra fields nest. pydantic-core
+        # refuses to serialize `Any` values nested past a limit that depends on the platform (255, 99 on Windows
+        # and PyPy, 49 on WebAssembly), and its JSON parser stops at 200 levels. Stored as one string, the
+        # record adds no nesting to `ToolReturnPart.metadata`, so no depth the server picks can keep message
+        # history from being saved or loaded.
+        encoded = json.dumps(wire, default=pydantic_core.to_jsonable_python)
+    except (RecursionError, ValueError):
+        # Nested past what this interpreter can encode, or an int past the int-to-str digit limit
+        # (`PydanticSerializationError`, a `ValueError`, lands here too): as without the record, the
+        # model-visible value is all that is kept.
+        return return_value
+    return messages.ToolReturn(return_value=return_value, metadata={MCP_RESULT_METADATA_KEY: encoded})
 
 
 def _map_tool_annotations(mcp_annotations: mcp_types.ToolAnnotations | None) -> ToolAnnotations | None:
@@ -2667,11 +3013,12 @@ def _map_mcp_tool_results(
     return mapped[0] if len(mapped) == 1 else mapped
 
 
-def _map_mcp_tool_result(part: mcp_types.ContentBlock) -> str | messages.BinaryContent | dict[str, Any] | list[Any]:
+def _map_mcp_tool_result(
+    part: mcp_types.ContentBlock,
+) -> str | messages.BinaryContent | dict[str, Any] | list[Any]:
     # Tool results don't preserve MCP annotations/`_meta` onto `BinaryContent.vendor_metadata`;
-    # only `_map_mcp_prompt_part` does that via `_map_mcp_binary_content`. The PR that added prompts
-    # made this asymmetric on purpose (tool returns flow to the model; prompt content flows to the
-    # user). Revisit if a future PR decides tool returns should also surface MCP annotations.
+    # only `_map_mcp_prompt_part` does that via `_map_mcp_binary_content`. Per-block `_meta` on
+    # tool results is surfaced via `ToolReturn.metadata['mcp_result']` (`get_mcp_tool_result_metadata`) instead.
     if isinstance(part, mcp_types.TextContent):
         text = part.text
         if text.startswith(('[', '{')):
@@ -2686,7 +3033,7 @@ def _map_mcp_tool_result(part: mcp_types.ContentBlock) -> str | messages.BinaryC
             media_type=mcp_field(part, 'mime_type', str),
         )
     elif isinstance(part, mcp_types.AudioContent):
-        return messages.BinaryContent(  # pragma: no cover
+        return messages.BinaryContent(
             data=base64.b64decode(part.data),
             media_type=mcp_field(part, 'mime_type', str),
         )

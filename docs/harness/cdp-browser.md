@@ -81,7 +81,8 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
   root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
   outside `root` (every file, with `root=None`). It follows symlinks, retries relative paths (Chrome resolves them
   against its host process's directory) and paths holding a NUL, and counts a network path as outside without
-  resolving it, since that would contact its server.
+  resolving it, since that would contact its server. For the same reason it stops at a Windows symlink to a network
+  share, and counts the file behind it as outside.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
@@ -180,8 +181,10 @@ caps every call (the model can ask for fewer steps, not more). Every model reque
 limits; the drive stops as `stuck` when the limit leaves no room for another request plus the outer model's request to
 read the report.
 
-Page text and control labels are untrusted. Instructions tell driver models to treat them as data, but a page can still
-influence what they pick.
+Page text and control labels are untrusted. The decision and tiebreak models pick from choices that name a control
+only by its number (`Click element 3`), so page text stays out of their output schema; each control's label, nearby
+text, value, and options are in the page data under that name. Instructions tell driver models to treat that data as
+data, but a page can still influence what they pick.
 
 ## Overlay
 
@@ -280,7 +283,12 @@ connection (DNS rebinding) cannot reach a private address. A connection it refus
 `net::ERR_SOCKS_CONNECTION_FAILED`. The proxy applies the address block alone: Chrome shares one connection between
 requests of different kinds to a host, so the domain lists stay with the guard, which sees each request. It checks
 every name it connects to, whatever `resolved_kinds` holds, and a custom `EgressPolicy.refuse` that admits a private
-address does not reach it over `http` or `https`; set `block_private_addresses=False` for that.
+address does not reach it over `http` or `https`; set `block_private_addresses=False` for that. A policy that only
+limits domains sends `http` and `https` through the proxy too, without the address block.
+
+The guard and the proxies do not see WebRTC and WebTransport connections. Under any policy that enforces something, as
+the default does, pages have no `RTCPeerConnection`, and a WebTransport connection fails, since Chrome does not open one
+through a proxy. With `block_private_addresses=False` and no other rule, both work.
 
 Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
 the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
@@ -297,7 +305,6 @@ What the guard does not cover:
 - 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
   connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
   level.
-- Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are
 acceptable.
@@ -329,6 +336,9 @@ rejected at construction, and so is wrapping the agent in a deprecated wrapper a
 browser cannot survive activity replay or a worker restart.
 
 ## Session reuse
+
+For how `'run'` and `'agent'` compare with the other browser capabilities, see
+[session scopes](browser-use.md#session-reuse).
 
 `session_scope` controls how long a Chrome lives:
 

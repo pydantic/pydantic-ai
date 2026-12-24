@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     'GATE_CATALOG_TOOLS_NOT_WITHDRAWN_PATCH',
+    'WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH',
     'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH',
     'default_sleep_records_timer',
     'replay_patched',
@@ -27,6 +28,17 @@ out those of the lowered capabilities it wraps, such as a lowered container's ch
 wrapper over a deferred container, stated none of them, even once loaded. Resolving those blocks runs
 their toolsets' `get_instructions`, such as an MCP server's, in durable units a history recorded before doesn't have,
 so a run recorded before replays without them: see `replay_patched`. Asked only when a wrapper would relay them.
+"""
+
+WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH = 'pydantic_ai:wrapper_instructions_in_lowered_block'
+"""Patch ID marking durable histories in which a lowered capability's block carries what its wrapper toolset says.
+
+The toolset a capability's `get_wrapper_toolset()` returns once put its instructions in the prefix, at operator
+authority, whatever the capability's. Below `'operator'` they are now stated in the capability's block instead, and
+resolving them runs `get_instructions` again, in durable units a history recorded before doesn't have. So a run recorded
+before goes without them for the rest of the run, not only while it replays, since the engine keeps answering that the
+patch wasn't taken, and the prefix leaves them out either way. Asked only for a capability below `'operator'` that has
+such a wrapper.
 """
 
 

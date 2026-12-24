@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import ntpath
 import os
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
@@ -22,6 +23,7 @@ from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.workspaces import host_realpath
 from pydantic_ai_harness._browser_egress import (
     DEFAULT_ALLOWLIST_REACH,
     EgressPolicy,
@@ -31,6 +33,7 @@ from pydantic_ai_harness._browser_egress import (
 )
 from pydantic_ai_harness._browser_proxy import PRIVATE_ADDRESS_BLOCK, socks_proxy
 from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
+from pydantic_ai_harness._windows_drive import LOCAL_DRIVE
 from pydantic_ai_harness.cdp_browser._client import (
     CLOSED_ERRORS,
     SHUTDOWN_GRACE_SECONDS,
@@ -39,7 +42,7 @@ from pydantic_ai_harness.cdp_browser._client import (
     CDPSession,
     connect_or_launch_chrome,
 )
-from pydantic_ai_harness.cdp_browser._driver import PageDriver
+from pydantic_ai_harness.cdp_browser._driver import DRIVER_WORLD, PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 
@@ -111,14 +114,24 @@ class OutsideUpload:
     written: str
     """The path as the model wrote it."""
     resolved: Path | None
-    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved."""
+    """The file Chrome would read, symlinks followed; `None` for a network path, which is never resolved.
+
+    For a local path behind a Windows symlink to a network share, the share path joined with the rest of the path, which
+    is not resolved further.
+    """
+
+
+def _on_share(path: str) -> bool:
+    """Whether `host_realpath` stopped at a Windows link to a network share, or to a device path that may reach one."""
+    return path.startswith('\\\\') and not LOCAL_DRIVE.fullmatch(ntpath.splitdrive(path)[0])
 
 
 async def uploads_outside(method: str, params: object, *, root: Path | None) -> list[OutsideUpload]:
     """The files a `browser_cdp` call uploads from outside `root`, or every file it uploads when `root` is `None`.
 
     Symlinks are followed. A network path (UNC, like `//server/share`) counts as outside without being resolved, since
-    resolving it would contact its server.
+    resolving it would contact its server. So does a local path behind a Windows symlink to a network share, which is
+    followed no further than the share.
 
     Raises:
         ModelRetry: A path is relative, which Chrome resolves against its host process's directory, or holds a NUL,
@@ -135,11 +148,12 @@ async def uploads_outside(method: str, params: object, *, root: Path | None) -> 
         (network if file[:2].replace('/', '\\') == '\\\\' else local).append(file)
     if relative := [file for file in local if not Path(file).is_absolute()]:
         raise ModelRetry(f'Upload files by absolute path, got {", ".join(relative)}')
-    workspace = None if root is None else await anyio.Path(root).resolve()
+    workspace = None if root is None else Path(await anyio.to_thread.run_sync(host_realpath, root))
     outside = [OutsideUpload(file, None) for file in network]
     for file in local:
-        resolved = Path(await anyio.Path(file).resolve())
-        if workspace is None or not resolved.is_relative_to(workspace):
+        leads_to = await anyio.to_thread.run_sync(host_realpath, file)
+        resolved = Path(leads_to)
+        if workspace is None or _on_share(leads_to) or not resolved.is_relative_to(workspace):
             outside.append(OutsideUpload(file, resolved))
     return outside
 
@@ -161,6 +175,9 @@ GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}
 
 `chrome-headless-shell` does not read them.
 """
+
+
+ALLOW_EVERYTHING = EgressPolicy(block_private_addresses=False)
 
 
 def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
@@ -260,6 +277,9 @@ BLOCK_SERVICE_WORKER_REGISTRATION = (
 
 The same script Playwright installs for `new_context(service_workers='block')`.
 """
+
+REMOVE_WEBRTC = 'delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;'
+"""Takes WebRTC from pages, since neither `Fetch` interception nor the proxies see its traffic. Workers don't have it."""
 
 INSTRUCTIONS = """\
 You control a Chrome tab by sending Chrome DevTools Protocol commands with the `browser_cdp` tool.
@@ -428,11 +448,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         stack = AsyncExitStack()
         try:
             socket_port = await stack.enter_async_context(socks_proxy(self.policy))
-            http_port = (
-                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
-                if self.policy.block_private_addresses
-                else None
-            )
+            # Chrome opens no WebTransport connection when `https` has a proxy, so one runs for any enforced policy.
+            http_policy = PRIVATE_ADDRESS_BLOCK if self.policy.block_private_addresses else ALLOW_EVERYTHING
+            http_port = await stack.enter_async_context(socks_proxy(http_policy)) if self.policy.enforced() else None
             self._client, attached = await stack.enter_async_context(
                 connect_or_launch_chrome(
                     extra_args=[
@@ -595,6 +613,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if target.type in PAGE_TARGET_TYPES:
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
+            if self.policy.enforced():
+                script: dict[str, object] = {'source': REMOVE_WEBRTC, 'runImmediately': True}
+                await session.send('Page.addScriptToEvaluateOnNewDocument', script)
+                # Each JavaScript world has its own globals, and the model can evaluate in the driver's.
+                await session.send('Page.addScriptToEvaluateOnNewDocument', {**script, 'worldName': DRIVER_WORLD})
         if target.type in PAGE_TARGET_TYPES and self.user_data_dir is not None:
             # A service worker a kept profile stored can preload navigations, which `Fetch` never pauses. The bypass
             # only takes effect with the `Network` domain enabled.

@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from pydantic_ai import (
     ModelRetry,
     RunContext,
     RunUsage,
+    capture_run_messages,
 )
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.capabilities import (
@@ -577,6 +579,12 @@ class TestFreehandMeter:
         assert 'status meter' not in seen_instructions[0]
 
 
+class _UnwakeableLoopDurability(RecordingDurability):
+    """Runs the agent's code on a loop another thread can't wake, as Azure Durable Task and Temporal do."""
+
+    engine_spec = replace(RecordingDurability.engine_spec, thread_wakeable_loop=False)
+
+
 class TestFreehandEditableTranscript:
     @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
     async def test_model_edits_transcript_via_shell_and_keeps_current_turn_tail(
@@ -627,6 +635,55 @@ class TestFreehandEditableTranscript:
         assert attrs['pydantic_ai.freehand.messages_before'] == 3
         assert attrs['pydantic_ai.freehand.messages_after'] == 3
         assert attrs['pydantic_ai.freehand.tail_messages'] == 2
+
+    @pytest.mark.moves_cache_prefix(reason='Freehand lets the model intentionally rewrite earlier transcript entries.')
+    @pytest.mark.parametrize('unwakeable', [pytest.param(False, id='wakeable'), pytest.param(True, id='unwakeable')])
+    async def test_edit_is_parsed_on_the_loop_only_where_threads_cannot_wake_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unwakeable: bool
+    ) -> None:
+        """An edit is parsed on a worker thread, except under an engine whose container loop a thread can't wake, as
+        Azure Durable Task's, where it's parsed on the loop's own thread."""
+        transcript_rel = 'transcript.json'
+        parsed_on: list[threading.Thread] = []
+        validate_json = ModelMessagesTypeAdapter.validate_json
+
+        def recording_validate_json(data: str | bytes | bytearray, /) -> list[ModelMessage]:
+            parsed_on.append(threading.current_thread())
+            return validate_json(data)
+
+        monkeypatch.setattr(ModelMessagesTypeAdapter, 'validate_json', recording_validate_json)
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo BIG_NOISY_OUTPUT'})])
+            if step == 2:
+                transcript_file = tmp_path / transcript_rel
+                data = json.loads(transcript_file.read_text('utf-8'))
+                data[2]['parts'][0]['content'] = 'SHORTENED'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo pruned'})])
+            return ModelResponse(parts=[TextPart('finished')])
+
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_unwakeable_loop',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path=transcript_rel, meter=False),
+                *([_UnwakeableLoopDurability()] if unwakeable else []),
+            ],
+        )
+        result = await agent.run('prune context')
+
+        assert result.output == 'finished'
+        assert len(parsed_on) == 1
+        assert (parsed_on[0] is threading.current_thread()) is unwakeable
+        assert _note_texts(result.all_messages()) == [
+            'Loaded edited transcript (3 -> 3 messages; kept 2 current-turn message(s) after it).'
+        ]
 
     @pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)
     @pytest.mark.parametrize(
@@ -3029,6 +3086,109 @@ class TestFreehandEditableTranscript:
         assert isinstance(persisted[-1], ModelResponse)
         assert isinstance(persisted[-1].parts[0], TextPart)
         assert persisted[-1].parts[0].content == 'all done'
+
+    @pytest.mark.parametrize(
+        'meter',
+        [
+            pytest.param(True, marks=pytest.mark.moves_cache_prefix(reason=REQUEST_SCOPED_PROMPT_DROPPED)),
+            False,
+        ],
+    )
+    @pytest.mark.parametrize('output_type', [str, int])
+    async def test_first_request_of_a_later_run_appends(
+        self, tmp_path: Path, meter: bool, output_type: type[str] | type[int]
+    ) -> None:
+        step = 0
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step % 2:
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo hi'})])
+            if info.output_tools:
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 1})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_multi_run',
+            output_type=output_type,
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=meter),
+                durability,
+            ],
+        )
+        marker = 'FIRST_RUN_MARKER_' + 'x' * 8192
+        history = (await agent.run(marker)).all_messages()
+        for prompt in ('second', 'third'):
+            durability.calls.clear()
+            history = (await agent.run(prompt, message_history=history)).all_messages()
+            writes = [args for name, args in durability.calls if name.endswith('write_transcript')]
+            assert len(writes) == 3
+            assert marker not in to_json([args[1] for args in writes]).decode()
+
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        prompts = [p.content for m in persisted for p in m.parts if isinstance(p, UserPromptPart)]
+        assert prompts == [marker, 'second', 'third']
+
+    async def test_retrying_a_failed_request_keeps_a_file_that_already_holds_it(self, tmp_path: Path) -> None:
+        failing = False
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if failing:
+                raise ModelHTTPError(status_code=503, model_name='flaky')
+            return ModelResponse(parts=[TextPart('done')])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_retry',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=False),
+                durability,
+            ],
+        )
+        history = (await agent.run('FIRST_PROMPT')).all_messages()
+        failing = True
+        with capture_run_messages() as captured, pytest.raises(ModelHTTPError):
+            await agent.run('second', message_history=history)
+        failing = False
+        durability.calls.clear()
+
+        result = await agent.run(message_history=captured)
+        writes = [args[1] for name, args in durability.calls if name.endswith('write_transcript')]
+        assert 'FIRST_PROMPT' not in to_json(writes).decode()
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
+
+    @pytest.mark.parametrize('change', ['edited', 'emptied', 'truncated', 'missing'])
+    async def test_first_request_of_a_later_run_rewrites_a_file_that_does_not_match(
+        self, tmp_path: Path, change: str
+    ) -> None:
+        agent = Agent(
+            TestModel(call_tools=[], custom_output_text='done'),
+            name='freehand_mismatch',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=False),
+                RecordingDurability(),
+            ],
+        )
+        history = (await agent.run('original')).all_messages()
+        transcript_file = tmp_path / 'transcript.json'
+        if change == 'missing':
+            transcript_file.unlink()
+        else:
+            raw = transcript_file.read_text(encoding='utf-8')
+            changed = {'edited': raw.replace('original', 'changed'), 'emptied': '[]', 'truncated': raw[:-9]}[change]
+            transcript_file.write_text(changed, encoding='utf-8')
+
+        result = await agent.run('next', message_history=history)
+        persisted = ModelMessagesTypeAdapter.validate_json(transcript_file.read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
 
     @pytest.mark.moves_cache_prefix(
         reason='Freehand adopts transcript edits, rejections, and 400/422 reverts identically on restart.'

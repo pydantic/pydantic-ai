@@ -135,7 +135,13 @@ snapshots carry deterministic per-run idempotency keys that every built-in store
 applies once; records created with `idempotency_key=None` are always appended.
 Snapshot keys combine a per-run save sequence with `step_index` and `state`, so
 replay reproduces them while distinct snapshots at the same step and state keep
-their order.
+their order. A tool call's event is keyed on `step_index`, its kind and the
+call's ID, not on the order parallel calls start or finish in, so a recovery that
+runs them again in another order, such as a retried Prefect flow, records each
+one once. The sequences live on the run, in a run-scoped
+[`CapabilityState`](https://pydantic.dev/docs/ai/capabilities/custom/#per-run-state-isolation),
+and the hooks that advance them run in workflow code, so a replay or recovery
+counts the journaled writes again in the same order.
 
 > [!WARNING]
 > **Compatibility impact: recorded tool-failure operations.** Recording a tool
@@ -610,8 +616,13 @@ operation fails. Earlier releases can't read the new rows, so don't downgrade
 a store a newer release wrote to. Old rows keep their history until pruned or
 their conversation is deleted; `SqliteStepStore.compact_inline_snapshots()`
 stores that history, and the long instructions of messages stored before 0.81,
-once, as new rows do. Each row is rewritten in its own short transaction, so
-other writers keep going. SQLite keeps freed space until you run `VACUUM`.
+once, as new rows do. Snapshots written before deltas keep one reference per
+message for every snapshot of a run; `SqliteStepStore.compact_snapshot_deltas()`
+rewrites a run's earlier snapshots into deltas of later ones, as new saves do,
+keeping the newest snapshot and the newest `complete` one whole so a build that
+predates deltas still reads them through `latest_snapshot`. Each row or run is
+rewritten in its own short transaction, so other writers keep going, and both
+are idempotent. SQLite keeps freed space until you run `VACUUM`.
 
 `PostgresStepStore` and `MongoStepStore` also store each message once
 (`{table}_messages`, `snapshot_messages`) and each distinct long instructions
@@ -776,8 +787,7 @@ async def move_heads(
 local session store behind Pax's resume browser: alongside the messages it
 keeps Pax's workspace, title, naming, and busy-process metadata. It was
 called `SqliteConversationStore` before the [conversation
-stores](../conversation_store/) took that name; the old name still imports from
-this module, with a `HarnessDeprecationWarning`. For conversations in an
+stores](../conversation_store/) took that name. For conversations in an
 application, use core's `ConversationStore`; to copy heads already saved here,
 see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
 A conversation head is separate from run checkpoints: it includes accepted
@@ -837,13 +847,6 @@ it. `listing(forked_from=...)` filters by it.
 
 The database is created owner-only where supported and is not encrypted. There
 is no automatic conversation TTL or media garbage collection.
-
-`pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import; Pax now has its own copy, and the
-conversation store is unaffected. Copy what you use before the module is removed
-in a future release. Until then, `SessionNamer` users must join the worker
-before closing its model clients or storage; failed or timed-out naming requests
-may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 

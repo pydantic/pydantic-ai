@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, CombinedCapability
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FilteredToolset
-from pydantic_ai_harness._warn import (
-    PASS_WORKING_DIR,
-    positional_args_deprecated,
-    warn_argument_ignored,
-    warn_argument_renamed,
-)
 from pydantic_ai_harness._workspace import WorkingDirWorkspace, require_workspace, working_dir_workspace
 from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.announce_working_directory._capability import LoadedWorkingDirectory
@@ -43,21 +36,6 @@ _DEFAULT_READ_ONLY: tuple[str, ...] = (
 )
 
 
-@positional_args_deprecated(
-    'root_dir',
-    'cwd',
-    'allowed_patterns',
-    'denied_patterns',
-    'read_only_patterns',
-    'max_read_lines',
-    'max_read_chars',
-    'max_list_results',
-    'max_search_results',
-    'max_find_results',
-    'read_only',
-    'content_hashes',
-    'tools',
-)
 @dataclass
 class FileSystem(AbstractCapability[AgentDepsT]):
     """File system access to the run's workspace, scoped to a root directory.
@@ -94,12 +72,6 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     """A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace` on Windows) of its own.
 
     For when the agent has no other workspace: a run that also has one fails at its start.
-    """
-
-    cwd: str | Path | None = None
-    """Deprecated and ignored: relative paths resolve from the workspace's working directory.
-
-    Pass `working_dir='./repo'` instead, or set it on the workspace, e.g. `LocalWorkspace('./repo')`.
     """
 
     allowed_patterns: Sequence[str] = field(default_factory=list[str])
@@ -204,27 +176,19 @@ class FileSystem(AbstractCapability[AgentDepsT]):
     to retry; a success resets the count. `None` (the default) uses the agent's tool retry budget.
     """
 
-    protected_patterns: Sequence[str] | None = field(default=None, kw_only=True)
-    """Deprecated: renamed to `read_only_patterns`."""
-
     _toolset: FileSystemToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
     """The one toolset, built on first use; it resolves the boundary per workspace on its first operation there."""
 
     _workspace: WorkingDirWorkspace[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _loaded_working_directory: LoadedWorkingDirectory = field(
-        default_factory=LoadedWorkingDirectory, init=False, repr=False, compare=False
+    # A deferred one's working-directory line, worked out once per run. Only its instructions read and change it, in
+    # the run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload.
+    _loaded_working_directory: ClassVar[CapabilityState[LoadedWorkingDirectory]] = CapabilityState(
+        LoadedWorkingDirectory
     )
-    """A deferred one's working-directory line, worked out once per run."""
 
     def __post_init__(self) -> None:
-        if self.cwd is not None:
-            warn_argument_ignored('FileSystem', 'cwd', PASS_WORKING_DIR)
-        if self.protected_patterns is not None:
-            if self.read_only_patterns is not _DEFAULT_READ_ONLY:
-                raise TypeError('Pass `read_only_patterns` only: `protected_patterns` is its deprecated name.')
-            warn_argument_renamed('FileSystem', 'protected_patterns', 'read_only_patterns', stacklevel=4)
-            self.read_only_patterns, self.protected_patterns = self.protected_patterns, None
         root_spelling(None if self.root_dir is None else Path(self.root_dir))
         self._workspace, self.working_dir = working_dir_workspace('FileSystem', self.working_dir)
         # Runtime validation: dataclass field annotations are advisory, not enforced.
@@ -266,11 +230,8 @@ class FileSystem(AbstractCapability[AgentDepsT]):
         It names the directory in its own instructions instead, which are resolved when it loads.
         """
         if self.defer_loading:
-            # A shallow copy, not `replace`, which would run `__post_init__` again: the copy keeps the toolset durable
-            # execution registered, and only its working-directory line is the run's own.
-            run = copy.copy(self)
-            run._loaded_working_directory = LoadedWorkingDirectory()
-            return run
+            # Its working-directory line is per-run capability state, so the run needs no copy of its own.
+            return self
         return CombinedCapability([self, await AnnounceWorkingDirectory[AgentDepsT]().for_run(ctx)])
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], Awaitable[str | None]] | None:
@@ -278,7 +239,10 @@ class FileSystem(AbstractCapability[AgentDepsT]):
 
         Only a deferred capability does: an eager one brings `AnnounceWorkingDirectory` instead.
         """
-        return self._loaded_working_directory if self.defer_loading else None
+        return self._loaded_working_directory_line if self.defer_loading else None
+
+    async def _loaded_working_directory_line(self, ctx: RunContext[AgentDepsT]) -> str | None:
+        return await self._loaded_working_directory(ctx)(ctx)
 
     def get_toolset(self) -> FileSystemToolset[AgentDepsT] | FilteredToolset[AgentDepsT]:
         """The filesystem toolset, the same one for every run, so durable execution sees the leaf it registered."""

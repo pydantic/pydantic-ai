@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -10,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
+from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition, models
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -41,13 +40,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel, ModelRequestParameters
+from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
-from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.advisor import Advisor
 from tests.conftest import try_import
 from tests.harness.conftest import (
@@ -1093,6 +1091,56 @@ class TestAdvisor:
 
         assert advisor_settings == [ModelSettings(max_tokens=2048)]
 
+    @pytest.mark.parametrize('native', [False, True])
+    async def test_model_settings_of_a_named_model(self, monkeypatch: pytest.MonkeyPatch, native: bool) -> None:
+        """They reach a local consultation, merged beneath `max_tokens`, and leave the native advisor alone.
+
+        Not a VCR test: `FunctionModel` shows the settings and tools core resolved.
+        """
+        advisor_settings: list[ModelSettings | None] = []
+        seen: list[ModelRequestParameters] = []
+
+        def advisor_model(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            advisor_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_request_parameters)
+            if native or _has_tool_return(messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'How?'})])
+
+        def infer_model(model: Model | str) -> Model:
+            if isinstance(model, Model):
+                return model
+            return FunctionModel(advisor_model, settings={'temperature': 0.9, 'timeout': 30})
+
+        monkeypatch.setattr(models, 'infer_model', infer_model)
+        name = 'anthropic:claude-opus-4-8'
+        agent = Agent(
+            _ProviderFunctionModel('anthropic', executor, supports_advisor=native),
+            capabilities=[
+                Advisor(name, max_tokens=2048, model_settings={'max_tokens': 4096, 'temperature': 0.5, 'top_p': 0.8}),
+                Advisor(name, model_settings={'temperature': 0.2, 'extra_body': {'store': False}}),
+            ],
+        )
+
+        await agent.run('Plan the deployment.')
+
+        if native:
+            assert seen[0].native_tools == [AdvisorTool(model='claude-opus-4-8', max_tokens=2048)]
+            assert advisor_settings == []
+        else:
+            assert advisor_settings == [
+                {
+                    'max_tokens': 2048,
+                    'temperature': 0.2,
+                    'top_p': 0.8,
+                    'timeout': 30,
+                    'extra_body': {'store': False},
+                }
+            ]
+
     async def test_combined_advisor_keeps_the_subclass(self) -> None:
         @dataclass(init=False)
         class _CustomAdvisor(Advisor[None]):
@@ -1181,14 +1229,13 @@ class TestAdvisor:
         assert isinstance(merged, Advisor)
         per_run = await merged.for_run(RunContext(deps=None, model=TestModel(), usage=RunUsage()))
 
-        for advisor in (merged, per_run):
-            assert (advisor.id, advisor.description, advisor.defer_loading, advisor.max_uses) == (
-                'advisor',
-                'Ask the senior engineer.',
-                True,
-                2,
-            )
-        assert per_run is not merged
+        assert per_run is merged
+        assert (merged.id, merged.description, merged.defer_loading, merged.max_uses) == (
+            'advisor',
+            'Ask the senior engineer.',
+            True,
+            2,
+        )
 
     def test_rejects_invalid_options(self) -> None:
         model = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('done')]))
@@ -1214,11 +1261,11 @@ class TestAdvisor:
             'model',
             'native',
             'local',
-            'mode',  # TODO(harness 1.0, #12997): remove with the deprecated `Advisor.mode`.
             'max_uses',
             'max_tokens',
             'caching',
             'forward_history',
+            'model_settings',
             'id',
             'defer_loading',
             'description',
@@ -1263,8 +1310,15 @@ class TestAdvisor:
 
     def test_from_spec_forwards_its_fields(self) -> None:
         advisor = Advisor[None].from_spec(
-            'test', native=False, id='team', description='The team.', defer_loading=True, max_uses=2
+            'test',
+            native=False,
+            id='team',
+            description='The team.',
+            defer_loading=True,
+            max_uses=2,
+            model_settings={'temperature': 0.2},
         )
+        assert advisor.model_settings == {'temperature': 0.2}
         assert (advisor.id, advisor.description, advisor.defer_loading, advisor.max_uses) == (
             'team',
             'The team.',
@@ -1307,67 +1361,17 @@ class TestAdvisor:
 
 
 class TestAdvisorNativeOrLocal:
-    """`native` and `local` follow the `NativeOrLocalTool` contract, and the deprecated `mode` maps onto them.
+    """`native` and `local` follow the `NativeOrLocalTool` contract.
 
     Unit tests: they pin which halves a configuration builds, which no provider recording shows.
     """
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    @pytest.mark.parametrize(
-        ('mode', 'replacement', 'halves'),
-        [
-            ('auto', 'omit `mode`', (True, True)),
-            ('native', 'pass `local=False`', (True, False)),
-            ('local', 'pass `native=False`', (False, True)),
-        ],
-    )
-    def test_deprecated_mode_builds_what_native_and_local_build(
-        self, mode: Literal['auto', 'native', 'local'], replacement: str, halves: tuple[bool, bool]
-    ) -> None:
-        with pytest.warns(
-            HarnessDeprecationWarning, match=rf'`Advisor\(mode={mode!r}\)` is deprecated: {re.escape(replacement)}'
-        ) as warned:
-            deprecated = Advisor[None]('anthropic:claude-opus-4-8', mode=mode)
-        assert warned[0].filename == __file__
-        current = {
-            'auto': lambda: Advisor[None]('anthropic:claude-opus-4-8'),
-            'native': lambda: Advisor[None]('anthropic:claude-opus-4-8', local=False),
-            'local': lambda: Advisor[None]('anthropic:claude-opus-4-8', native=False),
-        }[mode]()
-
-        for advisor in (deprecated, current):
-            assert (bool(advisor.get_native_tools()), advisor.get_toolset() is not None) == halves
-            with pytest.warns(HarnessDeprecationWarning, match=r'`Advisor.mode` is deprecated'):
-                assert advisor.mode == mode  # pyright: ignore[reportDeprecated]
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_deprecated_mode_rejects_an_unknown_value_or_native_and_local(self) -> None:
-        with pytest.raises(ValueError, match=r"Advisor.mode must be 'auto', 'native', or 'local'"):
-            Advisor('test', mode='invalid')  # pyright: ignore[reportArgumentType]
-        with pytest.raises(UserError, match=r'either the deprecated `mode` or `native`/`local`'):
-            Advisor('anthropic:claude-opus-4-8', mode='native', local=False)
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    @pytest.mark.parametrize(('earlier', 'later'), [('native', 'auto'), ('auto', 'native'), ('local', 'native')])
-    def test_merging_deprecated_modes_keeps_the_later_one(
-        self, earlier: Literal['auto', 'native', 'local'], later: Literal['auto', 'native', 'local']
-    ) -> None:
-        """Each `mode` states both halves, so the later one wins outright, as merging the `mode` field did."""
-        with pytest.warns(HarnessDeprecationWarning):
-            capabilities = [Advisor[None]('anthropic:claude-opus-4-8', mode=m) for m in (earlier, later)]
-
-        merged = Advisor[None].combine(capabilities)
-
-        assert isinstance(merged, Advisor)
-        with pytest.warns(HarnessDeprecationWarning):
-            assert merged.mode == later  # pyright: ignore[reportDeprecated]
 
     @pytest.mark.parametrize('later_local', [True, None])
     @pytest.mark.parametrize('later_model', ['anthropic:claude-opus-4-8', 'openai:gpt-5.4'])
     def test_a_later_default_advisor_turns_the_local_fallback_back_on(
         self, later_model: str, later_local: Literal[True] | None
     ) -> None:
-        """A default `Advisor` states `local=True`, as the default `mode='auto'` did, so it wins a merge.
+        """A default `Advisor` states `local=True`, so it wins a merge.
 
         Keeping the earlier `local=False` instead would pair it with a model the native advisor can't use.
         """
@@ -1377,34 +1381,6 @@ class TestAdvisorNativeOrLocal:
 
         assert isinstance(merged, Advisor)
         assert merged.get_toolset() is not None
-        # TODO(harness 1.0, #12997): drop this deprecated `mode` check.
-        with pytest.warns(HarnessDeprecationWarning):
-            assert merged.mode == 'auto'  # pyright: ignore[reportDeprecated]
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_setting_the_deprecated_mode_rebuilds_the_halves(self) -> None:
-        advisor = Advisor[None]('anthropic:claude-opus-4-8')
-
-        with pytest.warns(
-            HarnessDeprecationWarning, match=r'`Advisor.mode` is deprecated: pass `native=False`'
-        ) as warned:
-            advisor.mode = 'local'  # pyright: ignore[reportDeprecated]
-
-        assert warned[0].filename == __file__
-        assert advisor.get_native_tools() == []
-        assert advisor.get_toolset() is not None
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_setting_an_invalid_deprecated_mode_leaves_the_advisor_unchanged(self) -> None:
-        advisor = Advisor[None]('openrouter:anthropic/claude-opus-4.8', max_uses=2)
-
-        with pytest.raises(ValueError, match=r"Advisor.mode must be 'auto', 'native', or 'local'"):
-            advisor.mode = 'invalid'  # pyright: ignore[reportAttributeAccessIssue]
-        with pytest.warns(HarnessDeprecationWarning), pytest.raises(ValueError, match='not supported by OpenRouter'):
-            advisor.mode = 'native'  # pyright: ignore[reportDeprecated]
-
-        assert advisor.get_toolset() is not None
-        assert advisor.get_native_tools()
 
     def test_accepts_the_shared_capability_options(self) -> None:
         advisor = Advisor[None](
@@ -1419,17 +1395,6 @@ class TestAdvisorNativeOrLocal:
         toolset = advisor.get_toolset()
         assert toolset is not None
         assert toolset.id == 'team_advisor'
-
-    # TODO(harness 1.0, #12997): remove this deprecated `mode` test.
-    def test_agent_spec_accepts_the_deprecated_mode(self) -> None:
-        with pytest.warns(HarnessDeprecationWarning, match=r"`Advisor\(mode='local'\)` is deprecated"):
-            agent = Agent.from_spec(
-                {'model': 'test', 'capabilities': [{'Advisor': {'model': 'test', 'mode': 'local'}}]},
-                custom_capability_types=[Advisor],
-            )
-
-        [advisor] = [c for c in agent.root_capability.capabilities if isinstance(c, Advisor)]
-        assert advisor.get_native_tools() == []
 
     def test_local_true_builds_the_advisor_tool(self) -> None:
         for advisor in (Advisor[None]('test', local=True), Advisor[None]('test')):
@@ -1479,6 +1444,8 @@ class TestAdvisorNativeOrLocal:
             Advisor('anthropic:claude-opus-4-8', local=ask_the_team, output_type=bool)
         with pytest.raises(UserError, match=r'apply only to the built `advisor` tool'):
             Advisor('anthropic:claude-opus-4-8', local=ask_the_team, forward_history=True)
+        with pytest.raises(UserError, match=r'apply only to the built `advisor` tool'):
+            Advisor('anthropic:claude-opus-4-8', local=ask_the_team, model_settings={'temperature': 0.2})
         with pytest.raises(UserError, match=r'`local=` replacement is not supported on OpenRouter'):
             Advisor('openrouter:anthropic/claude-opus-4.8', local=ask_the_team, max_uses=1)
 
@@ -1504,13 +1471,15 @@ class TestAdvisorNativeOrLocal:
         assert [tool.name for tool in seen[0].function_tools] == ['advisor']
         assert seen[0].native_tools == [AdvisorTool(model='claude-other')]
 
-    async def test_for_run_reuses_an_advisor_without_the_built_local_tool(self) -> None:
+    @pytest.mark.parametrize('local', [True, False])
+    async def test_for_run_reuses_the_advisor(self, local: bool) -> None:
+        """The local consultation count lives on the run, so a run needs no copy of the advisor to keep it."""
         ctx = RunContext(
             deps=None,
             model=_ProviderFunctionModel('anthropic', lambda _m, _i: ModelResponse(parts=[])),
             usage=RunUsage(),
         )
-        advisor = Advisor[None]('anthropic:claude-opus-4-8', local=False, max_uses=1)
+        advisor = Advisor[None]('anthropic:claude-opus-4-8', local=local, max_uses=1)
 
         assert await advisor.for_run(ctx) is advisor
 
@@ -1557,6 +1526,3 @@ class TestAdvisorNativeOrLocal:
         advisor = Advisor[None]('anthropic:claude-opus-4-8', output_type=bool)
 
         assert advisor.get_native_tools() == []
-        with pytest.warns(HarnessDeprecationWarning):
-            # TODO(harness 1.0, #12997): drop this deprecated `mode` check.
-            assert advisor.mode == 'auto'  # pyright: ignore[reportDeprecated]

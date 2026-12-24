@@ -48,6 +48,7 @@ from pydantic_ai_harness.cdp_browser._driver_actions import (
     TypeAction,
     build_choices,
     describe_element,
+    element_name,
     extract_probabilities,
     format_report,
     page_fingerprint,
@@ -114,6 +115,9 @@ class _StandaloneCDPBrowser(AbstractCapability[Any]):
 
 
 _STANDALONE_CDP_BROWSER = _StandaloneCDPBrowser()
+
+DRIVER_WORLD = 'pydantic_ai_driver'
+"""The isolated JavaScript world the driver's script runs in, out of the page's reach."""
 
 
 class PageDriver:
@@ -244,9 +248,7 @@ class PageDriver:
         frame_id = frame.get('id') if is_str_keyed_dict(frame) else None
         if not isinstance(frame_id, str):
             raise CDPError(f'Could not resolve main frame id: {tree!r}')
-        world = await self.tab.send(
-            'Page.createIsolatedWorld', {'frameId': frame_id, 'worldName': 'pydantic_ai_driver'}
-        )
+        world = await self.tab.send('Page.createIsolatedWorld', {'frameId': frame_id, 'worldName': DRIVER_WORLD})
         ctx_id = world.get('executionContextId')
         if not isinstance(ctx_id, int):
             raise CDPError(f'Could not create isolated world: {world!r}')
@@ -379,7 +381,8 @@ class PageDriver:
         await self._click_point(hit.x, hit.y)
 
     async def _pick_action(self, snapshot: Snapshot) -> tuple[Step | DoneAction | StuckAction, str | None]:
-        descriptions, actions = build_choices(snapshot)
+        descriptions, elements, actions = build_choices(snapshot)
+        # The choices name elements by number only; what the page says about them is in the framed page state.
         choice_type = Choices(descriptions, name='browser_action', description='Pick the next browser action.')
         agent: Agent[None, str] = Agent(
             self.config.model,
@@ -390,12 +393,13 @@ class PageDriver:
             model_settings=self._settings_for(self.config.model),
         )
         agent.instrument = self._instrument
-        state = StructuredContent(
-            value={
+        state = _page_state(
+            {
                 'goal': self.goal,
                 'url': snapshot.url,
                 'title': snapshot.title,
                 'text': snapshot.text,
+                'elements': elements,
                 'history': self._history[-10:],
             }
         )
@@ -409,7 +413,7 @@ class PageDriver:
         )
         tiebreak_model = self._tiebreak_model()
         if candidates and tiebreak_model is not None and has_request_room(self.ctx):
-            tiebroken = await self._tiebreak(tiebreak_model, snapshot, descriptions, candidates)
+            tiebroken = await self._tiebreak(tiebreak_model, snapshot, descriptions, elements, actions, candidates)
             if tiebroken in actions:
                 return actions[tiebroken], 'tiebreak'
         return actions[picked], None
@@ -419,9 +423,12 @@ class PageDriver:
         model: DriverModel,
         snapshot: Snapshot,
         descriptions: dict[str, str],
+        elements: dict[str, str],
+        actions: dict[str, Step | DoneAction | StuckAction],
         candidates: list[str],
     ) -> str | None:
         narrowed = {key: descriptions[key] for key in candidates}
+        named = {element_name(actions[key]) for key in candidates}
         choice_type = Choices(narrowed, name='browser_action', description='Pick the best action.')
         agent: Agent[None, str] = Agent(
             model,
@@ -438,6 +445,7 @@ class PageDriver:
                 'url': snapshot.url,
                 'title': snapshot.title,
                 'text': snapshot.text[:4000],
+                'elements': {name: details for name, details in elements.items() if name in named},
                 'history': self._history[-10:],
                 'options': narrowed,
             }

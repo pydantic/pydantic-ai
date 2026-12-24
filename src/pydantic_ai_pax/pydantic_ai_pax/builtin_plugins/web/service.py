@@ -494,9 +494,7 @@ class WebService:
             error=info.error,
             notice=info.notice,
             provides=info.provides,
-            has_menu=info.has_menu,
             settings_menu=info.settings_menu,
-            terminal=self.host.console.is_terminal,
             form=None if info.settings_menu else plugin_form(info),
             serving=info.name == self.host.name,
         )
@@ -543,20 +541,11 @@ class WebService:
         finally:
             self.hub.publish(PluginsChanged())
 
-    def open_plugin_menu(self, name: str) -> None:
-        """Open a plugin's own settings menu in the terminal, as `/plugins configure NAME` typed there does.
-
-        It goes to the session the terminal shows; the default one runs without a terminal once the page opened another.
-        """
-        focused = self._focused()
-        shown = next((channel for channel in self.channels() if channel.session.id == focused), None)
-        (shown or self.default()).session.send_input(f'/plugins configure {self._plugin(name).name}')
-
     async def plugin_menu(self, name: str, *, path: Sequence[str] = ()) -> MenuInfo:
         """A plugin's declared settings menu, or the one `path`'s rows open from it, with every row's current value."""
         menu = self.plugin_catalog.settings_menu(self._plugin(name).name)
         if menu is None:
-            raise LookupError(f'{name} declares no settings menu here; open its own in the terminal.')
+            raise LookupError(f'{name} declares no settings menu.')
         # Its source may read the keyring or files, so it runs off the loop, as the terminal's menu does.
         return await to_thread.run_sync(menu_info, menu, path)
 

@@ -20,6 +20,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,6 @@ LANE_VARS = (
     'PYTEST_TEST_BUDGET_SECONDS',
     'PYTEST_COLLECT_BUDGET_SECONDS',
     'TYPECHECK_EXAMPLES',
-    'RENDER_LOCAL_RUNTIME',
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
 REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions', 'test-examples')
@@ -70,6 +70,7 @@ def _list(value: object) -> list[object]:
     return _LIST.validate_python(value)
 
 
+@cache
 def _workflow() -> dict[str, object]:
     loaded = _TOP_LEVEL.validate_python(yaml.safe_load(WORKFLOW.read_text(encoding='utf-8')))
     # PyYAML reads the bare `on` key as the boolean `True`.
@@ -378,8 +379,10 @@ def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
 def _all_extras_splits(version: str, route: str) -> int:
     """The shards `test-all-extras` splits a Python version's tests into on a route."""
     if version == '3.11':
-        return 3 if route == 'harness_only' else 4
-    return 2
+        return 6 if route == 'harness_only' else 16
+    if version == '3.14':
+        return 4 if route == 'harness_only' else 10
+    return 4 if route == 'harness_only' else 8
 
 
 def _all_extras_test_paths(route: str, shard: object) -> str:
@@ -435,6 +438,35 @@ def test_every_dependency_resolution_runs_on_a_pull_request():
     resolutions = {_text(leg['resolution']) for leg in _expand('test-durable-exec', 'pull_request')}
     assert resolutions == {'locked', 'lowest'}
     assert _expand('test-lowest-versions', 'pull_request')
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
+@pytest.mark.parametrize('route', ('full', 'harness_only'))
+def test_lowest_versions_shards_match_the_partition(event_name: str, route: str):
+    """A leg missing from the matrix would leave its shard's modules untested."""
+    job = _job('test-lowest-versions')
+    env = _mapping(job['env'])
+    splits = env['SPLITS']
+    assert isinstance(splits, int)
+    versions = ('3.14',) if event_name == 'pull_request' else ('3.11', '3.12', '3.13', '3.14')
+    legs = _expand('test-lowest-versions', event_name, route)
+    assert [(leg['python-version'], leg['shard']) for leg in legs] == [
+        (version, shard) for version in versions for shard in range(1, splits + 1)
+    ]
+    for leg in legs:
+        context = {**_context(event_name, route), 'matrix': leg}
+        assert _render(env['SHARD'], context) == leg['shard']
+        expected = f'test on {leg["python-version"]} (lowest-versions, shard {leg["shard"]}/{splits})'
+        assert _render(job['name'], context) == expected
+
+
+def test_render_local_runtime_job_opts_into_its_tests():
+    """Without the variable the module's tests skip, so the job would pass without running them."""
+    step = _mapping(_list(_job('test-render-local-runtime')['steps'])[-1])
+    module = 'tests/harness/render/test_local_runtime_live.py'
+    assert module in str(step['run'])
+    assert (WORKFLOW.parents[2] / module).exists()
+    assert _mapping(step['env'])['PYDANTIC_AI_HARNESS_RENDER_LOCAL_RUNTIME'] == '1'
 
 
 @pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
