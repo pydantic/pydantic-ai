@@ -3711,7 +3711,8 @@ instructions or permission grants, and the transcript, `/rewind` and the web
 history don't show them as prompts you typed. Instead, each delivered report appears where the
 model receives it (before the model's reply, and on `/resume` and web reload) as a collapsible row
 showing the agent name, short task ID, outcome, and a one-line preview; press Ctrl+O in the
-interactive terminal or click the row in the web UI to expand the full report. In both the
+interactive terminal or click the row in the web UI to expand the full report. In the interactive
+terminal, reports of identical failures that the model reads together share one row. In both the
 interactive stock CLI and served/web sessions, a report that arrives while idle (including after a
 restart or `/resume`) automatically wakes and continues the parent. No extra user prompt
 is needed, and your unfinished draft and queued input are preserved. Reports
@@ -3724,7 +3725,9 @@ unavailable until its reset and refused if the model picks it. Each model a fall
 pool runs on has its own cooldown: the chain or pool is unavailable only while all of them are in
 cooldown, and otherwise a task skips the exhausted ones and runs on the rest. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
-`Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
+`Usage limit reached on MODEL (resets in 3 days)`, with what to do next. In the interactive
+terminal, tasks that were running together and fail for the same reason share the first one's row, as
+`6 sub-agents failed: REASON`, and Ctrl+O lists them.
 
 The model also manages its tasks: `list_tasks` lists them, `check_task` shows what a
 running one is doing, `message_task` steers a running one or resumes a finished one, and `cancel_task` stops
@@ -3903,11 +3906,11 @@ Definition files are read as data and never executed.
   uses `delegate_task` with the same ID and agent name; it remains responsible
   for reviewing the child's result.
 
-The transcript shows a task's start row once the child first streams an event with its model name,
+The transcript shows a task's start row once the child's model answers,
 for example `● Explore [ab12cd34] · claude-sonnet-4-5 inspect files`. The name is the model
 actually used by the child, not a delegation menu key. A child that ends or asks a question before
-reporting a model gets its start row without one, just before that row. Set `/set display.task_models false` to show
-start rows immediately without the model name instead.
+its model answers gets its start row just before that row, unless its failure joins another's row.
+Set `/set display.task_models false` to show start rows immediately without the model name instead.
 
 The editor panel shows the task tree, activity, elapsed time, and descendant
 counts. Task durations in the panel, completion rows, and `/tasks` use at most
@@ -4185,9 +4188,12 @@ Once a tool call's arguments or a reply pass 1,048,576 characters, each long str
 them (a `run_code` call's `code`, say) is cut to its first and last 2,000 characters,
 joined by a `[clamped: removed N of M characters]` marker, in the saved session and in
 each request. A call to a tool Pax doesn't type, such as one from a custom tool or MCP
-server, has its whole arguments cut that way instead, under a `_clamped` key. OpenAI
-rejects any longer string, so one left in the history would fail every later turn of the
-session.
+server, has its whole arguments cut that way instead, under a `_clamped` key. A typed call
+that is still too long has each argument cut as a whole, or else becomes such a call.
+OpenAI rejects any longer string, so one left in the history would fail every later turn of
+the session. If OpenAI, or an OpenAI-compatible provider that reports the same error code,
+rejects a call's arguments or a reply as too long anyway, Pax lowers the limit, to 16,384
+characters at the least, and sends the request again.
 
 ```bash
 pax --resume                 # browse saved sessions

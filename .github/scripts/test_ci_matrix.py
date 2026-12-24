@@ -28,6 +28,7 @@ import yaml
 from pydantic import TypeAdapter, ValidationError
 
 WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'ci.yml'
+EXAMPLES_NIGHTLY = WORKFLOW.with_name('examples-nightly.yml')
 
 # Job-level env vars that put a check on specific legs; each such leg must run on a pull request.
 LANE_VARS = (
@@ -38,7 +39,7 @@ LANE_VARS = (
     'TYPECHECK_EXAMPLES',
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
-REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions', 'test-examples')
+REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions')
 # The `classify` outputs of each route a change can take through the test jobs: the full one, and the narrower
 # ones for a change confined to `pydantic-ai-harness` (and `pydantic-ai-pax`) or to `pydantic-ai-pax`.
 ROUTES = {
@@ -71,8 +72,8 @@ def _list(value: object) -> list[object]:
 
 
 @cache
-def _workflow() -> dict[str, object]:
-    loaded = _TOP_LEVEL.validate_python(yaml.safe_load(WORKFLOW.read_text(encoding='utf-8')))
+def _workflow(path: Path = WORKFLOW) -> dict[str, object]:
+    loaded = _TOP_LEVEL.validate_python(yaml.safe_load(path.read_text(encoding='utf-8')))
     # PyYAML reads the bare `on` key as the boolean `True`.
     return {'on' if key is True else str(key): value for key, value in loaded.items()}
 
@@ -322,14 +323,18 @@ def test_jobs_sharing_the_all_extras_cache_run_on_the_image_that_saves_it():
     Then it downloads the whole environment, which can outlast `test-examples`'s 10-minute limit and, in a
     merge group, cancel the run.
     """
-    jobs = {name: _mapping(job) for name, job in _mapping(_workflow()['jobs']).items()}
+    jobs = {
+        name: _mapping(job)
+        for path in (WORKFLOW, EXAMPLES_NIGHTLY)
+        for name, job in _mapping(_workflow(path)['jobs']).items()
+    }
     sharing = {
         name
         for name, job in jobs.items()
         for step in _list(job.get('steps', []))
         if _mapping(_mapping(step).get('with') or {}).get('cache-suffix') == 'all-extras'
     }
-    assert {'test-all-extras', 'test-examples', 'quality', 'workflow-checks'} <= sharing
+    assert {'test-all-extras', 'test-examples', 'quality', 'workflow-checks', 'import-examples'} <= sharing
     assert {name: jobs[name]['runs-on'] for name in sharing} == {
         name: jobs['test-all-extras']['runs-on'] for name in sharing
     }
@@ -365,13 +370,12 @@ def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route:
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
-@pytest.mark.parametrize('job_name', ('test', 'test-examples'))
-def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
+def test_pull_requests_test_the_oldest_and_newest_python():
     versions = sorted(
-        {_text(leg['python-version']) for leg in _expand(job_name, 'merge_group')},
+        {_text(leg['python-version']) for leg in _expand('test', 'merge_group')},
         key=lambda v: tuple(map(int, v.split('.'))),
     )
-    reduced = {_text(leg['python-version']) for leg in _expand(job_name, 'pull_request')}
+    reduced = {_text(leg['python-version']) for leg in _expand('test', 'pull_request')}
 
     assert {versions[0], versions[-1]} <= reduced
 

@@ -923,7 +923,8 @@ it depends on, including the jobs of `pax-web.yml`, except `harness-bubblewrap-i
 `harness-kubernetes-integration`. It also sets the label of the `latest-versions-canary.yml` jobs
 that `latest-versions-canary-tag.yml` runs on tags. Those two reusable workflows read it wherever
 they run, so it also moves the build that `pax-bleeding.yml` publishes, the scheduled canary of
-`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. A fork or other copy sets it when GitHub's standard runners
+`latest-versions-canary-nightly.yml`, and the PR canary of `latest-versions-canary-pr.yml`. The
+`import-examples` job of `examples-nightly.yml` reads it too. A fork or other copy sets it when GitHub's standard runners
 are too small or unavailable for those jobs. Leave it unset in pydantic/pydantic-ai: unset, each
 job runs on its fallback label: `ubuntu-24.04` for `test-all-extras` and the jobs that restore its
 `all-extras` uv cache (see below), and `ubuntu-latest` for the rest.
@@ -965,12 +966,12 @@ job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
 the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
 Python, and `quality`, `workflow-checks`, `docs-only`,
-`test-examples` and `test-harness-browser-use` restore it.
+`test-examples` and `test-harness-browser-use` restore it. So does `examples-nightly.yml`.
 
 setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
 job's image: on another one it never finds the key and downloads the whole environment again. For
 `all-extras`, that download can outlast `test-examples`'s 10-minute limit.
-`test_ci_matrix.py` checks that every job using the `all-extras` key shares `test-all-extras`'s
+`test_ci_matrix.py` checks that every job of `ci.yml` and `examples-nightly.yml` using the `all-extras` key shares `test-all-extras`'s
 `runs-on`, so moving `test-all-extras` to another image moves them all.
 
 # `PRIORITY_SLA_POST` turns on the scheduled priority SLA comments
