@@ -1175,9 +1175,10 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # too, but its change would still reach the run without the engine recording it.
         if self._graph_run.deps.in_durable_context:
             raise exceptions.UserError(
-                f"`AgentRun.{method}()` isn't supported in a durable run yet: durable execution engines don't record "
-                'the change, so a recovered run would replay without it. Change capabilities from a capability hook '
-                f'instead, such as with `ctx.{method}()` in `before_run`.'
+                f"`AgentRun.{method}()` isn't supported in a durable run yet: a change made from another thread "
+                "isn't recorded, so a recovered run would replay without it, and one made between steps is only "
+                'replayed if the workflow code repeats it. Change capabilities from a capability hook instead, such '
+                f'as with `ctx.{method}()` in `before_run`.'
             )
 
     def dequeue(self, enqueue_id: str) -> bool:
