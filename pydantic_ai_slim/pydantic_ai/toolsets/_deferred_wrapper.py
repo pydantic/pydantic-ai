@@ -155,9 +155,10 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
 
     A tool the wrapper adds is the capability's, like the tools it contributes through `get_toolset`: its definition's
     `description_authority` is lowered to `authority`, so the definition gate offers it through the capability's gate
-    tool and states its catalog as data, and it's claimed by the capability. A tool is added when the toolset the
-    wrapper wraps has no tool of its name, nor one with its description and input schema, which a tool the wrapper only
-    renamed keeps. The tools the wrapper passes through, renamed or not, keep their definitions' authority and owner.
+    tool and states its catalog as data, and it's claimed by the capability. A tool is added unless the toolset the
+    wrapper wraps has a tool of its name, or it's a rename: the wrapped toolset has a tool with its description and
+    input schema whose own name the wrapper no longer offers. The tools the wrapper passes through, renamed or not,
+    keep their definitions' authority and owner.
     """
 
     _telemetry_internal = True
@@ -171,10 +172,11 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools, capture = await _list_capturing(self.wrapped, self.key, ctx)
         capability_id = resolve_capability_id(ctx, self.capability)
-        wrapped = [tool.tool_def for tool in capture.tools.values()]
+        # A rename takes a tool's name away, so only a wrapped tool whose name is no longer offered can be renamed.
+        renamed_from = [tool.tool_def for name, tool in capture.tools.items() if name not in tools]
         return {
             name: tool
-            if name in capture.tools or _renamed(tool.tool_def, wrapped)
+            if name in capture.tools or _renamed(tool.tool_def, renamed_from)
             else replace(
                 tool,
                 tool_def=replace(
@@ -187,9 +189,9 @@ class LoweredWrapperToolset(WrapperToolset[AgentDepsT]):
         }
 
 
-def _renamed(tool_def: ToolDefinition, wrapped: Sequence[ToolDefinition]) -> bool:
-    """Whether `tool_def` has the description and input schema of one of `wrapped`, as a tool a wrapper renamed does."""
+def _renamed(tool_def: ToolDefinition, renamed_from: Sequence[ToolDefinition]) -> bool:
+    """Whether `tool_def` has the description and input schema of one of `renamed_from`, as a tool renamed from it has."""
     return any(
         tool_def.description == other.description and tool_def.parameters_json_schema == other.parameters_json_schema
-        for other in wrapped
+        for other in renamed_from
     )

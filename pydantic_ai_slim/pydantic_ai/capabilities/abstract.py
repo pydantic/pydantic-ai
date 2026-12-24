@@ -492,7 +492,7 @@ class _CapabilityAuthority:
     capability sends mid-conversation, including its tools' `ToolReturn.content`, its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
     instructions, and the tool definitions it supplies through `get_toolset`. Below `'operator'`, those tools share
-    one gate tool and their catalog is stated as data. Tools added through `get_wrapper_toolset` stay native.
+    one gate tool and their catalog is stated as data, as are the tools it adds through `get_wrapper_toolset`.
     Below `'operator'` its model request hooks can't write the model's turn either: a response
     they make up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It
     doesn't cap its tools' return values: review or leave those out yourself.
@@ -1052,7 +1052,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         names, descriptions and input schemas are stated in its block as data at that authority (see
         [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
         Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
-        Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
+        The tools it adds through `get_wrapper_toolset` are offered through the gate tool too. The ceiling doesn't
+        cover tool return values.
         To keep all of a capability's tools native, leave it at `'operator'`.
         On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
         authority and `authority`.
