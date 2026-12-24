@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai.workspaces.windows import (
     _job_objects,  # pyright: ignore[reportPrivateUsage]
+    make_directory_private,
     powershell_script,
 )
 
@@ -180,6 +181,57 @@ class TestWindowsCommands:
         assert result.workspace is not None
         assert result.workspace.ref == WorkspaceRef(provider='windows', id=str(tmp_path))
         assert result.workspace.platform == 'windows'
+
+
+def _icacls(path: Path, *args: str) -> str:
+    return subprocess.run(['icacls', str(path), *args], check=True, capture_output=True, text=True).stdout
+
+
+def _junction(link: Path, target: Path) -> None:
+    subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
+
+
+@windows_only
+class TestMakeDirectoryPrivate:
+    @pytest.fixture
+    def shared(self, tmp_path: Path) -> Path:
+        """A directory whose ACL lets every local user read what it holds."""
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        _icacls(shared, '/grant', '*S-1-5-32-545:(OI)(CI)R')
+        assert 'BUILTIN\\Users' in _icacls(shared)
+        return shared
+
+    def test_existing_contents_become_private(self, shared: Path) -> None:
+        file = shared / 'sub' / 'file.txt'
+        file.parent.mkdir()
+        file.write_text('secret')
+        for _ in range(2):  # The second call finds it private already.
+            make_directory_private(str(shared))
+            for path in (shared, file.parent, file):
+                acl = _icacls(path)
+                assert 'BUILTIN\\Users' not in acl and 'OWNER RIGHTS:' in acl
+        assert file.read_text() == 'secret'
+
+    def test_a_junction_is_refused_and_one_inside_is_not_followed(self, tmp_path: Path, shared: Path) -> None:
+        _junction(tmp_path / 'link', shared)
+        with pytest.raises(PermissionError, match='symbolic link or junction'):
+            make_directory_private(str(tmp_path / 'link'))
+        private = tmp_path / 'private'
+        private.mkdir()
+        _junction(private / 'link', shared)
+        make_directory_private(str(private))
+        assert 'BUILTIN\\Users' in _icacls(shared)
+
+    def test_a_directory_another_account_owns_is_refused(self, shared: Path) -> None:
+        _icacls(shared, '/setowner', '*S-1-5-19')
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            make_directory_private(str(shared))
+        assert 'BUILTIN\\Users' in _icacls(shared)
+
+    def test_a_missing_directory(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            make_directory_private(str(tmp_path / 'missing'))
 
 
 class _NoJobObjects:
