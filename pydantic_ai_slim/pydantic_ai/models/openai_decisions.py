@@ -610,6 +610,7 @@ def _instructions(instructions: JsonValue) -> str:
         for key, label in _INSTRUCTION_LABELS
         if (value := instructions.get(key)) is not None and (key != 'field' or instructions.get('question') is None)
     ]
+    # Parts without a label, such as ones a `decide` caller adds, go last under their own key.
     known = {key for key, _ in _INSTRUCTION_LABELS}
     lines += [f'{key}: {_text(value)}' for key, value in instructions.items() if key not in known and value is not None]
     return '\n'.join(lines)

@@ -918,6 +918,15 @@ If yes: Today — before noon.\
             {'type': 'predicate', 'name': 'q', 'instructions': 'Field: urgent\nteam: Support'},
             id='field without a question, and an unlabelled part',
         ),
+        pytest.param(
+            NoulQuestion(instructions={'question': 'Which tags apply?', 'option': 'billing: Payments'}),
+            {
+                'type': 'predicate',
+                'name': 'q',
+                'instructions': 'Question: Which tags apply?\nOption: billing: Payments',
+            },
+            id='fan-out option',
+        ),
         pytest.param(NoulQuestion(), {'type': 'predicate', 'name': 'q', 'instructions': ''}, id='nothing'),
         pytest.param(
             ScoreQuestion(criteria=['Calm', None]),
