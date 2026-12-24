@@ -284,8 +284,8 @@ class _ProvenanceTextPart(_otel_messages.TextPart, total=False):
     as a statement of state, a data capability part or a compaction summary, rather than as the user's own words.
     They're ids, names and flags, so they're recorded whatever `include_content` says, except `state_key`, which can be
     a path, `source_author`, which can name an agent the model created, and `compaction_metadata_keys`, which a client
-    that sends history can set. A key that would only repeat the default, such as `scope='conversation'`, is left out.
-    They're declared here rather than in `_otel_messages`, which keeps to the spec.
+    that sends history can set. A system prompt's `scope` and `context_id` are left out when they'd only repeat the
+    default; a statement's flags, `state_on_change` and `state_withdrawn`, are always recorded. They're declared here rather than in `_otel_messages`, which keeps to the spec.
     """
 
     scope: Literal['request']
