@@ -22,9 +22,8 @@ import anyio
 from pydantic_ai import AgentStreamEvent, CapabilityEvent, ModelRequestNode, capture_run_messages
 from pydantic_ai._run_context import permission_layers  # Private core waiver, #18151.
 
-# Private import, under a recorded waiver until #18151's public shape: there is no public read of the tool calls
-# reserved against a shared usage.
-from pydantic_ai._usage_reservations import reserved_requests, reserved_tool_calls, reserving_all
+# Private import until #20163: there is no public way to make a run without limits reserve its usage.
+from pydantic_ai._usage_reservations import reserving_all
 from pydantic_ai._utils import replace_no_init
 from pydantic_ai.agent import AbstractAgent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import (
@@ -213,7 +212,7 @@ def _live_usage(usage: RunUsage) -> RunUsage:
     That's the requests and tool calls runs sharing it have reserved but not yet counted, and what the delegations
     still running under it have counted separately so far, with what's reserved against those.
     """
-    total = usage + RunUsage(requests=reserved_requests(usage), tool_calls=reserved_tool_calls(usage))
+    total = usage + RunUsage(requests=usage.reserved_requests, tool_calls=usage.reserved_tool_calls)
     for separate in _separate_usage.get(id(usage), ()):
         total = total + _live_usage(separate)
     return total
@@ -2783,8 +2782,8 @@ def _remaining_limits(usage: RunUsage, limits: UsageLimits) -> UsageLimits:
     return replace(
         limits,
         cost_limit=None if cost is None else max(cost - (usage.cost or 0), Decimal(0)),
-        request_limit=left(limits.request_limit, usage.requests + reserved_requests(usage)),
-        tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)),
+        request_limit=left(limits.request_limit, usage.requests + usage.reserved_requests),
+        tool_calls_limit=left(limits.tool_calls_limit, usage.tool_calls + usage.reserved_tool_calls),
         input_tokens_limit=left(limits.input_tokens_limit, usage.input_tokens),
         output_tokens_limit=left(limits.output_tokens_limit, usage.output_tokens),
         total_tokens_limit=left(limits.total_tokens_limit, usage.total_tokens),
@@ -2812,9 +2811,9 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
         absolute_cost = (usage.cost or 0) + child.cost_limit
         cost = absolute_cost if cost is None else min(cost, absolute_cost)
     return UsageLimits(
-        request_limit=limit(parent.request_limit, child.request_limit, usage.requests + reserved_requests(usage)),
+        request_limit=limit(parent.request_limit, child.request_limit, usage.requests + usage.reserved_requests),
         tool_calls_limit=limit(
-            parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls + reserved_tool_calls(usage)
+            parent.tool_calls_limit, child.tool_calls_limit, usage.tool_calls + usage.reserved_tool_calls
         ),
         input_tokens_limit=limit(parent.input_tokens_limit, child.input_tokens_limit, usage.input_tokens),
         output_tokens_limit=limit(parent.output_tokens_limit, child.output_tokens_limit, usage.output_tokens),

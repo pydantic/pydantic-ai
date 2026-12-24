@@ -17,6 +17,7 @@ from . import _utils
 from ._gateway_cost import gateway_reported_cost
 from ._genai_prices import iter_provider_references
 from ._removed_names import removed_names_getattr
+from ._usage_reservations import reserved_requests, reserved_tool_calls
 from ._warnings import (
     CostNotFoundWarning,
     PydanticAIDeprecationWarning,
@@ -473,6 +474,24 @@ class RunUsage(UsageBase):
 
     details: dict[str, int] = dataclasses.field(default_factory=dict[str, int])
     """Any extra details returned by the model."""
+
+    @property
+    def reserved_requests(self) -> int:
+        """Number of model requests that runs sharing this object have in flight, not yet counted in `requests`.
+
+        A run only reserves its requests when a `request_limit` applies to it. Reservations belong to this object: they
+        aren't copied, serialized or added to other usage.
+        """
+        return reserved_requests(self)
+
+    @property
+    def reserved_tool_calls(self) -> int:
+        """Number of tool calls that runs sharing this object have in flight, not yet counted in `tool_calls`.
+
+        This includes the call that's reading it. A run only reserves its tool calls when a `tool_calls_limit` applies
+        to it. Reservations belong to this object: they aren't copied, serialized or added to other usage.
+        """
+        return reserved_tool_calls(self)
 
     def incr(self, incr_usage: RunUsage | RequestUsage) -> None:
         """Increment the usage in place.
