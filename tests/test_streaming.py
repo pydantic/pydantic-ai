@@ -6101,6 +6101,11 @@ async def _crash_during_deferred_wait() -> tuple[Agent[None, str], list[str], li
 
 
 async def test_history_saved_during_a_deferred_wait_resumes_only_the_waiting_call():
+    """The results of the calls that ran are kept.
+
+    Not a VCR test: what a run records at a pause, and which calls a resumed run makes, are run-loop behavior no
+    provider response affects.
+    """
     agent, ran, history = await _crash_during_deferred_wait()
     result = await agent.run(message_history=history, capabilities=[HandleDeferredToolCalls(handler=approve_all)])
     assert result.output == 'done'
@@ -6114,7 +6119,10 @@ async def test_history_saved_during_a_deferred_wait_resumes_only_the_waiting_cal
 
 
 async def test_history_saved_during_a_deferred_wait_can_be_abandoned():
-    """Marked interrupted, the saved pause takes a new prompt, and the waiting call is closed out rather than run."""
+    """Marked interrupted, the saved pause takes a new prompt, and the waiting call is closed out rather than run.
+
+    Not a VCR test: how a run repairs the history it is given is run-loop behavior no provider response affects.
+    """
     agent, ran, history = await _crash_during_deferred_wait()
     history[-1] = replace(history[-1], state='interrupted')
     result = await agent.run('Never mind', message_history=history)
@@ -6123,7 +6131,10 @@ async def test_history_saved_during_a_deferred_wait_can_be_abandoned():
 
 
 async def test_deferred_pause_with_queued_content_can_be_abandoned():
-    """The interrupted state survives merging the pause's results with the content queued at it."""
+    """The interrupted state survives merging the pause's results with the content queued at it.
+
+    Not a VCR test: how a run merges and repairs the history it is given is run-loop behavior no provider affects.
+    """
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) > 1:

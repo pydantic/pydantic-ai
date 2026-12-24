@@ -1462,7 +1462,17 @@ def test_deferred_tool_events_serialization_roundtrip():
             calls=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='call_1')],
             approvals=[ToolCallPart(tool_name='my_other_tool', args={'x': 1}, tool_call_id='approval_1')],
             metadata={'call_1': {'foo': 'bar'}},
-        )
+        ),
+        completed_results=ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name='done_tool',
+                    content='done',
+                    tool_call_id='done_1',
+                    timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+                )
+            ]
+        ),
     )
     serialized = adapter.dump_python(requests_event, mode='json')
     assert serialized == snapshot(
@@ -1497,7 +1507,30 @@ def test_deferred_tool_events_serialization_roundtrip():
                 'metadata': {'call_1': {'foo': 'bar'}},
                 'validated_args': {},
             },
-            'completed_results': None,
+            'completed_results': {
+                'parts': [
+                    {
+                        'tool_name': 'done_tool',
+                        'content': 'done',
+                        'tool_call_id': 'done_1',
+                        'tool_kind': None,
+                        'ui_visibility': None,
+                        'metadata': None,
+                        'timestamp': '2026-01-01T00:00:00Z',
+                        'outcome': 'success',
+                        'retry': None,
+                        'answered_by': None,
+                        'part_kind': 'tool-return',
+                    }
+                ],
+                'timestamp': None,
+                'instructions': None,
+                'kind': 'request',
+                'run_id': None,
+                'conversation_id': None,
+                'metadata': None,
+                'state': 'complete',
+            },
             'event_kind': 'deferred_tool_requests',
         }
     )
