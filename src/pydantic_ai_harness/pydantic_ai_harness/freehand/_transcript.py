@@ -784,7 +784,7 @@ def _match_earlier_history(raw: bytes, earlier: _EarlierHistory) -> tuple[int, b
         return earlier.shas.index(sha), raw
     # Merging keeps every part, so the file can't hold more messages or parts than the history has parts.
     on_disk, _, _ = _parse_bounded(raw, earlier.part_count, earlier.part_count)
-    if on_disk is None:
+    if on_disk is None or not all(message.parts for message in on_disk):
         return None
     merged = repair_messages(on_disk, repair_last_response=False)
     extra = len(merged) - earlier.start

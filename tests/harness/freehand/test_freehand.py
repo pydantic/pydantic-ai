@@ -2209,6 +2209,16 @@ class TestFreehandEditableTranscript:
         [orphaned_note] = _note_texts((await agent_orphaned.run(message_history=history)).all_messages())
         assert 'tool return(s) without preceding tool call' in orphaned_note
 
+        # So is one with an added empty message, which merging would drop.
+        emptied = [*json.loads(ModelMessagesTypeAdapter.dump_json(history[:1])), {'kind': 'request', 'parts': []}]
+        (tmp_path / 'empty_message_resume.json').write_text(json.dumps(emptied), encoding='utf-8')
+        agent_empty = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='empty_message_resume.json', meter=False)],
+        )
+        [empty_note] = _note_texts((await agent_empty.run(message_history=history)).all_messages())
+        assert 'each message must contain at least one part' in empty_note
+
         # 6. File exceeds maximum size on resume -> rejected via stat/capped read without decoding.
         (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 2048 + ']', encoding='utf-8')
         with monkeypatch.context() as mp:
