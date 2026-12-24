@@ -151,10 +151,10 @@ _FAILED_UNIT_ADAPTER: TypeAdapter[_FailedUnit] = TypeAdapter(_FailedUnit)
 
 
 class _FailedUnitError(Exception):
-    """An operation's error, raised from its task run with its message encoded beside what the operation enqueued and
-    emitted before it raised.
+    """An operation's error, with its message encoded beside what the operation enqueued and emitted.
 
-    Render keeps nothing of a failed task run but its error's message, and retries this error like the original.
+    A task run raises it for an operation that raised after enqueueing or emitting. Render keeps nothing of a failed
+    task run but its error's message, and retries this error like the original.
     """
 
 
@@ -207,21 +207,18 @@ def _with_recorded_events(side_effects: Any, recorder: EffectRecorder) -> Any:
         events = None
     if not events:
         return side_effects
-    carried: dict[str, object] = (
-        {key: value for key, value in side_effects.items() if key != 'execution_id'}
-        if is_object_dict(side_effects)
-        else {}
-    )
+    carried: dict[str, object] = {}
+    if is_object_dict(side_effects):
+        carried.update((str(key), value) for key, value in side_effects.items() if key != 'execution_id')
     carried['emitted'] = events
     carried['events_attributed'] = False
     return carried
 
 
 def _restore_failed_unit(error: TaskRunError) -> None:
-    """Restore the message of a task run's operation's error in Render's `error`, and put what the operation enqueued
-    and emitted on it, for `RenderWorkflows` to deliver.
+    """Restore the operation's own message in Render's `error`, with what the operation enqueued and emitted on it.
 
-    Parsing never raises: an encoding cut short or otherwise invalid restores the text after the marker as the message,
+    `RenderWorkflows` delivers what's on it. Parsing never raises: an encoding cut short or otherwise invalid restores the text after the marker as the message,
     without them.
     """
     prefix = f'{_SUBTASK_FAILED}{_FAILED_UNIT_MARKER}'
