@@ -329,18 +329,18 @@ def run_on_worker(run_session: RunSession) -> RunSession:
 def test_only_a_worker_exits_with_its_heap_frozen(run_on_worker: RunSession, pytester: pytest.Pytester) -> None:
     pytester.makeconftest(
         """
-        import gc, os, sys
+        import gc, sys
 
         frozen_at_start = gc.get_freeze_count()
 
-        def pytest_unconfigure():
-            process = os.environ.get('PYTEST_XDIST_WORKER', 'controller')
+        def pytest_unconfigure(config):
+            process = 'worker' if hasattr(config, 'workerinput') else 'controller'
             sys.stderr.write(f'{process} froze its heap: {gc.get_freeze_count() - frozen_at_start > 1000}\\n')
         """
     )
     result = run_on_worker('def test_passes():\n    pass\n')
     result.assert_outcomes(passed=1)
-    result.stderr.fnmatch_lines_random(['gw0 froze its heap: True', 'controller froze its heap: False'])
+    result.stderr.fnmatch_lines_random(['worker froze its heap: True', 'controller froze its heap: False'])
 
 
 def test_a_leak_still_fails_the_last_test_of_a_worker(run_on_worker: RunSession) -> None:
@@ -355,7 +355,7 @@ def test_a_worker_still_finalizes_garbage_made_after_its_heap_is_frozen(
 ) -> None:
     pytester.makeconftest(
         """
-        import os, sys
+        import sys
 
         class Leak:
             def __init__(self):
@@ -364,8 +364,8 @@ def test_a_worker_still_finalizes_garbage_made_after_its_heap_is_frozen(
             def __del__(self):
                 sys.stderr.write('finalized\\n')
 
-        def pytest_sessionfinish():
-            if 'PYTEST_XDIST_WORKER' in os.environ:
+        def pytest_sessionfinish(session):
+            if hasattr(session.config, 'workerinput'):
                 Leak()
         """
     )
