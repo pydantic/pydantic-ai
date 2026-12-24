@@ -177,6 +177,9 @@ GUARD_PREFERENCES: dict[str, object] = {'net': {'network_prediction_options': 2}
 """
 
 
+ALLOW_EVERYTHING = EgressPolicy(block_private_addresses=False)
+
+
 def proxy_args(socket_port: int, http_port: int | None) -> list[str]:
     """The Chrome flags that send WebSockets to the proxy on `socket_port`, and `http` and `https` to `http_port`.
 
@@ -274,6 +277,9 @@ BLOCK_SERVICE_WORKER_REGISTRATION = (
 
 The same script Playwright installs for `new_context(service_workers='block')`.
 """
+
+REMOVE_WEBRTC = 'delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;'
+"""Takes WebRTC from pages, since neither `Fetch` interception nor the proxies see its traffic. Workers don't have it."""
 
 INSTRUCTIONS = """\
 You control a Chrome tab by sending Chrome DevTools Protocol commands with the `browser_cdp` tool.
@@ -442,11 +448,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         stack = AsyncExitStack()
         try:
             socket_port = await stack.enter_async_context(socks_proxy(self.policy))
-            http_port = (
-                await stack.enter_async_context(socks_proxy(PRIVATE_ADDRESS_BLOCK))
-                if self.policy.block_private_addresses
-                else None
-            )
+            # Chrome opens no WebTransport connection when `https` has a proxy, so one runs for any enforced policy.
+            http_policy = PRIVATE_ADDRESS_BLOCK if self.policy.block_private_addresses else ALLOW_EVERYTHING
+            http_port = await stack.enter_async_context(socks_proxy(http_policy)) if self.policy.enforced() else None
             self._client, attached = await stack.enter_async_context(
                 connect_or_launch_chrome(
                     extra_args=[
@@ -609,6 +613,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if target.type in PAGE_TARGET_TYPES:
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
+            if self.policy.enforced():
+                await session.send(
+                    'Page.addScriptToEvaluateOnNewDocument', {'source': REMOVE_WEBRTC, 'runImmediately': True}
+                )
         if target.type in PAGE_TARGET_TYPES and self.user_data_dir is not None:
             # A service worker a kept profile stored can preload navigations, which `Fetch` never pauses. The bypass
             # only takes effect with the `Network` domain enabled.
