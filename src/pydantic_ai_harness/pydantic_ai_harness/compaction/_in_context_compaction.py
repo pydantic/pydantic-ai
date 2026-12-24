@@ -547,6 +547,8 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
     `StatePart`, which the application sets, since only the kind's own code knows how to rewrite what it renders.
     A native tool's result, such as a fetched page, isn't escaped yet: it's in a model response, and some adapters
     send it back tied to provider ids or encrypted fields, so rewriting it needs checking per adapter (#20050).
+    A `StructuredContent` has its rendered `content` escaped but not its `value`, which only a model that takes
+    structured input is sent (#20059).
     Not `neutralize_tags` on these tags registered with `register_tag`: registration is process-wide, so every
     frame `wrap` renders would escape them and every capability part spelling them, such as HTML with a `<summary>`,
     would get a lookalike note, changing the conversation's own requests too.
