@@ -76,6 +76,7 @@ from pydantic_ai_pax.runtime.session import (
     Session,
     SessionStepStore,
 )
+from pydantic_ai_pax.runtime.session_notices import MODEL, PROCESS, PROCESS_ID
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin, Sessions
 from pydantic_ai_pax.runtime.tasks import TaskRouter, Tasks
 from pydantic_ai_pax.runtime.write_diffs import SqliteWriteDiffs
@@ -114,7 +115,7 @@ async def test_multi_turn_restart_new_and_compaction(tmp_path: Path) -> None:
     summary = ModelRequest(parts=[UserPromptPart('summary')])
     await restored.commit_messages([summary])
     compacted = restored.messages
-    assert [message.parts for message in compacted] == [summary.parts]
+    assert compacted == [replace(summary, metadata={MODEL: '', PROCESS: PROCESS_ID})]
     restarted = saved_session(tmp_path)
     await restarted.resume(first_id)
     assert restarted.messages == compacted

@@ -15,7 +15,7 @@ from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.runtime import session_notices
-from pydantic_ai_pax.runtime.session_notices import ModelSwitchPart, NewProcessPart
+from pydantic_ai_pax.runtime.session_notices import ModelSwitchPart, NewProcessPart, SessionNotices
 
 A = 'anthropic:claude-opus-5-5'
 B = 'openai-codex:gpt-5.4'
@@ -184,3 +184,7 @@ async def test_resuming_in_a_new_process_is_told_once(
     expected = [_switched(f'`{A}`', f'`{B}`'), session_notices.NEW_PROCESS_NOTICE]
     assert _notices(second.messages) == expected
     assert all(notice in models.sent() for notice in expected)
+
+
+def test_session_notices_cannot_be_named_in_a_spec() -> None:
+    assert SessionNotices.get_serialization_name() is None
