@@ -31,7 +31,7 @@ BASELINES: list[tuple[str, int]] = [
     ('3.12-lowest-versions', 6),
     ('3.13-all-extras', 6),
     ('3.13-lowest-versions', 6),
-    ('3.14-all-extras', 7),
+    ('3.14-all-extras', 8),
     ('3.14-lowest-versions', 6),
     ('3.15-all-extras', 6),
     ('3.11-durable-exec-locked', 2),
