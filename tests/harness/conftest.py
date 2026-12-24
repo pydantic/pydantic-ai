@@ -296,3 +296,15 @@ def current_event_loop_for_sync_tests(
     if not inspect.iscoroutinefunction(request.function):
         asyncio.set_event_loop(session_event_loop)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_turn_limit_hit(request: pytest.FixtureRequest):  # TEMPORARY: find the test that hits the turn limit
+    yield
+    try:
+        from .azure_durable_task.worker import InMemoryWorker
+    except ImportError:
+        return
+    hits = list(InMemoryWorker.turn_limit_hits)
+    InMemoryWorker.turn_limit_hits.clear()
+    assert not hits, f'{request.node.nodeid} hit the Durable Task fixture turn limit:\n{hits[0]}'
