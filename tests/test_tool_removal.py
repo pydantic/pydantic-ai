@@ -61,8 +61,8 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
+    from .models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
     from .models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
-    from .models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic or openai not installed'),

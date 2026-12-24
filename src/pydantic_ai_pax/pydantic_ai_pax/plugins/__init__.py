@@ -349,7 +349,11 @@ class SessionCatalog(Protocol):
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:
-        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID."""
+        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID.
+
+        It may be called from a worker thread, on an event loop of that thread's own, as repository recall loads saved
+        sessions, so it must not depend on the caller's event loop: no lock, client or task bound to it.
+        """
         ...
 
     async def rename(self, conversation_id: str, title: str) -> None:
