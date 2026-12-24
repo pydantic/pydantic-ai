@@ -1,22 +1,23 @@
 """`/permissions` in the shipped page: the mode chip, and the approval card a held command waits on."""
 
+import asyncio
+import io
 import json
 import re
 import subprocess
-from collections.abc import AsyncIterator, Callable, Iterator
+import time
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Browser, Page, async_playwright, expect
-from pydantic import TypeAdapter
+from playwright.async_api import Browser, Locator, Page, async_playwright, expect
 
 from pydantic_ai import Agent, Tool, models
 from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_pax.builtin_plugins.web.app import create_app
-from pydantic_ai_pax.builtin_plugins.web.protocol import Snapshot
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.runtime.permissions import PROTECTED
 from tests.pax.test_web import TOKEN
@@ -49,16 +50,13 @@ def shell_tool(folder: Path) -> Tool[None]:
     return Tool(run_command, metadata={'code_arg_name': 'command', 'code_arg_language': 'shell'})
 
 
-_SNAPSHOT = TypeAdapter(Snapshot)
-
-
 @dataclass
 class Approvals:
     url: str
     session: str
     folder: Path
-    state: Callable[[], Snapshot]
-    """The session snapshot as the server holds it, for diagnosing a card that never appeared."""
+    fleet: Fleet
+    """The in-process fleet serving this session, for diagnosing a card that never appeared."""
 
 
 @pytest.fixture
@@ -97,7 +95,7 @@ def approvals(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Approvals]:
                     url=f'http://127.0.0.1:{server.port}',
                     session=session,
                     folder=folder,
-                    state=lambda: _SNAPSHOT.validate_python(fleet.get(f'/api/sessions/{session}/state').json()),
+                    fleet=fleet,
                 )
             finally:
                 portal.call(server.stop)
@@ -132,15 +130,42 @@ async def send(page: Page, approvals: Approvals, text: str) -> None:
     assert (await sent.value).ok
 
 
-def _card_diagnostic(approvals: Approvals) -> str:
-    """Server-side state for a card that never appeared: open questions, run state, last transcript items."""
-    snapshot = approvals.state()
+def _server_state(approvals: Approvals) -> str:
+    """Live server state for a card that never appeared, collected on the portal loop.
+
+    The snapshot's `running` is only the channel flag `run_started` sets; `turning` is the live
+    state, so both are reported, with the portal loop's task stacks naming the await a turn is on.
+    """
+    fleet = approvals.fleet
+    runtime = fleet.runtimes['held']
+    snapshot = fleet.service.session(approvals.session).snapshot()
     subjects = [q.approval.subject if q.approval else None for q in snapshot.questions]
     kinds = [item.kind for item in snapshot.items[-3:]]
+    stacks = io.StringIO()
+    for task in asyncio.all_tasks():
+        task.print_stack(file=stacks)
     return (
-        f'approval card never appeared; server open questions for this session: {subjects}; '
-        f'running={snapshot.running}; last item kinds: {kinds}'
+        f'server questions={subjects}; channel running={snapshot.running}; runtime turning={runtime.turning}; '
+        f'session running={runtime.session.running}; queued={len(snapshot.queue)}; last item kinds: {kinds}\n'
+        f'portal task stacks:\n{stacks.getvalue()[:5000]}'
     )
+
+
+async def _expect_card(page: Page, approvals: Approvals) -> Locator:
+    """Wait for the approval card; on a miss, attach the server state to the failure."""
+    card = page.locator('.approval-card')
+    try:
+        await expect(card).to_be_visible()
+    except AssertionError as error:
+        started = time.monotonic()
+        note = approvals.fleet.portal.call(_server_state, approvals)
+        visible = await card.is_visible()
+        error.add_note(
+            f'card never appeared: {note}\nstate read took {time.monotonic() - started:.2f}s; '
+            f'card visible after the read: {visible}'
+        )
+        raise
+    return card
 
 
 async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approvals) -> None:
@@ -158,11 +183,7 @@ async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approva
     await expect(mode).to_have_value('auto')
 
     await send(page, approvals, 'Clean up')
-    card = page.locator('.approval-card')
-    try:
-        await expect(card).to_be_visible()
-    except AssertionError as error:
-        raise AssertionError(f'{_card_diagnostic(approvals)}\n{error}') from error
+    card = await _expect_card(page, approvals)
     await expect(card.locator('.approval-subject')).to_have_text(COMMAND)
     await expect(card).to_contain_text('run_command')
     await expect(card.get_by_role('button', name='Approve for this session', exact=True)).to_be_visible()
@@ -194,7 +215,7 @@ async def test_auto_mode_holds_rm_rf_for_approval(page: Page, approvals: Approva
     assert not (approvals.folder / 'kept').exists()
 
     await send(page, approvals, 'Clean up again')
-    await expect(card).to_be_visible()
+    card = await _expect_card(page, approvals)
     await card.get_by_role('button', name='Approve', exact=True).click()
     await expect(page.get_by_text(f'Tool said: ran {COMMAND}')).to_be_visible()
     assert not doomed.exists()
@@ -211,8 +232,7 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(page
     await expect(mode).to_have_value('auto')
 
     await send(page, approvals, 'Change the settings')
-    card = page.locator('.approval-card')
-    await expect(card).to_be_visible()
+    card = await _expect_card(page, approvals)
     await expect(card.locator('.approval-subject')).to_have_text(PROTECTED_COMMAND)
     await expect(card.locator('.approval-reason')).to_have_text(PROTECTED)
     buttons = card.locator('.question-actions button')
