@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Mapping
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from pydantic_ai._state_parts import _fresh  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai import Agent, RunContext
 from pydantic_ai._utils import override_now_utc
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._record_ids import replay_stable_record_ids
-from pydantic_ai.messages import DataCapabilityPart, OperatorSource, StatePart
+from pydantic_ai.messages import DataCapabilityPart, ModelRequest, ModelResponse, OperatorSource, StatePart, TextPart
+from pydantic_ai.models.function import FunctionModel
 
 START = datetime(2020, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
 
@@ -94,13 +98,35 @@ def test_parallel_contexts_get_their_ids_in_any_order():
     assert same_reading[0] != same_reading[1]
 
 
-def test_a_restated_state_part_draws_its_record_id_from_the_source():
-    """The framework's restatement of a key gets its `record_id` as a new part does, so a replay restates it alike."""
-    part = _NoteState(key='note', content='first', source=OperatorSource())
 
-    def restated() -> str:
+async def test_a_statement_the_framework_makes_draws_its_record_id_from_the_source():
+    """A statement the framework records for a capability's `get_state()` gets its `record_id` as a new part does.
+
+    So a replay records it alike, through a public `agent.run()`: the framework makes the statement it records from
+    the template part `get_state()` returns, with a `record_id` of its own.
+    """
+
+    @dataclass
+    class States(AbstractCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'note': _NoteState(content='a note', source=OperatorSource())}
+
+    agent = Agent(
+        FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])), capabilities=[States(id='states')]
+    )
+
+    async def recorded_record_id() -> str:
         with override_now_utc(lambda: START), replay_stable_record_ids('run'):
-            return _fresh(part, content='second').record_id
+            result = await agent.run('Hi')
+        [statement] = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, _NoteState)
+        ]
+        return statement.record_id
 
-    assert restated() == restated() != part.record_id
-    assert uuid.UUID(restated()).int >> 80 == int(START.timestamp() * 1000)
+    record_id = await recorded_record_id()
+    assert await recorded_record_id() == record_id
+    assert uuid.UUID(record_id).int >> 80 == int(START.timestamp() * 1000)

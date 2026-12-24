@@ -6034,8 +6034,9 @@ class CapabilityPart:
     record_id: str = field(default_factory=_new_record_id)
     """A unique id for this record, generated once and stored with it. Never sent to the model.
 
-    A UUIDv7, except for a part created in durable execution code on an engine that makes it replay-stable, such as
-    [Hatchet](../durable_execution/hatchet.md): a replay then creates the part with the same id.
+    A UUIDv7, except for a part created during an agent run in durable execution code on an engine that makes it
+    replay-stable, such as [Hatchet](../durable_execution/hatchet.md): a replay then creates the part with the same id.
+    A part created outside the run, such as one put in `message_history`, still gets a UUIDv7.
     """
 
     origin_run_id: Annotated[str | None, pydantic.Field(exclude_if=lambda run_id: run_id is None)] = None
