@@ -598,8 +598,10 @@ _INSTRUCTION_LABELS = (
 def _instructions(instructions: JsonValue) -> str:
     """A question's instructions as the text the API requires on every question: empty where there are none.
 
-    The API takes plain text, so labelled parts go as one `Label: text` line each rather than as a JSON object. A
-    field's name is only sent when there is no question to say what it asks.
+    The API takes plain text: `openai.types.decision_create_params` types `instructions` as a string or content
+    parts for per-question images, and the [Decisions guide](https://developers.openai.com/api/docs/guides/decisions)
+    only shows prose. So labelled parts go as one `Label: text` line each rather than as a JSON object. A field's name
+    is only sent when there is no question to say what it asks.
     """
     if instructions is None:
         return ''
