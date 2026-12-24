@@ -15,6 +15,7 @@ from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_json
 
 from pydantic_ai._cancel import provide_run_deadline
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai._utils import aclose_if_supported
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -85,6 +86,13 @@ _published_event_counts: WeakKeyDictionary[DurableContext, dict[str | None, int]
 _run_start_times: WeakKeyDictionary[DurableContext, dict[str | None, datetime]] = WeakKeyDictionary()
 """The start time `get_run_start_time` recorded for each run, which `wrap_run` starts the run's durable clock at."""
 
+_FAILED_UNIT_SIDE_EFFECTS_PATCH = 'pydantic_ai:failed_unit_side_effects'
+"""Patch ID marking durable tasks in which a unit that failed delivers what its body enqueued and emitted.
+
+Asked when a run starts, at the same point every time: a failed unit can come before any tool call, from a durable
+operation, and parallel tool calls don't complete in a fixed order.
+"""
+
 _patch_answers: WeakKeyDictionary[DurableContext, dict[str, bool]] = WeakKeyDictionary()
 """What `_patched` answered for each patch ID in each durable task, so only its first ask records a marker."""
 
@@ -144,6 +152,9 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
     """
 
     engine_spec = HATCHET_ENGINE_SPEC
+    # A task's failure carries what its unit's body enqueued and emitted in its message, which the durable task
+    # rebuilds them from on the first run and on a replay alike (see `run_operation_in_task`).
+    _delivers_failed_unit_side_effects = True
     # A replay checks each child task's input against the one it recorded, a `ModelResponseRejectedEvent` included.
     _times_streamed_responses = True
 
@@ -432,6 +443,9 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         # Recorded before the run spawns anything, so a replay starts its clock at the same time. A run with a
         # `timeout=` recorded it already, to count the deadline from.
         start = _run_start_times.get(durable_ctx, {}).pop(ctx.run_id, None) or await durable_ctx.aio_now()
+        # A durable task recorded before failed units delivered what they enqueued and emitted replays without them:
+        # in a rolling deploy, a newer worker can run the task of a unit whose failure the original run ignored.
+        await self._patched(_FAILED_UNIT_SIDE_EFFECTS_PATCH)
         # Parallel tool calls emit their events once all of them are done, in call order: a replay hands their results
         # back in another order than they finished, and event IDs and event handler tasks are numbered by position.
         sequential = ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
@@ -450,6 +464,15 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         durable_ctx = self._durable_context()
         await durable_ctx.aio_sleep_for(timedelta(seconds=seconds))
         advance_durable_clock(await durable_ctx.aio_now())
+
+    def _delivers_failed_units(self) -> bool:
+        """Whether this durable task delivers what a failed unit enqueued and emitted, as `wrap_run` asked."""
+        return _patch_answers.get(self._durable_context(), {}).get(_FAILED_UNIT_SIDE_EFFECTS_PATCH, False)
+
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        # Taken off the error either way, so an enclosing unit doesn't carry them again.
+        effects = super()._failed_unit_side_effects(error)
+        return effects if effects is not None and self._delivers_failed_units() else None
 
     async def _patched(self, patch_id: str) -> bool:
         """Whether this durable task takes the patch, from a marker memo recorded at the point it's first asked.
