@@ -2918,7 +2918,9 @@ jobs:
       # Each check only reads the combined data file, so they all run at once, and the full-path report
       # runs as one process per file set. The last set omits what the others include, so each measured
       # file is reported once and every set must reach `fail_under`. A set that matches no file fails
-      # with "No data to report.".
+      # with "No data to report.". `--include` and `--omit` replace only `[tool.coverage.report]`'s
+      # include and omit, which `pyproject.toml` leaves unset: `[tool.coverage.run]`'s apply only while
+      # measuring.
       - name: coverage report and strict-no-cover
         env:
           CLAI2_ONLY: ${{ needs.classify.outputs.clai2_only }}
