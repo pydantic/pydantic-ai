@@ -4452,19 +4452,18 @@ A [sandbox](#sandboxes-workspace) run reads its saved trust there too, and stops
 if it is still locked out.
 
 An interrupted session is marked `!`. If Pax exited, closed the session, or
-crashed while waiting on a permission approval or `ask_user_question` prompt and every call in the paused
-batch was still pending, resuming it (`/resume`, `--resume`, `--continue`, or
+crashed while waiting on a permission approval or `ask_user_question` prompt, resuming it (`/resume`, `--resume`, `--continue`, or
 reopening in the web UI) in the folder it paused in continues the paused turn:
 questions are asked again, and approvals are checked again under the current
 permissions, so one the current mode or rules allow runs without asking.
 The continued turn starts at once; interrupting it (Esc, Ctrl+C) declines the
 pause, so it is not asked again. An unattended resume with a new prompt (such
 as headless `--resume`) denies or fails the pending calls instead. Continuing
-it in another folder loads it as an interrupted turn. In a mixed batch where a
-sibling tool already ran, no checkpoint is saved and resume instead loads the
-newest available step checkpoint as an interrupted turn, warning you to
-inspect external effects. A completed tool in a partially completed parallel
-batch may still have no saved result. An older settled checkpoint does not
+it in another folder loads it as an interrupted turn. The results of tools in the
+same batch that already ran are saved with the pause, so they are not run again.
+A turn that stopped at any other point resumes from the newest available step
+checkpoint as an interrupted turn, warning you to inspect external effects. A
+completed tool in a partially completed parallel batch may then have no saved result. An older settled checkpoint does not
 undo later file writes or commands. There is no automatic tool replay,
 side-effect deduplication, workspace rollback, or restoration of arbitrary
 plugin state.

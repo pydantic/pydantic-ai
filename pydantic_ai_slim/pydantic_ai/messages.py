@@ -8323,6 +8323,8 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -
             instructions=last_message.instructions or message.instructions,
             timestamp=message.timestamp or last_message.timestamp,
             metadata=_merged_reserved_metadata(last_message, message),
+            # An interrupted end stays one, so the calls it leaves unanswered are closed out.
+            state=message.state,
         )
         clean_messages[-1] = merged_message
     else:

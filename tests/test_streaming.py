@@ -6115,6 +6115,38 @@ async def test_history_saved_during_a_deferred_wait_can_be_abandoned():
     assert ran == ['send_email']
 
 
+async def test_deferred_pause_with_queued_content_can_be_abandoned():
+    """The interrupted state survives merging the pause's results with the content queued at it."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('note', {}), ToolCallPart('publish', {})])
+
+    agent = Agent(FunctionModel(respond), output_type=[str, DeferredToolRequests])
+
+    @agent.tool
+    def note(ctx: RunContext) -> str:
+        ctx.enqueue('queued')
+        return 'noted'
+
+    @agent.tool_plain(requires_approval=True)
+    def publish() -> str:
+        return 'published'  # pragma: no cover
+
+    history = (await agent.run('go')).all_messages()
+    assert [message.kind for message in history] == ['request', 'response', 'request', 'request']
+    history[-1] = replace(history[-1], state='interrupted')
+    result = await agent.run('Never mind', message_history=history)
+    assert result.output == 'done'
+    assert [
+        (part.tool_name, part.outcome)
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ] == [('note', 'success'), ('publish', 'interrupted')]
+
+
 def approve_all_hook(ctx: RunContext, *, requests: DeferredToolRequests) -> DeferredToolResults:
     return requests.build_results(approve_all=True)
 
