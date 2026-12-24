@@ -77,6 +77,8 @@ agent = Agent(model)
 !!! note "Thinking"
     For the hybrid Qwen models (`qwen3.5` to `qwen3.8` plus, flash and max, and `qwen-plus` and `qwen-flash` with their snapshots from `2025-04-28` and `2025-07-28` on), the [unified `thinking` setting](../capabilities/thinking.md) is sent as `enable_thinking` in the request body, which is how DashScope switches thinking. `thinking=True` or a level sends `enable_thinking: true`, without a budget, and `thinking=False` sends `enable_thinking: false`. Models that always think (`-thinking` models, plus `qwen3.7-max-preview` and `qwen3.7-max-2026-05-17`) take `thinking=True` or a level and ignore `thinking=False`. To set a budget, pass `thinking_budget` in `extra_body`. This follows [DashScope's documentation](https://www.alibabacloud.com/help/en/model-studio/deep-thinking) and hasn't been verified against the live API. Other Qwen models on DashScope don't have `thinking` mapped yet, so it's ignored.
 
+    With thinking on, `qwen-plus` and `qwen-flash` aren't forced to call a tool, because DashScope documents a forced `tool_choice` as unsupported in thinking mode. An [output tool](../output.md#tool-output) is sent with `tool_choice='auto'`, so the model may answer with text and be asked again, and an explicit `tool_choice='required'` or list of tools raises a [`UserError`][pydantic_ai.exceptions.UserError]. Leave `thinking` unset or pass `thinking=False` to keep forcing.
+
 ## Fireworks AI
 
 Go to [Fireworks.AI](https://fireworks.ai/) and create an API key in your account settings.

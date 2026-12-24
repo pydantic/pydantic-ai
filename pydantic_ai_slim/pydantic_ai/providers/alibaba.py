@@ -103,10 +103,10 @@ class AlibabaProvider(_OpenAISDKProvider):
                 openai_chat_thinking_false_body={'enable_thinking': False},
             )
             if on_by_default is False:
-                # Only these models are newly able to think here. DashScope's Chat Completions reference says
-                # `tool_choice` `required` is not currently supported in thinking mode
-                # (https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions), and
-                # this hasn't been verified live. Models that already think by default keep main's behavior (#15925).
+                # DashScope's Chat Completions reference says `tool_choice` `required` isn't supported in thinking mode
+                # (https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions). This comes
+                # from the docs and hasn't been verified live. The limit is also documented for the models that think by
+                # default, which don't set this flag yet: https://github.com/pydantic/pydantic-ai/issues/15925.
                 thinking_profile['supports_forced_tool_choice_with_thinking'] = False
             openai_profile = merge_profile(openai_profile, thinking_profile)
 
