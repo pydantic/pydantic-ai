@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import io
 import sys
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +32,14 @@ from pydantic_ai_harness.step_persistence import InMemoryStepStore, RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins import coder_recall
 from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
-from pydantic_ai_pax.builtin_plugins.coder_recall import IndexedHistorySource, conversation_source, search_index
+from pydantic_ai_pax.builtin_plugins.coder_recall import (
+    IndexedHistorySource,
+    RepoHistorySource,
+    _repo_conversation_ids,  # pyright: ignore[reportPrivateUsage]
+    conversation_source,
+    repo_scope,
+    search_index,
+)
 from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -46,6 +53,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.test_coder_recall import (
     _coder_host,  # pyright: ignore[reportPrivateUsage]
     _exchange,  # pyright: ignore[reportPrivateUsage]
+    _init_linked_worktree,  # pyright: ignore[reportPrivateUsage]
     _init_repo,  # pyright: ignore[reportPrivateUsage]
     _record_step_run,  # pyright: ignore[reportPrivateUsage]
     _run_search,  # pyright: ignore[reportPrivateUsage]
@@ -589,3 +597,243 @@ async def test_a_scan_leaves_out_a_value_a_later_run_replaced(tmp_path: Path) ->
     [found] = await source.search('NEWSECRET', conversation_id=None, run_id=None, limit=10, context_lines=0)
     assert found.run_id == 'r2'
     assert await source.search('NEWSECRET', conversation_id=None, run_id='r2', limit=10, context_lines=0)
+
+
+_SCOPED = frozenset({'conversation_id', 'run_id', 'conversation_ids'})
+"""The three keyword arguments a `SqliteIndexedHistorySource.search` call scopes with."""
+
+
+def _is_full_build(kwargs: dict[str, object]) -> bool:
+    """Whether a `source.search` call is the full build of every conversation, not a scoped warm-up or recall."""
+    return all(kwargs.get(key) is None for key in _SCOPED)
+
+
+def _match_ids(matches: object) -> list[str]:
+    assert isinstance(matches, Sequence)
+    return sorted(match.conversation_id for match in matches)
+
+
+class _NeverScanned:
+    """A fallback that proves recall used the index: scanning it is a test failure."""
+
+    async def list_runs(self) -> list[RunRecord]:
+        raise AssertionError('recall scanned the fallback instead of using the warmed index')
+
+    async def run_history(self, *, run_id: str) -> list[ModelMessage]:  # pragma: no cover
+        raise AssertionError('recall scanned the fallback instead of using the warmed index')
+
+
+def _scope(catalog: _StoreCatalog, workspace: Path) -> Callable[[], Awaitable[set[str]]]:
+    """A repository scope over every model, as `repo_scope` registers and recall checks."""
+    return _repo_conversation_ids(catalog, lambda: workspace, held=lambda entry: True)
+
+
+async def test_repository_recall_is_served_from_the_index_once_its_scope_is_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the scoped phase, repository recall comes from the index, matching the scan, while the full build waits."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    worktree = _init_linked_worktree(repo, tmp_path / 'repo-wt')
+    other = _init_repo(tmp_path / 'other')
+    await _save(store, steps, 'here', repo)
+    await _save(store, steps, 'in-worktree', worktree)
+    await _save(store, steps, 'elsewhere', other)
+    index = search_index(steps)
+    assert index is not None and not index.ready
+
+    real = index.source.search
+    release, warmed = anyio.Event(), anyio.Event()
+
+    async def gated(query: str, **kwargs: object) -> object:
+        if _is_full_build(kwargs):
+            await release.wait()
+        result = await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        if kwargs.get('conversation_ids') is not None:
+            warmed.set()
+        return result
+
+    monkeypatch.setattr(index.source, 'search', gated)
+    scope = _scope(catalog, repo)
+
+    # Before the warm-up, recall scans this repository's sessions (the worktree included, the other repo excluded).
+    fallback = RepoHistorySource(
+        step_store=steps,
+        sessions=catalog,
+        workspace=lambda: repo,
+        conversation_id=lambda: 'current',
+        cross_model=True,
+    )
+    scanning = IndexedHistorySource(index, fallback, scope=scope, conversation_id=lambda: 'current')
+    scanned = _match_ids(await scanning.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0))
+    assert scanned == ['here', 'in-worktree']
+
+    index.start(_OWNER, scope=scope)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await warmed.wait()
+    assert not index.ready
+    assert index.scope_warmed(await scope())
+
+    # With the scope warm and the full build still paused, recall is served from the index, never the fallback.
+    indexed = IndexedHistorySource(index, _NeverScanned(), scope=scope, conversation_id=lambda: 'current')
+    served = _match_ids(await indexed.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0))
+    assert served == scanned
+    assert not index.ready
+
+    release.set()
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+    await index.stop(_OWNER)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='the build lock is a POSIX `fcntl` lock')
+async def test_another_process_holding_the_global_lock_does_not_block_the_scoped_warm_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scoped warm-up runs before the lock, so a process holding it does not keep this repository from the index."""
+    import fcntl
+
+    monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0.01)
+    database = tmp_path / 'sessions.db'
+    store = SqliteSessionStore(database=database)
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    index = search_index(steps)
+    assert index is not None
+
+    real = index.source.search
+    warmed = anyio.Event()
+
+    async def signalling(query: str, **kwargs: object) -> object:
+        result = await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+        if kwargs.get('conversation_ids') is not None:
+            warmed.set()
+        return result
+
+    monkeypatch.setattr(index.source, 'search', signalling)
+    scope = _scope(catalog, repo)
+
+    with (database.parent / 'sessions.db.search-index.lock').open('a') as other_process:
+        fcntl.flock(other_process, fcntl.LOCK_EX)
+        index.start(_OWNER, scope=scope)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await warmed.wait()
+        assert index.scope_warmed(await scope())
+        assert not index.ready
+        fcntl.flock(other_process, fcntl.LOCK_UN)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert index.ready
+    await index.stop(_OWNER)
+
+
+async def test_an_empty_scope_stays_scoped_and_never_searches_every_conversation(tmp_path: Path) -> None:
+    """An empty repository searches only its own (and the current) conversation, so an unrelated backlog stays out."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    empty_repo = _init_repo(tmp_path / 'repo')
+    other = _init_repo(tmp_path / 'other')
+    await _save(store, steps, 'elsewhere', other)
+    index = search_index(steps)
+    assert index is not None and not index.ready
+
+    # The empty scope is warm with no warm-up, so recall uses the index at once, scoped to nothing (no `current`).
+    scope = _scope(catalog, empty_repo)
+    assert await scope() == set()
+    assert index.scope_warmed(await scope())
+    source = IndexedHistorySource(index, _NeverScanned(), scope=scope, conversation_id=None)
+    assert await source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0) == []
+
+    # The backlog is there to be found: the full build reaches it, proving the empty scope held recall back, not a gap.
+    await _built(index)
+    whole = await index.source.search('garnet', conversation_id=None, run_id=None, limit=10, context_lines=0)
+    assert _match_ids(whole) == ['elsewhere']
+    await index.stop(_OWNER)
+
+
+async def test_a_cancelled_scoped_warm_up_leaves_the_scope_unready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling the build mid-warm-up leaves the scope unready, so recall keeps scanning until a later build warms it."""
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    index = search_index(steps)
+    assert index is not None
+
+    real = index.source.search
+    started, cancelled = anyio.Event(), anyio.Event()
+
+    async def hang_scope(query: str, **kwargs: object) -> object:
+        if kwargs.get('conversation_ids') is not None:
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                cancelled.set()
+        return await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(index.source, 'search', hang_scope)
+    scope = _scope(catalog, repo)
+    index.start(_OWNER, scope=scope)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await started.wait()
+
+    await index.stop(_OWNER)
+    assert cancelled.is_set()
+    assert not index.ready
+    assert not index.scope_warmed(await scope())
+
+
+async def test_a_failed_scoped_warm_up_is_retried_and_then_warms_the_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scoped warm-up that fails leaves the scope unready; the build retries and the retry warms it."""
+    monkeypatch.setattr(search_index_module, '_INDEX_RETRY_SECONDS', 0.01)
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    steps = _indexed_steps(store)
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    await _save(store, steps, 'here', repo)
+    index = search_index(steps)
+    assert index is not None
+
+    real = index.source.search
+    failures: list[str] = []
+
+    async def fail_scope_once(query: str, **kwargs: object) -> object:
+        if kwargs.get('conversation_ids') is not None and not failures:
+            failures.append(query)
+            raise OSError('disk I/O error')
+        return await real(query, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(index.source, 'search', fail_scope_once)
+    scope = _scope(catalog, repo)
+    index.start(_OWNER, scope=scope)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        await index.wait()
+    assert failures == ['index']
+    assert index.scope_warmed(await scope())
+    assert index.ready
+    await index.stop(_OWNER)
+
+
+def test_repo_scope_is_none_without_a_session_catalog() -> None:
+    """A host with no session catalog starts no scoped warm-up, only the full build."""
+    host = PluginHost[None](
+        name='coder',
+        console=Console(file=io.StringIO()),
+        settings={},
+        conversation=Transcript(conversation_id='current'),
+        sessions=None,
+        directory=lambda: Path.cwd(),
+    )
+    assert repo_scope(host) is None

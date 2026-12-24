@@ -436,9 +436,14 @@ class IndexedHistorySource:
 
     A search of every conversation scans `fallback` until the index is built; a search of one asks the index.
 
-    `allowed` returns the conversations a match may come from, or `None` for any. The index searches only those,
-    leaving the others out before it ranks and dedups history inherited across runs, so an allowed fork of a
-    conversation left out keeps the history the two share.
+    `allowed` returns the conversations a match may come from once the full build is done, or `None` for any. The
+    index searches only those, leaving the others out before it ranks and dedups history inherited across runs, so an
+    allowed fork of a conversation left out keeps the history the two share.
+
+    `scope` returns this repository's conversations: once the index has warmed them (`SearchIndex.scope_warmed`),
+    a search of every conversation is served from the index scoped to them, and the current conversation, instead of
+    scanning, even while the full build still runs. It keeps scanning until then, and an empty scope stays scoped
+    rather than becoming a global search.
     """
 
     def __init__(
@@ -447,10 +452,14 @@ class IndexedHistorySource:
         fallback: HistorySource,
         *,
         allowed: Callable[[], Awaitable[set[str] | None]] | None = None,
+        scope: Callable[[], Awaitable[set[str]]] | None = None,
+        conversation_id: Callable[[], str] | None = None,
     ) -> None:
         self._index = index
         self._fallback = fallback
         self._allowed = allowed
+        self._scope = scope
+        self._conversation_id = conversation_id
 
     async def search(
         self,
@@ -464,16 +473,28 @@ class IndexedHistorySource:
         """Matches from the index; for a search of every conversation, from scanning the fallback until it is built.
 
         A search of one conversation asks the index right away, which first indexes only that conversation's runs
-        that changed, while the build of every conversation goes on.
+        that changed, while the build of every conversation goes on. A search of every conversation is served from
+        the index once the full build is done, and before that from the index scoped to this repository once its
+        warm-up is done; until then it scans the fallback.
         """
-        if not self._index.ready and conversation_id is None:
-            return await _scan(
-                self._fallback,
+        if conversation_id is None and not self._index.ready:
+            scoped = await self._scoped_conversation_ids()
+            if scoped is None:
+                return await _scan(
+                    self._fallback,
+                    query,
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                    limit=limit,
+                    context_lines=context_lines,
+                )
+            return await self._index.source.search(
                 query,
-                conversation_id=conversation_id,
+                conversation_id=None,
                 run_id=run_id,
                 limit=limit,
                 context_lines=context_lines,
+                conversation_ids=scoped,
             )
         return await self._index.source.search(
             query,
@@ -483,6 +504,21 @@ class IndexedHistorySource:
             context_lines=context_lines,
             conversation_ids=None if self._allowed is None else await self._allowed(),
         )
+
+    async def _scoped_conversation_ids(self) -> set[str] | None:
+        """This repository's conversations to search from the index before the full build, or `None` to scan.
+
+        `None` while the scope is not yet warm, so recall keeps scanning. Once the repository's conversations are
+        warm, the current conversation joins them (and is re-indexed on the spot if it changed since the warm-up),
+        and an empty repository searches the current conversation alone rather than every conversation.
+        """
+        if self._scope is None:
+            return None
+        repo_ids = await self._scope()
+        if not self._index.scope_warmed(repo_ids):
+            return None
+        current = None if self._conversation_id is None else self._conversation_id()
+        return repo_ids if current is None else repo_ids | {current}
 
 
 async def _scan(
@@ -568,6 +604,36 @@ def _allowed_conversations(
     return allowed
 
 
+def _repo_conversation_ids(
+    sessions: SessionCatalog,
+    workspace: Callable[[], Path],
+    *,
+    held: Callable[[ConversationSummary], bool],
+) -> Callable[[], Awaitable[set[str]]]:
+    """The unarchived conversations in `workspace`'s repository (and verified worktrees) that `held` keeps.
+
+    The scoped index warm-up registers this over every model (`held` keeps all), so recall's model-filtered scope
+    is always a subset once the warm-up is done, whatever the active model; recall checks that subset against it.
+    """
+
+    async def ids() -> set[str]:
+        entries = await sessions.listing(limit=_SCAN_LIMIT, archived=False, backfill_names=False)
+        matched = await to_thread.run_sync(_repo_summaries, entries, workspace(), abandon_on_cancel=True)
+        return {entry.id for entry in matched if held(entry)}
+
+    return ids
+
+
+def repo_scope(host: PluginHost[DepsT]) -> Callable[[], Awaitable[set[str]]] | None:
+    """The scoped warm-up for `host`'s repository, indexed before the full build, or `None` without a catalog.
+
+    It covers the same repository and verified worktrees `RepoHistorySource` scans, across every model.
+    """
+    if host.sessions is None:
+        return None
+    return _repo_conversation_ids(host.sessions, lambda: host.directory, held=lambda entry: True)
+
+
 def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -> tuple[AgentCapability[DepsT], ...]:
     """Build Harness `ConversationSearch` capabilities for `host`.
 
@@ -601,6 +667,12 @@ def recall_capabilities(host: PluginHost[DepsT], *, cross_model: bool = False) -
                     active_model=active_model,
                     cross_model=cross_model,
                 ),
+                scope=_repo_conversation_ids(
+                    host.sessions,
+                    lambda: host.directory,
+                    held=lambda entry: cross_model or held_with(entry, active_model()),
+                ),
+                conversation_id=lambda: host.conversation.conversation_id,
             )
         return (
             ConversationSearch[DepsT](source, scope='all', add_instructions=False),
