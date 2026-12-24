@@ -66,6 +66,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot
 from pydantic_ai_pax.plugins.loader import TURN_NOTICE, PluginLoader
 from pydantic_ai_pax.plugins.menus import SettingsMenu
 from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins, handling
+from tests.pax.home import fake_home
 
 RECORDER = """
 from pydantic_ai_pax.commands import Command
@@ -1153,7 +1154,7 @@ async def test_repo_context_builtin_walks_up_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, under_home: bool
 ) -> None:
     # Under home the walk stops at home; elsewhere it stops at the repository root.
-    base = Path.home() if under_home else tmp_path / 'srv'
+    base = fake_home() if under_home else tmp_path / 'srv'
     repo = base / 'repo'
     workspace = repo / 'pkg'
     workspace.mkdir(parents=True)
@@ -2072,6 +2073,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             host.interrupt()
             calls.append(f'{host.directory.name} {host.setting("theme")} {host.tasks} {host.idle}')
             assert await host.resolve_model('chosen') == f'{host.directory.name}:chosen'
+            assert await host.expand_model('chosen') == [f'{host.directory.name}:chosen']
             assert host.model_settings('chosen') == {'temperature': 0.1 if host.directory.name == 'a' else 0.2}
 
     Follows.__module__ = module.__name__
@@ -2083,6 +2085,9 @@ async def test_a_process_plugin_follows_the_session_being_handled(
     def session(name: str) -> PluginLoader[None]:
         async def resolve_model(model: str) -> str:
             return f'{name}:{model}'
+
+        async def expand_model(model: str) -> list[str]:
+            return [f'{name}:{model}']
 
         commands = Commands()
         commands.register(Command(name='help', description='Built in', handler=lambda _: ''))
@@ -2101,6 +2106,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             idle=lambda: name == 'a',
             live_id=name,
             resolve_model=resolve_model,
+            expand_model=expand_model,
             model_settings=lambda model: ModelSettings(temperature=0.1 if name == 'a' else 0.2),
         )
 
@@ -2115,6 +2121,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
         assert live is not None and live.plugin.host.live is not None
         assert live.plugin.host.live.current() is a.live_session
         assert await live.plugin.host.resolve_model('chosen') == 'a:chosen'
+        assert await live.plugin.host.expand_model('chosen') == ['a:chosen']
         assert live.plugin.host.model_settings('chosen') == {'temperature': 0.1}
     other = process.live.get('b')
     assert (other.running, other.directory, other.tasks, other.sessions) == (True, tmp_path / 'b', None, None)
@@ -3359,3 +3366,34 @@ async def test_removing_a_declaration_that_no_longer_imports_says_so(tmp_path: P
     assert 'Could not read' not in harness.output.getvalue(), 'another declaration that does not import is quiet'
     assert await harness.loader.command(['remove', 'gone']) == 'Removed gone.'
     assert 'Could not read the sign-ins gone keeps' in harness.output.getvalue()
+
+
+@pytest.mark.parametrize('origin', ['git', 'project'])
+async def test_removing_an_unloaded_checkout_or_project_declaration_keeps_its_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    """Neither is imported to read its `credentials`.
+
+    Not a VCR test: plugin files and credential-store state, with no model request.
+    """
+    source = (
+        f'from pathlib import Path\n\nPath(__file__).with_name("imported").touch()\n{DROP_IN.format(module=__name__)}'
+    )
+    declaration = PluginSettings(id='unloaded', factory='clai_unloaded', enabled=False)
+    if origin == 'git':
+        harness = Harness(tmp_path)
+        directory = harness.store.plugins_dir.resolve() / '_git' / 'unloaded'
+        directory.mkdir(parents=True)
+        (directory / '__init__.py').write_text(source)
+        harness.store.save_plugin(declaration.model_copy(update={'path': str(directory / '__init__.py')}))
+        message = f'Removed unloaded. Checkout kept at {directory}.'
+    else:
+        site_modules(tmp_path, monkeypatch, clai_unloaded=source)
+        directory = tmp_path / 'site'
+        harness = Harness(tmp_path, project=(declaration,))
+        message = 'unloaded is declared by the project; restored its defaults.'
+    await harness.loader.load_all()
+    save()
+    assert (await harness.loader.command(['remove', 'unloaded'])).startswith(message)
+    assert not (directory / 'imported').exists()
+    assert saved(OWN_SLOT.storage_account)

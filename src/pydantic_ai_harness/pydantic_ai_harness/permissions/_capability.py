@@ -21,7 +21,7 @@ from typing_extensions import TypedDict
 from pydantic_ai._enqueue import register_acted_on_metadata
 from pydantic_ai._run_context import set_permission_layers  # Private core waiver, #18151.
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, DurableTraits, ValidatedToolArgs, WrapperCapability
 from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.durable_exec._patches import replay_patched
@@ -46,7 +46,6 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths, WorkspaceRef
-from pydantic_ai_harness._capabilities import wrapper_chain
 from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
@@ -1532,7 +1531,7 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
     delegate's run context.
 
     Inside a durable unit, whose context carries the agent but not the run's capabilities, the layer the delegating
-    call carried in its arguments is added to the agent's own, each its own `Permissions`, so what was carried can
+    call carried into the unit is added to the agent's own, each its own `Permissions`, so what was carried can
     only narrow the agent's current limits. A `max_mode` function the unit's context can't answer reads as
     `'read-only'`.
     """
@@ -1563,9 +1562,11 @@ def inherited_managed_permissions(ctx: RunContext[AgentDepsT]) -> list[Permissio
 def _permissions(capabilities: Iterable[AbstractCapability[AgentDepsT]]) -> Iterator[Permissions[AgentDepsT]]:
     """Each `Permissions` among `capabilities`, wrapped or not."""
     for capability in capabilities:
-        for candidate in wrapper_chain(capability):
+        candidate: AbstractCapability[AgentDepsT] | None = capability
+        while candidate is not None:
             if isinstance(candidate, Permissions):
                 yield candidate
+            candidate = candidate.wrapped if isinstance(candidate, WrapperCapability) else None
 
 
 def _run_capabilities(ctx: RunContext[AgentDepsT]) -> tuple[Iterable[AbstractCapability[AgentDepsT]], bool]:

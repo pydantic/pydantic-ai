@@ -49,10 +49,10 @@ from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, Tas
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_pax.builtin_plugins.coder_cache_notices import cache_footer_label, cache_notice_row
 from pydantic_ai_pax.builtin_plugins.coder_folders import edit_agent_folders, is_folder_name
-from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities, search_index
+from pydantic_ai_pax.builtin_plugins.coder_recall import recall_capabilities, repo_scope, search_index
 from pydantic_ai_pax.builtin_plugins.coder_skill_commands import SkillCommands
 from pydantic_ai_pax.builtin_plugins.coder_skills import edit_skills
-from pydantic_ai_pax.builtin_plugins.repo_context import CODEX_GLOBAL_OVERRIDE_FILE
+from pydantic_ai_pax.builtin_plugins.repo_context import codex_global_override_file
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import INSTRUCTION_FILENAMES, AccountSettings
 from pydantic_ai_pax.config.project_settings import repository_directories
@@ -71,7 +71,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns, cooldowns_for
+from pydantic_ai_pax.runtime.model_cooldowns import CooldownModel, ModelCooldowns, cooldowns_for
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -325,8 +325,8 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
 
     That is the skill and agent folders `settings` names under `home`, the instruction files in `home` itself
     (`INSTRUCTION_FILENAMES`: `~/AGENTS.override.md`, `~/AGENTS.md`, `~/CLAUDE.md`, `~/.claude/CLAUDE.md`), and
-    Codex's global `~/.codex/AGENTS.override.md`. The folders between the repository and `home` are not on it: they
-    belong to whoever put them there.
+    Codex's global `AGENTS.override.md`, which `codex_sessions.home()` locates, not `home`. The folders between the
+    repository and `home` are not on it: they belong to whoever put them there.
     """
     # The skill and agent folders under `home`, which are yours whatever the folder you work in.
     skills = [_expand_home(value, home=home) for value in settings.skill_folders if _below_home(value, home=home)]
@@ -339,7 +339,7 @@ def operator_paths(settings: CoderSettings, *, home: Path) -> list[str]:
     return [
         *dict.fromkeys([*skills, *agents]),
         *(str(home / name) for name in INSTRUCTION_FILENAMES),
-        str(home / Path(CODEX_GLOBAL_OVERRIDE_FILE).relative_to('~')),
+        str(codex_global_override_file()),
     ]
 
 
@@ -657,9 +657,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         return pool_accounts, listed_accounts, configured_chains
 
     async def _offered_models(self) -> tuple[str, ...]:
-        """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
+        """The saved models, their signed-in profile variants and the active model, for delegation to offer.
 
-        Empty when `sub_agent_models` is configured, so that menu stays the only one, or when sub-agents are off.
+        Empty when that leaves no model besides the active one, when `sub_agent_models` is configured, so that menu
+        stays the only one, or when sub-agents are off.
         Excludes saved models whose signed-in account or profile credentials are missing.
         Read when the plugin loads, so the menu in the tool schema changes only when the saved models do and
         `/reload` or a new session reads them.
@@ -736,6 +737,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             models=models,
             include_self=True,
             agent_folders=settings.folders(home=Path.home()) or None,
+            # Pax asks you about each delegation to an untrusted folder's sub-agent, through its approval handling.
+            untrusted_agents='ask',
             task_control=TaskControl() if settings.task_control else None,
             workspace_resolver=review_workspace if settings.review_agent else None,
             shared_capabilities=shared,
@@ -757,7 +760,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if sub_agents is not None:
             offered = self._offered_model_targets()
             if offered:
-                capabilities.append(_CooldownNotice[DepsT](self._cooldowns, offered, id='pax.delegate_model_cooldowns'))
+                capabilities.append(
+                    _CooldownNotice[DepsT](self._cooldowns, offered, self._runs_on, id='pax.delegate_model_cooldowns')
+                )
         if self._cache_monitor is not None:
             capabilities.append(self._cache_monitor)
         if settings.require_verification:
@@ -781,18 +786,38 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             )
         return capabilities
 
+    async def _runs_on(self, name: str) -> Sequence[str]:
+        """The models `name` runs on, or `name` alone when it can't run, which resolving it reports."""
+        try:
+            return await self.host.expand_model(name)
+        except Exception:  # noqa: BLE001 -- a plugin's account check can raise anything; it mustn't fail the turn.
+            return (name,)
+
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
-        if (cooldowns := self._cooldowns()) is not None and (label := cooldowns.status_label(name)) is not None:
+        """Build `name` without the models of a chain or pool in quota cooldown, refusing it when all of them are."""
+        if (cooldowns := self._cooldowns()) is None:
+            return await resolve_model_name(self.host.resolve_model, name)
+        members = await self._runs_on(name)
+        if (label := cooldowns.status_label(*members)) is not None:
             alternatives = [
                 key
                 for key, target in self._offered_model_targets()
-                if target != name and cooldowns.remaining(target) is None
+                if target != name and cooldowns.remaining(*await self._runs_on(target)) is None
             ]
             alt_text = (
                 f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
             )
             raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
-        return await resolve_model_name(self.host.resolve_model, name)
+        if list(members) == [name]:
+            return await resolve_model_name(self.host.resolve_model, name)
+        from pydantic_ai_pax.models.resolver import fallback_model
+
+        first, *rest = [
+            CooldownModel(await self.host.resolve_model(member), name=member, cooldowns=cooldowns)
+            for member in members
+            if cooldowns.remaining(member) is None
+        ]
+        return fallback_model(first, *rest) if rest else first
 
     def get_commands(self) -> Sequence[Command]:
         return tuple(
@@ -851,9 +876,10 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         for notice in self._skill_notices:
             self.host.warn(terminal_text(notice))
         if self.settings.conversation_search and (index := search_index(self.host.conversation.step_store)) is not None:
-            # Searches scan this repository's sessions until the index of every session is built.
-            # Sessions in this process share the build; it is cancelled only once the last of them ends.
-            index.start(self)
+            # Searches use the index for this repository's sessions once its scoped warm-up (`repo_scope`) is done,
+            # before the full build of every session, and scan until then. Sessions in this process share the build;
+            # it is cancelled only once the last of them ends.
+            index.start(self, scope=repo_scope(self.host))
 
     async def on_session_end(self, event: SessionEnd) -> None:
         if (index := search_index(self.host.conversation.step_store)) is not None:
@@ -980,17 +1006,28 @@ class _CooldownNotice(AbstractCapability[DepsT]):
 
     get_cooldowns: Callable[[], ModelCooldowns | None]
     offered: tuple[tuple[str, str], ...]
+    runs_on: Callable[[str], Awaitable[Sequence[str]]]
+    _members: dict[str, Sequence[str]] = field(default_factory=dict[str, Sequence[str]], init=False, repr=False)
+    """What each offered model runs on, read at most once per run."""
 
-    def get_instructions(self) -> Callable[[RunContext[DepsT]], InstructionPart]:
-        def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        return replace(self)
+
+    async def _runs_on(self, target: str) -> Sequence[str]:
+        if target not in self._members:
+            self._members[target] = await self.runs_on(target)
+        return self._members[target]
+
+    def get_instructions(self) -> Callable[[RunContext[DepsT]], Awaitable[InstructionPart]]:
+        async def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
             del ctx
             cooldowns = self.get_cooldowns()
-            if cooldowns is None:
+            if cooldowns is None or not cooldowns.active():
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
             unavailable = [
                 f'- `{key}` ({label})'
                 for key, target in self.offered
-                if (label := cooldowns.notice_label(target)) is not None
+                if (label := cooldowns.notice_label(*await self._runs_on(target))) is not None
             ]
             if not unavailable:
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')

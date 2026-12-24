@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
+    from tests.dbos_utils import launch_dbos
 
     dbos_available = prefect_available = temporal_available = False
 else:
@@ -137,10 +138,11 @@ else:
         from dbos import DBOS, DBOSConfig, SetWorkflowID
 
         from pydantic_ai.durable_exec.dbos import DBOSDurability
+        from tests.dbos_utils import launch_dbos
 
         dbos_available = True
     except ImportError:  # pragma: lax no cover
-        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = cast(Any, None)
+        DBOS = DBOSConfig = SetWorkflowID = DBOSDurability = launch_dbos = cast(Any, None)
         dbos_available = False
 
     try:
@@ -3982,8 +3984,7 @@ def dbos(tmp_path: Any) -> Generator[DBOS, None, None]:
         'name': 'capability_durable_operations',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
     }
-    instance = DBOS(config=config)
-    DBOS.launch()
+    instance = launch_dbos(config)
     try:
         yield instance
     finally:

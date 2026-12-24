@@ -52,6 +52,7 @@ from pydantic_ai_pax.models.profiles import provider_of
 from pydantic_ai_pax.pkce import PKCESignIn
 from pydantic_ai_pax.plugins import (
     _HANDLERS,  # pyright: ignore[reportPrivateUsage] -- same package
+    BackgroundWork,
     ComposerAnswerer,
     Conversation,
     ConversationChanged,
@@ -201,7 +202,16 @@ class PluginEntry(DeclaredPlugin, Generic[DepsT]):
 
 
 def group_id(name: str) -> str:
-    """The id of the deferred capability group a plugin loaded mid-conversation is bound as; ids can't hold `:`."""
+    """The id of the deferred capability group a plugin loaded mid-conversation is bound as; ids can't hold `:`.
+
+    The `pax_plugin_` prefix is reserved for Pax: what a capability function returns can't be checked for a taken id
+    before the run resolves it.
+    """
+    return f'pax_{_former_group_id(name)}'
+
+
+def _former_group_id(name: str) -> str:
+    """The group's id in histories saved by Pax 1.0.0."""
     return f'plugin_{name.replace("%", "%25").replace(":", "%3A")}'
 
 
@@ -312,6 +322,7 @@ class SessionPlugins(Generic[DepsT]):
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
+        expand_model: Callable[[str], Awaitable[Sequence[str]]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         settings_overrides: Mapping[str, Mapping[str, JsonValue]] | None = None,
@@ -369,6 +380,7 @@ class SessionPlugins(Generic[DepsT]):
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
+        self._expand_model = expand_model
         self._model_settings = model_settings
         self._composer = composer
         self._settings_overrides: dict[str, dict[str, JsonValue]] = {
@@ -448,6 +460,7 @@ class SessionPlugins(Generic[DepsT]):
             default_model=default_model,
             default_model_name=default_model_name,
             resolve_model=resolve_model,
+            expand_model=expand_model,
             model_settings=model_settings,
             composer=composer,
             append_to_draft=append_to_draft,
@@ -585,7 +598,7 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
 
-        A plugin loaded mid-conversation has its instructions-only capabilities bound as one deferred `plugin_<name>`
+        A plugin loaded mid-conversation has its instructions-only capabilities bound as one deferred `pax_plugin_<name>`
         group after its others, and `PluginLoads` comes last to load the groups, so membership and order differ from
         `capabilities()`.
         """
@@ -603,7 +616,7 @@ class SessionPlugins(Generic[DepsT]):
             if groups != self._loads.groups:
                 self._loads = PluginLoads[DepsT](groups)
             bound.append(self._loads)
-        elif any(key.startswith('plugin_') for key in self._recorded_loads()):
+        elif any(key.startswith(('pax_plugin_', 'plugin_')) for key in self._recorded_loads()):
             bound.append(self._keep_loader)
         return bound
 
@@ -678,7 +691,7 @@ class SessionPlugins(Generic[DepsT]):
         return self.in_turn or (self._conversation is not None and bool(self._conversation.messages))
 
     def _loaded_in_history(self, name: str) -> bool:
-        return group_id(name) in self._recorded_loads()
+        return not {group_id(name), _former_group_id(name)}.isdisjoint(self._recorded_loads())
 
     def _recorded_loads(self) -> Generator[str]:
         if self._conversation is not None:
@@ -781,6 +794,16 @@ class SessionPlugins(Generic[DepsT]):
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""
         return [segment for loaded in self._loaded.values() for segment in loaded.status_segments]
+
+    def background_work(self) -> list[BackgroundWork]:
+        """What plugins have running or scheduled now, in load order; a plugin that raises lists nothing."""
+        found: list[BackgroundWork] = []
+        for name, loaded in self._loaded.items():
+            try:
+                found += loaded.plugin.background_work()
+            except Exception:
+                _LOGGER.exception('Plugin %s failed to list its background work', name)
+        return found
 
     def spinners(self) -> list[Spinner]:
         """Plugin spinners, in load order, so a later plugin wins a name collision."""
@@ -1036,6 +1059,7 @@ class SessionPlugins(Generic[DepsT]):
             if process
             else self._default_model_name,
             resolve_model=(lambda name: here().resolve_model(name)) if process else self._resolve_model,
+            expand_model=(lambda name: here().expand_model(name)) if process else self._expand_model,
             model_settings=(lambda name: here().model_settings(name)) if process else self._model_settings,
             composer=ask_here if process else self._composer,
             append_to_draft=(lambda text: here().append_to_draft(text)) if process else self._append_to_draft,

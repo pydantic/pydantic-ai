@@ -16,11 +16,12 @@ from typing import Any, cast
 
 import anyio
 import pytest
+from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
 from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
-from pydantic_ai.capabilities.abstract import ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Hooks, durable_operation
+from pydantic_ai.capabilities.abstract import RawToolArgs, ValidatedToolArgs, WrapToolValidateHandler
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._codec import (
@@ -31,8 +32,10 @@ from pydantic_ai.durable_exec._operation import DurableOperationId, OperationCon
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
     CallToolResult,
     ToolConfig,
+    carrying_unit_side_effects,
     record_child_workflow_usage,
     record_tool_call_result,
     tool_call_side_effects,
@@ -50,6 +53,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    StatePart,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -61,6 +65,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 
 from .._inline_snapshot import snapshot
@@ -114,6 +119,9 @@ class JournalDurability(BaseDurabilityCapability[Any]):
         durable_container_noun='journal',
         codec=JSON_CODEC,
     )
+
+    # The body's error is raised here, and a failed unit isn't journaled, so a replay runs it again.
+    _delivers_failed_unit_side_effects = True
 
     def __init__(self, journal: dict[tuple[str, int], object]) -> None:
         super().__init__()
@@ -342,6 +350,271 @@ async def test_tool_that_enqueues_then_asks_for_a_retry_delivers_its_message_on_
     ]
     assert _shape(first.all_messages()) == _shape(plain.all_messages())
     assert _shape(replayed.all_messages()) == _shape(plain.all_messages())
+
+
+async def _recovered(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs, error: Exception
+) -> str:
+    return f'Recovered from {type(error).__name__}.'
+
+
+async def test_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers():
+    """A tool that raises after it enqueued and emitted leaves both, as in a plain run, when a hook recovers the error.
+
+    The engine records no result for a unit whose body raised, so the error carries them to the container (#19681).
+    The body ran in the run's process, so its event was delivered live, and isn't emitted again.
+    Not a VCR test: it compares the history a `FunctionModel` run records with and without the journaling engine.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+
+    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='look_up', json_args='{}', tool_call_id='call-1')}
+            return
+        yield 'looked up'
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(stream_function=stream_model),
+            name='enqueue_then_raise',
+            deps_type=type(None),
+            capabilities=[Hooks[None](tool_execute_error=_recovered), *durability],
+        )
+
+        @agent.tool
+        async def look_up(ctx: RunContext[None]) -> str:
+            tool_runs.append('look_up')
+            await ctx.emit(SyncProgress(done=1, total=1))
+            ctx.enqueue('The lookup service is flaky today.')
+            raise RuntimeError('lookup failed')
+
+        return agent
+
+    plain_messages, _ = await _run(build())
+    first_messages, first_events = await _run(build(JournalDurability(journal)))
+
+    assert _shape(plain_messages) == [
+        [('user-prompt', 'Sync the repo')],
+        [('tool-call', None)],
+        [('tool-return', 'Recovered from RuntimeError.'), ('user-prompt', 'The lookup service is flaky today.')],
+        [('text', 'looked up')],
+    ]
+    assert _shape(first_messages) == _shape(plain_messages)
+    assert _event_shape(first_events).count((1, 1, 'call-1')) == 1
+    # Nothing was recorded for the failed unit, so a replay runs the tool again, and delivers the same.
+    assert not [name for name, _ in journal if 'call_tool' in name]
+    replay_messages, _ = await _run(build(JournalDurability(journal)))
+    assert tool_runs == ['look_up', 'look_up', 'look_up']
+    assert _shape(replay_messages) == _shape(plain_messages)
+
+
+@dataclass
+class _RecoverValidation(AbstractCapability[Any]):
+    """Turns an unexpected error from a tool's argument validation into the arguments it was given."""
+
+    async def wrap_tool_validate(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: RawToolArgs,
+        handler: WrapToolValidateHandler,
+    ) -> ValidatedToolArgs:
+        try:
+            return await handler(args)
+        except RuntimeError:
+            return {'count': 0}
+
+
+@pytest.mark.parametrize('kind', ['function', 'dynamic'])
+async def test_args_validator_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(kind: str):
+    """A validator that raises after it enqueued leaves its message, as in a plain run, when a hook recovers (#19681).
+
+    Not a VCR test: it compares the history a `FunctionModel` run records with and without the journaling engine.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('sync_files', {'count': 2}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('summarized')])
+
+    async def check_count(ctx: RunContext[None], count: int) -> None:
+        ctx.enqueue('The file index is stale.')
+        raise RuntimeError('index lookup failed')
+
+    async def sync_files(ctx: RunContext[None], count: int) -> str:
+        return f'synced {count}'
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        tool = Tool(sync_files, args_validator=check_count)
+        toolset: AbstractToolset[None] = FunctionToolset([tool], id='validate_then_raise')
+        if kind == 'dynamic':
+            toolset = DynamicToolset(lambda ctx: FunctionToolset([tool]), id='validate_then_raise_dynamic')
+        return Agent(
+            FunctionModel(model),
+            name=f'validate_then_raise_{kind}',
+            deps_type=type(None),
+            toolsets=[toolset],
+            capabilities=[_RecoverValidation(), *durability],
+        )
+
+    plain = await build().run('Sync the repo')
+    durable = await build(JournalDurability({})).run('Sync the repo')
+
+    prompts = [part[1] for message in _shape(plain.all_messages()) for part in message if part[0] == 'user-prompt']
+    assert prompts == ['Sync the repo', 'The file index is stale.']
+    assert _shape(durable.all_messages()) == _shape(plain.all_messages())
+
+
+class _ForgetfulJournal(JournalDurability):
+    """An engine whose recorded failure wouldn't keep the error's attributes, so it doesn't deliver them at all."""
+
+    _delivers_failed_unit_side_effects = False
+
+
+async def test_an_engine_that_doesnt_deliver_failed_side_effects_drops_them():
+    """A recovery would raise the recorded error without them, so the first run doesn't deliver them either.
+
+    Not a VCR test: it reads the history a `FunctionModel` run records.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('looked up')])
+
+    agent = Agent(
+        FunctionModel(model),
+        name='forgetful',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=_recovered), _ForgetfulJournal({})],
+    )
+
+    @agent.tool
+    async def look_up(ctx: RunContext[None]) -> str:
+        ctx.enqueue('The lookup service is flaky today.')
+        raise RuntimeError('lookup failed')
+
+    result = await agent.run('Look it up')
+    assert _shape(result.all_messages())[2] == [('tool-return', 'Recovered from RuntimeError.')]
+
+
+class _StatusCheck(AbstractCapability[Any]):
+    """Checks a status from its durable operation, which raises after enqueueing; `before_run` recovers."""
+
+    id = 'status_check'
+
+    @durable_operation('check_status')
+    async def check_status(self, ctx: RunContext[Any]) -> None:
+        ctx.enqueue('The status page is unreachable.')
+        raise RuntimeError('status check failed')
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        try:
+            await self.check_status(ctx)
+        except RuntimeError:
+            pass
+
+
+async def test_durable_operation_that_enqueues_then_raises_delivers_its_message_when_the_caller_recovers():
+    """A durable operation's error carries what it enqueued too, so a hook that catches it leaves its message (#19681).
+
+    Not a VCR test: it compares the history a `FunctionModel` run records with and without the journaling engine.
+    """
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            name='status',
+            capabilities=[_StatusCheck(), *durability],
+        )
+
+    plain = await build().run('Check it')
+    durable = await build(JournalDurability(journal)).run('Check it')
+
+    prompts = [part[1] for message in _shape(plain.all_messages()) for part in message if part[0] == 'user-prompt']
+    assert prompts == ['Check it', 'The status page is unreachable.']
+    assert _shape(durable.all_messages()) == _shape(plain.all_messages())
+
+
+@pytest.mark.parametrize('forged', [False, True], ids=['plain', 'forged'])
+async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error(forged: bool):
+    """Only a body that enqueued or emitted marks its error, so an error from any other unit reaches the run as is.
+
+    A record the body put on the error or its cause by hand is dropped: only the unit's own reaches the container.
+    Not a VCR test: it reads the error a `FunctionModel` run's hook receives.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fail', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    seen: list[Exception] = []
+
+    async def record(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        seen.append(error)
+        return 'recovered'
+
+    agent = Agent(
+        FunctionModel(model),
+        name='raise_only',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=record), JournalDurability({})],
+    )
+
+    cause = ValueError('upstream')
+    if forged:
+        setattr(cause, FAILED_UNIT_SIDE_EFFECTS_KEY, {'enqueued': [], 'emitted': []})
+
+    @agent.tool_plain
+    async def fail() -> str:
+        raise RuntimeError('failed') from cause
+
+    await agent.run('Go')
+    [error] = seen
+    assert error.__dict__ == {}
+    assert cause.__dict__ == {}
+
+
+@pytest.mark.parametrize(
+    'dump_error',
+    [PydanticSerializationError('Unable to serialize unknown type'), ValueError('Circular reference detected')],
+    ids=['unserializable', 'circular'],
+)
+def test_error_with_side_effects_that_dont_dump_keeps_its_own_type(
+    monkeypatch: pytest.MonkeyPatch, dump_error: Exception
+):
+    """A body's error stays the error it raised when what it emitted can't be dumped as JSON, without them.
+
+    Not a VCR test: it calls the helper directly, with a dump that fails, as which values fail to dump, such as one
+    that refers to itself or a field holding an arbitrary object, varies with the Pydantic version.
+    """
+
+    def failing_dump(tp: Any, value: Any) -> Any:
+        raise dump_error
+
+    monkeypatch.setattr(JSON_CODEC, 'dump', failing_dump)
+
+    def fail() -> None:
+        with carrying_unit_side_effects() as effects:
+            effects.emitted.append(SyncProgress(done=1, total=1))
+            raise RuntimeError('failed')
+
+    with pytest.raises(RuntimeError, match='failed') as raised:
+        fail()
+
+    assert raised.value.__dict__ == {}
 
 
 class _HouseStyleNote(AbstractCapability[Any]):
@@ -1055,3 +1328,74 @@ async def test_unit_results_decode_with_an_unbuildable_event_class_registered():
     assert replayed.output == first.output
     # The replay decoded the recorded tool result rather than running the tool again.
     assert tool_runs == ['charge']
+
+
+# --- Who an enqueue is attributed to, in a unit's context rebuilt from what the dispatch carried ---
+#
+# A unit on a worker gets a run context without the run's `capabilities` registry. It attributes what it enqueues by
+# what it does carry: the capability its durable operation runs as, or its tool's capability. Without either, it can't
+# tell a capability's code from the application's, so it refuses instead of taking it for the application's.
+
+_UNIT_SPEC = DurabilityEngineSpec(
+    engine_name='Example', durable_unit_noun='activity', durable_container_noun='workflow'
+)
+
+
+class _Reporter(AbstractCapability[None]):
+    id = 'reporter'
+
+
+def _unit_context(**carried: object) -> RunContext[None]:
+    """A unit's run context rebuilt from a serialized one, as a worker rebuilds it, with `carried` added."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    dumped = JSON_CODEC.dump(dict[str, Any], DurableRunContext.serialize_run_context(ctx))
+    serialized = JSON_CODEC.load(dict[str, Any], dumped)
+    return DurableRunContext.restore({**serialized, **carried}, deps=None, agent=None, engine_spec=_UNIT_SPEC)
+
+
+def _recorded_statements(ctx: RunContext[None]) -> list[StatePart]:
+    """What enqueuing an unsourced statement in `ctx` records for the unit's result."""
+    with recording_unit_side_effects() as effects:
+        ctx.enqueue(StatePart(key='status', content='Ready.'))
+    return [
+        part
+        for pending in effects.enqueued
+        for message in pending.messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, StatePart)
+    ]
+
+
+def test_a_capability_operations_unit_context_enqueues_a_statement():
+    """A durable operation's context names the capability it runs as, as `call_declaration` builds it, so it can state
+    a key: the container attributes the statement when it applies the unit's result.
+
+    Not a VCR test: the unit's context is rebuilt directly, with no model exchange. The Temporal workflow test
+    `test_durability_activity_enqueues_a_statement_without_a_source` covers this end to end.
+    """
+    # How `call_declaration` names the capability on the operation's context.
+    ctx = replace(_unit_context(), _capability=_Reporter().with_authority('none'))
+    [statement] = _recorded_statements(ctx)
+    assert (statement.key, statement.content) == ('status', 'Ready.')
+
+
+def test_an_application_tools_unit_context_needs_a_source_for_a_statement():
+    """A tool the dispatch names as no capability's is the application's: as in-process, no capability's authority
+    stands behind its statement, so it must say where the value came from.
+
+    Not a VCR test: the unit's context is rebuilt directly, with no model exchange.
+    """
+    with pytest.raises(UserError, match='has no `source`, and no capability is enqueueing it'):
+        _recorded_statements(_unit_context(_tool_capability_id=None))
+
+
+def test_a_unit_context_that_names_no_caller_refuses_to_attribute_an_enqueue():
+    """Neither the capability nor the tool it runs for: what it enqueues isn't taken for the application's.
+
+    Not a VCR test: the unit's context is rebuilt directly, with no model exchange. An engine run reaches this only
+    through a payload that leaves the tool out, such as one from an older worker or a custom `serialize_run_context`,
+    which a workflow test can't produce through the public API.
+    """
+    with pytest.raises(UserError, match="what it enqueues can't be attributed"):
+        _recorded_statements(_unit_context())

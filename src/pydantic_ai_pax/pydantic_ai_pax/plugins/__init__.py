@@ -96,6 +96,7 @@ __all__ = (
     'AccountUsage',
     'Action',
     'AuxiliaryUsage',
+    'BackgroundWork',
     'ChoicePreview',
     'CloseMenu',
     'Command',
@@ -349,7 +350,11 @@ class SessionCatalog(Protocol):
         ...
 
     async def saved(self, conversation_id: str) -> SavedConversation:
-        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID."""
+        """A saved conversation and its history, without switching to it; raises `LookupError` for an unknown ID.
+
+        It may be called from a worker thread, on an event loop of that thread's own, as repository recall loads saved
+        sessions, so it must not depend on the caller's event loop: no lock, client or task bound to it.
+        """
         ...
 
     async def rename(self, conversation_id: str, title: str) -> None:
@@ -409,6 +414,21 @@ class SidePanel:
     title: str
     view: Callable[[], Awaitable[PanelView]]
     icon: PanelIcon = 'panel'
+
+
+@dataclass(frozen=True, kw_only=True)
+class BackgroundWork:
+    """Work that outlives its turn, which Ctrl+X offers to stop after Esc; return it from `Plugin.background_work`."""
+
+    id: str
+    """Unique among work of its `kind`, from every plugin: pick a `kind` specific to yours, or a random ID."""
+    kind: str
+    """What it is, in the singular, such as `timer`."""
+    name: str
+    """What tells it apart to the user, such as a command or a timer's prompt."""
+    stop: Callable[[], Awaitable[None]]
+    plural: str | None = None
+    """The plural of `kind`, where adding an `s` is wrong."""
 
 
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']
@@ -1380,6 +1400,7 @@ class PluginHost(Generic[DepsT]):
         default_model: Callable[[], Awaitable[Model | str | None]] | None = None,
         default_model_name: Callable[[], Awaitable[str | None]] | None = None,
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
+        expand_model: Callable[[str], Awaitable[Sequence[str]]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
         append_to_draft: Callable[[str], bool] | None = None,
@@ -1445,6 +1466,7 @@ class PluginHost(Generic[DepsT]):
         self._default_model = default_model
         self._default_model_name = default_model_name
         self._resolve_model = resolve_model
+        self._expand_model = expand_model
         self._model_settings = model_settings
         self._composer = composer
         self._append_to_draft = append_to_draft
@@ -1454,7 +1476,7 @@ class PluginHost(Generic[DepsT]):
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `directory`, `tasks`,
         `plugins`, `setting`, `send_input`, `submit_prompt`, `append_to_draft`, `transcript_blocks`, `wake`, `can_wake`, `idle`,
-        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, and `model_settings` follow `live.current()`,
+        `interrupt`, `full_screen`, `ask_in_composer`, `resolve_model`, `expand_model`, and `model_settings` follow `live.current()`,
         the session whose moment, command, or run is being handled, else the session that loaded it. `console`,
         `conversation`, `status`, `sessions`, `complete`, `command_menu`, `default_model`, `default_model_name`, and
         `process_idle` name the session that loaded it. Once that one has closed, both follow the oldest live
@@ -1477,6 +1499,13 @@ class PluginHost(Generic[DepsT]):
         A host outside Pax without a resolver returns the ID unchanged for core to resolve.
         """
         return await self._resolve_model(name) if self._resolve_model is not None else name
+
+    async def expand_model(self, name: str) -> Sequence[str]:
+        """The models `name` runs on in order, each on one account: a chain's, or every pooled account's.
+
+        A host outside Pax returns `name` alone.
+        """
+        return await self._expand_model(name) if self._expand_model is not None else (name,)
 
     def model_settings(self, name: str) -> ModelSettings | None:
         """The session's defaults and saved settings for this model or chain, without the parent's run overrides."""
@@ -1946,6 +1975,10 @@ class Plugin(Generic[SettingsT, DepsT]):
 
     def get_side_panels(self) -> Sequence[SidePanel]:
         """Pages the web UI offers beside the conversation, such as a live view of this session's traces."""
+        return ()
+
+    def background_work(self) -> Sequence[BackgroundWork]:
+        """What this plugin has running or scheduled for the conversation now, read whenever Pax lists or stops it."""
         return ()
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:

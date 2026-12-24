@@ -16,17 +16,20 @@ import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, NativeCompaction
 from pydantic_ai.messages import AgentStreamEvent
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 
+from ._request_settings import COUNTED, CountingCompactingModel, compactable_history
+
 try:
     from dbos import DBOS, DBOSConfig, SetWorkflowID
 
     from pydantic_ai.durable_exec.dbos import DBOSAgent, DBOSDurability  # pyright: ignore[reportDeprecated]
+    from tests.dbos_utils import launch_dbos
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -72,8 +75,7 @@ async def database(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[_
         'system_database_url': f'sqlite:///{directory / "dbostest.sqlite"}',
         'enable_otlp': False,
     }
-    dbos = DBOS(config=dbos_config)
-    DBOS.launch()
+    dbos = launch_dbos(dbos_config)
     try:
         yield _Database(dbos, directory)
     finally:
@@ -127,6 +129,41 @@ async def test_resolved_settings_are_sent_but_never_recorded(database: _Database
     # The model's response is recorded as its step's output.
     assert "TextPart(content='done'" in recorded
     assert SECRET not in recorded
+
+    sent.clear()
+    steps = await database.dbos.list_workflow_steps_async(workflow_id)
+    fork = await database.dbos.fork_workflow_async(workflow_id, max(step['function_id'] for step in steps) + 1)
+    assert await fork.get_result() == 'done'
+    assert sent == []
+
+
+async def test_token_counts_and_native_compactions_are_sent_resolved_settings(database: _Database) -> None:
+    """The steps that count and compact add the credential like the request's, and neither the database nor a replay sees it."""
+    sent: list[tuple[str, ModelSettings | None]] = []
+    agent = Agent(
+        CountingCompactingModel(sent),
+        name='dbos_count_and_compact_settings',
+        deps_type=str,
+        capabilities=[TenantCredentials(), NativeCompaction(), DBOSDurability()],
+    )
+
+    @DBOS.workflow(name='dbos_count_and_compact_settings_workflow')
+    async def run_workflow(tenant: str) -> str:
+        result = await agent.run(
+            'go',
+            deps=tenant,
+            message_history=compactable_history(),
+            model_settings=_RUN_SETTINGS,
+            compact=True,
+            usage_limits=COUNTED,
+        )
+        return result.output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await run_workflow('acme') == 'done'
+    assert sent == [('compact_messages', _SENT), ('count_tokens', _SENT), ('request', _SENT)]
+    assert SECRET not in await database.recorded(workflow_id)
 
     sent.clear()
     steps = await database.dbos.list_workflow_steps_async(workflow_id)

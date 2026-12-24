@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ntpath
 import os
 import shutil
 import socket
@@ -21,6 +22,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -176,10 +178,12 @@ class TestCDPBrowser:
                 'Browser.close',
             ]
         )
-        assert commands(chrome, PAGE_SESSION)[:7] == snapshot(
+        assert commands(chrome, PAGE_SESSION)[:9] == snapshot(
             [
                 'Fetch.enable',
                 'Page.enable',
+                'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
                 'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
@@ -369,6 +373,8 @@ class TestCDPBrowser:
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
                 'Fetch.failRequest',
@@ -382,6 +388,41 @@ class TestCDPBrowser:
         assert {params['errorReason'] for _, method, params in chrome.received if method == 'Fetch.failRequest'} == {
             'BlockedByClient'
         }
+
+    @pytest.mark.parametrize(
+        ('policy', 'removed'),
+        [
+            pytest.param(EgressPolicy(), True, id='address-block'),
+            pytest.param(EgressPolicy(['example.com'], block_private_addresses=False), True, id='domains'),
+            pytest.param(EgressPolicy(block_private_addresses=False), False, id='nothing-enforced'),
+        ],
+    )
+    async def test_pages_lose_webrtc_under_an_enforced_policy(
+        self, chrome: FakeChrome, policy: EgressPolicy, removed: bool
+    ):
+        chrome.child_targets = [{'sessionId': 'iframe-session', 'targetId': 'IFRAME-TARGET', 'type': 'iframe'}]
+        await Agent(calls_then_reply(evaluate('1')), capabilities=[CDPBrowser(policy=policy)]).run('go')
+        scripts = [
+            (session, params)
+            for session, method, params in chrome.received
+            if method == 'Page.addScriptToEvaluateOnNewDocument' and 'RTCPeerConnection' in str(params['source'])
+        ]
+        # `runImmediately` covers the blank page a tab or popup starts on.
+        script = {
+            'source': 'delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;',
+            'runImmediately': True,
+        }
+        in_driver_world = {**script, 'worldName': 'pydantic_ai_driver'}
+        assert scripts == (
+            [
+                (PAGE_SESSION, script),
+                (PAGE_SESSION, in_driver_world),
+                ('iframe-session', script),
+                ('iframe-session', in_driver_world),
+            ]
+            if removed
+            else []
+        )
 
     async def test_a_redirect_is_guarded_hop_by_hop(self, chrome: FakeChrome):
         """Chrome pauses each redirect hop as a request of its own, so a hop to a refused host fails the navigation."""
@@ -964,15 +1005,22 @@ async def socks_reply(port: int, destination: bytes) -> bytes:
 
 
 class TestConnectionGuard:
-    """With the private-address block on, Chrome sends `http` and `https` to a proxy that checks what it dials."""
+    """Under an enforced policy, Chrome sends `http` and `https` to a proxy, which applies the address block if it is on."""
 
-    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
+    @pytest.mark.parametrize(
+        ('policy', 'proxied'),
+        [
+            pytest.param(EgressPolicy(), True, id='address-block'),
+            pytest.param(EgressPolicy(['example.com'], block_private_addresses=False), True, id='domains'),
+            pytest.param(EgressPolicy(block_private_addresses=False), False, id='nothing-enforced'),
+        ],
+    )
     async def test_chrome_is_launched_with_its_connections_on_the_proxies(
-        self, chrome: FakeChrome, block_private_addresses: bool
+        self, chrome: FakeChrome, policy: EgressPolicy, proxied: bool
     ):
-        async with CDPBrowserToolset[None](policy=EgressPolicy(block_private_addresses=block_private_addresses)):
+        async with CDPBrowserToolset[None](policy=policy):
             socket = f'socks5://127.0.0.1:{proxy_port(chrome)}'
-            http = f'socks5://127.0.0.1:{http_proxy_port(chrome)}' if block_private_addresses else 'direct://'
+            http = f'socks5://127.0.0.1:{http_proxy_port(chrome)}' if proxied else 'direct://'
             assert http != socket
             assert [arg for arg in chrome.launches[-1] if 'proxy' in arg] == [
                 f'--proxy-server=http={http};https={http};socks={socket}',
@@ -1000,6 +1048,14 @@ class TestConnectionGuard:
             reply = await socks_reply(http_proxy_port(chrome), address(host, echo_server.port))
         assert reply == b'\x05\x02'
         assert echo_server.connections == []
+
+    async def test_a_private_destination_is_reached_without_the_address_block(
+        self, chrome: FakeChrome, echo_server: EchoServer
+    ):
+        policy = EgressPolicy(['example.com'], block_private_addresses=False)
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(http_proxy_port(chrome), ipv4('127.0.0.1', echo_server.port))
+        assert reply == b'\x05\x00'
 
     @pytest.mark.parametrize(
         ('ttl', 'reply', 'dialed'),
@@ -2267,6 +2323,58 @@ async def test_uploads_outside(tmp_path: Path):
         await uploads_outside('DOM.setFileInputFiles', {'files': ['a.png']}, root=root)
     with pytest.raises(ModelRetry, match='NUL'):
         await uploads_outside('DOM.setFileInputFiles', {'files': [f'{secret}\x00/../{root}/cover.png']}, root=root)
+
+
+async def test_uploads_outside_does_not_follow_a_windows_link_to_a_network_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Following a link to a share connects to it, which can send the user's credentials to its host.
+
+    A file behind one counts as outside, even when the root is behind a link to the same share. Runs on a fake Windows
+    `os`, as CI cannot link to a network share.
+    """
+    root, mounted = tmp_path / 'root', tmp_path / 'mounted'
+    links = {
+        ntpath.normpath(str(root / 'vendor')): r'\\attacker\share',
+        ntpath.normpath(str(mounted)): r'\\fileserver\share',
+    }
+
+    def readlink(path: str) -> str:
+        if path not in links:
+            raise OSError(path)
+        return links[path]
+
+    looked_up: list[str] = []
+
+    def realpath(path: str) -> str:
+        looked_up.append(path)
+        return path
+
+    def resolve(self: Path, strict: bool = False) -> Path:  # pragma: no cover
+        raise AssertionError(f'{self} was resolved past the share check')
+
+    fake_os = SimpleNamespace(
+        name='nt',
+        environ=os.environ,
+        readlink=readlink,
+        path=SimpleNamespace(realpath=realpath, normpath=os.path.normpath, abspath=ntpath.normpath),
+    )
+    monkeypatch.setattr('pydantic_ai.workspaces._host.os', fake_os)
+    monkeypatch.setattr(Path, 'resolve', resolve)
+
+    cover, linked = str(root / 'cover.png'), str(root / 'vendor' / 'key.pem')
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [cover, linked]}, root=root) == [
+        OutsideUpload(linked, Path(r'\\attacker\share\key.pem'))
+    ]
+    assert looked_up == [str(root), cover]
+
+    looked_up.clear()
+    on_share = str(mounted / 'notes.txt')
+    assert await uploads_outside('DOM.setFileInputFiles', {'files': [on_share, str(mounted)]}, root=mounted) == [
+        OutsideUpload(on_share, Path(r'\\fileserver\share\notes.txt')),
+        OutsideUpload(str(mounted), Path(r'\\fileserver\share')),
+    ]
+    assert looked_up == []
 
 
 def test_default_allowed_methods_are_pinned():

@@ -1637,6 +1637,39 @@ class TestIPythonCodeModeKernelLifecycle:
         _assert_process_gone(first[0])
         _assert_process_gone(second[0])
 
+    async def test_a_run_owned_kernel_runs_in_the_local_workspace_with_its_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Model code sees what `Shell`'s commands see: the workspace's directory and environment, not the process's."""
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        (repo / 'README.md').write_text('workspace readme')
+        code = (
+            'import os\n'
+            '(os.getcwd(), open("README.md").read(), os.environ.get("IPYTHON_PARENT_ONLY"), '
+            'os.environ.get("IPYTHON_WORKSPACE_ONLY"), os.environ.get("PATH"))'
+        )
+        # `IPYTHONDIR` is passed on so the kernel keeps the `ipython_profile` fixture's profile, not `~/.ipython`.
+        workspace_env = {'IPYTHON_WORKSPACE_ONLY': 'from-workspace', 'IPYTHONDIR': os.environ['IPYTHONDIR']}
+        agent = Agent(
+            _scripted(code, {'code': code, 'restart': True}),
+            capabilities=[LocalWorkspace(repo, env=workspace_env), IPythonCodeMode()],
+        )
+        expected = [str(repo.resolve()), 'workspace readme', None, 'from-workspace', os.environ.get('PATH')]
+        # The restarted kernel starts the same way.
+        assert _returns((await agent.run('Run the code')).all_messages()) == [expected, expected]
+
+    async def test_a_kernel_passed_in_keeps_its_own_directory_and_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv('IPYTHON_PARENT_ONLY', 'secret-value')
+        code = 'import os\n(os.getcwd(), os.environ.get("IPYTHON_PARENT_ONLY"))'
+        async with IPythonKernel() as kernel:
+            agent = Agent(_scripted(code), capabilities=[LocalWorkspace(tmp_path), IPythonCodeMode(kernel=kernel)])
+            result = await agent.run('Run the code')
+        assert _returns(result.all_messages()) == [[os.getcwd(), 'secret-value']]
+
     @pytest.mark.skipif(os.name == 'nt', reason='Windows uses TCP')
     @pytest.mark.parametrize('fail_start', [True, False])
     async def test_private_ipc_directory(self, monkeypatch: pytest.MonkeyPatch, fail_start: bool) -> None:
