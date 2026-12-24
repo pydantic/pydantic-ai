@@ -387,6 +387,9 @@ A host that lets a person invoke a skill (a `/code-review src/app.py` command) r
 with `catalog = await skills.load(LocalWorkspaceBackend('.'))` and sends
 `skill.render(arguments)` as the prompt: `$ARGUMENTS` in the body is substituted, else
 `ARGUMENTS: ...` is appended (indexed forms like `$0` and `$ARGUMENTS[0]` are left as-is).
+`await skill_source(workspace, skill.path)` (from `pydantic_ai_harness.skills`) is the `WorkspaceSource` a run
+gives the skill's file: when its `authority` is below `'operator'`, send the text in a capability part with that source,
+not as the prompt. For a library lowered with `with_authority('none')`, use `source.lowered('none')`.
 `catalog.skipped` lists the `SKILL.md` files and library paths left out as `SkippedSkill(path,
 reason, message)`, `reason` one of `'invalid'`, `'duplicate_name'`, `'not_a_directory'`,
 `'skill_package'`, `'unreadable'`, `'flagged'` (the `scanner=` skip), for the host to show; `load` emits no warnings itself.

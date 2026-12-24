@@ -6,6 +6,7 @@ which no recorded provider exchange shows, so they drive `Agent.run` with a `Fun
 
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import NoReturn
@@ -1583,6 +1584,88 @@ async def test_on_deactivate_sees_the_cancellation_of_a_run() -> None:
     assert scope.cancelled_caught
     [error] = capability.seen
     assert isinstance(error, anyio.get_cancelled_exc_class())
+
+
+async def test_a_cancellation_after_a_node_error_the_caller_caught_is_what_the_run_raises() -> None:
+    """A node error the caller caught doesn't replace a later cancellation, which `on_deactivate` sees too (#20153)."""
+    scope = anyio.CancelScope()
+    capability = _SeesRunError()
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('boom', {}, tool_call_id='boom')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    @agent.tool_plain
+    def boom() -> str:
+        raise LookupError('boom')
+
+    with scope:
+        async with agent.iter('hi') as agent_run:
+            with pytest.raises(LookupError, match='boom'):
+                async for _ in agent_run:
+                    pass
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+
+    assert scope.cancelled_caught
+    [error] = capability.seen
+    assert isinstance(error, anyio.get_cancelled_exc_class())
+
+
+@dataclass
+class _FailsToDeactivate(_SeesRunError):
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await super().on_deactivate(ctx)
+        raise RuntimeError('cannot deactivate')
+
+
+@pytest.mark.parametrize('iterated', [False, True], ids=['run', 'iterated'])
+async def test_a_cancellation_while_a_failed_run_ends_is_what_the_run_raises(iterated: bool) -> None:
+    """Cancelled while it waits for its in-flight work to stop, a failed run raises the cancellation (#20153).
+
+    Not the error the run failed with, nor what a failing `on_deactivate` raised: teardown judges the run by the
+    cancellation, which `on_deactivate` sees.
+    """
+    capability = _FailsToDeactivate()
+    run_task: asyncio.Task[None] | None = None
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('start', {}, tool_call_id='start')])
+        raise RuntimeError('model down')
+
+    agent = Agent(FunctionModel(respond), capabilities=[capability], deps_type=type(None))
+
+    async def watches() -> None:
+        try:
+            await anyio.sleep_forever()
+        finally:
+            # The failed run cancels this work as it ends, and waits for it to stop: a direct cancel of the run's task,
+            # as `asyncio.timeout` sends, arrives during that wait.
+            assert run_task is not None
+            run_task.cancel()
+
+    @agent.tool
+    async def start(ctx: RunContext[None]) -> str:
+        ctx.in_flight.start(watches, kind='test', name='watcher', id='watcher', on_end='cancel')
+        return 'started'
+
+    async def drive() -> None:
+        if iterated:
+            async with agent.iter('hi') as agent_run:
+                async for _ in agent_run:
+                    pass
+        else:
+            await agent.run('hi')
+
+    run_task = asyncio.create_task(drive())
+    await asyncio.wait((run_task,))
+
+    with pytest.raises(asyncio.CancelledError):
+        run_task.result()
+    [error] = capability.seen
+    assert isinstance(error, asyncio.CancelledError)
 
 
 @dataclass
