@@ -129,19 +129,25 @@ def operational_setting_attributes(settings: Mapping[str, object] | None) -> dic
     """
     attributes: dict[str, AttributeValue] = {}
     for key, name in OPERATIONAL_SETTING_ATTRIBUTES.items():
-        value = (settings or {}).get(key)
-        if isinstance(value, bool | int | float):
+        value = _operational_setting_value(key, (settings or {}).get(key))
+        if value is not None:
             attributes[name] = value
-        elif isinstance(value, str) and value in _ALLOWED_TEXT_VALUES.get(key, ()):
-            attributes[name] = value
-        elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, str) and _LANGUAGE_CODE.fullmatch(value):
-            attributes[name] = value
-        elif key in _LANGUAGE_CODE_SETTINGS and isinstance(value, list | tuple):
-            items = cast(Sequence[object], value)
-            codes = [item for item in items if isinstance(item, str) and _LANGUAGE_CODE.fullmatch(item)]
-            if len(codes) == len(items):
-                attributes[name] = codes
     return attributes
+
+
+def _operational_setting_value(key: str, value: object) -> AttributeValue | None:
+    """`value` of the operational setting `key` as a span attribute, or `None` when it could be free text."""
+    if isinstance(value, bool | int | float):
+        return value
+    if isinstance(value, str):
+        if value in _ALLOWED_TEXT_VALUES.get(key, ()):
+            return value
+        return value if key in _LANGUAGE_CODE_SETTINGS and _LANGUAGE_CODE.fullmatch(value) else None
+    if key in _LANGUAGE_CODE_SETTINGS and isinstance(value, list | tuple):
+        items = cast(Sequence[object], value)
+        codes = [item for item in items if isinstance(item, str) and _LANGUAGE_CODE.fullmatch(item)]
+        return codes if len(codes) == len(items) else None
+    return None
 
 
 UNRECORDED_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query', 'google_image_config'})
