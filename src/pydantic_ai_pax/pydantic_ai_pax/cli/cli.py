@@ -249,14 +249,14 @@ def _compact_sessions(arguments: list[str], *, settings: Path | None) -> None:
         raise SystemExit(f'{database} stayed locked by another Pax; run it again to compact the rest.') from exc
     reported: list[str] = []
     if inline:
-        reported.append(f'checkpoints and messages stored once: {inline}')
+        reported.append(f'Stored checkpoints and messages compacted: {inline}.')
     if deltas:
-        reported.append(f'snapshots stored as deltas of later ones: {deltas}')
+        reported.append(f'Snapshots rewritten as deltas of later ones: {deltas}.')
     if not reported:
         print('Nothing to compact.')
         return
     print(
-        'Compacted ' + ', '.join(reported) + '. To return the freed space to the disk, close every Pax and run '
+        ' '.join(reported) + ' To return the freed space to the disk, close every Pax and run '
         f"`sqlite3 sessions.db 'VACUUM'` in {database.parent}."
     )
 

@@ -217,7 +217,7 @@ def test_sessions_compact_stores_old_checkpoints_once(
     result = run_cli(*command)
     assert result.returncode == 0
     assert result.stdout == (
-        'Compacted checkpoints and messages stored once: 1. To return the freed space to the disk, close every Pax '
+        'Stored checkpoints and messages compacted: 1. To return the freed space to the disk, close every Pax '
         f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:
@@ -247,8 +247,8 @@ def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: C
     result = run_cli('sessions', 'compact')
     assert result.returncode == 0
     assert result.stdout == (
-        'Compacted snapshots stored as deltas of later ones: 2. To return the freed space to the disk, close every '
-        f"Pax and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+        'Snapshots rewritten as deltas of later ones: 2. To return the freed space to the disk, close every Pax '
+        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0] < before
