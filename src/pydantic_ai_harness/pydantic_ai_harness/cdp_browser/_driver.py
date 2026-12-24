@@ -116,6 +116,9 @@ class _StandaloneCDPBrowser(AbstractCapability[Any]):
 
 _STANDALONE_CDP_BROWSER = _StandaloneCDPBrowser()
 
+DRIVER_WORLD = 'pydantic_ai_driver'
+"""The isolated JavaScript world the driver's script runs in, out of the page's reach."""
+
 
 class PageDriver:
     """Runs one `browser_drive` session against a live `CDPSession`."""
@@ -245,9 +248,7 @@ class PageDriver:
         frame_id = frame.get('id') if is_str_keyed_dict(frame) else None
         if not isinstance(frame_id, str):
             raise CDPError(f'Could not resolve main frame id: {tree!r}')
-        world = await self.tab.send(
-            'Page.createIsolatedWorld', {'frameId': frame_id, 'worldName': 'pydantic_ai_driver'}
-        )
+        world = await self.tab.send('Page.createIsolatedWorld', {'frameId': frame_id, 'worldName': DRIVER_WORLD})
         ctx_id = world.get('executionContextId')
         if not isinstance(ctx_id, int):
             raise CDPError(f'Could not create isolated world: {world!r}')

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition
+from pydantic_ai import AdvisorTool, Agent, DeferredToolRequests, RunContext, Tool, ToolDefinition, models
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import AbstractModel, ModelRequestParameters
+from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -1091,6 +1091,56 @@ class TestAdvisor:
 
         assert advisor_settings == [ModelSettings(max_tokens=2048)]
 
+    @pytest.mark.parametrize('native', [False, True])
+    async def test_model_settings_of_a_named_model(self, monkeypatch: pytest.MonkeyPatch, native: bool) -> None:
+        """They reach a local consultation, merged beneath `max_tokens`, and leave the native advisor alone.
+
+        Not a VCR test: `FunctionModel` shows the settings and tools core resolved.
+        """
+        advisor_settings: list[ModelSettings | None] = []
+        seen: list[ModelRequestParameters] = []
+
+        def advisor_model(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            advisor_settings.append(info.model_settings)
+            return ModelResponse(parts=[TextPart('advice')])
+
+        def executor(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.model_request_parameters)
+            if native or _has_tool_return(messages):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'How?'})])
+
+        def infer_model(model: Model | str) -> Model:
+            if isinstance(model, Model):
+                return model
+            return FunctionModel(advisor_model, settings={'temperature': 0.9, 'timeout': 30})
+
+        monkeypatch.setattr(models, 'infer_model', infer_model)
+        name = 'anthropic:claude-opus-4-8'
+        agent = Agent(
+            _ProviderFunctionModel('anthropic', executor, supports_advisor=native),
+            capabilities=[
+                Advisor(name, max_tokens=2048, model_settings={'max_tokens': 4096, 'temperature': 0.5, 'top_p': 0.8}),
+                Advisor(name, model_settings={'temperature': 0.2, 'extra_body': {'store': False}}),
+            ],
+        )
+
+        await agent.run('Plan the deployment.')
+
+        if native:
+            assert seen[0].native_tools == [AdvisorTool(model='claude-opus-4-8', max_tokens=2048)]
+            assert advisor_settings == []
+        else:
+            assert advisor_settings == [
+                {
+                    'max_tokens': 2048,
+                    'temperature': 0.2,
+                    'top_p': 0.8,
+                    'timeout': 30,
+                    'extra_body': {'store': False},
+                }
+            ]
+
     async def test_combined_advisor_keeps_the_subclass(self) -> None:
         @dataclass(init=False)
         class _CustomAdvisor(Advisor[None]):
@@ -1215,6 +1265,7 @@ class TestAdvisor:
             'max_tokens',
             'caching',
             'forward_history',
+            'model_settings',
             'id',
             'defer_loading',
             'description',
@@ -1259,8 +1310,15 @@ class TestAdvisor:
 
     def test_from_spec_forwards_its_fields(self) -> None:
         advisor = Advisor[None].from_spec(
-            'test', native=False, id='team', description='The team.', defer_loading=True, max_uses=2
+            'test',
+            native=False,
+            id='team',
+            description='The team.',
+            defer_loading=True,
+            max_uses=2,
+            model_settings={'temperature': 0.2},
         )
+        assert advisor.model_settings == {'temperature': 0.2}
         assert (advisor.id, advisor.description, advisor.defer_loading, advisor.max_uses) == (
             'team',
             'The team.',
@@ -1386,6 +1444,8 @@ class TestAdvisorNativeOrLocal:
             Advisor('anthropic:claude-opus-4-8', local=ask_the_team, output_type=bool)
         with pytest.raises(UserError, match=r'apply only to the built `advisor` tool'):
             Advisor('anthropic:claude-opus-4-8', local=ask_the_team, forward_history=True)
+        with pytest.raises(UserError, match=r'apply only to the built `advisor` tool'):
+            Advisor('anthropic:claude-opus-4-8', local=ask_the_team, model_settings={'temperature': 0.2})
         with pytest.raises(UserError, match=r'`local=` replacement is not supported on OpenRouter'):
             Advisor('openrouter:anthropic/claude-opus-4.8', local=ask_the_team, max_uses=1)
 

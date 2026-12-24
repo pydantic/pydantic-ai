@@ -303,7 +303,7 @@ def test_a_callback_in_a_branch_suspends_the_invocation_and_resumes_its_branch()
         return f'deleted {path}'
 
     summarize = Agent(
-        summarize_model(calls, alpha_waits_for_beta=False),
+        summarize_model(calls, must_overlap=False),
         name='summarize',
         tools=[noop],
         capabilities=[AWSLambdaDurability()],
