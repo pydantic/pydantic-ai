@@ -286,9 +286,9 @@ every name it connects to, whatever `resolved_kinds` holds, and a custom `Egress
 address does not reach it over `http` or `https`; set `block_private_addresses=False` for that. A policy that only
 limits domains sends `http` and `https` through the proxy too, without the address block.
 
-WebRTC and WebTransport use neither HTTP requests nor WebSockets, so under any policy that enforces something
-(the default does) pages have no `RTCPeerConnection`, and a WebTransport connection fails, since Chrome does not open
-one through a proxy. With `block_private_addresses=False` and no other rule, both work.
+The guard and the proxies do not see WebRTC and WebTransport connections. Under any policy that enforces something, as
+the default does, pages have no `RTCPeerConnection`, and a WebTransport connection fails, since Chrome does not open one
+through a proxy. With `block_private_addresses=False` and no other rule, both work.
 
 Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
 the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
@@ -305,7 +305,6 @@ What the guard does not cover:
 - 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
   connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
   level.
-- Links to desktop apps, such as `mailto:`: Chrome hands them to the operating system.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are
 acceptable.

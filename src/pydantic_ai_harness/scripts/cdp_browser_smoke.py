@@ -474,13 +474,20 @@ async def _check_udp_apis() -> None:
                     datagrams.seen.clear()
                     # Chrome blocks a popup no click asked for, so the script runs as if one had.
                     params: dict[str, object] = {'expression': script, 'userGesture': True}
-                    run = ('browser_cdp', {'method': 'Runtime.evaluate', 'params': params})
+                    run: tuple[str, dict[str, object]] = (
+                        'browser_cdp',
+                        {'method': 'Runtime.evaluate', 'params': params},
+                    )
                     wait = _evaluate('new Promise(r => setTimeout(r, 1000))')
-                    await _run_tools(
+                    server.hits.clear()
+                    results = await _run_tools(
                         CDPBrowser[object](chrome_sandbox=_SANDBOX, policy=policy),
                         [_navigate(f'http://localhost:{server.port}/'), run, wait],
                     )
                     assert datagrams.seen == expected, (script, policy, datagrams.seen)
+                    # The page loaded, and so did the frame, popup or worker script it asked for.
+                    assert len(results) == 3 and '/' in server.hits, results
+                    assert all(path in server.hits for path in routes if f"'{path}'" in script), (script, server.hits)
     transport.close()
     print('WebRTC and WebTransport to a refused host sent nothing ok (controls reached it)')
 
