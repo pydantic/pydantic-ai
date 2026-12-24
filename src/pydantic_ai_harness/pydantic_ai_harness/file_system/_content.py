@@ -280,16 +280,24 @@ def normalize_replacements(
     return list(replacements)
 
 
+def _count_occurrences(text: str, needle: str) -> int:
+    """Count `needle` in `text`, reporting 2 when a second match starts inside the first.
+
+    `str.count` skips overlapping matches, so a count of 1 can still hide an ambiguous overlapping match.
+    """
+    count = text.count(needle)
+    if count == 1 and text.find(needle, text.find(needle) + 1) != -1:
+        return 2
+    return count
+
+
 def apply_replacements(text: str, replacements: Sequence[Replacement], path: str) -> str:
     """Apply `replacements` in order, each matching exactly once; nothing is written on failure."""
     for index, replacement in enumerate(replacements, start=1):
         label = f'replacement {index}' if len(replacements) > 1 else 'old_text'
         if not replacement.old_text:
             raise ValueError(f'{label} is empty; old_text must be the exact text to replace.')
-        count = text.count(replacement.old_text)
-        # `str.count` skips overlapping matches, so a count of 1 can still hide a second match inside the first.
-        if count == 1 and text.find(replacement.old_text, text.find(replacement.old_text) + 1) != -1:
-            count = 2
+        count = _count_occurrences(text, replacement.old_text)
         if count == 0:
             raise ValueError(f'{label} not found in {path}. No changes were written.')
         if count > 1:
