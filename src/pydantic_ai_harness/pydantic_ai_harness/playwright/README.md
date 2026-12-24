@@ -605,7 +605,9 @@ These paths stay outside the policy:
   `headless=False` and an enforced policy, a launched browser opens only `http`,
   `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, so such a
   link, or one to a `file://` page, leads to an error page. If the machine's
-  administrator sets Chromium's `URLBlocklist` policy, that list applies instead.
+  administrator sets Chromium's `URLBlocklist` policy, that list applies instead. If
+  it blocks `*`, set `URLAllowlist` too: without it, the session's own allowlist
+  applies, and it opens every web page the egress policy permits.
 
 Where these paths matter, enforce egress outside the browser with a firewall or a
 filtering proxy that also covers UDP.

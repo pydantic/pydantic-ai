@@ -300,7 +300,9 @@ reach a host the policy refuses. Use Chrome or Chromium.
 
 Chrome opens only `http`, `https`, `about`, `blob` and `data` URLs and its own `chrome://` pages, whatever the egress
 policy. A link to a desktop app, such as `mailto:`, or to a `file://` page leads to an error page. If the machine's
-administrator sets Chrome's `URLBlocklist` policy, that list applies in place of this one.
+administrator sets Chrome's `URLBlocklist` policy, that list applies in place of this one. If it blocks `*`, set
+`URLAllowlist` too: without it, this browser's own allowlist applies, and it opens every web page the egress policy
+permits.
 
 What the guard does not cover:
 
