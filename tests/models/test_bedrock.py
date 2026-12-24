@@ -7814,6 +7814,8 @@ async def test_bedrock_code_execution_status_survives_vercel_round_trip(
         ),
     ]
     reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    reloaded_return = next(part for part in reloaded[1].parts if isinstance(part, NativeToolReturnPart))
+    assert reloaded_return.provider_details == {'status': 'success'}
     _, bedrock_messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
         reloaded,
         ModelRequestParameters(function_tools=[], allow_text_output=True, native_tools=[CodeExecutionTool()]),
