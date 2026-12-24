@@ -1369,7 +1369,7 @@ async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
     async def gated_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
         await release.wait()
         await close(self, reason)
-        events.append('close')
+        events.append(f'close:{reason}')
 
     monkeypatch.setattr(SessionPlugins, 'load_all', recording_load)
     monkeypatch.setattr(SessionPlugins, 'close', gated_close)
@@ -1388,9 +1388,9 @@ async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
             assert events == ['load', 'load']
             release.set()
             await resume
-            assert events[:4] == ['load', 'load', 'close', 'load']
+            assert events[:4] == ['load', 'load', 'close:exit', 'load']
             await conn.close_session(session_id=session.session_id)
-            assert events == ['load', 'load', 'close', 'load', 'close', 'close']
+            assert events == ['load', 'load', 'close:exit', 'load', 'close:exit', 'close:exit']
 
 
 async def test_v2_a_failure_closing_replaced_resources_is_reported(
