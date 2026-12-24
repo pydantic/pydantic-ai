@@ -161,6 +161,7 @@ with try_import() as imports_successful:
         embedded_hatchet_worker,
         finished_in_olap,
         one_run_per_prompt,
+        reset_durable_task,
         start,
     )
 
@@ -1512,7 +1513,7 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
     assert [entry.kind.value for entry in sorted(log, key=lambda entry: entry.node_id)] == ['MEMO', 'RUN', 'RUN', 'RUN']
     # Branch from after the last of them, so the durable task runs again and replays every one.
     after_last = max(entry.node_id for entry in log) + 1
-    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
+    await reset_durable_task(app.hatchet, task_run.external_id, node_id=after_last, branch_id=1)
     # A workflow run's result maps each of its tasks to that task's output.
     outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
     replayed = RunOutput.model_validate(outputs['pydantic_ai_test_weather'])
@@ -1543,7 +1544,7 @@ async def test_fallback_run_recovers_with_its_failed_attempts(app: App):
     log = await durable_event_log(app.hatchet, task_run.external_id)
     # Branch from after the last task, so the durable task runs again and replays every one.
     after_last = max(entry.node_id for entry in log) + 1
-    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=after_last, branch_id=1)
+    await reset_durable_task(app.hatchet, task_run.external_id, node_id=after_last, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
@@ -1568,7 +1569,7 @@ async def test_replay_patch_taken_by_new_run_and_its_replay(app: App):
     # The run's start time, a marker for each new patch, then the model request. The released patch records none.
     assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'MEMO', 'RUN']
 
-    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    await reset_durable_task(app.hatchet, task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
@@ -1598,7 +1599,7 @@ async def test_replay_patch_not_taken_by_run_recorded_before_it(app: App, monkey
     # No marker: the run's start time, then the model request.
     assert [entry.kind.value for entry in log] == ['MEMO', 'RUN']
 
-    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    await reset_durable_task(app.hatchet, task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
@@ -1638,7 +1639,7 @@ async def test_replay_patch_added_before_a_recorded_marker_is_not_taken(app: App
     # The run's start time, `REPLAY_PATCH`'s marker, then the model request.
     assert [entry.kind.value for entry in log] == ['MEMO', 'MEMO', 'RUN']
 
-    await app.hatchet.runs.aio_reset_durable_task(task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
+    await reset_durable_task(app.hatchet, task_run.external_id, node_id=log[-1].node_id + 1, branch_id=1)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
 
@@ -2445,8 +2446,8 @@ async def test_tools_of_capability_without_id_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = await durable_event_log(app.hatchet, task_run.external_id)
-    await app.hatchet.runs.aio_reset_durable_task(
-        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    await reset_durable_task(
+        app.hatchet, task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
     )
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
@@ -2469,8 +2470,8 @@ async def test_dynamic_toolset_tools_replay(app: App):
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = await durable_event_log(app.hatchet, task_run.external_id)
-    await app.hatchet.runs.aio_reset_durable_task(
-        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    await reset_durable_task(
+        app.hatchet, task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
     )
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         outputs = await app.hatchet.runs.get_run_ref(ref.workflow_run_id).aio_result()
@@ -2838,7 +2839,8 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     run of this durable task and take its place as the latest state, cutting that run's stream short.
 
     Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
-    afterwards its stream ends at once, and the event log read below can still 404 in OLAP (#19684).
+    afterwards its stream ends at once on their status. The wait also leaves the run's last event log entries
+    in place for the reads below (#19684).
     """
     outputs = app.cut_short.outputs
     # Every earlier execution put its output before it returned, so these are all from runs that finished.
@@ -2847,8 +2849,8 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     details = await app.hatchet.runs.aio_get_details(workflow_run_id)
     (task_run,) = details.task_runs.values()
     log = await durable_event_log(app.hatchet, task_run.external_id)
-    await app.hatchet.runs.aio_reset_durable_task(
-        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    await reset_durable_task(
+        app.hatchet, task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
     )
     # A thread blocked on `Queue.get` can't be cancelled, so the queue itself times out.
     return await anyio.to_thread.run_sync(lambda: outputs.get(timeout=READINESS_WAIT_TIMEOUT))

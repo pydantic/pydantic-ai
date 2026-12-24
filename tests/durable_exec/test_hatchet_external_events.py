@@ -60,6 +60,7 @@ with try_import() as imports_successful:
         embedded_hatchet_worker,
         finished_in_olap,
         one_run_per_prompt,
+        reset_durable_task,
         start,
     )
 
@@ -296,7 +297,7 @@ async def _replay(app: App, records: Records, workflow_run_id: str) -> dict[str,
     task_run_id = await _task_run_id(app, workflow_run_id)
     log = await durable_event_log(app.hatchet, task_run_id)
     after_last = max(entry.node_id for entry in log) + 1
-    await app.hatchet.runs.aio_reset_durable_task(task_run_id, node_id=after_last, branch_id=1)
+    await reset_durable_task(app.hatchet, task_run_id, node_id=after_last, branch_id=1)
     # A thread blocked on `Queue.get` can't be cancelled, so the queue itself times out.
     return await anyio.to_thread.run_sync(lambda: records.outputs.get(timeout=READINESS_WAIT_TIMEOUT))
 

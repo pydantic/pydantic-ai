@@ -4,25 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shlex
 import signal
 import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
+from enum import StrEnum
+from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
 import anyio
 import grpc._common
+import psycopg
 import pytest
 from hatchet_sdk import ClientConfig, Hatchet, Standalone, TTLBasedIdempotencyConfig, Worker, embedded
 from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
-from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
-from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
 from hatchet_sdk.config import EmbeddedHatchetConfig
+from hatchet_sdk.contracts.v1 import workflows_pb2
 from hatchet_sdk.exceptions import IdempotencyCollisionError
 from hatchet_sdk.runnables.types import ValidTaskReturnType
 from hatchet_sdk.runnables.workflow import TaskRunRef
+from hatchet_sdk.utils.api_auth import create_authorization_header
 from pydantic import BaseModel, Field
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -48,26 +53,98 @@ def one_run_per_prompt() -> TTLBasedIdempotencyConfig:
     return TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
 
 
-async def durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1DurableEventLogEntry]:
-    """The entries of a durable task's event log, which the SDK doesn't expose outside its REST client."""
+# Connection settings of the bundled Postgres instance the sidecar starts for this test engine.
+_BUNDLED_POSTGRES_USER = 'postgres'
+_BUNDLED_POSTGRES_PASSWORD = 'postgres'
+_BUNDLED_POSTGRES_DATABASE = 'hatchet'
 
-    def list_entries() -> list[V1DurableEventLogEntry]:
-        with hatchet.runs.client() as client:
-            return DurableTasksApi(client).v1_durable_task_event_log_list(
-                tenant=hatchet.runs.client_config.tenant_id, durable_task=task_external_id
+
+class DurableEventLogKind(StrEnum):
+    RUN = 'RUN'
+    WAIT_FOR = 'WAIT_FOR'
+    MEMO = 'MEMO'
+
+
+@dataclass(frozen=True)
+class DurableEventLogEntry:
+    """One entry of a durable task's event log: the two fields the tests read."""
+
+    node_id: int
+    kind: DurableEventLogKind
+
+
+def _bundled_postgres_port(data_dir: Path) -> int:
+    """The port the bundled Postgres recorded at startup, from its `postmaster.opts` in the data directory."""
+    args = shlex.split((data_dir / 'data' / 'postmaster.opts').read_text())
+    return int(args[args.index('-p') + 1])
+
+
+async def durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[DurableEventLogEntry]:
+    """Read the durable event log from the engine's bundled Postgres.
+
+    Joins the entry rows to their task row by external id, in the database the engine was configured with.
+    """
+
+    def list_entries() -> list[DurableEventLogEntry]:
+        embedded = hatchet.runs.client_config.embedded
+        if embedded is None:
+            raise RuntimeError('durable_event_log needs the embedded engine configuration')
+        # With no database_url of its own, the engine serves from its bundled Postgres instance.
+        if embedded.database_url:
+            conn_context = psycopg.connect(embedded.database_url)
+        else:
+            assert embedded.postgres_data_dir is not None
+            conn_context = psycopg.connect(
+                host='127.0.0.1',
+                port=_bundled_postgres_port(Path(embedded.postgres_data_dir)),
+                user=_BUNDLED_POSTGRES_USER,
+                password=_BUNDLED_POSTGRES_PASSWORD,
+                dbname=_BUNDLED_POSTGRES_DATABASE,
             )
+        with conn_context as conn:
+            rows = conn.execute(
+                """
+                SELECT e.node_id, e.kind
+                FROM v1_durable_event_log_entry AS e
+                JOIN v1_task AS t
+                  ON t.id = e.durable_task_id
+                 AND t.inserted_at = e.durable_task_inserted_at
+                 AND t.tenant_id = e.tenant_id
+                WHERE t.external_id = %s
+                ORDER BY e.branch_id, e.node_id
+                """,
+                (task_external_id,),
+            ).fetchall()
+        return [DurableEventLogEntry(node_id=int(node_id), kind=DurableEventLogKind(kind)) for node_id, kind in rows]
 
     return await anyio.to_thread.run_sync(list_entries)
 
 
-async def finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
-    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `durable_event_log` can find it.
+async def reset_durable_task(hatchet: Hatchet, task_external_id: str, *, node_id: int, branch_id: int = 1) -> None:
+    """Reset a durable task to replay from `node_id`, through the `BranchDurableTask` gRPC."""
 
-    `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
-    through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
-    ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
-    status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
-    finalize the run, the stream ends at once on their status.
+    def reset() -> None:
+        v1 = hatchet.runs._admin_client  # pyright: ignore[reportPrivateUsage]
+        client = v1._get_or_create_v1_client()  # pyright: ignore[reportPrivateUsage]
+        client.BranchDurableTask(
+            workflows_pb2.BranchDurableTaskRequest(
+                task_external_id=task_external_id, node_id=node_id, branch_id=branch_id
+            ),
+            metadata=create_authorization_header(v1.token),
+        )
+
+    await anyio.to_thread.run_sync(reset)
+
+
+async def finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
+    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `durable_event_log` can read it.
+
+    `aio_result()` returns once the engine's core tables hold the result, but the entry rows
+    `durable_event_log` reads are filled in afterwards, so a read right after `aio_result()` can miss the run's
+    last entries. The run's event stream ends on the `workflow-run-finished` event the OLAP controller
+    publishes once it has committed the task's final status. Call this before `aio_result()`, while the run
+    still has its child tasks to go: opened after the core tables finalize the run, the stream ends at once on
+    their status.
     """
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
@@ -101,6 +178,7 @@ def embedded_hatchet_worker(
             version=EMBEDDED_ENGINE_VERSION,
             checksum=EMBEDDED_ENGINE_CHECKSUMS[embedded._sidecar_asset_name()],  # pyright: ignore[reportPrivateUsage]
             postgres_data_dir=str(data_dir),
+            start_api=False,
         )
         hatchet = Hatchet.from_embedded(ClientConfig(embedded=embedded_config))
     app, workflows = build(hatchet)
