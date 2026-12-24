@@ -9,7 +9,6 @@ import sys
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import anyio
@@ -553,7 +552,7 @@ async def test_a_message_after_the_run_s_last_read_starts_the_next_turn(tmp_path
     hooks = Hooks[None]()
 
     @hooks.on.after_run
-    async def send(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+    async def send(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
         if not deliveries:
             deliveries.append(home.send_message('look', sender='bob'))
         return result
