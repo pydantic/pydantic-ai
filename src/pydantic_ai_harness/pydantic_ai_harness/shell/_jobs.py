@@ -638,9 +638,9 @@ class Job:
 
     async def _read_small(self, path: str) -> bytes | None:
         """`path`, a job file the command can rewrite, or `None` when it grew past what the wrappers publish."""
-        # Not every workspace bounds `read_range`, so skip a file already too large without reading it.
+        # Not every workspace bounds `read_range`, so skip a file already too large, or of unknown size.
         size = (await self.workspace.stat(path)).size
-        if size is not None and size > _STATUS_MAX_BYTES:
+        if size is None or size > _STATUS_MAX_BYTES:
             return None
         data = await self.workspace.read_range(path, length=_STATUS_MAX_BYTES + 1)
         return data if len(data) <= _STATUS_MAX_BYTES else None

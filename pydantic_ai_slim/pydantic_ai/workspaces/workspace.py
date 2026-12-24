@@ -84,7 +84,8 @@ def _note_path(operation: str, path: str) -> None:
     Other operations it makes on the way, such as `move` removing its source, don't count.
     """
     call = _CALL_PATHS.get()
-    if call is not None and call.operation == operation:
+    # A wrapper's `read_range` can be built from its `read_bytes`.
+    if call is not None and operation in (call.operation, 'read_bytes' if call.operation == 'read_range' else None):
         call.paths.add(path)
 
 
@@ -397,16 +398,16 @@ class _ShellFilesystem(SupportsFilesystem):
 
     async def _read_range_chunk(self, path: str, offset: int, length: int) -> bytes:
         quoted_path = shlex.quote(path)
-        # The size read isn't known in advance, so a marker after the bytes shows that they all arrived and that
-        # no utility was missing: a pipeline reports only its last command's status.
+        # The size read isn't known in advance, and a pipeline reports only its last command's status. So a marker
+        # follows the file, and room for it follows the range: output that is neither full nor ends with it is damaged.
         end = uuid.uuid4().hex.encode()
         result = await self._run_read(
             f'if test -d {quoted_path}; then exit {_SHELL_EXIT_IS_DIRECTORY}; '
             f'elif test -f {quoted_path}; then test -r {quoted_path} || exit {_SHELL_EXIT_PERMISSION}; '
             f'elif test -e {quoted_path}; then exit {_SHELL_EXIT_NOT_REGULAR}; '
             f'else exit {_SHELL_EXIT_NOT_FOUND}; fi; '
-            f'{{ command -v tail >/dev/null && tail -c +{offset + 1} | head -c {length} '
-            f'&& printf %s {end.decode()}; }} < {quoted_path} | base64',
+            f'{{ tail -c +{offset + 1} && printf %s {end.decode()}; }} < {quoted_path} 2>/dev/null '
+            f'| head -c {length + len(end)} | base64',
             path,
             'read',
         )
@@ -414,9 +415,11 @@ class _ShellFilesystem(SupportsFilesystem):
             data = base64.b64decode(result.stdout)
         except ValueError:
             data = b''
-        if not data.endswith(end):
+        if data.endswith(end):
+            return data.removesuffix(end)
+        if len(data) != length + len(end):
             raise await self._damaged_or_missing_tools(path)
-        return data.removesuffix(end)
+        return data[:length]
 
     async def _damaged_or_missing_tools(self, path: str) -> WorkspaceError:
         # A missing `dd` or `base64` looks like damaged output: a pipe reports only its last command's status.
@@ -429,8 +432,8 @@ class _ShellFilesystem(SupportsFilesystem):
             return _damaged(path)
         names = ', '.join(f'`{tool}`' for tool in missing)
         return WorkspaceError(
-            f'The workspace has no {names}, which its file operations need: it has no native filesystem, so they '
-            f'run as shell commands. Install them in the image (coreutils and findutils provide them).'
+            f'The workspace has no {names}, which its file operations need: those its backend has no native method '
+            f'for run as shell commands. Install them in the image (coreutils and findutils provide them).'
         )
 
     async def _read_chunks(self, source: str, size: int, path: str, what: str) -> bytes:

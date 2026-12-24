@@ -322,6 +322,7 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
         # `false`, so a command the span used up, which runs bare `nice` and exits 0, fails the test.
         await workspace.run(iter(['false']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
+        await workspace.read_range('status', length=1)
         return (await workspace.read_bytes()).decode()
 
     await agent.run('go', workspace=workspace)
@@ -331,6 +332,7 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
             {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 1},
             {'name': 'workspace exists', 'status': 'UNSET'},
+            {'name': 'workspace read_range', 'status': 'UNSET', 'file.path': '<root>/status'},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2, 'file.path': '<root>/status'},
         ]
     )

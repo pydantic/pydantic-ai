@@ -11,6 +11,7 @@ import posixpath
 import re
 import shutil
 import stat
+import sys
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -2619,9 +2620,19 @@ async def test_shell_read_range_transfers_only_the_range(tmp_path: Path) -> None
     assert [len(result.stdout) < 100 for result in results] == [True]
 
 
+class _NoRangeWorkspaceBackend(RunOnlyWorkspaceBackend, FilesystemOnlyWorkspaceBackend):
+    """Commands and a native filesystem, as most sandboxes have, but no `SupportsReadRange`."""
+
+    def __init__(self, inner: LocalWorkspaceBackend) -> None:
+        super().__init__(inner)
+
+
 @posix_only
+@pytest.mark.parametrize('backend_type', [RunOnlyWorkspaceBackend, _NoRangeWorkspaceBackend])
 @pytest.mark.parametrize('missing', ['head', 'tail'])
-async def test_shell_read_range_names_a_missing_utility(tmp_path: Path, missing: str) -> None:
+async def test_shell_read_range_names_a_missing_utility(
+    tmp_path: Path, missing: str, backend_type: Callable[[LocalWorkspaceBackend], WorkspaceBackend]
+) -> None:
     """Without `head` or `tail` a range fails naming it, never as an empty file."""
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
@@ -2630,8 +2641,11 @@ async def test_shell_read_range_names_a_missing_utility(tmp_path: Path, missing:
         assert found is not None
         (bin_dir / tool).symlink_to(found)
     (tmp_path / 'a.txt').write_text('hello')
-    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(tmp_path, env={'PATH': str(bin_dir)})))
-    with pytest.raises(WorkspaceError, match=f'^The workspace has no `{missing}`, which its file operations need'):
+    workspace = Workspace(backend_type(LocalWorkspaceBackend(tmp_path, env={'PATH': str(bin_dir)})))
+    message = (
+        f'The workspace has no `{missing}`, which its file operations need: those its backend has no native method for'
+    )
+    with pytest.raises(WorkspaceError, match=f'^{message} run as shell commands'):
         await workspace.read_range('a.txt', length=5)
 
 
@@ -2670,6 +2684,43 @@ async def test_read_range_refuses_what_read_bytes_refuses(tmp_path: Path, run_on
         await workspace.read_range('fifo', offset=-1, length=1)
     with pytest.raises(ValueError, match='length must be positive'):
         await workspace.read_range('fifo', length=0)
+
+
+@posix_only
+@pytest.mark.parametrize('run_only', [False, True])
+async def test_read_range_at_the_edges(tmp_path: Path, run_only: bool) -> None:
+    """Around the end of the file, and offsets past what a file can hold."""
+    (tmp_path / 'a.txt').write_bytes(b'x' * 50)
+    backend = LocalWorkspaceBackend(tmp_path)
+    workspace = Workspace(RunOnlyWorkspaceBackend(backend) if run_only else backend)
+    # The shell read's 32-byte end marker is cut off for the lengths between 18 and 50.
+    for length in (1, 17, 18, 19, 49, 50, 51):
+        assert await workspace.read_range('a.txt', length=length) == b'x' * min(length, 50)
+    for offset in (50, sys.maxsize, 2**64):
+        assert await workspace.read_range('a.txt', offset=offset, length=5) == b''
+
+
+@posix_only
+async def test_shell_read_range_reports_a_failed_read(tmp_path: Path) -> None:
+    """A `tail` that fails part way is an error, not the end of the file."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / 'tail').write_text('#!/bin/sh\nprintf partial\nexit 1\n')
+    (bin_dir / 'tail').chmod(0o755)
+    (tmp_path / 'a.txt').write_text('partial and the rest')
+    env = {'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
+    workspace = Workspace(RunOnlyWorkspaceBackend(LocalWorkspaceBackend(tmp_path, env=env)))
+    with pytest.raises(WorkspaceError, match='damaged or incomplete output'):
+        await workspace.read_range('a.txt', length=100)
+
+
+async def test_read_range_applies_a_host_subclass_read_bytes(tmp_path: Path) -> None:
+    class UppercaseBackend(LocalWorkspaceBackend):
+        async def read_bytes(self, path: str) -> bytes:
+            return (await super().read_bytes(path)).upper()
+
+    (tmp_path / 'a.txt').write_text('hello')
+    assert await Workspace(UppercaseBackend(tmp_path)).read_range('a.txt', offset=1, length=3) == b'ELL'
 
 
 async def test_read_range_applies_a_wrappers_read_bytes() -> None:

@@ -521,18 +521,17 @@ class TestShellBackgroundEvents:
         await agent.run('start windows job', workspace=backend)
         job = recorder.backgrounded[0].job
         assert job is not None
-        for status in (b'[' * 20_000 + b']' * 20_000, b' ' * 5000 + b'{"pid": 42, "exit_code": 0}'):
+        for status in (b'[' * 20_000 + b']' * 20_000, b'{"pid": 42, "exit_code": 0}' + b' ' * 5000):
             backend.loaded.clear()
             backend.status = status
             assert await job.status() == (True, None)
             assert not backend.loaded
-            # Without a size, one read no larger than it takes to refuse the file.
+            # A backend reporting no size is not read either: its `read_range` may load the whole file.
             backend.sizes_known = False
             assert await job.status() == (True, None)
-            assert backend.loaded == [4097]
+            assert not backend.loaded
             backend.sizes_known = True
             # Nor does one swapped in after its size was checked load whole.
-            backend.loaded.clear()
             backend.status, backend.status_after_stat = b'{"pid": 42, "exit_code": null}', status
             assert await job.status() == (True, None)
             assert backend.loaded == [4097]

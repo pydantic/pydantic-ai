@@ -352,6 +352,9 @@ class HostWorkspaceBackend(
         return await self._read(path)
 
     async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        if type(self).read_bytes is not HostWorkspaceBackend.read_bytes:
+            # A subclass's policy on reads, or its change to the bytes, applies here too.
+            return (await self.read_bytes(path))[offset : offset + length]
         return await self._read(path, offset, length)
 
     async def _read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
@@ -360,14 +363,17 @@ class HostWorkspaceBackend(
             fd = self._open_for_read(self._path(path))
             # Check before wrapping: `os.fdopen` would reject a directory without closing the fd.
             try:
-                mode = os.fstat(fd).st_mode
-                if stat_module.S_ISDIR(mode):
+                status = os.fstat(fd)
+                if stat_module.S_ISDIR(status.st_mode):
                     raise IsADirectoryError(path)
-                if not stat_module.S_ISREG(mode):
+                if not stat_module.S_ISREG(status.st_mode):
                     raise OSError(f'not a regular file: {path!r}')
                 with open(fd, 'rb', closefd=False) as file:
                     if length is None:
                         return file.read()
+                    # A huge offset can't be sought. Files such as those in `/proc` have contents but report no size.
+                    if 0 < status.st_size <= offset:
+                        return b''
                     file.seek(offset)
                     data = bytearray()
                     # `read(n)` reserves `n` bytes up front, so ask for no more than a chunk.
