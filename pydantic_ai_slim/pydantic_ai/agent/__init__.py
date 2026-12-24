@@ -89,6 +89,7 @@ from .._capability_activation import activate_capabilities, deactivate_capabilit
 from .._capability_loads import deferred_capability_ids, keep_revocations_after_processing
 from .._capability_state import CapabilityStateValues
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
+from .._conversation_step import conversation_requests
 from .._deferred_capabilities import registered_loaded_capability_ids, without_client_loads_of_revoked
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
@@ -2341,6 +2342,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             conversation_unchecked=conversation_unchecked,
             conversation_deferred_tool_requests=conversation_deferred_tool_requests,
         )
+        # From the run's own copy, so the given history isn't traversed once more.
+        state.conversation_step = conversation_requests(state.message_history)
         _request_initial_compaction(state, compact)
 
         run_clock, deadline = await _run_clock_and_deadline(bootstrap_capability, resolved_run_id, timeout)
@@ -2441,6 +2444,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             prompt=user_prompt,
             messages=state.message_history,
             run_step=0,
+            conversation_step=state.conversation_step,
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
@@ -3509,6 +3513,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             messages=messages,
             model_settings=model_settings,
             run_step=1,
+            conversation_step=conversation_requests(messages) + 1,
         )
         return await _system_prompt.resolve_system_prompts(
             self._system_prompts, self._system_prompt_functions, run_context

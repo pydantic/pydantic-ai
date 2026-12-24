@@ -1522,7 +1522,7 @@ from pydantic_ai import Agent, ModelSettings
 agent = Agent(
     'test',
     model_settings=lambda ctx: ModelSettings(
-        temperature=0.0 if ctx.run_step <= 1 else 0.7,
+        temperature=0.0 if ctx.conversation_step <= 1 else 0.7,
     ),
 )
 ```

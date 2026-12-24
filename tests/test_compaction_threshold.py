@@ -357,7 +357,7 @@ async def test_no_retrigger_after_compact_history(native: bool, via: str):
         'ModelResponse',
         'ModelRequest',
     ]
-    marks: dict[str, int] = {'compaction_kept_responses': 1}
+    marks: dict[str, int] = {'compaction_kept_responses': 1, 'compaction_conversation_requests': 0}
     if native:
         # A response that's only a compaction leaves behind just its summary.
         marks = {'context_input_tokens': 0, **marks}
@@ -421,7 +421,7 @@ async def test_no_retrigger_after_compact_history_kept_the_last_answer():
     assert messages == [
         ModelRequest(
             parts=[CompactionPart(content='summary for native')],
-            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1}},
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 1, 'compaction_conversation_requests': 0}},
         ),
         history[1],
     ]
