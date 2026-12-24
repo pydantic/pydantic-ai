@@ -834,9 +834,10 @@ no wider than your own, which applies at once: the modes run from `full` through
 your approval, but never for less. `/permissions` still changes the mode for the
 current session, and the project value returns at the next start. A project file
 cannot set `update_channel`: like `worktree_remove_commands`, it is user-only, and
-a file that sets it stops startup. Any other key your organization's
-[managed settings](#managed-settings) lock is ignored and cannot be approved. Until you approve
+a file that sets it stops startup. Until you approve
 one, Pax uses your own setting for it and names it under the banner at startup.
+A key your organization's [managed settings](#managed-settings) lock is ignored instead: the managed value applies,
+Pax names the key at startup, `/project` lists it as ignored, and it cannot be approved.
 `/project` lists what the file sets, with each value and whether it applies;
 `/project approve NAME...` (or `all`) applies those keys now and in every later
 session in that repository, and `/project revoke NAME...` (or `all`) removes saved
