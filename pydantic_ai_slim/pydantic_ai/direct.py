@@ -167,7 +167,8 @@ def _prepare_messages_if_needed(
 
     A history an agent run stored can hold parts that are kept model-neutrally and only become something a model
     can send at [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] time: retry feedback, instruction
-    deltas and baselines, capability parts and loads, tool-availability deltas and realtime speech. Handed to an
+    deltas and baselines, capability parts and loads, tool-availability deltas and realtime speech; and a native
+    tool call or result from another provider or API, which the adapter can't send back as one. Handed to an
     adapter as they are, most raise a `UserError` naming that step, so a history holding any of them is prepared
     the way an agent run prepares it.
 
