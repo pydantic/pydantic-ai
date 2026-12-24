@@ -31,6 +31,7 @@ from pydantic_ai.capabilities import (
     ReinjectSystemPrompt,
     WrapModelRequestHandler,
 )
+from pydantic_ai.computer_use import ComputerCallPart
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord, InMemoryConversationStore
 from pydantic_ai.durable_exec import JSON_CODEC
@@ -10912,10 +10913,7 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
                                     'id': 'call_err_456',
                                     'provider_name': 'openai',
                                 },
-                                'return_meta': {
-                                    'provider_name': 'openai',
-                                    'provider_details': {'error_code': 'RATE_LIMIT'},
-                                },
+                                'return_meta': {'provider_name': 'openai'},
                             }
                         },
                         'result_provider_metadata': None,
@@ -10929,8 +10927,9 @@ async def test_adapter_builtin_tool_error_part_with_provider_metadata():
     # Verify roundtrip
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(messages, reloaded_messages)
-    # The call's unread `provider_details` key doesn't come back; the return's `error_code` does.
+    # Neither part's unread `provider_details` keys come back: `error_code` is kept only on a tool search return.
     cast(ModelResponse, messages[1]).parts[0].provider_details = None
+    cast(ModelResponse, messages[1]).parts[1].provider_details = None
     assert reloaded_messages == messages
 
 
@@ -18652,6 +18651,122 @@ def _search_pair(call_details: dict[str, Any], return_details: dict[str, Any] | 
             id='thinking.raw_content',
         ),
         pytest.param(
+            'text.google_interactions_step_index',
+            [
+                TextPart(
+                    'hi',
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_step_index': 2, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            TextPart,
+            'google_interactions_step_index',
+            2,
+            id='text.google_interactions_step_index',
+        ),
+        pytest.param(
+            'text.google_interactions_content_index',
+            [
+                TextPart(
+                    'hi',
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_content_index': 1, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            TextPart,
+            'google_interactions_content_index',
+            1,
+            id='text.google_interactions_content_index',
+        ),
+        pytest.param(
+            'text.google_interactions_text_sha256',
+            [
+                TextPart(
+                    'hi',
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_text_sha256': 'abc123', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            TextPart,
+            'google_interactions_text_sha256',
+            'abc123',
+            id='text.google_interactions_text_sha256',
+        ),
+        pytest.param(
+            'thinking.google_interactions_step_index',
+            [
+                ThinkingPart(
+                    'hmm',
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_step_index': 0, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ThinkingPart,
+            'google_interactions_step_index',
+            0,
+            id='thinking.google_interactions_step_index',
+        ),
+        pytest.param(
+            'file.google_interactions_step_index',
+            [
+                FilePart(
+                    BinaryImage(data=b'img', media_type='image/png'),
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_step_index': 3, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            FilePart,
+            'google_interactions_step_index',
+            3,
+            id='file.google_interactions_step_index',
+        ),
+        pytest.param(
+            'file.google_interactions_content_index',
+            [
+                FilePart(
+                    BinaryImage(data=b'img', media_type='image/png'),
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_content_index': 0, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            FilePart,
+            'google_interactions_content_index',
+            0,
+            id='file.google_interactions_content_index',
+        ),
+        pytest.param(
+            'tool-call.google_interactions_step_index',
+            [
+                ToolCallPart(
+                    'f',
+                    {'a': 1},
+                    'c1',
+                    provider_name='google_interactions',
+                    provider_details={'google_interactions_step_index': 1, _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'google_interactions_step_index',
+            1,
+            id='tool-call.google_interactions_step_index',
+        ),
+        pytest.param(
+            'tool-call.confirmation',
+            [
+                ComputerCallPart(
+                    'computer',
+                    {'actions': []},
+                    'c1',
+                    provider_name='openai',
+                    provider_details={'confirmation': 'It sends a message.', _UNREAD_KEY: _UNREAD_VALUE},
+                )
+            ],
+            ToolCallPart,
+            'confirmation',
+            'It sends a message.',
+            id='tool-call.confirmation',
+        ),
+        pytest.param(
             'thinking.timing_item',
             [
                 ThinkingPart(
@@ -19044,6 +19159,34 @@ def test_dump_load_keeps_a_google_interactions_step_whole():
     reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
     found = next(part for message in reloaded for part in message.parts if isinstance(part, NativeToolCallPart))
     assert found.provider_details == step
+
+
+def test_dump_load_drops_tool_search_keys_on_a_non_search_native_call():
+    """The tool-search replay keys are kept only on a tool search call, not on every native call.
+
+    Not VCR-backed: hand-built parts, no model request.
+    """
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('q')]),
+        ModelResponse(
+            parts=_native_pair(
+                {
+                    'strategy': 'regex',
+                    'extra_input': {'limit': 3},
+                    'call_id': 'call_x',
+                    'status': 'completed',
+                    _UNREAD_KEY: _UNREAD_VALUE,
+                },
+                {'error_code': 'max_uses_exceeded', 'call_id': 'call_x', 'id': 'out_1', 'status': 'success'},
+            )
+        ),
+    ]
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
+    call = next(part for message in reloaded for part in message.parts if isinstance(part, NativeToolCallPart))
+    assert call.provider_details is None
+    ret = next(part for message in reloaded for part in message.parts if isinstance(part, NativeToolReturnPart))
+    # `status` stays: Bedrock and xAI read it on any native return.
+    assert ret.provider_details == {'status': 'success'}
 
 
 async def test_event_stream_keeps_only_replayed_keys_of_thinking_provider_details():

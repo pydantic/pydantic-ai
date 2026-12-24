@@ -9880,8 +9880,14 @@ OpenAI Responses' `phase`, Cohere's `tool_plan`, `reasoning_details`' `type`, `f
 """
 
 _REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
-    # OpenAI Responses' raw reasoning text and persistent-reasoning timing item.
-    'thinking': frozenset({'raw_content', 'timing_item'}),
+    # Google Interactions' per-part replay indexes and text hash.
+    'text': frozenset(
+        {'google_interactions_step_index', 'google_interactions_content_index', 'google_interactions_text_sha256'}
+    ),
+    # OpenAI Responses' raw reasoning text and persistent-reasoning timing item, and Google Interactions' step index.
+    'thinking': frozenset({'raw_content', 'timing_item', 'google_interactions_step_index'}),
+    # Google Interactions' step and content indexes.
+    'file': frozenset({'google_interactions_step_index', 'google_interactions_content_index'}),
     'tool-call': frozenset(
         {
             # OpenAI Responses' tool namespace and `computer_call` item, and a Chat Completions `extra_content`.
@@ -9895,18 +9901,17 @@ _REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
             'gemini_call',
             'display_size',
             'held_modifiers',
+            # A computer call's `confirmation`, the reason a person must approve it, read by the computer use runner.
+            'confirmation',
+            # Google Interactions' step index.
+            'google_interactions_step_index',
         }
     ),
     'builtin-tool-call': frozenset(
         {
-            # Anthropic's server tool caller, code execution tool name, and tool search variant and extra input.
+            # Anthropic's server tool caller and code execution tool name, and OpenAI Responses' timing item.
             'anthropic_caller',
             'anthropic_tool_name',
-            'strategy',
-            'extra_input',
-            # OpenAI Responses' tool search call identity and status, and persistent-reasoning timing item.
-            'call_id',
-            'status',
             'timing_item',
             # xAI's function name and DeepSeek's web tool details.
             'function_name',
@@ -9915,16 +9920,12 @@ _REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
     ),
     'builtin-tool-return': frozenset(
         {
-            # Anthropic's server tool caller, code execution tool name, and tool search error.
+            # Anthropic's server tool caller and code execution tool name, and OpenAI Responses' timing item.
             'anthropic_caller',
             'anthropic_tool_name',
-            'error_code',
-            # OpenAI Responses' tool search output identity and status, and persistent-reasoning timing item.
-            # `status` is Bedrock's code interpreter result status and xAI's failed call marker too.
-            'call_id',
-            'id',
-            'status',
             'timing_item',
+            # `status` is Bedrock's code interpreter result status and xAI's failed call marker.
+            'status',
             # xAI's failed call message and encrypted result, and DeepSeek's web tool details.
             'error',
             'encrypted_content',
@@ -9936,12 +9937,21 @@ _REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
 
 They name provider state or repeat what the provider said, so `sanitize_messages` doesn't take them from a client.
 The UI adapters do send them, so a server that reloads a history it dumped sends the model the request it would have
-sent before the dump. Every key a model reads from a response part's `provider_details` to build a request is here or
-in `_KEPT_PART_DETAILS_KEYS`: add a key in the change that makes a model read it.
+sent before the dump. Every key a model reads from a response part's `provider_details` to build a request is here,
+in `_KEPT_PART_DETAILS_KEYS`, in `_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS` for a tool search part, or sent whole with
+a Google Interactions native step or a `CompactionPart`: add a key in the change that makes a model read it.
 """
 
-_INTERACTIONS_STEP_KEY = 'google_interactions_step_index'
-"""Marks a native tool part's `provider_details` as a Google Interactions step, which is sent back whole."""
+_TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS: dict[str, frozenset[str]] = {
+    # Anthropic's tool search variant and extra input, and OpenAI Responses' tool search call identity and status.
+    'builtin-tool-call': frozenset({'strategy', 'extra_input', 'call_id', 'status'}),
+    # Anthropic's tool search error, and OpenAI Responses' tool search output identity.
+    'builtin-tool-return': frozenset({'error_code', 'call_id', 'id'}),
+}
+"""Tool search parts' `provider_details` keys, by `part_kind`, that a request builder reads for a tool search call.
+
+Kept only when the part's `tool_kind` is `'tool-search'`, so another native tool call does not carry them.
+"""
 
 _PartWithProviderStateT = TypeVar(
     '_PartWithProviderStateT', bound='TextPart | ThinkingPart | FilePart | SpeechPart | ToolCallPart'
@@ -9970,16 +9980,23 @@ def _kept_provider_details(
 
 
 def _replayed_provider_details(  # pyright: ignore[reportUnusedFunction]
-    part_kind: str | None, details: dict[str, Any] | None
+    part_kind: str | None, details: dict[str, Any] | None, *, tool_kind: ToolPartKind | None = None
 ) -> dict[str, Any] | None:
     """A response part's `details` as a UI adapter sends them to the client: only the keys a request builder reads.
 
-    Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`. The rest, such as a
-    provider's raw citations, stay on the server.
+    Those are `_KEPT_PART_DETAILS_KEYS` and the part kind's `_REPLAYED_PART_DETAILS_KEYS`, plus the tool search keys
+    for a tool search part. The rest, such as a provider's raw citations, stay on the server.
     """
-    if details and part_kind in ('builtin-tool-call', 'builtin-tool-return') and _INTERACTIONS_STEP_KEY in details:
+    if (
+        details
+        and part_kind in ('builtin-tool-call', 'builtin-tool-return')
+        and 'google_interactions_step_index' in details
+    ):
         return details
-    return _kept_provider_details(details, _REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset()))
+    replayed = _REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset())
+    if tool_kind == 'tool-search':
+        replayed = replayed | _TOOL_SEARCH_REPLAYED_PART_DETAILS_KEYS.get(part_kind or '', frozenset())
+    return _kept_provider_details(details, replayed)
 
 
 def _tool_search_part_without_provider_state(

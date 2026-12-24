@@ -911,10 +911,12 @@ SCENARIOS = [
         setup=_get_weather,
         gaps={
             **_gaps(
-                'native tool parts do not come back through a client-held history, so the Anthropic wire '
-                'request loses the seed native pair that server-held history sends',
+                '`sanitize_messages` drops the native tool parts the Vercel adapter loads back from a client-held '
+                'history, so the Anthropic wire request loses the seed native pair that server-held history sends',
                 ('wire', 'dump', 'vercel', 'anthropic'),
                 ('wire', 'stream', 'vercel', 'anthropic'),
+                ('wire', 'dump', 'vercel', 'openai'),
+                ('wire', 'stream', 'vercel', 'openai'),
             ),
             **_gaps(
                 "a part's `provider_details` keys no request builder reads are not sent to the client, and "
@@ -924,6 +926,8 @@ SCENARIOS = [
                 ('load', 'stream', 'agui'),
                 ('wire', 'dump', 'agui', 'anthropic'),
                 ('wire', 'stream', 'agui', 'anthropic'),
+                ('wire', 'dump', 'agui', 'openai'),
+                ('wire', 'stream', 'agui', 'openai'),
             ),
         },
         # Thinking, file and native parts carrying both keys replay reads and keys nothing reads: the read keys

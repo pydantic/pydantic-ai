@@ -16,6 +16,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ProviderDetailsDelta,
     TextPart,
+    ToolPartKind,
     ToolReturnPart,
     WebCitationSource,
     _replayed_provider_details,  # pyright: ignore[reportPrivateUsage]
@@ -125,6 +126,7 @@ def dump_provider_metadata(
     wrapper_key: str | None = PROVIDER_METADATA_KEY,
     *,
     part_kind: str | None = None,
+    part_tool_kind: ToolPartKind | None = None,
     **kwargs: ProviderDetailsDelta | ForceDownloadMode | str | list[Any] | None,
 ) -> dict[str, Any] | None:
     """Dump provider metadata from keyword arguments.
@@ -133,6 +135,8 @@ def dump_provider_metadata(
         wrapper_key: The key to wrap the metadata in. Defaults to 'pydantic_ai'.
         part_kind: The `part_kind` of the response part the `provider_details` are from, which sets the keys replay
             needs.
+        part_tool_kind: The `tool_kind` of that part, when it has one, which sets the tool search keys replay needs.
+            Named apart from the dumped `tool_kind` keyword below, which rides in the metadata itself.
         **kwargs: The keyword arguments to dump. `provider_details` keeps only the keys replay needs.
 
     Returns:
@@ -155,7 +159,9 @@ def dump_provider_metadata(
         # A callable `ProviderDetailsDelta` (a streamed delta's transient merge callback, which resolves to a
         # concrete dict only once applied to its part) is not a dict, so it drops here as it does in JSON
         # serialization, where `_serialize_provider_details_delta` emits it as `null`.
-        kwargs['provider_details'] = _replayed_provider_details(part_kind, details) if is_str_dict(details) else None
+        kwargs['provider_details'] = (
+            _replayed_provider_details(part_kind, details, tool_kind=part_tool_kind) if is_str_dict(details) else None
+        )
     filtered = {k: v for k, v in kwargs.items() if v is not None}
     if wrapper_key:
         return {wrapper_key: filtered} if filtered else None
