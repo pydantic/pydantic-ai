@@ -20,8 +20,7 @@ from pydantic_ai.messages import InstructionPart, ModelMessage, ModelResponse, T
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.workspaces import UnavailableWorkspace, Workspace
-from pydantic_ai.workspaces.workspace import workspace_layers
-from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
+from pydantic_ai_harness._workspace import confines_commands
 from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
 from pydantic_ai_harness.ipython_code_mode import IPythonCodeMode, IPythonCodeModeToolset, IPythonKernel
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
@@ -95,11 +94,6 @@ def _has_prior_code(messages: Sequence[ModelMessage], prior_call_ids: frozenset[
 def _is_local_or_unconfigured(workspace: Workspace) -> bool:
     """Whether `workspace` is on this machine (or unconfigured), rather than a remote or VM sandbox."""
     return isinstance(workspace.backend, UnavailableWorkspace) or is_local(workspace)
-
-
-def _is_bubblewrapped(workspace: Workspace) -> bool:
-    """Whether `workspace` has a `BubblewrapWorkspace` wrapper layer."""
-    return any(issubclass(layer, BubblewrapWorkspace) for layer in workspace_layers(workspace))
 
 
 def _inspect_capabilities(
@@ -254,7 +248,7 @@ class _SessionIPythonToolset(WrapperToolset[AgentDepsT]):
                 'workspace. Switch back with `/set run.code_mode_backend monty` or turn off code mode with '
                 '`/set run.code_mode false`.'
             )
-        if _is_bubblewrapped(ctx.workspace):
+        if confines_commands(ctx.workspace):
             raise UserError(
                 'IPython code mode (`run.code_mode_backend = "ipython"`) runs full CPython on the host '
                 'outside bubblewrap and cannot be used with a bubblewrapped workspace. Turn off bubblewrap '
