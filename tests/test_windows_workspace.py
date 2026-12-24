@@ -6,6 +6,7 @@ How `Workspace` treats a `'windows'` backend's paths is checked everywhere, with
 from __future__ import annotations
 
 import codecs
+import errno
 import ntpath
 import os
 import shutil
@@ -236,7 +237,7 @@ class TestMakeDirectoryPrivate:
             make_directory_private(shared)
         assert 'BUILTIN\\Users' in _icacls(shared)
 
-    def test_a_filesystem_without_acls_is_left_alone(self, tmp_path: Path) -> None:
+    def test_a_filesystem_without_acls_is_refused(self, tmp_path: Path) -> None:
         def diskpart(*commands: str) -> None:
             script = tmp_path / 'diskpart.txt'
             script.write_text('\n'.join(commands))
@@ -257,8 +258,9 @@ class TestMakeDirectoryPrivate:
             directory = mount / 'directory'
             directory.mkdir()
             assert shutil.disk_usage(directory).total < 32 * 1024 * 1024
-            make_directory_private(directory)
-            (directory / 'file.txt').write_text('still writable')
+            with pytest.raises(OSError) as raised:
+                make_directory_private(directory)
+            assert raised.value.errno == errno.ENOTSUP
         finally:
             diskpart(select, 'detach vdisk')
 

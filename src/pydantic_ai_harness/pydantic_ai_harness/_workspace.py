@@ -373,10 +373,10 @@ async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) 
     when it does not exist, before its bytes are written; no file's mode is changed afterwards. On Windows,
     `make_directory_private` gives only the owner, SYSTEM and Administrators access to it and to each directory on the
     way to `file`, which the file inherits: being able to reach a directory there doesn't depend on its parents' ACLs.
-    Refuses a directory that another user owns, with `PermissionError`. Other backends are left alone. This is host I/O
-    the workspace's filesystem operations cannot express, so call it only from code a durable engine runs as a unit,
-    such as a `durable_operation`, never from workflow code. A wrapper such as a sandbox does not confine it, which is
-    why it follows no symlink and writes no data.
+    Refuses a directory that another user owns, with `PermissionError`. Other backends, and filesystems without ACLs on
+    Windows, are left alone. This is host I/O the workspace's filesystem operations cannot express, so call it only from
+    code a durable engine runs as a unit, such as a `durable_operation`, never from workflow code. A wrapper such as a
+    sandbox does not confine it, which is why it follows no symlink and writes no data.
     """
     backend = workspace.backend
     if not isinstance(backend, (LocalWorkspaceBackend, WindowsWorkspaceBackend)):
@@ -388,7 +388,12 @@ async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) 
         directory.mkdir(mode=0o700, exist_ok=True)
         if isinstance(backend, WindowsWorkspaceBackend):
             private = directory
-            make_directory_private(private)
+            try:
+                make_directory_private(private)
+            except OSError as error:
+                if error.errno == errno.ENOTSUP:  # The filesystem has no ACLs.
+                    return
+                raise
             for part in file[:-1]:
                 private /= part
                 private.mkdir(exist_ok=True)

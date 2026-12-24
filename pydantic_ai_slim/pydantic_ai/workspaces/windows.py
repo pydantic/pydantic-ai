@@ -108,7 +108,7 @@ def make_directory_private(directory: str | Path) -> None:
 
     Existing contents lose the access they inherited, but keep any granted on them directly.
     Raises `PermissionError` when `directory` is a symlink or junction, or belongs to another account.
-    A filesystem without ACLs, such as exFAT, is left as it is.
+    On a filesystem without ACLs, such as exFAT, it raises an `OSError` with `errno.ENOTSUP`.
     """
     if not _on_windows():
         raise NotImplementedError('`make_directory_private` only runs on Windows.')
@@ -130,7 +130,7 @@ def make_directory_private(directory: str | Path) -> None:
     text = wintypes.LPWSTR()
     try:
         if not _has_acls(kernel32, handle):
-            return
+            raise OSError(errno.ENOTSUP, 'is on a filesystem without ACLs, so it cannot be made private', directory)
 
         # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
         # elsewhere; OneDrive's folders have another.
