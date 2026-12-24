@@ -9,7 +9,7 @@ session module about conversation assembly rather than telemetry.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 import pydantic_core
@@ -36,11 +36,13 @@ from .._instrumentation import (
     safe_to_json,
     serialize_any,
     unowned_state_capability_ids,
+    withheld_capability_ids,
 )
 from ..messages import ModelMessage, ModelResponse
 from ..models.instrumented import InstrumentationSettings
 
 if TYPE_CHECKING:
+    from ..capabilities.abstract import AbstractCapability
     from ..models import ModelRequestParameters
     from ..usage import RunUsage
     from .settings import RealtimeModelSettings
@@ -67,8 +69,11 @@ class SessionInstrumentation:
         model_request_parameters: ModelRequestParameters | None = None,
         model_settings: RealtimeModelSettings | None = None,
         output_type: Literal['speech', 'text'] = 'speech',
+        capabilities: Mapping[str, AbstractCapability[Any]] | None = None,
     ) -> None:
         self.settings = settings
+        # The session's capabilities, whose ids the trace withholds as `withheld_capability_ids` says.
+        self.capabilities = capabilities or {}
         self.agent_name = agent_name
         self.agent_description = agent_description
         self.model_name = model_name
@@ -313,15 +318,17 @@ class SessionInstrumentation:
     def _withheld_ids(self, messages: list[ModelMessage], capability_ids: Iterable[str]) -> frozenset[str]:
         """The ids the session's spans withhold from `messages`.
 
-        Those are the session's URL-derived MCP ids, the MCP names in `messages`, whose provenance is lost, and the ids
-        of state statements from capabilities not in `capability_ids` (see `unowned_state_capability_ids`).
+        Those are the session's URL-derived MCP ids, the MCP names in `messages`, whose provenance is lost, the ids of
+        the session's capabilities a trace may not record (see `withheld_capability_ids`), and the ids of state
+        statements from capabilities not in `capability_ids` (see `unowned_state_capability_ids`).
         """
         parameters = self.model_request_parameters
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(parameters)) if parameters is not None else frozenset[str]()
         )
         include_content = self.settings is not None and self.settings.include_content
-        return mcp_telemetry_history_ids(messages, mcp_url_ids) | unowned_state_capability_ids(
+        withheld_ids = withheld_capability_ids(self.capabilities, include_content=include_content)
+        return mcp_telemetry_history_ids(messages, mcp_url_ids | withheld_ids) | unowned_state_capability_ids(
             messages, capability_ids, include_content=include_content
         )
 
