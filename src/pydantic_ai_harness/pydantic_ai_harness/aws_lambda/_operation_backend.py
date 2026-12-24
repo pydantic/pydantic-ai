@@ -162,11 +162,23 @@ async def _run_unit_step(
     except DurableOperationError as error:
         if not _KEEPS_ERROR_DATA or (failed_unit := _failed_unit_in(error)) is None:
             raise
-        try:
-            _recorded_error(error, failed_unit['type']).raise_as_operation_error(StepError)
-        except StepError as rebuilt:
-            setattr(rebuilt, FAILED_UNIT_SIDE_EFFECTS_KEY, failed_unit['side_effects'])
-            raise
+        failed = error
+    # Rebuilt outside the `except`, so the SDK's error for the `_FailedUnitError` isn't left on it as `__context__`.
+    raise _rebuilt_step_error(failed, failed_unit)
+
+
+def _rebuilt_step_error(error: DurableOperationError, failed_unit: _FailedUnit) -> Exception:
+    """The `StepError` the SDK would have raised for the original error, carrying what its step enqueued and emitted.
+
+    The SDK checkpoints no stack trace for an error it didn't raise itself, the original's or the `_FailedUnitError`'s,
+    so the rebuilt error has the same, empty, one.
+    """
+    try:
+        _recorded_error(error, failed_unit['type']).raise_as_operation_error(StepError)
+    except StepError as rebuilt:
+        setattr(rebuilt, FAILED_UNIT_SIDE_EFFECTS_KEY, failed_unit['side_effects'])
+        return rebuilt
+    raise AssertionError('`raise_as_operation_error` always raises.')  # pragma: no cover
 
 
 _FAILED_UNIT_DATA_LIMIT = 32 * 1024

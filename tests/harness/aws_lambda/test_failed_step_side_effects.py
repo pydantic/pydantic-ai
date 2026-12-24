@@ -151,6 +151,9 @@ class TestFailedStepSideEffects:
             # What the SDK raises for a step that failed with the `RuntimeError` itself.
             assert isinstance(error, StepError)
             assert (error.error_type, error.message, error.data) == ('RuntimeError', 'flaky', None)
+            # As the SDK checkpoints for the original error: no trace, so no frame names the harness class.
+            assert error.stack_trace is None
+            assert error.__context__ is None or error.__context__ is error.__cause__
             cause = error.__cause__
             assert isinstance(cause, DurableOperationError)
             assert (cause.error_type, cause.data) == ('RuntimeError', None)
