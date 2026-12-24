@@ -715,11 +715,16 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 _utils.raise_if_cancelling()
                 return result
 
-            async with self._deliver_settled_events_on_failure(events_handler):
-                if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
-                    result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
-                else:
-                    result = await lifecycle(node)
+            pending_redirect = self._queue.peek_redirect_request()
+            try:
+                async with self._deliver_settled_events_on_failure(events_handler):
+                    if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
+                        result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
+                    else:
+                        result = await lifecycle(node)
+            finally:
+                if pending_redirect is not None:
+                    self._queue.clear_redirect_request(pending_redirect)
             # After every capability hook, `wrap_node_run` included, so a message a hook enqueued while
             # the run was ending still gets its turn instead of being lost. In-flight work the run waits for
             # before it ends queues its results first.

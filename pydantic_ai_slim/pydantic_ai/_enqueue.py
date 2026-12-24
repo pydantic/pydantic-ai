@@ -505,6 +505,9 @@ class PendingMessageQueue(list[PendingMessage]):
         # The `(run step, call position)` of content a durable run queued for a tool call, by `enqueue_id`.
         self._call_order: dict[str, tuple[int, int]] = {}
         self._delivered_requests: list[ModelRequest] = []
+        # The final request `_redirect_with` committed ahead of `ModelRequestNode._prepare_request`, so a node hook
+        # that replaces the redirect request swaps it in history instead of leaving the original behind.
+        self._pending_redirect_request: ModelRequest | None = None
         # The parts of the unanswered requests the run's history ended in when it started, which no copy of an
         # enqueued message has matched yet (`skip_already_held`). `None` until the first drain reads them. Pickled with
         # the queue, so a run resumed at a step boundary doesn't match a copy again that one matched before it.
@@ -780,6 +783,28 @@ class PendingMessageQueue(list[PendingMessage]):
         with self._lock:
             delivered, self._delivered_requests = self._delivered_requests, []
         return delivered
+
+    def note_redirect_request(self, request: ModelRequest) -> None:
+        """Remember the final redirect request already committed to history ahead of `ModelRequestNode`."""
+        with self._lock:
+            self._pending_redirect_request = request
+
+    def peek_redirect_request(self) -> ModelRequest | None:
+        """Return the committed redirect request, if one is waiting for `ModelRequestNode._prepare_request`."""
+        with self._lock:
+            return self._pending_redirect_request
+
+    def take_redirect_request(self) -> ModelRequest | None:
+        """Return and forget the committed redirect request, if one is waiting."""
+        with self._lock:
+            request, self._pending_redirect_request = self._pending_redirect_request, None
+        return request
+
+    def clear_redirect_request(self, request: ModelRequest) -> None:
+        """Forget `request` as the pending redirect request if it is still the recorded one."""
+        with self._lock:
+            if self._pending_redirect_request is request:
+                self._pending_redirect_request = None
 
     def _pop_priority(self, priority: PendingMessagePriority) -> list[PendingMessage]:
         selected = [pending for pending in self if pending.priority == priority]

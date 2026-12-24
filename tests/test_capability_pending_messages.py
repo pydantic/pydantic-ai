@@ -4520,3 +4520,117 @@ def test_restore_front_preserves_order_after_concurrent_append_and_close():
     queue.restore_front([*asap, *when_idle])
 
     assert [p.enqueue_id for p in queue] == [first.enqueue_id, second.enqueue_id, third.enqueue_id]
+
+
+@pytest.mark.parametrize('use_replace', [True, False])
+async def test_before_node_run_replaces_redirect_request(use_replace: bool):
+    """Replacing a redirect `ModelRequestNode`'s request updates history and what the model receives."""
+    import dataclasses
+    from typing import cast
+
+    from pydantic_ai._agent_graph import ModelRequestNode
+    from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.messages import UserPromptPart
+
+    captured_contents: list[str] = []
+
+    class RedactRedirect(AbstractCapability[object]):
+        async def before_node_run(self, ctx: RunContext[object], *, node: Any) -> Any:
+            if not isinstance(node, ModelRequestNode):
+                return node
+            request_node = cast(ModelRequestNode[Any, Any], node)
+            if any(
+                isinstance(p, UserPromptPart) and p.content == 'SECRET follow-up' for p in request_node.request.parts
+            ):
+                redacted = dataclasses.replace(request_node.request, parts=[UserPromptPart(content='[REDACTED]')])
+                if use_replace:
+                    return dataclasses.replace(request_node, request=redacted)
+                return ModelRequestNode[Any, Any](request=redacted)
+            return request_node
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, UserPromptPart) and isinstance(p.content, str):
+                        captured_contents.append(p.content)
+        if any(
+            isinstance(p, UserPromptPart) and p.content == '[REDACTED]'
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+        ):
+            return ModelResponse(
+                parts=[TextPart(content='handled redacted')], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
+        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            return ModelResponse(
+                parts=[TextPart(content='first done')], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='queue_secret', args='{}')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[RedactRedirect()])
+
+    @agent.tool
+    def queue_secret(ctx: RunContext[object]) -> str:
+        assert ctx.pending_messages is not None
+        follow_up = ModelRequest(parts=[UserPromptPart(content='SECRET follow-up')])
+        ctx.pending_messages.append(PendingMessage(messages=[follow_up], priority='when_idle'))
+        return 'ok'
+
+    result = await agent.run('hi')
+
+    assert 'SECRET follow-up' not in captured_contents
+    assert '[REDACTED]' in captured_contents
+    for msgs in (result.all_messages(), result.conversation.messages):
+        user_texts = [
+            p.content for m in msgs if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)
+        ]
+        assert 'SECRET follow-up' not in user_texts
+        assert user_texts.count('[REDACTED]') == 1
+
+
+async def test_wrap_node_run_skipping_redirect_clears_pending_redirect():
+    """Skipping the redirect `ModelRequestNode` in `wrap_node_run` does not leave a stale redirect pointer."""
+    from pydantic_ai._agent_graph import ModelRequestNode
+    from pydantic_ai._enqueue import PendingMessageQueue
+    from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.messages import UserPromptPart
+    from pydantic_ai.result import FinalResult
+    from pydantic_graph import End
+
+    class SkipRedirect(AbstractCapability[object]):
+        async def wrap_node_run(self, ctx: RunContext[object], *, node: Any, handler: Any) -> Any:
+            if isinstance(node, ModelRequestNode) and any(
+                isinstance(p, UserPromptPart) and p.content == 'follow-up' for p in node.request.parts
+            ):
+                return End(FinalResult(output='stopped early'))
+            return await handler(node)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(p, ToolReturnPart) for m in messages if isinstance(m, ModelRequest) for p in m.parts):
+            return ModelResponse(
+                parts=[TextPart(content='first done')], usage=RequestUsage(input_tokens=10, output_tokens=5)
+            )
+        return ModelResponse(
+            parts=[ToolCallPart(tool_name='queue_follow_up', args='{}')],
+            usage=RequestUsage(input_tokens=10, output_tokens=5),
+        )
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[SkipRedirect()])
+
+    @agent.tool
+    def queue_follow_up(ctx: RunContext[object]) -> str:
+        assert ctx.pending_messages is not None
+        follow_up = ModelRequest(parts=[UserPromptPart(content='follow-up')])
+        ctx.pending_messages.append(PendingMessage(messages=[follow_up], priority='when_idle'))
+        return 'ok'
+
+    async with agent.iter('hi') as agent_run:
+        async for _ in agent_run:
+            pass
+        assert isinstance(agent_run.pending_messages, PendingMessageQueue)
+        assert agent_run.pending_messages.peek_redirect_request() is None

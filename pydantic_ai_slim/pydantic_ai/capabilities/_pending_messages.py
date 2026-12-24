@@ -288,4 +288,6 @@ def _redirect_with(
         ctx._emit_event(  # pyright: ignore[reportPrivateUsage]
             EnqueuedMessagesEvent(enqueue_id=pending.enqueue_id, messages=tuple(pending_messages))
         )
-    return ModelRequestNode(request=final, _in_history=True)
+    if queue is not None:
+        queue.note_redirect_request(final)
+    return ModelRequestNode(request=final)

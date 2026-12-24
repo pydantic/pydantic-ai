@@ -4245,9 +4245,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
 
     _: dataclasses.KW_ONLY
 
-    _in_history: bool = False
-    """Whether `request` has already been appended to `state.message_history` and `appended_messages`."""
-
     _resume_suspended: _messages.ModelResponse | None = None
     """A suspended `ModelResponse` from a prior run to resume, when the run's `message_history`
     ends in a provider-paused turn (Anthropic `pause_turn`, OpenAI background mode). Set by
@@ -5524,10 +5521,23 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # before `before_model_request` sees it.
         fill_run_metadata(self.request, run_id=ctx.state.run_id, conversation_id=ctx.state.conversation_id)
         # A run resuming without a new prompt sends the request it was given again.
-        if not self._in_history:
+        pending_queue = ctx.state.pending_messages
+        committed_redirect = (
+            pending_queue.take_redirect_request() if isinstance(pending_queue, _enqueue.PendingMessageQueue) else None
+        )
+        if committed_redirect is None:
             ctx.state.appended_messages.append(
                 ctx.state.message_history, self.request, given=self.is_resuming_without_prompt
             )
+        elif self.request is not committed_redirect:
+            history = ctx.state.message_history
+            index = next((i for i in range(len(history) - 1, -1, -1) if history[i] is committed_redirect), None)
+            if index is not None:
+                history[index] = self.request
+                ctx.state.appended_messages.replace(committed_redirect, self.request)
+            else:
+                ctx.state.appended_messages.replace(committed_redirect, None)
+                ctx.state.appended_messages.append(history, self.request, given=self.is_resuming_without_prompt)
         self._capability_load_records = _deliver_capability_loads(ctx, self.request)
         self._capability_load_records = _keep_loaded_state_across_response_compaction(
             ctx, self.request, self._capability_load_records
