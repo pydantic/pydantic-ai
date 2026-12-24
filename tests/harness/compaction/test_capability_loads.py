@@ -11,7 +11,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._capability_loads import keep_capability_loads
-from pydantic_ai.capabilities import AbstractCapability, DynamicCapability
+from pydantic_ai.capabilities import AbstractCapability, Capability, DynamicCapability
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -29,8 +29,9 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    sanitize_messages,
 )
-from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, Model
+from pydantic_ai.models import TOOL_REMOVAL_ANNOUNCEMENT, Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.compaction import (
@@ -321,6 +322,55 @@ CODE_LOAD_SHAPES = snapshot(
 )
 
 
+def ops_status() -> str:
+    """Report the status of the operations queue."""
+    return 'All clear.'  # pragma: no cover
+
+
+def refund_status(order_id: str) -> str:
+    """Look up the refund status for an order."""
+    return f'{order_id}: refunded'  # pragma: no cover
+
+
+def _host_only_ops() -> Capability[None]:
+    """A deferred capability only application code can load."""
+    return Capability[None](id='ops', tools=[ops_status], defer_loading=True, model_loadable=False)
+
+
+def _refunds() -> Capability[None]:
+    """A deferred capability the model can load."""
+    return Capability[None](id='refunds', tools=[refund_status], defer_loading=True)
+
+
+@dataclass
+class _RecordLoaded(AbstractCapability[None]):
+    loaded: list[set[str]] = field(default_factory=lambda: [])
+    """`ctx.loaded_capability_ids` on each request."""
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.loaded.append(set(ctx.loaded_capability_ids))
+        return request_context
+
+
+@dataclass
+class _Answer:
+    """Answers at once, recording the tools and messages of each request."""
+
+    tools: list[list[str]] = field(default_factory=list[list[str]])
+    requests: list[list[ModelMessage]] = field(default_factory=list[list[ModelMessage]])
+
+    def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.tools.append(sorted(tool.name for tool in info.function_tools))
+        self.requests.append(messages)
+        return ModelResponse(parts=[TextPart('Done.')])
+
+
+def _consecutive_requests(messages: list[ModelMessage]) -> bool:
+    return any(isinstance(a, ModelRequest) and isinstance(b, ModelRequest) for a, b in zip(messages, messages[1:]))
+
+
 class TestCapabilityLoadsAcrossCompaction:
     @pytest.mark.parametrize(('name', 'make'), STRATEGIES)
     async def test_a_loaded_capability_stays_loaded(
@@ -570,6 +620,89 @@ class TestCapabilityLoadsAcrossCompaction:
         assert later_turn.tools[0] == [*offered, *(['open_weather'] if from_code else [])]
         # Its instructions are stated once on the first request, or not at all.
         assert _user_texts(later_turn.requests[0]).count(STATED_INSTRUCTIONS) == (1 if loaded else 0)
+
+    @pytest.mark.parametrize('from_client', [True, False], ids=['client-history', 'server-history'])
+    async def test_compact_now_keeps_a_clients_load_from_counting_as_one_from_code(self, from_client: bool) -> None:
+        """A client's load `compact_now` records again is still a client's load.
+
+        Recorded again as a load from code, a client's load would load a capability only application code can load.
+        """
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi.')]),
+            ModelRequest(
+                parts=[
+                    UserPromptPart('Open ops.'),
+                    CapabilityLoadDeltaPart(loaded=['ops']),
+                    ToolAvailabilityDeltaPart(tools_added=['ops_status']),
+                    CapabilityLoadDeltaPart(loaded=['refunds']),
+                ]
+            ),
+            ModelResponse(parts=[TextPart('Opened.')]),
+            ModelRequest(parts=[UserPromptPart('Next')]),
+        ]
+        history = sanitize_messages(messages) if from_client else messages
+        compacted = await compact_now(
+            SummarizingCompaction[None](keep_messages=1), history, model=FunctionModel(_summarize)
+        )
+        assert [delta.loaded for delta in _load_deltas(compacted)] == [['ops'], ['refunds']]
+
+        recorder = _RecordLoaded()
+        later_turn = _Answer()
+        agent = Agent(
+            FunctionModel(later_turn), deps_type=type(None), capabilities=[_refunds(), _host_only_ops(), recorder]
+        )
+        await agent.run(message_history=compacted)
+
+        assert recorder.loaded == [{'refunds'} if from_client else {'ops', 'refunds'}]
+        assert ('ops_status' in later_turn.tools[0]) is not from_client
+
+    async def test_compact_now_keeps_a_load_from_code_apart_from_a_clients_load(self) -> None:
+        """`compact_now` records a load from code and a client's load in requests of their own, which runs keep apart.
+
+        Merged into the request marked as the client's, the load from code would read as the client's, which a run drops
+        for a capability only application code can load.
+        """
+        trusted: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi.')]),
+            ModelRequest(
+                parts=[
+                    UserPromptPart('Open ops.'),
+                    CapabilityLoadDeltaPart(loaded=['ops']),
+                    ToolAvailabilityDeltaPart(tools_added=['ops_status']),
+                ]
+            ),
+            ModelResponse(parts=[TextPart('Opened.')]),
+        ]
+        client = sanitize_messages(
+            [
+                ModelRequest(parts=[UserPromptPart('Refunds.'), CapabilityLoadDeltaPart(loaded=['refunds'])]),
+                ModelResponse(parts=[TextPart('Ok.')]),
+                ModelRequest(parts=[UserPromptPart('Next')]),
+            ]
+        )
+        compacted = await compact_now(
+            SummarizingCompaction[None](keep_messages=1), [*trusted, *client], model=FunctionModel(_summarize)
+        )
+        assert [(delta.loaded, message.metadata) for message in compacted for delta in _load_deltas([message])] == [
+            (['ops'], None),
+            (['refunds'], {'__pydantic_ai__': {'unstated_loads': True}}),
+        ]
+
+        # The next run cleans the history as each run does at its start, and the one after it reads what that kept.
+        second = _Answer()
+        result = await Agent(
+            FunctionModel(second), deps_type=type(None), capabilities=[_refunds(), _host_only_ops()]
+        ).run('Again', message_history=compacted)
+        recorder = _RecordLoaded()
+        third = _Answer()
+        await Agent(
+            FunctionModel(third), deps_type=type(None), capabilities=[_refunds(), _host_only_ops(), recorder]
+        ).run('Third', message_history=result.all_messages())
+
+        assert recorder.loaded == [{'ops', 'refunds'}]
+        assert not any(_consecutive_requests(messages) for messages in [*second.requests, *third.requests])
 
     @pytest.mark.parametrize('compact', [False, True], ids=['uncompacted', 'compact-now'])
     async def test_compact_now_keeps_a_models_reveal_counted_as_given(self, compact: bool) -> None:
