@@ -3,7 +3,7 @@
 from __future__ import annotations as _annotations
 
 import warnings
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from anthropic import Omit, omit as OMIT
 from anthropic.types.beta import BetaThinkingBlockBindingParam, BetaThinkingConfigParam
@@ -13,9 +13,6 @@ from ...messages import ModelMessage, ModelRequest, ModelResponse
 from ...profiles import ModelProfile
 from ...profiles.anthropic import AnthropicModelProfile
 from ._errors import reported_error_body
-
-if TYPE_CHECKING:
-    from .. import StreamedResponse
 
 ANTHROPIC_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
 
@@ -27,9 +24,6 @@ _STALE_THINKING_BLOCK_MARKER = 'The block is bound to a different conversation'
 
 
 _PYDANTIC_AI_METADATA_KEY = '__pydantic_ai__'
-
-
-_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY = 'anthropic_dropped_stale_thinking_blocks'
 
 
 _ANTHROPIC_COUNT_TOKENS_DROP_STALE_THINKING_BLOCKS_METADATA_KEY = 'anthropic_count_tokens_drop_stale_thinking_blocks'
@@ -106,28 +100,6 @@ def drop_stale_thinking_blocks(thinking: dict[str, object] | Omit) -> dict[str, 
     return {'type': 'adaptive', **configured, 'block_binding': _ANTHROPIC_DROP_STALE_THINKING_BLOCKS}
 
 
-def _dropped_stale_thinking_block_reported(transformations: object) -> bool:
-    return isinstance(transformations, list) and any(
-        _utils.is_str_dict(transformation)
-        and transformation.get('type') == 'thinking_dropped'
-        and transformation.get('reason') == 'prefix_binding_mismatch'
-        for transformation in cast(list[object], transformations)
-    )
-
-
-def _response_dropped_stale_thinking_blocks(response: ModelResponse) -> bool:
-    # Read both signals: the reserved mark Pydantic AI set, and the `provider_details` report that
-    # `sanitize_messages` keeps on client-held history. A forged report makes Anthropic drop blocks
-    # whose prefix changed, even on an older account that would have replayed them.
-    namespace = (response.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
-    return (
-        _utils.is_str_dict(namespace) and namespace.get(_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY) is True
-    ) or bool(
-        response.provider_details
-        and _dropped_stale_thinking_block_reported(response.provider_details.get('input_transformations'))
-    )
-
-
 def history_dropped_stale_thinking_blocks(
     messages: list[ModelMessage],
     *,
@@ -143,24 +115,17 @@ def history_dropped_stale_thinking_blocks(
                 and namespace.get(_ANTHROPIC_COUNT_TOKENS_DROP_STALE_THINKING_BLOCKS_METADATA_KEY) is True
             ):
                 return True
-        if message is compaction_boundary or not isinstance(message, ModelResponse):
+        if message is compaction_boundary or not isinstance(message, ModelResponse) or not message.provider_details:
             continue
-        if _response_dropped_stale_thinking_blocks(message):
+        transformations: object = message.provider_details.get('input_transformations')
+        if isinstance(transformations, list) and any(
+            _utils.is_str_dict(transformation)
+            and transformation.get('type') == 'thinking_dropped'
+            and transformation.get('reason') == 'prefix_binding_mismatch'
+            for transformation in cast(list[object], transformations)
+        ):
             return True
     return False
-
-
-def mark_dropped_stale_thinking_blocks(response: ModelResponse | StreamedResponse) -> None:
-    """Record in the response's reserved metadata that Anthropic dropped a stale thinking block from its request.
-
-    Later requests of the conversation read this mark and the `input_transformations` reported in
-    `provider_details`; sanitization strips the mark but keeps the report, so a history that went
-    through `sanitize_messages` keeps sending the drop through the report.
-    """
-    if _dropped_stale_thinking_block_reported((response.provider_details or {}).get('input_transformations')):
-        metadata = response.metadata or {}
-        metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_ANTHROPIC_DROPPED_STALE_THINKING_BLOCKS_METADATA_KEY] = True
-        response.metadata = metadata
 
 
 def mark_history_to_drop_stale_thinking_blocks_for_count_tokens(messages: list[ModelMessage]) -> None:

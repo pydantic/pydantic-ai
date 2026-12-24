@@ -126,7 +126,6 @@ def recovered_thinking_history() -> list[ModelMessage]:
                     {'path': 'messages.1.content.0', 'reason': 'prefix_binding_mismatch', 'type': 'thinking_dropped'}
                 ]
             },
-            metadata={'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}},
         ),
         ModelRequest.user_text_prompt('Third turn'),
     ]
@@ -173,19 +172,18 @@ async def test_anthropic_inference_recovery_survives_serialized_agent_history(al
 async def test_anthropic_sanitized_client_history_keeps_sending_the_drop(
     allow_model_requests: None,
 ):
-    """`sanitize_messages` strips the reserved mark but keeps `provider_details`, and later requests read that report back.
+    """`sanitize_messages` keeps `provider_details`, and later requests read that report back.
 
     So history the application sanitizes itself keeps sending `drop_block` with no later rejected
-    request, even though the mark that only Pydantic AI could set is gone.
+    request.
     """
     mock_client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
     )
     history = recovered_thinking_history()
     response = message(history, ModelResponse, index=1)
-    response.metadata = {'client_key': 'kept', '__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
-    with pytest.warns(UserWarning, match='Framework-reserved'):
-        sanitized = sanitize_messages(history)
+    response.metadata = {'client_key': 'kept'}
+    sanitized = sanitize_messages(history)
     sanitized_response = message(sanitized, ModelResponse, index=1)
     assert sanitized_response.metadata == {'client_key': 'kept'}
     assert sanitized_response.provider_details == snapshot(
@@ -206,38 +204,16 @@ async def test_anthropic_sanitized_client_history_keeps_sending_the_drop(
     assert _THINKING_BINDING_BETA in sent_betas(mock_client)
 
 
-async def test_anthropic_trusted_mark_sends_the_drop_when_provider_details_is_malformed(
+async def test_anthropic_malformed_input_transformations_sends_no_drop(
     allow_model_requests: None,
 ):
-    """The reserved mark alone sends the drop when `provider_details` carries no usable report."""
+    """A malformed `input_transformations` value is ignored: the run succeeds and no drop is sent."""
     mock_client = MockAnthropic.create_mock(
         completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
     )
     history = recovered_thinking_history()
     response = message(history, ModelResponse, index=1)
     response.provider_details = {'input_transformations': 1}
-    model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
-
-    await Agent(model).run('Fourth turn', message_history=history)
-
-    request = get_mock_chat_completion_kwargs(mock_client)[0]
-    assert request['extra_body'] == snapshot(
-        {'thinking': {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}}}
-    )
-    assert _THINKING_BINDING_BETA in sent_betas(mock_client)
-
-
-async def test_anthropic_malformed_input_transformations_without_a_mark_sends_no_drop(
-    allow_model_requests: None,
-):
-    """A malformed `input_transformations` value with no mark is ignored: the run succeeds and no drop is sent."""
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='4', type='text')], usage=BetaUsage(input_tokens=10, output_tokens=1))
-    )
-    history = recovered_thinking_history()
-    response = message(history, ModelResponse, index=1)
-    response.provider_details = {'input_transformations': 1}
-    response.metadata = None
     model = AnthropicModel('claude-fable-5-1', provider=AnthropicProvider(anthropic_client=mock_client))
 
     await Agent(model).run('Fourth turn', message_history=history)
@@ -711,7 +687,6 @@ async def test_anthropic_recovery_before_compaction_does_not_affect_the_new_wind
                         }
                     ]
                 },
-                metadata={'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}},
             ),
             ModelRequest.user_text_prompt('After compaction'),
         ]
@@ -1166,7 +1141,6 @@ async def test_anthropic_records_dropped_thinking_blocks(allow_model_requests: N
             ],
         }
     )
-    assert response.metadata == {'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
 
 
 async def test_anthropic_records_dropped_thinking_blocks_streamed(allow_model_requests: None):
@@ -1189,7 +1163,6 @@ async def test_anthropic_records_dropped_thinking_blocks_streamed(allow_model_re
             ],
         }
     )
-    assert response.metadata == {'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
 
 
 async def test_anthropic_dropped_thinking_blocks_from_message_delta_replace_message_start(
@@ -1250,10 +1223,10 @@ async def test_anthropic_dropped_thinking_blocks_from_message_delta_are_not_dupl
     )
 
 
-async def test_anthropic_dropped_thinking_blocks_from_message_delta_mark_the_response_for_later_turns(
+async def test_anthropic_dropped_thinking_blocks_from_message_delta_carry_to_later_turns(
     allow_model_requests: None,
 ):
-    """A drop reported only on `message_delta` sets the mark, and the next request from that history still sends the drop."""
+    """A drop reported only on `message_delta` is recorded in `provider_details`, and the next request from that history still sends the drop."""
     mock_client = MockAnthropic.create_stream_mock(
         [
             dropped_thinking_stream(delta_transformations=[dropped_thinking_transformation()]),
@@ -1268,7 +1241,6 @@ async def test_anthropic_dropped_thinking_blocks_from_message_delta_mark_the_res
 
     history = result.all_messages()
     response = message(history, ModelResponse, index=-1)
-    assert response.metadata == {'__pydantic_ai__': {'anthropic_dropped_stale_thinking_blocks': True}}
     assert response.provider_details == snapshot(
         {
             'finish_reason': 'end_turn',
