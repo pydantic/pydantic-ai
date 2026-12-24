@@ -2,28 +2,16 @@ from __future__ import annotations
 
 import copy
 import inspect
-import types
 import warnings
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Generic,
-    ParamSpec,
-    Self,
-    TypeVar,
-    Union,
-    cast,
-    get_args,
-    get_origin,
-    get_type_hints,
-)
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Self, TypeVar, cast, get_args, get_origin, get_type_hints
 from weakref import WeakKeyDictionary
 
-from typing_extensions import TypeAliasType
+from typing_inspection import typing_objects
+from typing_inspection.introspection import is_union_origin
 
 from pydantic_ai._enqueue import RecordedSideEffects
 from pydantic_ai._function_schema import (
@@ -34,7 +22,7 @@ from pydantic_ai._function_schema import (
     validate_schema_signature,
 )
 from pydantic_ai._run_context import get_current_run_context
-from pydantic_ai._utils import is_call_ctx
+from pydantic_ai._utils import is_call_ctx, unwrap_annotated
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
 from pydantic_ai.capabilities.wrapper import WrapperCapability
@@ -760,17 +748,48 @@ def _marked_methods(
     return handlers
 
 
-def _accepts_model_request_context_return(annotation: object) -> bool:
-    """Whether a declared return annotation admits the `ModelRequestContext` the operation returns."""
-    if annotation is Any or annotation is object or annotation is ModelRequestContext:
+def _accepts_model_request_context_return(annotation: object, seen_aliases: set[int] | None = None) -> bool:
+    """Whether a declared return annotation admits the `ModelRequestContext` the operation returns.
+
+    An alias that cannot be resolved to concrete types (a string value, an unresolvable name, a cycle, or a type
+    parameter) admits it: only a return type that provably excludes the context is rejected.
+    """
+    annotation = unwrap_annotated(annotation)
+    if (
+        annotation is Any
+        or annotation is object
+        or annotation is ModelRequestContext
+        or isinstance(annotation, TypeVar)
+    ):
         return True
-    if isinstance(annotation, TypeAliasType):
-        return _accepts_model_request_context_return(annotation.__value__)
-    if hasattr(annotation, '__metadata__'):
-        return _accepts_model_request_context_return(get_args(annotation)[0])
-    if get_origin(annotation) is Union or isinstance(annotation, types.UnionType):
-        return any(_accepts_model_request_context_return(arg) for arg in get_args(annotation))
+    seen: set[int] = seen_aliases if seen_aliases is not None else set()
+    alias = get_origin(annotation) or annotation
+    if typing_objects.is_typealiastype(alias):
+        value = _alias_value(alias, seen)
+        return value is None or _accepts_model_request_context_return(value, seen)
+    if is_union_origin(get_origin(annotation)):
+        return any(_accepts_model_request_context_return(arg, seen) for arg in get_args(annotation))
     return False
+
+
+def _alias_value(alias: Any, seen_aliases: set[int]) -> object | None:
+    """The value of a type alias, or `None` when it cannot be resolved to concrete types."""
+    if id(alias) in seen_aliases:
+        return None
+    seen_aliases.add(id(alias))
+    try:
+        value = alias.__value__
+    except Exception:
+        return None
+    if isinstance(value, str) or _contains_type_var(value):
+        return None
+    return value
+
+
+def _contains_type_var(annotation: object) -> bool:
+    if isinstance(annotation, TypeVar):
+        return True
+    return any(_contains_type_var(arg) for arg in get_args(annotation))
 
 
 def _declaration(
@@ -809,9 +828,11 @@ def _declaration(
         and not _accepts_model_request_context_return(declared_return)
     ):
         raise UserError(
-            f'Durable operation {operation_name!r} takes a `ModelRequestContext`, so returning {declared_return!r} is '
-            'not supported: durable dispatch projects the context down to its serializable fields to send it across '
-            'the engine boundary, which discards any other value. Return the same `ModelRequestContext` you were given.'
+            f'Durable operation {operation_name!r} takes a `ModelRequestContext`, so it must return one, but its '
+            f'return is annotated as {declared_return!r}. Return the request context, modified in place or copied '
+            'with `dataclasses.replace()`, and annotate the return as `ModelRequestContext`. To return another '
+            'value, take the fields the operation needs, such as `messages`, instead of the whole '
+            '`ModelRequestContext`.'
         )
     returns_model_request_context = model_request_parameter is not None and (
         hook_return_hint is None or hook_return_hint is ModelRequestContext
