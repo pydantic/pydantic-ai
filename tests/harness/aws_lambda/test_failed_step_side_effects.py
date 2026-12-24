@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any
 
 import pytest
 from aws_durable_execution_sdk_python import exceptions as sdk_exceptions
@@ -53,7 +52,7 @@ class EnqueueThenRaise:
 
 
 def enqueue_then_raise(
-    make_error: Callable[[], Exception], *, message: str = _ENQUEUED, serdes: SerDes[Any] | None = None
+    make_error: Callable[[], Exception], *, message: str = _ENQUEUED, serdes: SerDes[object] | None = None
 ) -> EnqueueThenRaise:
     """An agent whose `act` tool enqueues `message` and emits an event, then raises `make_error()`.
 
@@ -167,7 +166,8 @@ class TestFailedStepSideEffects:
         ctx = FakeDurableContext(sdk_failures=True)
 
         assert run_prompts(run, ctx) == ['go']
-        assert run.events == []
+        # The step ran in the invocation, so its event went out live; only the message is dropped.
+        assert run.events == [5]
         assert run.retry_decided_on == []
         [error] = run.recovered
         assert isinstance(error, StepError)
@@ -185,7 +185,8 @@ class TestFailedStepSideEffects:
         ctx = FakeDurableContext(sdk_failures=True)
 
         assert run_prompts(run, ctx) == ['go']
-        assert run.events == []
+        # The step ran in the invocation, so its event went out live; only the message is dropped.
+        assert run.events == [5]
         [failed] = ctx.failed
         assert failed.error_object is not None
         assert (failed.error_object.type, failed.error_object.data) == ('RuntimeError', None)
@@ -233,7 +234,8 @@ class TestFailedStepSideEffects:
         ctx = FakeDurableContext(sdk_failures=True)
 
         assert run_prompts(run, ctx) == ['go']
-        assert run.events == []
+        # The step ran in the invocation, so its event went out live; only the message is dropped.
+        assert run.events == [5]
         [error] = run.recovered
         assert isinstance(error, StepError)
         assert error.error_type.endswith('._FailedUnitError')
