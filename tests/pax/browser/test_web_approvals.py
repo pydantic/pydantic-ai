@@ -175,7 +175,10 @@ async def _expect_card(page: Page, approvals: Approvals) -> Locator:
         await expect(card).to_be_visible()
     except AssertionError as error:
         started = time.monotonic()
-        note = approvals.fleet.portal.call(_server_state, approvals)
+        try:
+            note = approvals.fleet.portal.call(_server_state, approvals)
+        except Exception as diag_error:
+            note = f'server state read failed: {diag_error!r}'
         took = time.monotonic() - started
         error.add_note(f'card missed its deadline: {note}\nstate read took {took:.2f}s')
         visible = await card.is_visible()
