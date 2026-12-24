@@ -2698,7 +2698,12 @@ class TestEnvControlPropagation:
     def test_llm_pattern_constant_strips_provider_keys(self, tmp_path: Path) -> None:
         env = {name: 'secret' for name in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY')}
         env |= {'GEMINI_API_KEY': 'secret', 'GOOGLE_API_KEY': 'secret', 'GATEWAY_KEY': 'secret'}
-        env |= {'PYDANTIC_AI_GATEWAY_API_KEY': 'secret', 'PATH': '/usr/bin'}
+        env |= {
+            'PYDANTIC_AI_GATEWAY_API_KEY': 'secret',
+            'PAIG_API_KEY': 'secret',
+            'LOGFIRE_API_KEY': 'secret',
+            'PATH': '/usr/bin',
+        }
         shell = Shell(env=env, denied_env_patterns=list(LLM_API_KEY_ENV_PATTERNS))
         toolset = shell.get_toolset()
         assert isinstance(toolset, ShellToolset)
