@@ -386,7 +386,7 @@ async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) 
         # Deleted while a store still has it cached: create it again, owner-only from the start.
         directory.mkdir(mode=0o700, exist_ok=True)
         if isinstance(backend, WindowsWorkspaceBackend):
-            make_directory_private(str(directory))
+            make_directory_private(directory)
         else:
             restrict_private_dir(directory, 'Harness metadata directory', 'use it', file)
 

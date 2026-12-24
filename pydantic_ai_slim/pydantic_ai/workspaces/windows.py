@@ -98,13 +98,16 @@ _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 
 
-def make_directory_private(directory: str) -> None:
+def make_directory_private(directory: str | Path) -> None:
     """Give only its owner, SYSTEM and Administrators access to `directory` and what it holds, on Windows.
 
     Existing contents lose the access they inherited, but keep any granted on them directly.
     Raises `PermissionError` when `directory` is a symlink or junction, or belongs to another account.
     A filesystem without ACLs, such as exFAT, is left as it is.
     """
+    if not _on_windows():
+        raise NotImplementedError('`make_directory_private` only runs on Windows.')
+
     import ctypes
     from ctypes import wintypes
 
@@ -113,20 +116,27 @@ def make_directory_private(directory: str) -> None:
     advapi32 = win_dll('advapi32')
     kernel32 = win_dll('kernel32', use_last_error=True)
     kernel32.CreateFileW.restype = wintypes.HANDLE
+    get_last_error = getattr(ctypes, 'get_last_error')
+    directory = os.fspath(directory)
 
     # `READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES`, shared with everyone, `OPEN_EXISTING`,
     # `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`. One handle, so what is checked is what is changed.
     opened = kernel32.CreateFileW(directory, 0x60080, 0x7, None, 3, 0x02200000, None)
     if opened == wintypes.HANDLE(-1).value:
-        raise OSError(None, 'could not open the directory', directory, getattr(ctypes, 'get_last_error')())
+        raise OSError(None, 'could not open the directory', directory, get_last_error())
     handle = wintypes.HANDLE(opened)
     current, private = ctypes.c_void_p(), ctypes.c_void_p()
     text = wintypes.LPWSTR()
     try:
         # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
-        # elsewhere; OneDrive's folders have another. The call fails only on a filesystem without reparse points.
+        # elsewhere; OneDrive's folders have another.
         tag_info = (wintypes.DWORD * 2)()
-        kernel32.GetFileInformationByHandleEx(handle, 9, tag_info, ctypes.sizeof(tag_info))
+        if not kernel32.GetFileInformationByHandleEx(
+            handle, 9, tag_info, ctypes.sizeof(tag_info)
+        ):  # pragma: no cover - needs a filesystem that doesn't report reparse tags
+            # `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_PARAMETER`: it has no reparse points.
+            if (status := get_last_error()) not in (1, 50, 87):
+                raise OSError(None, 'could not check for a link', directory, status)
         if tag_info[0] & 0x400 and tag_info[1] & 0x20000000:
             raise PermissionError(errno.EACCES, 'is a symbolic link or junction; refusing to use it', directory)
 

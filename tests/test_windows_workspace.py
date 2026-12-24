@@ -191,6 +191,12 @@ def _junction(link: Path, target: Path) -> None:
     subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='checks the error on other platforms')
+def test_make_directory_private_only_runs_on_windows(tmp_path: Path) -> None:
+    with pytest.raises(NotImplementedError, match='only runs on Windows'):
+        make_directory_private(tmp_path)
+
+
 @windows_only
 class TestMakeDirectoryPrivate:
     @pytest.fixture
@@ -207,7 +213,7 @@ class TestMakeDirectoryPrivate:
         file.parent.mkdir()
         file.write_text('secret')
         for _ in range(2):  # The second call finds it private already.
-            make_directory_private(str(shared))
+            make_directory_private(shared)
             for path in (shared, file.parent, file):
                 acl = _icacls(path)
                 assert 'BUILTIN\\Users' not in acl and 'OWNER RIGHTS:' in acl
@@ -216,22 +222,22 @@ class TestMakeDirectoryPrivate:
     def test_a_junction_is_refused_and_one_inside_is_not_followed(self, tmp_path: Path, shared: Path) -> None:
         _junction(tmp_path / 'link', shared)
         with pytest.raises(PermissionError, match='symbolic link or junction'):
-            make_directory_private(str(tmp_path / 'link'))
+            make_directory_private(tmp_path / 'link')
         private = tmp_path / 'private'
         private.mkdir()
         _junction(private / 'link', shared)
-        make_directory_private(str(private))
+        make_directory_private(private)
         assert 'BUILTIN\\Users' in _icacls(shared)
 
     def test_a_directory_another_account_owns_is_refused(self, shared: Path) -> None:
         _icacls(shared, '/setowner', '*S-1-5-19')
         with pytest.raises(PermissionError, match='not owned by the current user'):
-            make_directory_private(str(shared))
+            make_directory_private(shared)
         assert 'BUILTIN\\Users' in _icacls(shared)
 
     def test_a_missing_directory(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError):
-            make_directory_private(str(tmp_path / 'missing'))
+            make_directory_private(tmp_path / 'missing')
 
 
 class _NoJobObjects:
