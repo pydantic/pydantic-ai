@@ -4146,7 +4146,7 @@ server, has its whole arguments cut that way instead, under a `_clamped` key. A 
 that is still too long has each argument cut as a whole, or else becomes such a call.
 OpenAI rejects any longer string, so one left in the history would fail every later turn of
 the session. If a provider rejects a call's arguments or a reply as too long anyway, Pax
-cuts them further and sends the request again instead of failing the turn.
+lowers the limit, to 16,384 characters at the least, and sends the request again.
 
 ```bash
 pax --resume                 # browse saved sessions
