@@ -23,6 +23,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._deferred_capabilities import hashed_catalog_entry_capability_id, lowered_catalog_block_id
 from pydantic_ai._run_durability import RunDurability
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
@@ -1635,11 +1636,12 @@ async def test_lowering_a_deferred_capability_between_runs_opens_a_new_window():
 
 
 @pytest.mark.moves_cache_prefix(reason=AUTHORITY_LOWERED)
-async def test_lowering_a_deferred_capability_with_a_hashed_catalog_id_opens_a_new_window_without_the_note():
+async def test_lowering_a_deferred_capability_with_a_hashed_catalog_id_opens_a_new_window_with_the_note():
     """An id that isn't a safe block id, such as an MCP server's `@scope/server`, keys its catalog block by a hash.
 
-    The window still opens without the operator's text, but the catalog statement names no capability, so it goes
-    without the note that it replaces what the capability said earlier.
+    The window opens without the operator's text, and the catalog statement, whose text names the capability its block
+    id hashes, says it replaces what the capability said earlier. The note doesn't quote an id that isn't a plain
+    identifier: it says "a capability".
     """
 
     def make_agent(model: FunctionModel) -> Agent[None, str]:
@@ -1672,7 +1674,25 @@ async def test_lowering_a_deferred_capability_with_a_hashed_catalog_id_opens_a_n
         assert 'Search the docs.' not in repr([message.parts for message in request.messages])
     texts = _sent_texts(change)
     assert '<pyai:data kind="pydantic_ai.capability_instructions">@scope/server: App-written line.</pyai:data>' in texts
-    assert not any('said earlier is replaced' in text for text in texts)
+    note = (
+        'What a capability said earlier is replaced by the accompanying '
+        '<pyai:data kind="pydantic_ai.capability_instructions">.'
+    )
+    assert f'<system>{note}</system>' in texts
+    assert texts.index(f'<system>{note}</system>') < texts.index(
+        '<pyai:data kind="pydantic_ai.capability_instructions">@scope/server: App-written line.</pyai:data>'
+    )
+
+
+def test_a_hashed_catalog_entry_names_its_capability_only_when_its_id_hashes_to_the_block():
+    """A lowered catalog entry keyed by a hash names the capability its text starts with, if that id makes the block."""
+    block_id = lowered_catalog_block_id('@scope/server')
+    assert hashed_catalog_entry_capability_id(block_id, '@scope/server: Search the docs.') == '@scope/server'
+    assert hashed_catalog_entry_capability_id(block_id, '@scope/server') == '@scope/server'
+    # Text a hook changed, or another capability's entry, doesn't hash to the block.
+    assert hashed_catalog_entry_capability_id(block_id, '@scope/other: Search the docs.') is None
+    # A block keyed by the id itself is `named_capability_id`'s.
+    assert hashed_catalog_entry_capability_id(lowered_catalog_block_id('docs'), 'docs: Search the docs.') is None
 
 
 @pytest.mark.moves_cache_prefix(reason=AUTHORITY_LOWERED)

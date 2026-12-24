@@ -13,8 +13,8 @@ import pytest
 from _pytest.mark.structures import ParameterSet
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapperCapability
+from pydantic_ai import Agent, ModelSelectionContext, RunContext
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, SelectModel, WrapperCapability
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -634,6 +634,52 @@ async def test_a_later_run_records_the_removal_of_a_tool_an_earlier_run_revealed
     assert _EXTRA_REMOVED in first_request.parts
     assert [sum(_EXTRA_NOTE in note for note in _notes(seen)) for seen in script.seen] == [1, 1]
     assert _returns(new, 'extra') == [_EXTRA_REFUSAL]
+
+
+async def test_a_run_resumed_on_merged_requests_records_the_removal_of_a_tool_an_earlier_run_revealed():
+    """Run 1's history ends in two requests, which a run resumed without a prompt merges into the one it sends.
+
+    The merged request keeps run 1's id, so the reveal in it still counts as an earlier run's (#20061). An in-process
+    `FunctionModel` test, as the rest of this module is: what's checked is the recorded history's `run_id`, which no
+    provider request carries.
+    """
+    history = await _run_that_reveals_extra()
+    assert isinstance(history[-1], ModelResponse)
+    stored = [*history[:-1], ModelRequest(parts=[UserPromptPart('more')], run_id=history[0].run_id)]
+
+    second = await _unlocking_agent(FunctionModel(Script([], skip=1)), defines_extra=False).run(
+        None, message_history=stored
+    )
+
+    merged = second.all_messages()[len(stored) - 2]
+    assert isinstance(merged, ModelRequest) and merged.run_id == history[0].run_id
+    assert _EXTRA_REMOVED in merged.parts
+
+
+async def test_the_model_selector_previews_the_resumed_merged_request_with_its_run_id():
+    """The first-step selector sees the merged request the resumed run sends, with run 1's id, as the run records it.
+
+    The selector and the run both run in process on `FunctionModel`s, as the rest of this module does: what's checked is
+    the history the run hands its selector, which no provider request carries.
+    """
+    history = await _run_that_reveals_extra()
+    stored = [*history[:-1], ModelRequest(parts=[UserPromptPart('more')], run_id=history[0].run_id)]
+    script = Script([], skip=1)
+    previews: list[list[ModelMessage]] = []
+
+    def select(ctx: ModelSelectionContext[None]) -> Model:
+        previews.append(list(ctx.messages))
+        return FunctionModel(script)
+
+    second = await _unlocking_agent(FunctionModel(script), defines_extra=False).run(
+        None, message_history=stored, capabilities=[SelectModel(select)]
+    )
+
+    previewed = previews[0][-1]
+    assert isinstance(previewed, ModelRequest) and previewed.run_id == history[0].run_id
+    merged = second.all_messages()[len(stored) - 2]
+    assert isinstance(merged, ModelRequest) and merged.run_id == history[0].run_id
+    assert _EXTRA_REMOVED in merged.parts
 
 
 async def test_continuing_after_the_recorded_removal_does_not_record_it_again():

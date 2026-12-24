@@ -169,6 +169,8 @@ A judge without an `id` is rejected with `UserError` before the first model requ
 
 Each evaluation by the built-in judge is an agent run named `trajectory_judge`, traced under the judged run's instrumentation and `include_content` setting, and not traced when the judged run isn't. A judge `agent` you pass keeps its own instrumentation. Inside a durable engine worker, such as a Temporal activity, the run's capabilities are not available, so the evaluation follows the worker's own instrumentation, recording content only if the run allowed it.
 
+A verdict that steers shows in the `gen_ai.input.messages` of the judged run's later model request spans, as a `<pyai:data kind="trajectory_judge.feedback">` frame with a note saying the judge wrote it, between the application's steering note and its scope line (a `lowered` judge sends no steering note): see [Reading a capability's trace](../capabilities/custom.md#reading-a-capabilitys-trace).
+
 `on_verdict` is called with each verdict after it is processed (after any steering has been enqueued):
 
 ```python
