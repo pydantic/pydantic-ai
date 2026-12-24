@@ -2803,9 +2803,11 @@ async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
     It waits for the replay itself to finish: the run's result reference can still hold the first run's result, so a
     test waiting on it could end before the replay started, and the replay would then run alongside the next test's
     run of this durable task and take its place as the latest state, cutting that run's stream short.
+
+    Callers call `finished_in_olap` before `aio_result()`, while the run still has its child tasks to go: opened
+    afterwards its stream ends at once, and the event log read below can still 404 in OLAP (#19684).
     """
     outputs = app.cut_short.outputs
-    await finished_in_olap(app.hatchet, workflow_run_id)
     # Every earlier execution put its output before it returned, so these are all from runs that finished.
     while not outputs.empty():
         outputs.get_nowait()
@@ -2828,6 +2830,7 @@ async def test_replay_past_cut_short_stream_rejection(app: App):
     scenario = app.cut_short
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='cut'), wait_for_result=False)
+    await finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     assert first['output'] == 'Blocked.'
@@ -2844,6 +2847,7 @@ async def test_replay_of_stream_recorded_without_its_timing(app: App, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(HatchetDurability, '_times_streamed_responses', False)
         ref = await scenario.run.aio_run(Prompt(prompt='finish'), wait_for_result=False)
+        await finished_in_olap(app.hatchet, ref.workflow_run_id)
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             first = await ref.aio_result()
     assert first == {'output': 'Leaked answer.', 'rejected': []}
