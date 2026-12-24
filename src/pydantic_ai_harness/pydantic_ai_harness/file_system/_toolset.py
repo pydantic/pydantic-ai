@@ -69,9 +69,15 @@ from pydantic_ai_harness.file_system._events import (
 )
 from pydantic_ai_harness.file_system._long_lines import MAX_LINE_CHARS, cut_around_search, cut_match_line
 from pydantic_ai_harness.file_system._matching import glob_match, glob_parts, linear_time_search, matching_lines
-from pydantic_ai_harness.file_system._ripgrep import Record, RipgrepNotFoundError, Unreadable, run_ripgrep
+from pydantic_ai_harness.file_system._ripgrep import (
+    Record,
+    RipgrepNotFoundError,
+    Unreadable,
+    ripgrep_files_over,
+    run_ripgrep,
+)
 from pydantic_ai_harness.file_system._tool_kinds import FILE_SYSTEM_TOOL_KINDS
-from pydantic_ai_harness.file_system._workspace_search import MAX_OUTPUT_BYTES, SEARCH_TIMEOUT, realpath_snippet
+from pydantic_ai_harness.file_system._workspace_search import SEARCH_TIMEOUT, realpath_snippet
 
 _P = ParamSpec('_P')
 _R = TypeVar('_R')
@@ -98,6 +104,9 @@ FILE_SYSTEM_TOOL_NAMES: tuple[str, ...] = (*DEFAULT_TOOL_NAMES, *RIPGREP_TOOL_NA
 
 _MAX_SEARCH_FILE_BYTES = 10 << 20
 """Largest file `search_files` searches; larger ones are skipped and named in a note, whichever way it searches."""
+
+_MAX_SKIPPED_LISTED = 1000
+"""Files over `_MAX_SEARCH_FILE_BYTES` an `rg` search counts; past it, its note says the list is incomplete."""
 
 _MAX_READ_FILE_BYTES = 64 << 20
 """Largest file `read_file` and `file_info` read whole.
@@ -447,12 +456,23 @@ def _search_files_filters(
     return _ripgrep_glob(command_glob, hidden_flag) if command_glob and not fnmatch_only else hidden_flag
 
 
-def _skipped_note(skipped: list[str]) -> str:
-    """The note ending a `search_files` result that skipped files too large or unreadable, naming the first ten."""
+def _skipped_note(skipped: list[str], *, incomplete: bool = False) -> str:
+    """The note ending a `search_files` result that skipped files too large or unreadable, naming the first ten.
+
+    `incomplete` marks a list that may leave out some of the files skipped.
+    """
+    if not skipped:
+        return '[files skipped (too large or unreadable) could not be listed]'
+    shown = [*skipped[:10], *(['...'] if len(skipped) > 10 or incomplete else [])]
     return (
-        f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(skipped[:10])}'
-        f'{", ..." if len(skipped) > 10 else ""}]'
+        f'[{len(skipped)} files skipped (too large or unreadable): {", ".join(shown)}'
+        f'{" (list incomplete)" if incomplete else ""}]'
     )
+
+
+def _over_search_limit(entry: FileEntry) -> bool:
+    """Whether `entry` is a file `search_files` skips for being over `_MAX_SEARCH_FILE_BYTES`."""
+    return entry.size is not None and entry.size > _MAX_SEARCH_FILE_BYTES
 
 
 def _grep_regex(pattern: str, *, ignore_case: bool, literal: bool) -> str:
@@ -1709,7 +1729,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         # That includes a named file target, whose real path `_safe_resolve` checked only for denials.
         if not await self._readable_entry(scope, file.path):
             return None
-        if file.size is not None and file.size > _MAX_SEARCH_FILE_BYTES:
+        if _over_search_limit(file):
             skipped.append(scope.relative(file.path, scope.bounds.cwd))
             return None
         try:
@@ -1743,27 +1763,16 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         # miss `src/pkg/m.py`. Such a glob is matched with `fnmatch` below instead, as without `rg`,
         # unless it uses syntax only `rg` understands.
         fnmatch_only = bool(include_glob and '/' in include_glob and not _RG_ONLY_GLOB.search(include_glob))
-        targets = [target]
         hidden_flag = _ripgrep_hidden(include_glob)
-        if (
-            include_glob
-            and fnmatch_only
-            and entry.is_dir
-            and (directories := _directories_holding(include_glob, prefix))
-        ):
-            # `rg` searches only the directories the glob's matches are in, so matches elsewhere cannot
-            # fill its output cap. They are targets, not a `--glob`, which would override ignore files.
-            targets = [d for d in directories if await self._stat(scope, scope.paths.join(cwd, d)) is not None]
-
-        # Neither `rg --max-filesize` nor the POSIX search skips a file named outright, so it is skipped here.
-        named_too_large = not entry.is_dir and entry.size is not None and entry.size > _MAX_SEARCH_FILE_BYTES
-        too_large = [Record(path=target, text='')] if named_too_large else []
+        if not entry.is_dir and _over_search_limit(entry):
+            # Neither `rg --max-filesize` nor the POSIX search skips a file named outright, so it is skipped here.
+            return await self._search_named_file_over_limit(scope, ctx, resolved, pattern, include_glob, prefix)
+        size_notes: list[str] = []
         try:
-            if named_too_large:
-                hits, capped, unreadable = [], False, []
-            elif scope.bounds.lacks_ripgrep:
+            if scope.bounds.lacks_ripgrep:
                 raise RipgrepNotFoundError
-            elif not targets:  # None of the glob's directories exists.
+            targets = await self._ripgrep_targets(scope, entry, cwd, target, include_glob, prefix, fnmatch_only)
+            if not targets:  # None of the glob's directories exists.
                 hits, capped, unreadable = [], False, []
             else:
                 hits, capped, unreadable = await run_ripgrep(
@@ -1792,11 +1801,17 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                     ),
                     prepare=prepare,
                 )
-                if entry.is_dir:
-                    filters = _search_files_filters(
-                        include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag
-                    )
-                    too_large = await self._ripgrep_too_large(scope, cwd, [*filters, '--', *targets])
+                size_notes = await self._ripgrep_too_large_notes(
+                    scope,
+                    entry,
+                    cwd,
+                    targets,
+                    include_glob=include_glob,
+                    prefix=prefix,
+                    fnmatch_only=fnmatch_only,
+                    hidden_flag=hidden_flag,
+                    include_hidden=include_hidden,
+                )
         except RipgrepNotFoundError:
             _fall_back_from_ripgrep(scope)
             hits, capped, unreadable = await run_posix_search(
@@ -1820,61 +1835,141 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 ),
                 prepare=prepare,
             )
-            too_large = [Record(path=skip.path, text='') for skip in unreadable if skip.reason == TOO_LARGE]
-            unreadable = [skip for skip in unreadable if skip.reason != TOO_LARGE]
+            unreadable, size_notes = await self._posix_too_large_notes(
+                scope, cwd, unreadable, include_glob=include_glob, prefix=prefix, include_hidden=include_hidden
+            )
         results = await self._finish_content_search(
             scope, ctx, resolved, pattern, hits, capped=capped, unit='lines or search output byte limit'
         )
-        if skipped := await self._shown_paths(
+        return self._with_unreadable(scope, cwd, [*results, *size_notes] or ['No matches found.'], unreadable)
+
+    async def _ripgrep_targets(
+        self,
+        scope: _Scope,
+        entry: FileEntry,
+        cwd: str,
+        target: str,
+        include_glob: str | None,
+        prefix: str,
+        fnmatch_only: bool,
+    ) -> list[str]:
+        """The paths `rg` searches for `search_files`, below `cwd`."""
+        if (
+            include_glob
+            and fnmatch_only
+            and entry.is_dir
+            and (directories := _directories_holding(include_glob, prefix))
+        ):
+            # `rg` searches only the directories the glob's matches are in, so matches elsewhere cannot
+            # fill its output cap. They are targets, not a `--glob`, which would override ignore files.
+            return [d for d in directories if await self._stat(scope, scope.paths.join(cwd, d)) is not None]
+        return [target]
+
+    async def _search_named_file_over_limit(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT] | None,
+        resolved: str,
+        pattern: str,
+        include_glob: str | None,
+        prefix: str,
+    ) -> str:
+        """The result of a `search_files` call naming a file over the size limit: a note that it was skipped."""
+        results = await self._finish_content_search(scope, ctx, resolved, pattern, [], capped=False, unit='lines')
+        # As in the walk, a hidden file the caller named is named in the note too.
+        notes = await self._too_large_notes(
+            scope,
+            scope.paths.dirname(resolved),
+            [Record(path=scope.paths.basename(resolved), text='')],
+            glob=include_glob,
+            prefix=prefix,
+            include_hidden=True,
+        )
+        return '\n'.join([*results, *notes]) or 'No matches found.'
+
+    async def _ripgrep_too_large_notes(
+        self,
+        scope: _Scope,
+        entry: FileEntry,
+        cwd: str,
+        targets: list[str],
+        *,
+        include_glob: str | None,
+        prefix: str,
+        fnmatch_only: bool,
+        hidden_flag: list[str],
+        include_hidden: bool,
+    ) -> list[str]:
+        """The note naming the files an `rg` search left out for being over the size limit, if it left any out."""
+        if not entry.is_dir:  # A file named outright that is over the limit is not searched at all.
+            return []
+        if scope.workspace.platform == 'windows':
+            # Without a shell, the files' sizes cannot be checked in the workspace, so the files are not named.
+            limit = f'{_MAX_SEARCH_FILE_BYTES / (1 << 20):g} MiB'
+            return [f"[files over {limit} aren't searched on this workspace and aren't named]"]
+        records, incomplete = await ripgrep_files_over(
+            scope.workspace,
+            _search_files_filters(include_glob, prefix=prefix, fnmatch_only=fnmatch_only, hidden_flag=hidden_flag),
+            targets,
+            cwd=cwd,
+            max_bytes=_MAX_SEARCH_FILE_BYTES,
+            limit=_MAX_SKIPPED_LISTED,
+        )
+        return await self._too_large_notes(
             scope,
             cwd,
-            too_large,
+            records,
+            incomplete=incomplete,
             # The same checks as a match in these files would have passed.
-            glob=include_glob if fnmatch_only or scope.bounds.lacks_ripgrep else None,
+            glob=include_glob if fnmatch_only else None,
             prefix=prefix,
-            include_hidden=include_hidden or (bool(hidden_flag) and not scope.bounds.lacks_ripgrep),
-        ):
-            results.append(_skipped_note(skipped))
-        return self._with_unreadable(scope, cwd, results or ['No matches found.'], unreadable)
+            include_hidden=include_hidden or bool(hidden_flag),
+        )
 
-    async def _shown_paths(
-        self, scope: _Scope, cwd: str, records: list[Record], *, glob: str | None, prefix: str, include_hidden: bool
+    async def _posix_too_large_notes(
+        self,
+        scope: _Scope,
+        cwd: str,
+        unreadable: list[Unreadable],
+        *,
+        include_glob: str | None,
+        prefix: str,
+        include_hidden: bool,
+    ) -> tuple[list[Unreadable], list[str]]:
+        """The paths a POSIX search could not read, and the note naming the files it skipped as over the size limit."""
+        too_large = [Record(path=skip.path, text='') for skip in unreadable if skip.reason == TOO_LARGE]
+        notes = await self._too_large_notes(
+            scope, cwd, too_large, glob=include_glob, prefix=prefix, include_hidden=include_hidden
+        )
+        return [skip for skip in unreadable if skip.reason != TOO_LARGE], notes
+
+    async def _too_large_notes(
+        self,
+        scope: _Scope,
+        cwd: str,
+        records: list[Record],
+        *,
+        incomplete: bool = False,
+        glob: str | None,
+        prefix: str,
+        include_hidden: bool,
     ) -> list[str]:
-        """The paths of `records` that `glob`, the patterns and hidden-path rules let a search show."""
-        if not records:
+        """The note naming the files of `records` that `glob`, the patterns and hidden-path rules let a search show.
+
+        A file the search may not show is left out, so the note never reveals it.
+        """
+        if not records and not incomplete:
             return []
         prepare, permitted = self._batch_authorizer(scope, cwd)
         await prepare(records)
-        return [
+        skipped = [
             path
             for record in records
             if _glob_selects(glob, prefix, record)
             and permitted(record)
             and (path := self._ripgrep_entry(scope, cwd, record, include_hidden=include_hidden)) is not None
         ]
-
-    async def _ripgrep_too_large(self, scope: _Scope, cwd: str, arguments: list[str]) -> list[Record]:
-        """The files that `rg --max-filesize` left out of a `search_files` search with `arguments` as its filters.
-
-        `rg` does not name what it skips, so what it lists with those filters is compared with what it lists
-        under the limit too. Both listings are in the same order and cut at the same output cap, and the
-        second holds a subset of the first, so it holds every file under the limit that the first one does. A file
-        over the limit past the first listing's cut is still skipped, but not named.
-        """
-        listing = ['--files', '--sort', 'path', *arguments]
-        every, _, _ = await run_ripgrep(
-            scope.workspace, listing, cwd=cwd, limit=MAX_OUTPUT_BYTES, listing=True, accept=lambda record: record
-        )
-        searched, _, _ = await run_ripgrep(
-            scope.workspace,
-            ['--max-filesize', str(_MAX_SEARCH_FILE_BYTES), *listing],
-            cwd=cwd,
-            limit=MAX_OUTPUT_BYTES,
-            listing=True,
-            accept=lambda record: record.path,
-        )
-        kept = set(searched)
-        return [record for record in every if record.path not in kept]
+        return [_skipped_note(skipped, incomplete=incomplete)] if skipped or incomplete else []
 
     async def _selected_match(
         self,

@@ -705,24 +705,69 @@ async def test_files_over_the_size_limit_are_skipped_and_named_on_every_search_p
         'walker': ReadOnlyWorkspace(Workspace(LocalWorkspaceBackend(tmp_path))),
     }
     skipped = '[{} files skipped (too large or unreadable): {}]'.format
-    for name, workspace in workspaces.items():
+    cases = [
         # A file the patterns deny is not named.
-        assert await tools.search_files('needle', workspace=workspace) == (
-            f'{ONE}small.txt:1:needle\n{skipped(3, "-dash.txt, large.txt, sub/big.py")}'
-        ), name
-        assert await tools.search_files('needle', include_glob='*.txt', workspace=workspace) == (
-            f'{ONE}small.txt:1:needle\n{skipped(2, "-dash.txt, large.txt")}'
-        ), name
-        assert await tools.search_files('needle', include_glob='sub/*.py', workspace=workspace) == (
-            skipped(1, 'sub/big.py')
-        ), name
+        ('.', None, f'{ONE}small.txt:1:needle\n{skipped(3, "-dash.txt, large.txt, sub/big.py")}'),
+        ('.', '*.txt', f'{ONE}small.txt:1:needle\n{skipped(2, "-dash.txt, large.txt")}'),
+        ('.', 'sub/*.py', skipped(1, 'sub/big.py')),
         # A file named outright is skipped and named too.
-        assert await tools.search_files('needle', path='large.txt', workspace=workspace) == (
-            skipped(1, 'large.txt')
-        ), name
-        assert await tools.search_files('needle', path='small.txt', workspace=workspace) == (
-            f'{ONE}small.txt:1:needle'
-        ), name
+        ('large.txt', None, skipped(1, 'large.txt')),
+        ('small.txt', None, f'{ONE}small.txt:1:needle'),
+    ]
+    for name, workspace in workspaces.items():
+        for path, glob, expected in cases:
+            result = await tools.search_files('needle', path=path, include_glob=glob, workspace=workspace)
+            assert result == expected, (name, path, glob)
+
+
+async def test_hidden_files_over_the_size_limit_are_named_only_when_asked_for(
+    tmp_path: Path, no_rg_path: str, no_rg_git_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hidden file over the size limit is named only where a match in it would be shown."""
+    monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 50)
+    large = 'needle\n' + 'x' * 100
+    (tmp_path / 'small.txt').write_text('needle\n')
+    (tmp_path / '.big.txt').write_text(large)
+    (tmp_path / '.cfg').mkdir()
+    (tmp_path / '.cfg' / 'inner.txt').write_text(large)
+    tools = FileSystem[None](root_dir=tmp_path).get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    workspaces = {
+        'rg': LocalWorkspaceBackend(tmp_path),
+        'posix': LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_path}),
+        'posix without git': LocalWorkspaceBackend(tmp_path, env={'PATH': no_rg_git_path}),
+    }
+    skipped = '[1 files skipped (too large or unreadable): {}]'.format
+    cases = [
+        ('.', None, f'{ONE}small.txt:1:needle'),
+        ('.', '.big.txt', skipped('.big.txt')),
+        ('.', '.cfg/*.txt', skipped('.cfg/inner.txt')),
+        ('.big.txt', None, skipped('.big.txt')),
+    ]
+    for name, workspace in workspaces.items():
+        for path, glob, expected in cases:
+            result = await tools.search_files('needle', path=path, include_glob=glob, workspace=workspace)
+            assert result == expected, (name, path, glob)
+
+
+async def test_an_incomplete_list_of_files_over_the_size_limit_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With `rg`, a list cut at its cap, or one whose size check failed, is marked incomplete."""
+    monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SEARCH_FILE_BYTES', 50)
+    monkeypatch.setattr('pydantic_ai_harness.file_system._toolset._MAX_SKIPPED_LISTED', 1)
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    for name in ('a.txt', 'b.txt'):
+        (root / name).write_text('needle\n' + 'x' * 100)
+    tools = FileSystem[None]().get_toolset()
+    assert isinstance(tools, FileSystemToolset)
+    result = await tools.search_files('needle', workspace=LocalWorkspaceBackend(root))
+    assert result == '[1 files skipped (too large or unreadable): a.txt, ... (list incomplete)]'
+    # Without `find`, the sizes cannot be checked.
+    no_find = LocalWorkspaceBackend(root, env={'PATH': tools_path(tmp_path / 'bin', exclude=frozenset({'find'}))})
+    result = await tools.search_files('needle', workspace=no_find)
+    assert result == '[files skipped (too large or unreadable) could not be listed]'
 
 
 async def test_posix_search_reads_each_too_large_record(tmp_path: Path, no_rg_path: str) -> None:
