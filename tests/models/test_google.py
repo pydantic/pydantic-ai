@@ -3679,6 +3679,8 @@ def test_map_usage():
     # Each remaining count source on its own is also a reported count: dropping any one field from the gate
     # would discard its count and mark the response unmeasured.
     for metadata, expected in [
+        (GenerateContentResponseUsageMetadata(prompt_token_count=9), RequestUsage(input_tokens=9)),
+        (GenerateContentResponseUsageMetadata(candidates_token_count=5), RequestUsage(output_tokens=5)),
         (
             GenerateContentResponseUsageMetadata(cached_content_token_count=9100),
             RequestUsage(cache_read_tokens=9100, details={'cached_content_tokens': 9100}),
