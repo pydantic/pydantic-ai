@@ -7,7 +7,7 @@ import pickle
 import threading
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -33,7 +33,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import EnqueuedMessagesEvent, SystemPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
+
+if TYPE_CHECKING:
+    from blockbuster import BlockBuster
 
 
 @dataclass
@@ -139,6 +143,11 @@ async def test_agent_run_enqueue_id_dedup_dequeue_and_validation():
 
 
 def test_pending_message_queue_pickle_preserves_seen_ids():
+    """Verify `PendingMessageQueue` pickles `_seen_enqueue_ids` across serialization boundaries.
+
+    Not a VCR test: tests internal queue pickle state directly without model calls, because no
+    public VCR fixture snapshots and restores a `PendingMessageQueue` mid-run.
+    """
     queue = PendingMessageQueue()
     p1 = PendingMessage.from_content('one', enqueue_id='id-1')
     assert p1 is not None
@@ -415,8 +424,13 @@ async def test_incoming_messages_sequential_runs_same_address_distinct_read_keys
 
 
 async def test_incoming_messages_deferred_loading_activates_and_deactivates():
-    """Loading `IncomingMessages` mid-run via `ctx.load_capability` starts reading on the next model request."""
-    source = _ScriptedSource(batches={1: [IncomingMessage(id='def-1', content='loaded-mid-run')]})
+    """Loading `IncomingMessages` mid-run starts reading on the next request, and unloading stops subsequent reads."""
+    source = _ScriptedSource(
+        batches={
+            1: [IncomingMessage(id='def-1', content='loaded-mid-run')],
+            2: [IncomingMessage(id='def-2', content='should-not-read-after-unload')],
+        }
+    )
     seen: list[list[str]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -430,6 +444,8 @@ async def test_incoming_messages_deferred_loading_activates_and_deactivates():
         seen.append(texts)
         if len(seen) == 1:
             return ModelResponse(parts=[ToolCallPart('enable_incoming', {})])
+        if len(seen) == 2:
+            return ModelResponse(parts=[ToolCallPart('disable_incoming', {})])
         return ModelResponse(parts=[TextPart('done')])
 
     deferred = IncomingMessages(source=source, id='inc')
@@ -445,10 +461,40 @@ async def test_incoming_messages_deferred_loading_activates_and_deactivates():
         assert ctx.load_capability('inc') is True
         return 'enabled'
 
+    @agent.tool
+    async def disable_incoming(ctx: RunContext[Any]) -> str:
+        assert ctx.unload_capability('inc') is True
+        return 'disabled'
+
     result = await agent.run('start')
     assert result.output == 'done'
     assert seen[0] == ['start']
     assert seen[1] == ['start', 'loaded-mid-run']
+    assert 'should-not-read-after-unload' not in seen[2]
+    # Only the single read while loaded ran; unloading prevented reads before turn 3 and at run end.
+    assert len(source.calls) == 1
+
+
+async def test_incoming_messages_stuck_duplicate_source_at_end_terminates():
+    """A source that repeatedly returns an already-delivered message at run end hits the retry cap and exits."""
+    reads = 0
+
+    class _StuckDuplicateSource:
+        async def read(
+            self, ctx: RunContext[Any], *, address: str, read_key: str, at_end: bool
+        ) -> Sequence[IncomingMessage]:
+            nonlocal reads
+            reads += 1
+            return [IncomingMessage(id='stuck-id', content='same-message')]
+
+    agent = Agent(
+        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('done')])),
+        capabilities=[IncomingMessages(source=_StuckDuplicateSource())],
+    )
+    result = await agent.run('hello')
+    assert result.output == 'done'
+    # 1 initial read (delivers 'stuck-id') + 1 initial at_end read + bounded duplicate retries before closing.
+    assert 2 < reads <= 12
 
 
 async def test_incoming_messages_skips_end_check_on_deferred_pause_and_run_stream():
@@ -508,7 +554,7 @@ async def test_incoming_messages_validation_and_unsupported_durable_engine():
     # Combine: identical copies deduplicate, conflicting copies under same id raise UserError.
     same = IncomingMessages()
     assert IncomingMessages.combine([same, same]) is same
-    with pytest.raises(UserError, match='share id'):
+    with pytest.raises(UserError, match='disagree on'):
         IncomingMessages.combine([IncomingMessages(max_per_read=1), IncomingMessages(max_per_read=2)])
 
     # No source and no durable engine -> clear UserError pointing to AgentRun.enqueue().
@@ -574,7 +620,7 @@ async def test_incoming_messages_validation_and_unsupported_durable_engine():
     await agent_deact.run('hi')
 
 
-async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbuster: Any):
+async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbuster: BlockBuster | None):
     """A concurrent thread calling `run.enqueue()` at run end either continues the run or raises `UserError`."""
     # Case 1: Thread enqueues while the end-of-run incoming collector is running -> message continues the run.
     turns: list[list[str]] = []
@@ -598,8 +644,8 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
 
                 t = threading.Thread(target=_push)
                 t.start()
-                await asyncio.to_thread(done.wait, 5)
-                t.join(timeout=5)
+                await asyncio.to_thread(done.wait, READINESS_WAIT_TIMEOUT)
+                t.join(timeout=READINESS_WAIT_TIMEOUT)
             return ()
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -632,6 +678,7 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
     if blockbuster is not None:
         blockbuster.deactivate()
     in_closer = threading.Event()
+    enqueue_entered = threading.Event()
     release_closer = threading.Event()
     close_err: list[Exception] = []
     close_returned: list[str] = []
@@ -639,13 +686,20 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
 
     def _blocking_closer(_ctx: RunContext[Any]) -> int:
         in_closer.set()
-        assert release_closer.wait(timeout=5)
+        assert release_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
         return 0
 
     class _RegisterCloser(AbstractCapability[Any]):
         async def before_run(self, ctx: RunContext[Any]) -> None:
             queue = ctx.pending_messages
             assert isinstance(queue, PendingMessageQueue)
+            orig_append = queue.append
+
+            def _tracked_append(pending: PendingMessage) -> None:
+                enqueue_entered.set()
+                orig_append(pending)
+
+            queue.append = _tracked_append
             queue.register_incoming_collector(
                 lambda _c, _at_end: asyncio.sleep(0, result=0),
                 on_close_if_empty=_blocking_closer,
@@ -653,20 +707,16 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
 
     turns.clear()
     agent2 = Agent(FunctionModel(model_fn), capabilities=[_RegisterCloser()])
-    thread_started = threading.Event()
 
     def _late_enqueue() -> None:
-        assert in_closer.wait(timeout=5)
-        thread_started.set()
+        assert in_closer.wait(timeout=READINESS_WAIT_TIMEOUT)
         try:
             close_returned.append(run_holder_2[0].enqueue('too-late', enqueue_id='late-id'))
         except Exception as exc:
             close_err.append(exc)
 
     def _releaser() -> None:
-        assert thread_started.wait(timeout=5)
-        # Brief yield so `_late_enqueue` is actively waiting on the queue lock before closer finishes.
-        threading.Event().wait(0.05)
+        assert enqueue_entered.wait(timeout=READINESS_WAIT_TIMEOUT)
         release_closer.set()
 
     t_enq = threading.Thread(target=_late_enqueue)
@@ -682,8 +732,8 @@ async def test_thread_enqueue_during_end_of_run_drain_is_never_stranded(blockbus
             assert run2.result.output == 'reply-1'
     finally:
         release_closer.set()
-        t_enq.join(timeout=5)
-        t_rel.join(timeout=5)
+        t_enq.join(timeout=READINESS_WAIT_TIMEOUT)
+        t_rel.join(timeout=READINESS_WAIT_TIMEOUT)
 
     assert close_returned == []
     assert len(close_err) == 1

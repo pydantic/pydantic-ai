@@ -14,6 +14,7 @@ from pydantic_ai.durable_exec.dbos import (
     StepConfig,
     fail_external_event,
     resolve_external_event,
+    send_to_run,
 )
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     'StepConfig',
     'fail_external_event',
     'resolve_external_event',
+    'send_to_run',
 ]

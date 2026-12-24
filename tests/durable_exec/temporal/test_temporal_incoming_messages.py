@@ -8,11 +8,13 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
 from pydantic_ai import (
     Agent,
+    AgentRunResult,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -23,8 +25,10 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import AbstractCapability, IncomingMessage, IncomingMessages
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import CapabilityPart, SystemPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 try:
     from temporalio import workflow
@@ -74,6 +78,9 @@ def _user_texts(messages: Sequence[ModelMessage]) -> list[str]:
 class _Shared:
     tool_started: asyncio.Event = field(default_factory=asyncio.Event)
     release_tool: asyncio.Event = field(default_factory=asyncio.Event)
+    sequential_gates: list[tuple[asyncio.Event, asyncio.Event]] = field(
+        default_factory=list[tuple[asyncio.Event, asyncio.Event]]
+    )
     final_started: asyncio.Event = field(default_factory=asyncio.Event)
     release_final: asyncio.Event = field(default_factory=asyncio.Event)
     post_sleep_started: asyncio.Event = field(default_factory=asyncio.Event)
@@ -81,6 +88,8 @@ class _Shared:
     source_reads: list[tuple[str, str, bool]] = field(default_factory=list[tuple[str, str, bool]])
     source_batches: dict[str, list[IncomingMessage]] = field(default_factory=dict[str, list[IncomingMessage]])
     source_queue: list[IncomingMessage] = field(default_factory=list[IncomingMessage])
+    stream_pending: list[str] = field(default_factory=list[str])
+    enqueued_parts: list[object] = field(default_factory=list[object])
 
 
 _shared: list[_Shared] = []
@@ -198,11 +207,26 @@ async def _stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncI
     yield 'streamed-done'
 
 
+class _CaptureStreamPending(AbstractCapability[None]):
+    async def after_run(self, ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        s = _state()
+        assert ctx.pending_messages is not None
+        s.stream_pending.extend(
+            part.content
+            for pending in ctx.pending_messages
+            for msg in pending.messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        )
+        return result
+
+
 _stream_agent: Agent[None, str] = Agent(
     FunctionModel(stream_function=_stream_model),
     name='temporal_incoming_stream',
     deps_type=type(None),
-    capabilities=[TemporalDurability[None](), IncomingMessages[None]()],
+    capabilities=[TemporalDurability[None](), _CaptureStreamPending(), IncomingMessages[None]()],
 )
 
 
@@ -235,6 +259,11 @@ _multi_agent: Agent[None, str] = Agent(
 @_multi_agent.tool_plain
 async def hold() -> str:
     s = _state()
+    if s.sequential_gates:
+        started, release = s.sequential_gates.pop(0)
+        started.set()
+        await release.wait()
+        return 'held'
     s.tool_started.set()
     await s.release_tool.wait()
     return 'held'
@@ -439,6 +468,12 @@ class UnloadTemporalWorkflow:
 
 
 def test_receiver_duplicate_open_and_address_checks() -> None:
+    """Verify `_IncomingReceiver` rejects duplicate run IDs / colliding addresses and doesn't poison dedup on invalid input.
+
+    Not a VCR test: exercises internal Temporal Update receiver invariants directly without model calls,
+    because public `send_to_run` validates empty text upfront and cannot inject duplicate `open()` calls
+    for the same `run_id`.
+    """
     receiver = _IncomingReceiver()
     receiver.open('r1', address='room-1')
     with pytest.raises(UserError, match='already uses identifier'):
@@ -467,7 +502,7 @@ async def test_temporal_native_mid_run_max_per_read_dedup_post_work_and_replay(s
             handle = await env.client.start_workflow(
                 NativeIncomingWorkflow.run, args=['start', 500], id=wf_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.tool_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
 
             # With max_per_read=1: send A, retry A, then send B -> both A and B MUST reach the model!
             assert await send_to_run(env.client, wf_id, 'steer-A', message_id='msg-1') == 'accepted'
@@ -476,7 +511,7 @@ async def test_temporal_native_mid_run_max_per_read_dedup_post_work_and_replay(s
 
             shared.release_tool.set()
             # While workflow is still alive in post-agent sleep, send_to_run returns 'not_running'.
-            await asyncio.wait_for(shared.post_sleep_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.post_sleep_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, wf_id, 'during-post-sleep', message_id='msg-post') == 'not_running'
 
             result = await handle.result()
@@ -515,7 +550,7 @@ async def test_temporal_native_end_of_run_arrival_and_early_send(shared: _Shared
             handle = await env.client.start_workflow(
                 EndArrivalWorkflow.run, 'start', id=wf_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.final_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.final_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, wf_id, 'just-in-time', message_id='jit-1') == 'accepted'
             shared.release_final.set()
             assert await handle.result() == 'start|just-in-time'
@@ -552,7 +587,7 @@ async def test_temporal_native_preserves_accepted_messages_on_deferred_pause_and
             pause_handle = await env.client.start_workflow(
                 DeferredPauseWorkflow.run, id=pause_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.final_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.final_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, pause_id, 'cancel-that', message_id='p1') == 'accepted'
             shared.release_final.set()
             # Accepted message is recorded in the paused history (never silently dropped).
@@ -567,17 +602,18 @@ async def test_temporal_native_preserves_accepted_messages_on_deferred_pause_and
             )
             assert await empty_pause_handle.result() == ['go']
 
-            # Stream exit also drains & closes cleanly.
+            # Stream exit also drains & closes cleanly, preserving accepted messages in `ctx.pending_messages`.
             shared.final_started.clear()
             shared.release_final.clear()
             stream_id = f'stream-{uuid.uuid4()}'
             stream_handle = await env.client.start_workflow(
                 StreamExitWorkflow.run, id=stream_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.final_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.final_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, stream_id, 'mid-stream', message_id='st1') == 'accepted'
             shared.release_final.set()
             assert await stream_handle.result() == 'streamed-done'
+            assert shared.stream_pending == ['mid-stream']
 
 
 async def test_temporal_sequential_cross_run_dedup_and_concurrent_runs(shared: _Shared) -> None:
@@ -586,17 +622,20 @@ async def test_temporal_sequential_cross_run_dedup_and_concurrent_runs(shared: _
             env.client, _multi_agent, _addr_agent, workflows=[SequentialRunsWorkflow, ConcurrentRunsWorkflow]
         ):
             # Sequential runs: retry of s1 during run2 is deduped at workflow level and does not leak into run2.
+            run1_started, run1_release = asyncio.Event(), asyncio.Event()
+            run2_started, run2_release = asyncio.Event(), asyncio.Event()
+            shared.sequential_gates = [(run1_started, run1_release), (run2_started, run2_release)]
             seq_id = f'seq-{uuid.uuid4()}'
             seq_handle = await env.client.start_workflow(
                 SequentialRunsWorkflow.run, id=seq_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.tool_started.wait(), timeout=5)
+            await asyncio.wait_for(run1_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, seq_id, 'for-run1', message_id='s1') == 'accepted'
-            shared.tool_started.clear()
-            shared.release_tool.set()
-            await asyncio.wait_for(shared.tool_started.wait(), timeout=5)
+            run1_release.set()
+            await asyncio.wait_for(run2_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, seq_id, 'retry-of-s1', message_id='s1') == 'accepted'
             assert await send_to_run(env.client, seq_id, 'for-run2', message_id='s2') == 'accepted'
+            run2_release.set()
             assert await seq_handle.result() == ['run1|for-run1', 'run2|for-run2']
 
             # Concurrent runs: omitting address fails; targeting custom address and run_id both work.
@@ -606,7 +645,7 @@ async def test_temporal_sequential_cross_run_dedup_and_concurrent_runs(shared: _
             conc_handle = await env.client.start_workflow(
                 ConcurrentRunsWorkflow.run, id=conc_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.tool_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             with pytest.raises(WorkflowUpdateFailedError):
                 await send_to_run(env.client, conc_id, 'ambiguous', message_id='c0')
             assert (
@@ -629,7 +668,7 @@ async def test_temporal_combined_native_and_source_does_not_lose_late_update(sha
             handle = await env.client.start_workflow(
                 CombinedNativeAndSourceWorkflow.run, 'start', id=wf_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.tool_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, wf_id, 'during-source-read', message_id='late-src-1') == 'accepted'
             shared.release_tool.set()
             assert await handle.result() == 'start|during-source-read'
@@ -643,11 +682,97 @@ async def test_temporal_unload_mid_run_preserves_accepted_messages(shared: _Shar
             handle = await env.client.start_workflow(
                 UnloadTemporalWorkflow.run, 'start', id=wf_id, task_queue='incoming-tq'
             )
-            await asyncio.wait_for(shared.tool_started.wait(), timeout=5)
+            await asyncio.wait_for(shared.tool_started.wait(), timeout=READINESS_WAIT_TIMEOUT)
             assert await send_to_run(env.client, wf_id, 'before-unload', message_id='u1') == 'accepted'
             shared.release_tool.set()
             result = await handle.result()
             assert 'before-unload' in result.split('|')
+
+
+class _SideEnqueueSource:
+    async def read(
+        self, ctx: RunContext[None], *, address: str, read_key: str, at_end: bool
+    ) -> Sequence[IncomingMessage]:
+        if not at_end:
+            ctx.enqueue(SystemPromptPart('side-channel-prompt'), enqueue_id='side-1')
+        return ()
+
+
+async def _capture_parts_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    s = _state()
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            s.enqueued_parts.extend(msg.parts)
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+_side_operator_agent: Agent[None, str] = Agent(
+    FunctionModel(_capture_parts_model),
+    name='temporal_side_operator',
+    deps_type=type(None),
+    capabilities=[TemporalDurability[None](), IncomingMessages[None](source=_SideEnqueueSource())],
+)
+
+_side_lowered_agent: Agent[None, str] = Agent(
+    FunctionModel(_capture_parts_model),
+    name='temporal_side_lowered',
+    deps_type=type(None),
+    capabilities=[
+        TemporalDurability[None](),
+        IncomingMessages[None](source=_SideEnqueueSource()).with_authority('none'),
+    ],
+)
+
+
+@workflow.defn
+class SideEnqueueOperatorWorkflow:
+    @workflow.run
+    async def run(self) -> list[tuple[str, str | None]]:
+        res = await _side_operator_agent.run('go')
+        return [
+            (part.part_kind, part.source.authority if isinstance(part, CapabilityPart) else None)
+            for msg in res.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        ]
+
+
+@workflow.defn
+class SideEnqueueLoweredWorkflow:
+    @workflow.run
+    async def run(self) -> list[tuple[str, str | None]]:
+        res = await _side_lowered_agent.run('go')
+        return [
+            (part.part_kind, part.source.authority if isinstance(part, CapabilityPart) else None)
+            for msg in res.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        ]
+
+
+async def test_temporal_custom_source_ctx_enqueue_preserves_attribution_and_authority(shared: _Shared) -> None:
+    """A custom source calling `ctx.enqueue()` inside a Temporal activity succeeds at operator authority and respects `.with_authority('none')`."""
+    async with await WorkflowEnvironment.start_time_skipping(plugins=[PydanticAIPlugin()]) as env:
+        async with await _run_worker(
+            env.client,
+            _side_operator_agent,
+            _side_lowered_agent,
+            workflows=[SideEnqueueOperatorWorkflow, SideEnqueueLoweredWorkflow],
+        ):
+            op_handle = await env.client.start_workflow(
+                SideEnqueueOperatorWorkflow.run, id=f'side-op-{uuid.uuid4()}', task_queue='incoming-tq'
+            )
+            op_parts = await op_handle.result()
+            assert ('system-prompt', None) in op_parts
+
+            with pytest.warns(UserWarning, match='SystemPromptPart'):
+                low_handle = await env.client.start_workflow(
+                    SideEnqueueLoweredWorkflow.run, id=f'side-low-{uuid.uuid4()}', task_queue='incoming-tq'
+                )
+                low_parts = await low_handle.result()
+            # Under `.with_authority('none')`, SystemPromptPart must be lowered to a CapabilityPart at authority='none'.
+            assert ('system-prompt', None) not in low_parts
+            assert ('capability', 'none') in low_parts
 
 
 async def test_temporal_custom_source_batches_in_one_activity(shared: _Shared) -> None:

@@ -14,6 +14,7 @@ from pydantic_ai.durable_exec.temporal import (
     PydanticAIPayloadConverter,
     PydanticAIPlugin,
     PydanticAIWorkflow,
+    SendToRunStatus,
     TemporalDurability,
     TemporalOperationNamer,
     TemporalRunContext,
@@ -21,6 +22,7 @@ from pydantic_ai.durable_exec.temporal import (
     WorkflowStreamTopic,
     fail_external_event,
     resolve_external_event,
+    send_to_run,
     stream_agent_events,
     workflow_stream_event_handler,
 )
@@ -34,6 +36,7 @@ __all__ = [
     'PydanticAIPayloadConverter',
     'PydanticAIPlugin',
     'PydanticAIWorkflow',
+    'SendToRunStatus',
     'TemporalDurability',
     'TemporalOperationNamer',
     'TemporalRunContext',
@@ -41,6 +44,7 @@ __all__ = [
     'WorkflowStreamTopic',
     'fail_external_event',
     'resolve_external_event',
+    'send_to_run',
     'stream_agent_events',
     'workflow_stream_event_handler',
 ]
