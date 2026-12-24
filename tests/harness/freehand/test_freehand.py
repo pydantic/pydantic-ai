@@ -31,6 +31,7 @@ from pydantic_ai import (
     ModelRetry,
     RunContext,
     RunUsage,
+    capture_run_messages,
 )
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai.capabilities import (
@@ -3131,6 +3132,37 @@ class TestFreehandEditableTranscript:
         persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
         prompts = [p.content for m in persisted for p in m.parts if isinstance(p, UserPromptPart)]
         assert prompts == [marker, 'second', 'third']
+
+    async def test_retrying_a_failed_request_keeps_a_file_that_already_holds_it(self, tmp_path: Path) -> None:
+        failing = False
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if failing:
+                raise ModelHTTPError(status_code=503, model_name='flaky')
+            return ModelResponse(parts=[TextPart('done')])
+
+        durability = RecordingDurability()
+        agent = Agent(
+            FunctionModel(respond),
+            name='freehand_retry',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=False),
+                durability,
+            ],
+        )
+        history = (await agent.run('FIRST_PROMPT')).all_messages()
+        failing = True
+        with capture_run_messages() as captured, pytest.raises(ModelHTTPError):
+            await agent.run('second', message_history=history)
+        failing = False
+        durability.calls.clear()
+
+        result = await agent.run(message_history=captured)
+        writes = [args[1] for name, args in durability.calls if name.endswith('write_transcript')]
+        assert 'FIRST_PROMPT' not in to_json(writes).decode()
+        persisted = ModelMessagesTypeAdapter.validate_json((tmp_path / 'transcript.json').read_bytes())
+        assert [m.parts for m in persisted] == [m.parts for m in result.all_messages()]
 
     @pytest.mark.parametrize('change', ['edited', 'emptied', 'truncated', 'missing'])
     async def test_first_request_of_a_later_run_rewrites_a_file_that_does_not_match(
