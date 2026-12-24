@@ -553,9 +553,19 @@ async def model_always_fails(probe: AbstractCapability[None]) -> _Run:
     return await _captured(Agent(_always_fails(), deps_type=type(None), capabilities=[probe]))
 
 
-async def fails_before_the_first_node(probe: AbstractCapability[None]) -> _Run:
+async def fails_before_the_first_node(probe: AbstractCapability[None], *others: AbstractCapability[None]) -> _Run:
     """A run that fails before its first node, while `on_run_error`'s `ctx.messages` is still the one it keeps."""
-    return await _fails_before_the_first_node(probe)
+    agent = Agent(_answers(), deps_type=type(None), capabilities=[probe, _FailsBeforeTheFirstNode(), *others])
+    history: list[ModelMessage] = []
+    try:
+        async with agent.iter('Run the tests.', message_history=earlier()) as run:
+            # The run's history itself, which the hook appends to.
+            history = run.all_messages()
+            async for _ in run:
+                pass
+    except UserError as error:
+        return _Run(history, error)
+    return _Run(history)
 
 
 class _RecoversTheRun(AbstractCapability[None]):
@@ -568,7 +578,7 @@ async def recovered_before_the_first_node(probe: AbstractCapability[None]) -> _R
 
     Its `ctx.messages` is then still the history the run keeps.
     """
-    return await _fails_before_the_first_node(probe, _RecoversTheRun())
+    return await fails_before_the_first_node(probe, _RecoversTheRun())
 
 
 class _Answer(BaseModel):
@@ -652,20 +662,6 @@ async def output_processing_fails(probe: AbstractCapability[None]) -> _Run:
         _answers_with({'answer': 'Done.'}), deps_type=type(None), output_type=_fails_to_process, capabilities=[probe]
     )
     return await _captured(agent)
-
-
-async def _fails_before_the_first_node(probe: AbstractCapability[None], *others: AbstractCapability[None]) -> _Run:
-    agent = Agent(_answers(), deps_type=type(None), capabilities=[probe, _FailsBeforeTheFirstNode(), *others])
-    history: list[ModelMessage] = []
-    try:
-        async with agent.iter('Run the tests.', message_history=earlier()) as run:
-            # The run's history itself, which the hook appends to.
-            history = run.all_messages()
-            async for _ in run:
-                pass
-    except UserError as error:
-        return _Run(history, error)
-    return _Run(history)
 
 
 Driver = Callable[[AbstractCapability[None]], Awaitable[_Run]]
