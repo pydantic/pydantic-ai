@@ -1387,14 +1387,19 @@ jobs:
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
-      # `tests/test_examples.py` runs in parallel in `test-examples` (on 3.11 and 3.14, with pyright
-      # type-checking on 3.14 and full coverage across both versions).
+      # `tests/test_examples.py` runs in parallel in `test-examples` on both coverage versions
+      # (3.11 and 3.14, with pyright type-checking on 3.14), so those legs skip it here while the
+      # non-coverage legs (including 3.13's per-test and collection time budgets) still run it.
       - name: run tests
         shell: bash
         run: |
+          extra_excludes=()
+          extra_ignores=()
           if [[ "$COLLECT_COVERAGE" == "true" ]]; then
             export COVERAGE_PROCESS_START="$PWD/pyproject.toml"
             runner=(coverage run -m pytest)
+            extra_excludes=(--exclude tests/test_examples.py)
+            extra_ignores=(--ignore=tests/test_examples.py)
           else
             unset COVERAGE_PROCESS_START
             runner=(pytest)
@@ -1402,12 +1407,12 @@ jobs:
           # `--all-packages` so the extras of every workspace member are installed, not just the
           # root package's: that is where `pydantic-ai-harness`'s optional integrations get tested.
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec --exclude tests/test_examples.py \
+            --shards "$SPLITS" --shard "$SHARD" --exclude tests/durable_exec "${extra_excludes[@]}" \
             --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec --ignore=tests/test_examples.py -m "not temporal" \
+            --ignore=tests/durable_exec "${extra_ignores[@]}" -m "not temporal" \
             --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
@@ -2041,6 +2046,8 @@ jobs:
       # (3.11 and 3.14), type-checking the docs examples with pyright on 3.14.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
       COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
+      # Match `test-all-extras`: skip the prefix check's per-test overhead on 3.11's legacy tracer.
+      FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

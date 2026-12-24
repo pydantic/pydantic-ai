@@ -78,7 +78,16 @@ class FakeApi:
         if parts[3:5] == ['actions', 'workflows']:
             return json.dumps({'workflow_runs': [{'id': run_id} for run_id in self.runs]}).encode()
         if parts[3:5] == ['actions', 'runs']:
-            return json.dumps({'artifacts': self.runs[int(parts[5])]}).encode()
+            all_artifacts = self.runs[int(parts[5])]
+            query = path.partition('?')[2]
+            page = 1
+            for param in query.split('&'):
+                if param.startswith('page='):
+                    page = int(param.removeprefix('page='))
+            start = (page - 1) * 100
+            return json.dumps(
+                {'total_count': len(all_artifacts), 'artifacts': all_artifacts[start : start + 100]}
+            ).encode()
         return self.zips[int(parts[5])]
 
 
@@ -375,6 +384,31 @@ def test_fetch_merges_shards_of_newest_complete_main_run():
 def test_fetch_without_a_complete_run():
     api = FakeApi(runs={300: [_artifact(30, f'{PREFIX}1')]}, zips={})
     assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) is None
+
+
+def test_fetch_paginates_run_artifacts_past_100():
+    # A full `main` push run uploads >100 artifacts; wanted shards on page 2 must still be discovered.
+    page1_noise = [_artifact(i, f'coverage-other-{i}') for i in range(1, 101)]
+    page2_wanted = [_artifact(101, f'{PREFIX}1'), _artifact(102, f'{PREFIX}2')]
+    api = FakeApi(
+        runs={200: page1_noise + page2_wanted},
+        zips={101: _zip({'a': 1.0}), 102: _zip({'b': 2.0})},
+    )
+    assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api) == (200, {'a': 1.0, 'b': 2.0})
+    assert f'repos/{REPO}/actions/runs/200/artifacts?per_page=100' in api.paths
+    assert f'repos/{REPO}/actions/runs/200/artifacts?per_page=100&page=2' in api.paths
+
+    # Exactly 100 artifacts with matching `total_count` stops after page 1 without fetching an empty page 2.
+    exact_100 = [_artifact(i, f'coverage-other-{i}') for i in range(1, 99)] + [
+        _artifact(99, f'{PREFIX}1'),
+        _artifact(100, f'{PREFIX}2'),
+    ]
+    api_exact = FakeApi(
+        runs={300: exact_100},
+        zips={99: _zip({'a': 1.0}), 100: _zip({'b': 2.0})},
+    )
+    assert shard_durations.fetch(REPO, PREFIX, 2, '2026-10-09T12:00:00Z', api_exact) == (300, {'a': 1.0, 'b': 2.0})
+    assert f'repos/{REPO}/actions/runs/300/artifacts?per_page=100&page=2' not in api_exact.paths
 
 
 def test_fetch_falls_back_to_fullest_completed_contiguous_run_when_shard_count_increases():

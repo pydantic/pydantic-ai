@@ -122,6 +122,21 @@ def _contiguous_shard_count(artifacts: Sequence[Mapping[str, Any]], prefix: str)
     return len(numbers) if numbers and numbers == set(range(1, len(numbers) + 1)) else 0
 
 
+def _list_run_artifacts(api: GhApi, repo: str, run_id: int) -> list[dict[str, Any]]:
+    """List every artifact of `run_id`, paginating past GitHub's 100-item page limit."""
+    artifacts: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        query = f'?per_page=100&page={page}' if page > 1 else '?per_page=100'
+        data: dict[str, Any] = json.loads(api(f'repos/{repo}/actions/runs/{run_id}/artifacts{query}'))
+        batch: list[dict[str, Any]] = data.get('artifacts', [])
+        artifacts.extend(batch)
+        total_count = data.get('total_count')
+        if len(batch) < 100 or (isinstance(total_count, int) and len(artifacts) >= total_count):
+            return artifacts
+        page += 1
+
+
 def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api) -> tuple[int, Durations] | None:
     """The merged durations of the newest `main` push run created before `before` that uploaded all `shards`.
 
@@ -143,12 +158,9 @@ def fetch(repo: str, prefix: str, shards: int, before: str, api: GhApi = gh_api)
     # multiple runs with the same shard count (e.g. a newer `harness_only` run and an older full run).
     fallback_candidates: list[tuple[int, list[dict[str, Any]]]] = []
     for run in runs.get('workflow_runs', []):
-        data: dict[str, list[dict[str, Any]]] = json.loads(
-            api(f'repos/{repo}/actions/runs/{run["id"]}/artifacts?per_page=100')
-        )
         artifacts = [
             artifact
-            for artifact in data.get('artifacts', [])
+            for artifact in _list_run_artifacts(api, repo, run['id'])
             if artifact['name'].startswith(prefix) and not artifact.get('expired')
         ]
         if wanted <= {artifact['name'] for artifact in artifacts}:
