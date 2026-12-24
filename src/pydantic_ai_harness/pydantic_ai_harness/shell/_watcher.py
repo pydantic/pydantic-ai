@@ -40,6 +40,7 @@ from pydantic_ai_harness.shell._events import (
     CommandBackgroundedEvent,
     CommandCollectedEvent,
     ShellLaunchTool,
+    StoppableShellJob,
 )
 from pydantic_ai_harness.shell._jobs import POLL_MIN
 from pydantic_ai_harness.shell._toolset import NO_JOB_NOTIFICATION_HINT
@@ -262,10 +263,13 @@ class ShellJobWatcher:
         """Kill a watched job and queue its finish notice, for a host whose user stops it.
 
         A job no longer watched is left alone. One killed before it published an exit code gives no notice.
+        Raises `TypeError` for a job that isn't a `StoppableShellJob`.
         """
         watched = self._watched.get(job_id)
         if watched is None:
             return
+        if not isinstance(watched.job, StoppableShellJob):
+            raise TypeError(f'Shell job {job_id} has no `kill()`, so it cannot be stopped.')
         await watched.job.kill()
         _, exit_code = await watched.job.status()
         watched.scope.cancel()

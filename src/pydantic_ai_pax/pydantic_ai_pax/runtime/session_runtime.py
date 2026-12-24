@@ -2404,7 +2404,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             try:
                 await item.stop()
             except Exception as exc:  # noqa: BLE001 -- one that fails to stop must not keep the others running.
-                failed[item.kind, item.id] = f'Could not stop {item.kind} {one_line(item.name)}: {error_message(exc)}'
+                reason = one_line(error_message(exc))
+                failed[item.kind, item.id] = f'Could not stop {item.kind} {one_line(item.name)}: {reason}'
 
         async with create_task_group() as stops:
             for item in work:
@@ -3439,15 +3440,15 @@ def _agent_sets_reasoning(agent: AbstractAgent[DepsT, OutputT]) -> bool:
 
 def _name_work(work: Sequence[BackgroundWork], *, names: bool = True) -> str:
     """`2 background tasks (Explore 1a2b3c4d, worker 5e6f7a8b), 1 timer (check CI)`, or only the counts."""
-    kinds: dict[str, list[str]] = {}
+    kinds: dict[tuple[str, str], list[str]] = {}
     for item in work:
         name = one_line(item.name)
-        kinds.setdefault(item.kind, []).append(
+        kinds.setdefault((item.kind, item.plural or f'{item.kind}s'), []).append(
             name if len(name) <= _WORK_NAME_CHARS else f'{name[: _WORK_NAME_CHARS - 3]}...'
         )
     return ', '.join(
-        f'{len(found)} {kind}{"" if len(found) == 1 else "s"}' + (f' ({", ".join(found)})' if names else '')
-        for kind, found in kinds.items()
+        f'{len(found)} {kind if len(found) == 1 else plural}' + (f' ({", ".join(found)})' if names else '')
+        for (kind, plural), found in kinds.items()
     )
 
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, Protocol, runtime_checkable
 
 from pydantic import AliasChoices, Field, GetPydanticSchema
 from pydantic_core import core_schema
@@ -73,6 +73,11 @@ class BackgroundShellJob(Protocol):
         """Whether the job's supervisor process is still alive in the workspace."""
         ...
 
+
+@runtime_checkable
+class StoppableShellJob(BackgroundShellJob, Protocol):
+    """A background shell job a host can stop, as every job `Shell` starts is."""
+
     async def kill(self) -> None:
         """Stop the job's processes: `SIGTERM`, then `SIGKILL` for those that outlive a short grace period."""
         ...
@@ -80,7 +85,7 @@ class BackgroundShellJob(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class ShellJobHandle:
-    """The `BackgroundShellJob` `Shell` hands a watcher; not exported."""
+    """The `StoppableShellJob` `Shell` hands a watcher; not exported."""
 
     job_id: str
     command: str

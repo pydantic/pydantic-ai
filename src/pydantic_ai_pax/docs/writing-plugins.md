@@ -1440,7 +1440,7 @@ class Watch(Plugin):
     def background_work(self) -> Sequence[BackgroundWork]:
         if not self.watching:
             return ()
-        return (BackgroundWork(id='watch', kind='file watch', name='src/', stop=self.stop),)
+        return (BackgroundWork(id='watch', kind='file watch', plural='file watches', name='src/', stop=self.stop),)
 
     async def stop(self) -> None:
         self.watching = False

@@ -427,6 +427,8 @@ class BackgroundWork:
     name: str
     """What tells it apart to the user, such as a command or a timer's prompt."""
     stop: Callable[[], Awaitable[None]]
+    plural: str | None = None
+    """The plural of `kind`, where adding an `s` is wrong."""
 
 
 PluginOrigin = Literal['built-in', 'project', 'drop-in', 'installed']

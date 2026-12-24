@@ -5,6 +5,7 @@ Not VCR tests: local `FunctionModel` turns driven through the real terminal's ke
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import anyio
@@ -22,7 +23,11 @@ from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import BackgroundWork, Plugin
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import (
+    SessionRuntime,
+    _name_work,  # pyright: ignore[reportPrivateUsage]
+    create_shell,
+)
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness.shell._context import fake_job
@@ -145,6 +150,16 @@ async def test_ctrl_x_twice_after_esc_stops_what_the_first_named(tmp_path: Path)
         assert live.notice == ''
 
 
+def test_work_is_named_with_its_own_plural() -> None:
+    watches = [
+        BackgroundWork(id=name, kind='file watch', plural='file watches', name=name, stop=anyio.lowlevel.checkpoint)
+        for name in ('src', 'docs')
+    ]
+    assert _name_work(watches[:1]) == '1 file watch (src)'
+    assert _name_work(watches) == '2 file watches (src, docs)'
+    assert _name_work([replace(watch, kind='timer', plural=None) for watch in watches], names=False) == '2 timers'
+
+
 async def test_work_that_fails_to_stop_is_reported_and_a_prompt_can_go_on_meanwhile(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -155,7 +170,7 @@ async def test_work_that_fails_to_stop_is_reported_and_a_prompt_can_go_on_meanwh
 
     async def kill() -> None:
         await release.wait()
-        raise WorkspaceError('sandbox is gone')
+        raise WorkspaceError('sandbox is\x1b]52;c;aGk=\x07 gone')
 
     def start(shell: SessionRuntime[None, str]) -> None:
         shell.shell_jobs.on_job_started(fake_job(conversation_id=shell.session.summary.id, status=status, kill=kill))
@@ -171,9 +186,9 @@ async def test_work_that_fails_to_stop_is_reported_and_a_prompt_can_go_on_meanwh
         shell.send_input('go on')
         await _until(lambda: len(prompts) == 2)
         await _wait_until_idle(shell)
-        live.feed('a')
         release.set()
         await _until(lambda: 'Could not stop shell job echo hi: ' in _transcript(live))
-        assert 'sandbox is gone' in _transcript(live)
+        # Escaped, so a sandbox's error text can't drive the terminal.
+        assert ']52;c;aGk=' in _transcript(live)
         assert 'Stopped' not in _transcript(live)
         assert live.notice == ''
