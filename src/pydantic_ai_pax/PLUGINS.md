@@ -1414,8 +1414,9 @@ A plugin loaded before a conversation's first request, at startup or by `/plugin
 have sent anything, is part of the instructions every request carries. One that loads once the
 conversation has begun (`/plugins enable`, `/plugins reload`, `load_plugin`, or another live
 session's change) is bound as an [on-demand
-capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `plugin_<name>`, that Pax
-loads from code on the next prompt: its instructions are appended to the conversation. On
+capability](https://pydantic.dev/docs/ai/capabilities/on-demand/) group, `pax_plugin_<name>`, that Pax
+loads from code on the next prompt: its instructions are appended to the conversation. Capability
+ids that start with `pax_plugin_` are reserved for these groups. On
 `--resume`, Pax restores the group from the saved load or, even before the next prompt, from the
 conversation's plugin modes in the same settings database. If a plugin was enabled elsewhere while
 this conversation was closed, Pax has no record of its load here. Resuming can then add its
