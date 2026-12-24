@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import re
 import weakref
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -35,7 +35,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.run import EnqueueContent
@@ -105,6 +105,21 @@ def text_model(
     return FunctionModel(respond, stream_function=stream)
 
 
+def stream_from(
+    respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse],
+) -> Callable[[list[ModelMessage], AgentInfo], AsyncIterator[str | dict[int, DeltaToolCall]]]:
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        part = respond(messages, info).parts[0]
+        if isinstance(part, ToolCallPart):
+            yield {
+                0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id)
+            }
+        else:
+            yield 'done'
+
+    return stream
+
+
 def tool_model(name: str, args: dict[str, str], *, requests: list[list[ModelMessage]] | None = None) -> FunctionModel:
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if requests is not None:
@@ -113,14 +128,7 @@ def tool_model(name: str, args: dict[str, str], *, requests: list[list[ModelMess
             return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id='call')])
         return ModelResponse(parts=[TextPart('done')])
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        (part,) = respond(messages, info).parts
-        if isinstance(part, ToolCallPart):
-            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id='call')}
-        else:
-            yield 'done'
-
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(respond, stream_function=stream_from(respond))
 
 
 def sequence_model(calls: list[tuple[str, dict[str, str]]]) -> FunctionModel:
@@ -131,16 +139,7 @@ def sequence_model(calls: list[tuple[str, dict[str, str]]]) -> FunctionModel:
         name, args = calls[attempt]
         return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call-{attempt}')])
 
-    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
-        part = respond(messages, info).parts[0]
-        if isinstance(part, ToolCallPart):
-            yield {
-                0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str(), tool_call_id=part.tool_call_id)
-            }
-        else:
-            yield 'done'
-
-    return FunctionModel(respond, stream_function=stream)
+    return FunctionModel(respond, stream_function=stream_from(respond))
 
 
 def peer_parts(messages: Sequence[ModelMessage]) -> list[PeerMessagePart]:
@@ -1565,7 +1564,10 @@ def _record_endpoint_calls(monkeypatch: pytest.MonkeyPatch, *, fail_release: boo
 
 
 async def test_peer_message_part_from_message_and_round_trip() -> None:
-    """Offline unit test of `PeerMessagePart.from_message` and JSON round trip; no model request to record as VCR."""
+    """`PeerMessagePart.from_message` builds the same untrusted part `Peers` delivers and survives a JSON round trip.
+
+    Pure data-construction and serialization test with no model request to record as VCR.
+    """
     msg = PeerMessage(
         id='m1',
         sender=PeerSender(id='alice-id', handle='alice'),
@@ -1618,23 +1620,12 @@ async def test_tool_search_defers_peer_tools_while_receiving_messages() -> None:
             )
         return ModelResponse(parts=[TextPart('done')])
 
-    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        response = model_fn(messages, info)
-        for idx, part in enumerate(response.parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            else:
-                assert isinstance(part, ToolCallPart)
-                yield {
-                    idx: DeltaToolCall(
-                        name=part.tool_name,
-                        json_args=part.args_as_json_str(),
-                        tool_call_id=part.tool_call_id,
-                    )
-                }
-
     alice = Agent(
-        FunctionModel(model_fn, stream_function=stream_fn, profile=ModelProfile(supported_native_tools=frozenset())),
+        FunctionModel(
+            model_fn,
+            stream_function=stream_from(model_fn),
+            profile=ModelProfile(supported_native_tools=frozenset()),
+        ),
         name='alice',
         capabilities=[Peers(net), ToolSearch(tools=PEER_TOOL_NAMES)],
     )
