@@ -252,6 +252,8 @@ During a run, the toolset `get_wrapper_toolset` returns is your capability's own
 
 `call_tool` isn't attributed to your capability: it gets the context of the tool being called, which names the capability that tool belongs to, if any. In `LoggingToolset` above, `get_tools` would run as `LogToolCalls`, and `call_tool` as the called tool.
 
+The tools your wrapper adds are your capability's, like those from `get_toolset`: when the capability is [below `'operator'`](#where-the-content-came-from), the model is offered them through its gate tool, with their catalog as data, rather than as tool definitions. The tools it passes through from the toolset it wraps, renamed or not, keep their own definitions.
+
 !!! note
     `get_wrapper_toolset` wraps the non-output *toolset* once per run (during toolset assembly). The [`prepare_tools`](#tool-preparation) and [`prepare_output_tools`](#tool-preparation) hooks also flow through `PreparedToolset` wrappers, so all three integrate at the toolset level — `get_wrapper_toolset` runs around `prepare_tools` (it sees the prepared defs), and `prepare_output_tools` wraps the output toolset independently.
 
