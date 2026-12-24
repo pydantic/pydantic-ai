@@ -14,6 +14,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -36,6 +37,7 @@ from pydantic_ai.messages import (
     ModelResponsePart,
     TextPart,
     ToolCallPart,
+    ToolKind,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -53,6 +55,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin, PydanticAIWorkflow, TemporalDurability
 from pydantic_ai_harness.compaction import (
+    ClampOversizedMessages,
     CompactOnRequest,
     InContextCompaction,
     RelevanceCompaction,
@@ -286,6 +289,70 @@ async def test_temporal_composed_strategy_emits_one_pair_from_the_workflow() -> 
         ).replay_workflow(recorded)
 
     assert _events == ['compaction_start', 'compaction_end']
+
+
+class _CountsArgs(TypedDict):
+    counts: dict[str, int]
+
+
+class _CountsCallPart(ToolCallPart[_CountsArgs], kind=ToolKind('test_temporal', 'counts', args=_CountsArgs)): ...
+
+
+clamping_agent = Agent(
+    FunctionModel(_answer),
+    name='clamp_replay',
+    capabilities=[
+        ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50),
+        TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
+    ],
+)
+_clamped_calls: list[str] = []
+
+
+@workflow.defn
+class ClampReplayWorkflow(PydanticAIWorkflow):
+    __pydantic_ai_agents__ = [clamping_agent]
+
+    @workflow.run
+    async def run(self) -> None:
+        counts = {f'k{i}': i for i in range(500)}
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('count')]),
+            ModelResponse(parts=[_CountsCallPart('count', {'counts': counts}, tool_call_id='c1')]),
+            ModelRequest(parts=[ToolReturnPart('count', 'ok', tool_call_id='c1')]),
+        ]
+        result = await clamping_agent.run('continue', message_history=history)
+        response, request = result.all_messages()[1:3]
+        (call,), (returned,) = response.parts, request.parts
+        assert type(call) is ToolCallPart and isinstance(returned, ToolReturnPart)
+        assert call.tool_call_id == returned.tool_call_id == 'c1'
+        _clamped_calls.append(call.args_as_json_str())
+
+
+async def test_temporal_replays_a_clamped_typed_call() -> None:
+    """The clamp runs in workflow code, so a replay has to leave the same call, still paired with its return."""
+    _clamped_calls.clear()
+    runner = SandboxedWorkflowRunner(
+        restrictions=SandboxRestrictions.default.with_passthrough_modules(__name__, 'annotated_types', 'coverage')
+    )
+    async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
+        client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
+        async with Worker(client, task_queue='clamp-replay', workflows=[ClampReplayWorkflow], workflow_runner=runner):
+            handle = await client.start_workflow(
+                ClampReplayWorkflow.run,
+                id=uuid4().hex,
+                task_queue='clamp-replay',
+                execution_timeout=timedelta(seconds=30),
+            )
+            await handle.result()
+            recorded = await handle.fetch_history()
+        await Replayer(
+            workflows=[ClampReplayWorkflow], workflow_runner=runner, plugins=[PydanticAIPlugin()]
+        ).replay_workflow(recorded)
+
+    first, replayed = _clamped_calls
+    assert first == replayed
+    assert json.loads(first)['_clamped'].count('[clamped:') == 1
 
 
 def _judge_unneeded(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

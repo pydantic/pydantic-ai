@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePath
 from time import monotonic
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar, cast
 from uuid import uuid4
 
 from anyio import CancelScope, Lock, get_cancelled_exc_class, move_on_after, to_thread
@@ -49,6 +49,7 @@ from pydantic_ai.capabilities import (
     AgentNode,
     Capability,
     CapabilityOrdering,
+    CapabilityState,
     CombinedCapability,
     DynamicCapability,
     LocalWorkspace,
@@ -57,7 +58,7 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, RetryModelRequest, UserError
 from pydantic_ai.messages import (
     SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
     Authority,
@@ -420,14 +421,53 @@ class _RunStarted(AbstractCapability[DepsT]):
         self.started()
 
 
+def _string_too_long(error: Exception) -> bool:
+    """Whether a provider, or one of a failed fallback chain's, rejected a string as over its length limit."""
+    if isinstance(error, FallbackExceptionGroup):
+        return any(_string_too_long(each) for each in error.exceptions)
+    return isinstance(error, ModelAPIError) and error.provider_error_code == 'string_above_max_length'
+
+
+@dataclass
+class _LoweredLimit:
+    max_part_chars: int | None = None
+
+
 @dataclass
 class ClampOversizedParts(ClampOversizedMessages[DepsT]):
     """Keep tool-call arguments and response text over OpenAI's per-string limit out of history and requests.
 
     A longer string is rejected with `string_above_max_length`, so one in the history would fail every later request.
+    If a provider rejects one anyway, the request is sent again with a lower limit, which holds for the rest of the run.
     """
 
     max_part_chars: int | None = 1_048_576
+
+    _lowered: ClassVar[CapabilityState[_LoweredLimit]] = CapabilityState(_LoweredLimit)
+
+    async def compact(self, messages: list[ModelMessage], ctx: RunContext[DepsT]) -> list[ModelMessage]:
+        limit = self._lowered(ctx).max_part_chars or self.max_part_chars
+        return await ClampOversizedMessages[DepsT].compact(replace(self, max_part_chars=limit), messages, ctx)
+
+    async def prepare_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self._lowered(ctx).max_part_chars is not None:
+            request_context.messages = await self.compact(request_context.messages, ctx)
+        return request_context
+
+    async def on_model_request_error(
+        self, ctx: RunContext[DepsT], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        """Quarter the limit until it clamps something more, and send the request again, or raise `error`."""
+        lowered = self._lowered(ctx)
+        limit = lowered.max_part_chars or self.max_part_chars
+        if limit is not None and _string_too_long(error):
+            while (limit := limit // 4) > 2 * (self.keep_head_chars + self.keep_tail_chars):
+                lowered.max_part_chars = limit
+                if await self.compact(request_context.messages, ctx) != request_context.messages:
+                    raise RetryModelRequest() from error
+        raise error
 
     def get_ordering(self) -> CapabilityOrdering:
         """Outermost, so compaction and every other hook sees the clamped history."""

@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import httpx2
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
@@ -201,8 +202,9 @@ with try_import() as xai_imports:
 with try_import() as google_imports:
     from google.genai.types import HarmBlockThreshold, HarmCategory
 
-    from pydantic_ai.models.google import GoogleModelSettings
+    from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
     from pydantic_ai.models.google_interactions import GoogleInteractionsModelSettings
+    from pydantic_ai.providers.google import GoogleProvider
 
 with try_import() as bedrock_imports:
     from pydantic_ai.models.bedrock import BedrockModelSettings
@@ -4192,7 +4194,7 @@ class TestClampOversizedMessages:
         partial_call = RunCodeCallPart('run_code', '{"code": "' + 'r' * 5_000, tool_call_id='rc2')
         # Valid JSON, but not an object: clamped as one raw string too.
         array_call = RunCodeCallPart('run_code', '["' + 'a' * 5_000 + '"]', tool_call_id='rc4')
-        # Still oversized with each string cut, or with no string to cut: left as they are (#18312).
+        # Still oversized with each string cut, or with no string to cut: the list is cut as a whole.
         many_call = ToolSearchCallPart(args={'queries': ['q' * 20] * 60}, tool_call_id='ts2')
         cut_call = ToolSearchCallPart(args={'queries': ['q' * 300] * 10}, tool_call_id='ts3')
         small_call = RunCodeCallPart('run_code', {'code': 'print(1)'}, tool_call_id='rc3')
@@ -4216,8 +4218,11 @@ class TestClampOversizedMessages:
         result = await cap.compact(messages, _make_ctx())
 
         search, load, run, partial, array, many, cut, small, plain = result[0].parts
-        assert (many, cut, small) == (many_call, cut_call, small_call)
-        assert many is many_call and cut is cut_call and small is small_call
+        assert small is small_call
+        for trimmed in (many, cut):
+            assert isinstance(trimmed, ToolSearchCallPart) and trimmed.typed_args is not None
+            (query,) = trimmed.typed_args['queries']
+            assert query.count('[clamped:') == 1 and len(trimmed.args_as_json_str()) < 1_000
         assert isinstance(search, ToolSearchCallPart) and search.typed_args is not None
         assert search.typed_args['queries'][0].startswith('find tools for ')
         assert isinstance(load, LoadCapabilityCallPart) and load.typed_args is not None
@@ -4232,7 +4237,7 @@ class TestClampOversizedMessages:
         # Equality covers the concrete part classes too: the typed parts come back typed.
         assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result)) == result
 
-    async def test_typed_call_whose_strings_cut_into_an_invalid_shape_is_left_as_is(self):
+    async def test_typed_call_whose_strings_cut_into_an_invalid_shape_becomes_a_plain_call(self):
         """Not a VCR test: it pins typed-args shapes and fallback branches that no recorded exchange produces."""
 
         class CodeArgs(TypedDict):
@@ -4244,7 +4249,24 @@ class TestClampOversizedMessages:
         cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
         (response,) = await cap.compact([ModelResponse(parts=[call])], _make_ctx())
 
-        assert response.parts[0] is call
+        (part,) = response.parts
+        assert type(part) is ToolCallPart and part.args_as_dict().keys() == {_CLAMP_ARGS_KEY}
+
+    async def test_typed_call_with_no_fitting_shape_sends_the_same_bytes_from_a_dict_and_spaced_json(self):
+        """Not a VCR test: it compares the args two representations of one call are sent with."""
+        cap = ClampOversizedMessages(max_part_chars=1_000, keep_head_chars=50, keep_tail_chars=50)
+        sent: set[str] = set()
+        for args in (_COUNTS, json.dumps(_COUNTS, indent=2)):
+            call = _CountsCallPart('count', args, tool_call_id='c1', ui_visibility='private')
+            result = await cap.compact([ModelResponse(parts=[call])], _make_ctx())
+            (part,) = result[0].parts
+            assert type(part) is ToolCallPart
+            assert (part.tool_name, part.tool_call_id, part.ui_visibility) == ('count', 'c1', 'private')
+            assert part.args_as_dict(raise_if_invalid=True)[_CLAMP_ARGS_KEY].count('[clamped:') == 1
+            assert await cap.compact(result, _make_ctx()) == result
+            assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result)) == result
+            sent.add(part.args_as_json_str())
+        assert len(sent) == 1 and len(sent.pop()) < 1_000
 
     async def test_only_clamped_parts_lose_their_item_id(self):
         kept_text = TextPart('short', id='msg_1', provider_name='openai')
@@ -7877,6 +7899,17 @@ async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
     assert not any(isinstance(p, UserPromptPart) and p.content == 'TEMP' for m in stored for p in m.parts)
 
 
+class _CountsArgs(TypedDict):
+    counts: dict[str, int]
+
+
+class _CountsCallPart(ToolCallPart[_CountsArgs], kind=ToolKind('test_clamp', 'counts', args=_CountsArgs)): ...
+
+
+_COUNTS: dict[str, JsonValue] = {'counts': {f'k{i}': i for i in range(500)}}
+"""Args with no string or list to cut, so no clamped form of them fits their shape."""
+
+
 class _WireBlock(TypedDict, total=False):
     """The fields of an Anthropic content block the wire tests read."""
 
@@ -7887,15 +7920,18 @@ class _WireBlock(TypedDict, total=False):
 
 
 def _paired_calls_history(provider_name: str) -> list[ModelMessage]:
-    """A small plain call and an oversized typed `run_code` call, each paired with its return."""
+    """A small plain call and two oversized typed ones, whose shape can and can't be kept, each with its return."""
+    signed: dict[str, Any] = {
+        'provider_name': provider_name,
+        'provider_details': {'thought_signature': 'c2lnbmVk'},
+    }
     return [
         ModelRequest(parts=[UserPromptPart('run both')]),
         ModelResponse(
             parts=[
                 ToolCallPart('t', {'a': 1}, tool_call_id='call_small', id='fc_small', provider_name=provider_name),
-                RunCodeCallPart(
-                    'run_code', {'code': 'y' * 5_000}, tool_call_id='call_big', id='fc_big', provider_name=provider_name
-                ),
+                RunCodeCallPart('run_code', {'code': 'y' * 5_000}, tool_call_id='call_big', id='fc_big', **signed),
+                _CountsCallPart('count', _COUNTS, tool_call_id='call_map', id='fc_map', **signed),
             ],
             provider_name=provider_name,
         ),
@@ -7903,6 +7939,7 @@ def _paired_calls_history(provider_name: str) -> list[ModelMessage]:
             parts=[
                 ToolReturnPart('t', 'ok', tool_call_id='call_small'),
                 ToolReturnPart('run_code', 'ok', tool_call_id='call_big'),
+                ToolReturnPart('count', 'ok', tool_call_id='call_map'),
             ]
         ),
     ]
@@ -7921,11 +7958,15 @@ async def _run_twice(model: Model) -> list[ModelMessage]:
     return stored
 
 
-def _clamped_code(stored: list[ModelMessage]) -> str:
-    (call,) = [p for m in stored for p in m.parts if isinstance(p, RunCodeCallPart)]
-    assert call.typed_args is not None and call.tool_call_id == 'call_big' and call.id is None
-    assert call.typed_args['code'].count('[clamped:') == 1
-    return call.typed_args['code']
+def _clamped_args(stored: list[ModelMessage]) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
+    """The stored args of the two clamped calls, which keep everything but their item ID."""
+    _, code, counts = [p for m in stored for p in m.parts if isinstance(p, ToolCallPart)]
+    assert isinstance(code, RunCodeCallPart) and code.typed_args is not None and type(counts) is ToolCallPart
+    for call, call_id in ((code, 'call_big'), (counts, 'call_map')):
+        assert (call.tool_call_id, call.id) == (call_id, None)
+        assert call.provider_details == {'thought_signature': 'c2lnbmVk'}
+        assert call.args_as_json_str().count('[clamped:') == 1
+    return code.args_as_dict(), counts.args_as_dict()
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
@@ -7946,7 +7987,7 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_openai_wire(allow_mod
         type='message',
     )
     client = MockOpenAIResponses.create_mock([response_message([reply]), response_message([reply])])
-    code = _clamped_code(
+    code, counts = _clamped_args(
         await _run_twice(OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)))
     )
 
@@ -7954,10 +7995,11 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_openai_wire(allow_mod
     assert after[: len(before)] == before
     calls = [item for item in before if item.get('type') == 'function_call']
     outputs = [item['call_id'] for item in before if item.get('type') == 'function_call_output']
-    assert [call['call_id'] for call in calls] == outputs == ['call_small', 'call_big']
-    small, big = calls
+    assert [call['call_id'] for call in calls] == outputs == ['call_small', 'call_big', 'call_map']
+    small, big, big_map = calls
     assert small['id'] == 'fc_small' and small['arguments'] == '{"a":1}'
-    assert 'id' not in big and json.loads(big['arguments']) == {'code': code}
+    assert 'id' not in big and json.loads(big['arguments']) == code
+    assert 'id' not in big_map and json.loads(big_map['arguments']) == counts
 
 
 @pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
@@ -7971,15 +8013,43 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_anthropic_wire(allow_
     reply = completion_message([BetaTextBlock(text='done', type='text')], usage)
     client = MockAnthropic.create_mock([reply, reply])
     model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
-    code = _clamped_code(await _run_twice(model))
+    code, counts = _clamped_args(await _run_twice(model))
 
     before, after = (kwargs['messages'] for kwargs in get_mock_chat_completion_kwargs(client))
     assert after[: len(before) - 1] == before[:-1]
     blocks: list[_WireBlock] = [block for m in before for block in m['content'] if not isinstance(block, str)]
     uses = [block for block in blocks if block.get('type') == 'tool_use']
     results = [block.get('tool_use_id') for block in blocks if block.get('type') == 'tool_result']
-    assert [use.get('id') for use in uses] == results == ['call_small', 'call_big']
-    assert uses[0].get('input') == {'a': 1} and uses[1].get('input') == {'code': code}
+    assert [use.get('id') for use in uses] == results == ['call_small', 'call_big', 'call_map']
+    assert [use.get('input') for use in uses] == [{'a': 1}, code, counts]
+
+
+@pytest.mark.skipif(not google_imports(), reason='google not installed')
+async def test_clamped_call_keeps_its_pairing_and_a_stable_google_wire(allow_model_requests: None):
+    """The same through Gemini: each `function_call` keeps its thought signature and its `function_response`.
+
+    Not a VCR test: it compares the outbound `contents` across two runs and a restore to show a stable prefix,
+    which a frozen cassette can't show.
+    """
+    bodies: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        reply = {'content': {'role': 'model', 'parts': [{'text': 'done'}]}, 'finishReason': 'STOP'}
+        return httpx2.Response(200, json={'candidates': [reply], 'modelVersion': 'gemini-3-pro'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        model = GoogleModel('gemini-3-pro', provider=GoogleProvider(api_key='key', http_client=http_client))
+        code, counts = _clamped_args(await _run_twice(model))
+
+    before, after = (body['contents'] for body in bodies)
+    assert after[: len(before)] == before
+    parts = [part for content in before for part in content['parts']]
+    calls = [part for part in parts if 'functionCall' in part]
+    results = [part['functionResponse']['id'] for part in parts if 'functionResponse' in part]
+    assert [call['functionCall']['id'] for call in calls] == results == ['call_small', 'call_big', 'call_map']
+    assert [call['functionCall']['args'] for call in calls] == [{'a': 1}, code, counts]
+    assert [call['thoughtSignature'] for call in calls[1:]] == ['c2lnbmVk', 'c2lnbmVk']
 
 
 # ---------------------------------------------------------------------------

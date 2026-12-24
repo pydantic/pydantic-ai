@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import KW_ONLY, dataclass, replace
+from dataclasses import KW_ONLY, dataclass, fields, replace
 
 from pydantic import JsonValue
 from pydantic_core import to_json
@@ -50,9 +50,9 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
       giant tool-call payload). The args are replaced with a small JSON object so they stay
       valid function arguments; the original call already executed, so this only shrinks the
       history copy. A typed subclass (`RunCodeCallPart`, `ToolSearchCallPart`, ...) keeps its
-      args' shape, with each long string in them clamped, so it survives the
-      `ModelMessagesTypeAdapter` round-trip that persistence relies on; one that would still be
-      oversized is left as it is.
+      args' shape, with each long string in them clamped, or else each whole argument, so it
+      survives the `ModelMessagesTypeAdapter` round-trip that persistence relies on. If neither
+      fits both the limit and the shape, it becomes a plain `ToolCallPart` clamped like any other.
 
     Request-side parts (user prompts, tool returns, system prompts) are out of scope: user
     input should not be silently rewritten, and oversized tool *returns* are the job of
@@ -152,43 +152,56 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return [self._cut_strings(item) for item in value]
         return value
 
-    def _clamp_args(self, part: ToolCallPart) -> str | dict[str, JsonValue] | None:
-        """The clamped args of an oversized call, or `None` if it is not clamped."""
-        if type(part) is ToolCallPart:
-            clamped = self._clamp(part.args_as_json_str())
-            return None if clamped is None else {_CLAMP_ARGS_KEY: clamped}
-        # A typed subclass (`RunCodeCallPart`, `ToolSearchCallPart`, ...) narrows `args` to a shape that
-        # `ModelMessagesTypeAdapter` validates when persisted history is restored (e.g. a `StepPersistence`
-        # resume), so its args keep their shape and only the strings in them are cut. Args that aren't a JSON
-        # object (a call cut off mid-stream) are cut as one raw string. Valid args that stay oversized are left
-        # as they are: cutting them any further would break their shape or hide what the call did (#18312).
+    def _cut_argument(self, value: JsonValue) -> JsonValue:
+        """*value* cut as a whole, if that shrinks it: a list to a list of one string, an object to a one-key object."""
+        if isinstance(value, str):
+            return self._cut(value) or value
+        if not isinstance(value, list | dict) or (clamped := self._cut(to_json(value).decode())) is None:
+            return value
+        return [clamped] if isinstance(value, list) else {_CLAMP_ARGS_KEY: clamped}
+
+    def _clamp_typed_call(self, part: ToolCallPart, args: dict[str, JsonValue]) -> ToolCallPart | None:
+        """The typed call with clamped *args* that fit both the limit and its kind's shape, or `None` if none do.
+
+        `ModelMessagesTypeAdapter` validates that shape when persisted history is restored (e.g. a `StepPersistence`
+        resume), and code reads the call through `typed_args`.
+        """
+        for clamped in (self._cut_strings(args), {key: self._cut_argument(value) for key, value in args.items()}):
+            call = replace(part, args=clamped, id=None)
+            if not self._is_oversized(call.args_as_json_str()) and call.typed_args is not None:
+                return call
+        return None
+
+    def _clamp_call(self, part: ToolCallPart) -> ToolCallPart | None:
+        """The clamped copy of *part*, or `None` if it is not oversized or would not shrink."""
         raw = part.args_as_json_str()
         if not self._is_oversized(raw):
             return None
-        raw = part.args if isinstance(part.args, str) else raw
-        try:
-            args: dict[str, JsonValue] = part.args_as_dict(raise_if_invalid=True)
-        except (ValueError, AssertionError):
-            return self._cut(raw)
-        clamped = self._cut_strings(args)
-        if (
-            isinstance(clamped, dict)
-            and not self._is_oversized(to_json(clamped).decode())
-            and replace(part, args=clamped).typed_args is not None
-        ):
-            return clamped
-        return None
+        if type(part) is not ToolCallPart:
+            try:
+                args: dict[str, JsonValue] = part.args_as_dict(raise_if_invalid=True)
+            except (ValueError, AssertionError):
+                # Not a JSON object, like a call cut off mid-stream: still a string, so no shape is validated.
+                clamped = self._cut(part.args if isinstance(part.args, str) else raw)
+                return None if clamped is None else replace(part, args=clamped, id=None)
+            if (call := self._clamp_typed_call(part, args)) is not None:
+                return call
+        if (clamped := self._cut(raw)) is None:
+            return None
+        plain = ToolCallPart(**{field.name: getattr(part, field.name) for field in fields(ToolCallPart)})
+        return replace(plain, args={_CLAMP_ARGS_KEY: clamped}, id=None)
 
     def _clamp_part(self, part: ModelResponsePart) -> ModelResponsePart | None:
-        """The clamped copy of *part*, or `None` if it is not clamped."""
+        """The clamped copy of *part*, or `None` if it is not clamped.
+
+        The OpenAI Responses API resolves an item ID to its stored copy and ignores the content sent with it, so an
+        edited part can't keep its ID.
+        """
         if isinstance(part, TextPart):
             clamped = self._clamp(part.content)
-            # The OpenAI Responses API resolves an item ID to its stored copy and ignores the
-            # content sent with it, so an edited part can't keep its ID. Same for the args below.
             return None if clamped is None else replace(part, content=clamped, id=None)
         if isinstance(part, ToolCallPart) and self.clamp_tool_call_args:
-            args = self._clamp_args(part)
-            return None if args is None else replace(part, args=args, id=None)
+            return self._clamp_call(part)
         return None
 
     async def compact(
