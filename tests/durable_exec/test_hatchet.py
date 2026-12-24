@@ -1690,12 +1690,10 @@ async def test_failed_tool_tasks_recorded_before_delivering_replay_without_it(
     Hatchet's own error, encoded message included, so its replay does too, and the hook builds the same result from
     it. Not a VCR test: it pins what Hatchet records and replays; the model is a `FunctionModel`.
     """
-    real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
-
     async def before_delivering(self: HatchetDurability[object], patch_id: str) -> bool:
-        if patch_id == 'pydantic_ai:failed_unit_side_effects':
-            return False
-        return await real_patched(self, patch_id)  # pragma: no cover
+        # The only patch this scenario asks, so a new one fails here rather than passing through unseen.
+        assert patch_id == 'pydantic_ai:failed_unit_side_effects'
+        return False
 
     scenario = app.scenarios['enqueue_then_raise']
     with monkeypatch.context() as old_code:
