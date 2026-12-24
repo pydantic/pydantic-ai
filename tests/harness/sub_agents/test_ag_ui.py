@@ -11,10 +11,16 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, CapabilityEvent
 from pydantic_ai.exceptions import UnexpectedModelBehavior
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolUIVisibility
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.sub_agents import DelegationFinishedEvent, DelegationStartedEvent, SubAgent, SubAgents
+from pydantic_ai_harness.sub_agents import (
+    DelegationFinishedEvent,
+    DelegationStartedEvent,
+    SubAgent,
+    SubAgents,
+    TaskControl,
+)
 
 from ...conftest import IsSameStr, try_import
 
@@ -47,12 +53,23 @@ async def _delegate(messages: list[ModelMessage], info: AgentInfo) -> AsyncItera
         yield 'all done'
 
 
-async def _events(worker: Agent[object, str], protocol_version: str | None = '1.0') -> list[dict[str, Any]]:
+async def _events(
+    worker: Agent[object, str],
+    protocol_version: str | None = '1.0',
+    *,
+    default_ui_visibility: ToolUIVisibility = 'public',
+    task_control: TaskControl | None = None,
+) -> list[dict[str, Any]]:
     agent = Agent(
         FunctionModel(stream_function=_delegate),
-        capabilities=[SubAgents(agents=[SubAgent(worker, contain_errors=True)])],
+        capabilities=[SubAgents(agents=[SubAgent(worker, contain_errors=True)], task_control=task_control)],
     )
-    adapter = SubAgentsAGUIAdapter(agent=agent, run_input=_run_input(protocol_version))
+    adapter = SubAgentsAGUIAdapter(
+        agent=agent,
+        run_input=_run_input(protocol_version),
+        default_ui_visibility=default_ui_visibility,
+        manage_message_history='server',
+    )
     return [json.loads(event.removeprefix('data: ')) async for event in adapter.encode_stream(adapter.run_stream())]
 
 
@@ -101,6 +118,27 @@ async def test_a_failed_delegation_is_sent_as_an_error_without_its_output() -> N
 
 async def test_a_client_before_1_0_gets_no_subagent_events() -> None:
     assert _subagent_events(await _events(Agent(TestModel(), name='worker'), protocol_version=None)) == []
+
+
+@pytest.mark.parametrize('task_control', [None, TaskControl()], ids=['call', 'task'])
+async def test_a_private_delegation_is_not_sent(task_control: TaskControl | None) -> None:
+    worker = Agent(TestModel(), name='worker')
+    shown = await _events(worker, task_control=task_control)
+    hidden = await _events(worker, task_control=task_control, default_ui_visibility='private')
+    assert _subagent_events(shown)
+    assert _subagent_events(hidden) == []
+
+
+async def test_a_task_under_one_that_was_not_sent_is_left_out() -> None:
+    assert await _transform(_started('child', parent='unsent')) == []
+
+
+async def test_an_error_does_not_name_the_model() -> None:
+    finished = _finished('a')
+    finished.outcome = 'error'
+    finished.error_summary = 'Authentication failed on secret:model.'
+    _, end = await _transform(_started('a'), finished)
+    assert end['message'] == "The sub-agent ended with outcome 'error'."
 
 
 def _started(task_id: str | None, *, parent: str | None = None, call: str | None = 'call') -> DelegationStartedEvent:

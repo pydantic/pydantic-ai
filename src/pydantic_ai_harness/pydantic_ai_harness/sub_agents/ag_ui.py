@@ -48,6 +48,8 @@ class SubAgentsAGUIEventStream(AGUIEventStream[AgentDepsT, OutputDataT]):
         if key is None:
             return
         if isinstance(event, DelegationStartedEvent):
+            if self._is_private(event):
+                return
             # A client rejects an ID started twice in a run, and a provider can repeat a tool call ID.
             self._open_subagents[key] = subagent_run_id = str(uuid7())
             yield SubagentStartedEvent(
@@ -60,9 +62,20 @@ class SubAgentsAGUIEventStream(AGUIEventStream[AgentDepsT, OutputDataT]):
             if event.outcome == 'ok':
                 yield SubagentFinishedEvent(subagent_run_id=subagent_run_id)
             else:
-                # Not `event.output`, which no `ToolGuardrail` has screened yet.
-                message = event.error_summary or f'The sub-agent ended with outcome {event.outcome!r}.'
+                # Not `event.output`, which no `ToolGuardrail` has screened yet, nor `event.error_summary`, which names
+                # the model.
+                message = f'The sub-agent ended with outcome {event.outcome!r}.'
                 yield SubagentErrorEvent(subagent_run_id=subagent_run_id, message=message, code=event.outcome)
+
+    def _is_private(self, event: DelegationStartedEvent) -> bool:
+        """Whether the client isn't to know of the delegation, as its tool call's `ui_visibility` is `'private'`."""
+        if event.parent_task_id is not None:
+            # Its call is in its parent's run, not this one, so it's hidden with its parent.
+            return event.parent_task_id not in self._open_subagents
+        if event.tool_call_id is not None:
+            return self._call_ui_visibilities.get(event.tool_call_id, self.default_ui_visibility) == 'private'
+        # A task's event doesn't say which call it belongs to, so any private call may be the one.
+        return 'private' in (self.default_ui_visibility, *self._call_ui_visibilities.values())
 
     async def after_stream(self) -> AsyncIterator[BaseEvent]:
         """Close the delegations still open, as a client rejects a `RUN_FINISHED` that leaves one open."""

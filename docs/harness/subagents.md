@@ -360,7 +360,7 @@ async def run_agent(request: Request) -> Response:
     return await SubAgentsAGUIAdapter.dispatch_request(request, agent=agent)
 ```
 
-The events carry the sub-agent's name, the delegate tool's call ID and the outcome, not the task or the output. They need `ag-ui-protocol` 1.0 or newer, and go only to a client that declares AG-UI 1.0, as an older one rejects event types it doesn't know. The sub-agent's own text and tool calls aren't sent.
+The events carry the sub-agent's name, the delegate tool's call ID and the outcome, not the task or the output. They need `ag-ui-protocol` 1.0 or newer, and go only to a client that declares AG-UI 1.0, as an older one rejects event types it doesn't know. The sub-agent's own text and tool calls aren't sent. A delegation whose tool call is [`'private'`](../ui/overview.md#tool-visibility) isn't sent either. With `task_control`, the events don't say which call they belong to, so once a run has made any private tool call, none of its later delegations are sent.
 
 ## Telemetry
 
