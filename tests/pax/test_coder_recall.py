@@ -946,11 +946,15 @@ class _SlowSession:
 
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(read)
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await anyio.to_thread.run_sync(self.loading.wait, abandon_on_cancel=True)
-                scope.cancel()
-                # Without abandoning the load, `run_history` would wait here until the session was read.
-                await read_done.wait()
+            try:
+                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                    await anyio.to_thread.run_sync(self.loading.wait, abandon_on_cancel=True)
+                    scope.cancel()
+                    # Without abandoning the load, `run_history` would wait here until the session was read.
+                    await read_done.wait()
+            finally:
+                # Released either way, so a read still waiting for the load ends rather than holding the test.
+                self.release.set()
         assert scope.cancelled_caught
         assert loaded == []
 
@@ -1017,10 +1021,12 @@ async def test_reads_of_a_saved_session_at_the_same_time_share_one_load(
     async with anyio.create_task_group() as tasks:
         tasks.start_soon(read_once)
         tasks.start_soon(read_once)
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            await anyio.to_thread.run_sync(slow.loading.wait, abandon_on_cancel=True)
-        await anyio.wait_all_tasks_blocked()
-        await slow.finish_the_load()
+        try:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await anyio.to_thread.run_sync(slow.loading.wait, abandon_on_cancel=True)
+            await anyio.wait_all_tasks_blocked()
+        finally:
+            await slow.finish_the_load()
     assert len(read) == 2
     assert all('shared-load-detail' in str(messages) for messages in read)
     assert slow.loads == ['conv-huge']
