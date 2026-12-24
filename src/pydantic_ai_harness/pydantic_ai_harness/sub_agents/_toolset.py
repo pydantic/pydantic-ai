@@ -1499,7 +1499,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Temporal runs a restored context in workflow code, and DBOS a restored context at all, only in a child workflow.
         if not (isinstance(ctx, DurableRunContext) and ctx.in_durable_context and ctx.agent is not None):
             return
-        if not _runs_child_workflows(ctx.agent):
+        durability = BaseDurabilityCapability.from_agent(ctx.agent)
+        if durability is None or durability.engine_spec.engine_name not in ('Temporal', 'DBOS'):
             return
         if (
             self._include_self
@@ -2252,6 +2253,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 own_budget=own_budget,
                 child_usage=child_usage,
                 serving_model=serving_model,
+                run_model=run_model,
                 messages=messages,
                 forwarding=_Forwarding(task, ctx.tool_call_id) if forward_deferred else None,
             )
@@ -2509,6 +2511,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         own_budget: bool,
         child_usage: RunUsage | None,
         serving_model: ServingModelRecorder,
+        run_model: Model | KnownModelName | str | None,
         messages: Sequence[ModelMessage],
         forwarding: _Forwarding | None = None,
     ) -> _Ended:
@@ -2548,7 +2551,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
             # A shared or ancestor limit: propagate to the delegation whose budget it is.
             raise
         except (ModelRetry, UnexpectedModelBehavior) as exc:
-            return self._model_error_outcome(agent_name, sub_agent, exc)
+            model = _answered_by(serving_model, run_model, sub_agent.agent.model)
+            return self._model_error_outcome(agent_name, sub_agent, exc, model=model)
         except _ALWAYS_PROPAGATE:
             raise
         except Exception as exc:
@@ -2581,12 +2585,17 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         return _Ended(outcome='ok', output=str(result.output))
 
     def _model_error_outcome(
-        self, agent_name: str, sub_agent: SubAgent[AgentDepsT], exc: ModelRetry | UnexpectedModelBehavior
+        self,
+        agent_name: str,
+        sub_agent: SubAgent[AgentDepsT],
+        exc: ModelRetry | UnexpectedModelBehavior,
+        *,
+        model: str | None,
     ) -> _Ended:
         """Return a child's soft model error to the parent, or raise it as a retry, per `on_model_error`."""
         error_summary: str | None = None
         if isinstance(exc, ContentFilterError):
-            formatted, error_summary = format_classified_error(exc)
+            formatted, error_summary = format_classified_error(exc, model_name=model)
             failure = f'Sub-agent {agent_name!r} failed: {formatted}'
         else:
             failure = f'Sub-agent {agent_name!r} failed: {exc}'
@@ -2830,12 +2839,6 @@ def _managed_limits(usage: RunUsage, *, parent: UsageLimits | None, child: Usage
 def _bound_to_durability(agent: AbstractAgent[Any, Any]) -> bool:
     """Whether `agent` has a durability capability of its own."""
     return BaseDurabilityCapability.from_agent(agent) is not None
-
-
-def _runs_child_workflows(agent: AbstractAgent[Any, Any]) -> bool:
-    """Whether `agent` is bound to an engine that runs a `SubAgents` delegation as a child workflow."""
-    durability = BaseDurabilityCapability.from_agent(agent)
-    return durability is not None and durability.engine_spec.engine_name in ('Temporal', 'DBOS')
 
 
 def _check_remote(ctx: RunContext[Any], agent_name: str, model: str | None) -> None:

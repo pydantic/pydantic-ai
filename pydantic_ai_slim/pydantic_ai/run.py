@@ -28,8 +28,8 @@ from . import (
 )
 from ._compaction_requests import RequestedCompaction
 from ._enqueue import (
-    EnqueueContent,
-    PendingMessage,
+    EnqueueContent as EnqueueContent,
+    PendingMessage as PendingMessage,
     PendingMessagePriority as PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -296,7 +296,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     # Cached errors retain step tracebacks. Those completed frames must drop this run and
     # bound callbacks to avoid a run -> error -> traceback -> run cycle.
     _node_error: BaseException | None = dataclasses.field(default=None, repr=False, init=False)
-    """Stores the original exception from node execution, before context manager __aexit__ may transform it."""
+    """The exception node execution raised, kept so the run can raise it even when the body raised another error in its place."""
     _last_yielded_node: _agent_graph.AgentNode[AgentDepsT, OutputDataT] | End[FinalResult[OutputDataT]] | None = (
         dataclasses.field(default=None, repr=False, init=False)
     )

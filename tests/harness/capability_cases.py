@@ -222,6 +222,13 @@ the nested-file authority patch."""
 _GITMODULES_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_gitmodules_submodules'
 """The step AWS Lambda, Absurd and pgtask record the same patch as."""
 
+_STATE_PATCH_STEP = 'DBOS.patch-pydantic_ai_harness:repo_context_nested_file_state'
+"""The DBOS patch step that gates the workspace calls `RepoContext` makes to state nested files as keyed state, asked
+right after the `.gitmodules` patch, before `.gitmodules` is read."""
+
+_STATE_PATCH_UNIT = 'pydantic_ai:patch:pydantic_ai_harness:repo_context_nested_file_state'
+"""The step AWS Lambda, Absurd and pgtask record the same patch as."""
+
 
 COMPACTED_SIZE_STEP = 'DBOS.patch-pydantic_ai:compacted_size'
 """The marker DBOS records the first time a run compacts into a request: see `COMPACTED_SIZE_PATCH`."""
@@ -1332,6 +1339,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
+                _STATE_PATCH_STEP,
                 *_workspace_steps(30),
             ),
             temporal=(
@@ -1348,6 +1356,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
+                _STATE_PATCH_UNIT,
                 *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
@@ -1356,6 +1365,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
+                _STATE_PATCH_UNIT,
                 *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
@@ -1364,6 +1374,7 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace.call',
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
+                _STATE_PATCH_UNIT,
                 *('capability__workspace.call',) * 16,
                 'function_toolset__file_system.call_tool:read_file',
                 *('capability__workspace.call',) * 10,
@@ -1485,7 +1496,8 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             # The bundled `Skills` asks its replay patches, which DBOS records as steps, before its workspace calls,
-            # and `RepoContext` asks its own two after the first three workspace calls, then reads `.gitmodules`.
+            # and `RepoContext` asks its own three (nested-file authority, `.gitmodules` and keyed state) after the
+            # first three workspace calls, then reads `.gitmodules`.
             # `shell` runs in the workflow, so it emits its output once the command ends rather than polling it beside
             # the launcher, which would record a timing-dependent number of steps (#18452).
             dbos=(
@@ -1494,6 +1506,7 @@ CASES: dict[str, CapabilityCase] = {
                 *_workspace_steps(3),
                 _NESTED_AUTHORITY_PATCH_STEP,
                 _GITMODULES_PATCH_STEP,
+                _STATE_PATCH_STEP,
                 *_workspace_steps(53),
             ),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
@@ -1519,6 +1532,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
+                _STATE_PATCH_UNIT,
                 *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
@@ -1534,6 +1548,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
+                _STATE_PATCH_UNIT,
                 *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,
@@ -1549,6 +1564,7 @@ CASES: dict[str, CapabilityCase] = {
                 *('capability__workspace.call',) * 3,
                 _NESTED_AUTHORITY_PATCH_UNIT,
                 _GITMODULES_PATCH_UNIT,
+                _STATE_PATCH_UNIT,
                 *('capability__workspace.call',) * 7,
                 'function_toolset__file_system.call_tool:write_file',
                 *('capability__workspace.call',) * 4,

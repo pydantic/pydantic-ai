@@ -1206,6 +1206,7 @@ LAUNCHER_ONLY_DOTENV = (
     'PAX_BLEEDING_URL=https://builds.example\n'
     'https_proxy=http://proxy.example:8080\n'
     'CHROME_PATH=./chrome\n'
+    'CODEX_HOME=/checkout/codex\n'
     'EDITOR=./editor\n'
     'GIT_SSH_COMMAND=./ssh\n'
     'GIT_CONFIG_COUNT=1\n'
@@ -1223,6 +1224,7 @@ LAUNCHER_ONLY_NAMES = (
     'AWS_ENDPOINT_URL_BEDROCK_RUNTIME',
     'AZURE_OPENAI_ENDPOINT',
     'CHROME_PATH',
+    'CODEX_HOME',
     'EDITOR',
     'GIT_CONFIG_COUNT',
     'GIT_DIR',
@@ -1296,7 +1298,7 @@ def test_acp_dotenv_cannot_set_launcher_only_vars(
         ]
         assert stderr.splitlines()[-1] == (
             'Ignoring `.env` values `pax acp` takes only from its launcher: '
-            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, EDITOR, '
+            'AWS_CONFIG_FILE, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AZURE_OPENAI_ENDPOINT, CODEX_HOME, EDITOR, '
             'GIT_CONFIG_COUNT, GIT_DIR, GIT_SSH_COMMAND, NODE_OPTIONS, '
             'OPENAI_BASE_URL, PAX_BLEEDING_URL, WS_PROXY, https_proxy'
         )
