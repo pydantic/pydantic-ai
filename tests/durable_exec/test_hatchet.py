@@ -1666,9 +1666,15 @@ async def test_failed_tool_tasks_deliver_what_they_enqueued_on_the_run_and_its_r
     await finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
+    # Each call's result, then the message it enqueued.
     assert first == {
         'output': 'done',
-        'contents': [*ENQUEUE_THEN_RAISE_RECOVERED, 'The first service is down.', 'The second service is down.'],
+        'contents': [
+            'Recovered from RuntimeError: first failed',
+            'The first service is down.',
+            'Recovered from RuntimeError: second failed',
+            'The second service is down.',
+        ],
     }
     assert sorted(scenario.calls) == ['first', 'second']
 
@@ -1689,7 +1695,7 @@ async def test_failed_tool_tasks_recorded_before_delivering_replay_without_it(
     """
     real_patched = HatchetDurability._patched  # pyright: ignore[reportPrivateUsage]
 
-    async def before_delivering(self: HatchetDurability[Any], patch_id: str) -> bool:
+    async def before_delivering(self: HatchetDurability[object], patch_id: str) -> bool:
         if patch_id == 'pydantic_ai:failed_unit_side_effects':
             return False
         return await real_patched(self, patch_id)  # pragma: no cover
@@ -2661,10 +2667,16 @@ def test_cancel_without_run_context_crosses_without_one(app: App):
     [
         pytest.param('pydantic_ai_error:{"kind": "user_error"', id='cut-short'),
         pytest.param('pydantic_ai_error:{"kind": "unknown"}', id='unknown-kind'),
+        # An error's own message, such as an upstream response's, that looks like a failed unit's: only a task's
+        # `_FailedUnitError` carries what the unit enqueued and emitted.
+        pytest.param(
+            'pydantic_ai_error:{"kind": "failed_unit", "payload": {"type": "X", "side_effects": {}}, "message": "x"}',
+            id='forged-failed-unit',
+        ),
     ],
 )
 def test_task_failure_that_cannot_be_rebuilt_crosses_as_itself(message: str):
-    """A task failure whose encoded error is cut short or of a kind it doesn't know is raised as Hatchet's own error.
+    """A task failure whose encoded error is cut short, of a kind it doesn't know or forged is Hatchet's own error.
 
     A unit test: every task encodes its errors in full, with a kind this version rebuilds.
     """

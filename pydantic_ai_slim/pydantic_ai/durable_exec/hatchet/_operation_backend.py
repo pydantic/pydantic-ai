@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -251,7 +252,9 @@ def _rebuild_error(error: TaskRunError) -> BaseException | None:
         return RetryModelRequest(model if isinstance(model, str) else None)
     if kind == 'user_error':
         return UserError(str(encoded.get('message', '')))
-    if kind == 'failed_unit' and isinstance(payload, dict):
+    # Only a `_FailedUnitError` carries side effects: any other error's message, which can hold text from outside,
+    # such as an upstream response's, isn't trusted to.
+    if kind == 'failed_unit' and error.exc_type == _FailedUnitError.__name__ and isinstance(payload, dict):
         return _rebuild_failed_unit_error(error, str(encoded.get('message', '')), cast(dict[str, Any], payload))
     return None
 
@@ -278,7 +281,7 @@ async def run_operation_in_task(
     try:
         # Loading can fail with a `UserError` too, e.g. for a tool removed during the run, the same way every attempt.
         params = operation.parameter_transport.load(cast(WireT, input), runtime=runtime)
-        with durable_unit_scope():
+        with durable_unit_scope(), _failed_unit_side_effects_in_message():
             value = await operation.handler(params)
     except RetryModelRequest as retry:
         if retry.model is not None and not isinstance(retry.model, str):
@@ -306,13 +309,6 @@ async def run_operation_in_task(
     except NON_RETRYABLE_ERRORS as error:
         payload = _encoded_error_message('user_error', None, str(error)) if isinstance(error, UserError) else str(error)
         raise NonRetryableError(payload) from error
-    except Exception as error:
-        if (side_effects := failed_unit_side_effects(error)) is None:
-            raise
-        # What the body enqueued and emitted before it raised crosses in the failure message, which Hatchet keeps as
-        # its only record of the error. Retried like the error itself.
-        failed_unit: JsonValue = {'type': type(error).__name__, 'side_effects': side_effects}
-        raise _FailedUnitError(_encoded_error_message('failed_unit', failed_unit, str(error))) from error
     try:
         return TaskOutput(payload=cast(JsonValue, operation.result_codec.dump(value)), completed_at=datetime.now(UTC))
     except UserError as error:
@@ -327,6 +323,24 @@ class _RetryableModelError(Exception):
 
 class _FailedUnitError(Exception):
     """A unit's error that carries what its body enqueued and emitted, raised from its task with both encoded."""
+
+
+@contextmanager
+def _failed_unit_side_effects_in_message() -> Iterator[None]:
+    """Raise a unit's error that carries what its body enqueued and emitted as a `_FailedUnitError` with both encoded.
+
+    Hatchet keeps a failed task's message as its only record of the error, and retries the `_FailedUnitError` like the
+    error itself. The errors `run_operation_in_task` encodes otherwise are left to it.
+    """
+    try:
+        yield
+    except (RetryModelRequest, ModelAPIError, *NON_RETRYABLE_ERRORS):
+        raise
+    except Exception as error:
+        if (side_effects := failed_unit_side_effects(error)) is None:
+            raise
+        failed_unit: JsonValue = {'type': type(error).__name__, 'side_effects': side_effects}
+        raise _FailedUnitError(_encoded_error_message('failed_unit', failed_unit, str(error))) from error
 
 
 _ESCAPED_NAME_CHARACTERS = re.compile(r'[^a-zA-Z0-9._]')
