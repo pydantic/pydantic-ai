@@ -402,6 +402,25 @@ class TestToolOutputLimitsOnWindows:
         assert await store.read(workspace, 'run/call.0') == b'old'
         assert await store.read(workspace, str(new)) == b'new'
 
+    async def test_a_directory_another_account_owns_below_the_metadata_directory_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        directory = tmp_path / '.pydantic-ai-harness' / 'tool-output'
+        directory.mkdir(parents=True)
+        subprocess.run(['icacls', str(directory), '/setowner', '*S-1-5-19'], check=True, capture_output=True)
+        with pytest.raises(PermissionError, match='not owned by the current user'):
+            await WorkspaceOverflowStore().write(Workspace(WindowsWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
+        assert not list(directory.rglob('call.0'))
+
+    async def test_a_junction_below_the_store_directory_is_refused(self, tmp_path: Path) -> None:
+        other = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'other'
+        other.mkdir(parents=True)
+        link = other.with_name('run')
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(other)], check=True, capture_output=True)
+        with pytest.raises(PermissionError, match='symbolic link or junction'):
+            await WorkspaceOverflowStore().write(Workspace(WindowsWorkspaceBackend(tmp_path)), 'run/call.0', b'data')
+        assert not list(other.iterdir())
+
 
 @windows_only
 async def test_the_freehand_transcript_is_owner_only(tmp_path: Path) -> None:
