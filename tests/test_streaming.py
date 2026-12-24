@@ -100,6 +100,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
 from pydantic_ai.models import CompletedStreamedResponse, _continuation, _request_timeout, test as test_model_module
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
 from pydantic_ai.output import NativeOutput, OutputSpec, PromptedOutput, TextOutput, ToolOutput
@@ -8542,22 +8543,25 @@ async def test_closing_an_agent_stream_iterator_closes_its_event_pull(
                 break
 
 
-@pytest.mark.parametrize('layer', [None, 'request_timeout', 'special_tokens'])
+@pytest.mark.parametrize('layer', [None, 'request_timeout', 'fallback_request_timeout', 'special_tokens'])
 @pytest.mark.parametrize('read', [0, 1])
 async def test_leaving_run_stream_early_closes_the_model_stream(
-    read: int, layer: Literal['request_timeout', 'special_tokens'] | None
+    read: int, layer: Literal['request_timeout', 'fallback_request_timeout', 'special_tokens'] | None
 ) -> None:
     """Leaving `run_stream()` before the model's stream ends closes every generator the model stream stacks.
 
     That is the continuation wrapper every model call goes through, the segment it reads, the timing layer and the
     model's own event iterator, rather than leaving them for the garbage collector to close on whatever event loop
     runs next (#20143). A request deadline and special-token restoring each add a layer that has to close what it
-    reads too. Not a VCR test: what it checks is whether in-process generators still have a frame, which no recorded
+    reads too; behind a `FallbackModel`, the deadline wraps the segment's own stream rather than the continuation.
+    Not a VCR test: what it checks is whether in-process generators still have a frame, which no recorded
     provider exchange shows.
     """
     profile = ModelProfile(may_tokenize_special_tokens_in_content=True) if layer == 'special_tokens' else None
-    agent = Agent(TestModel(custom_output_text='one two three', profile=profile))
-    settings: models.ModelSettings = {'request_timeout': 60.0} if layer == 'request_timeout' else {}
+    model = TestModel(custom_output_text='one two three', profile=profile)
+    agent = Agent(FallbackModel(model) if layer == 'fallback_request_timeout' else model)
+    deadline = layer in ('request_timeout', 'fallback_request_timeout')
+    settings: models.ModelSettings = {'request_timeout': 60.0} if deadline else {}
     modules = (
         models.__file__,
         _continuation.__file__,
@@ -8577,7 +8581,7 @@ async def test_leaving_run_stream_early_closes_the_model_stream(
         '_ContinuationStreamedResponse._get_event_iterator',
         'TestStreamedResponse._get_event_iterator',
     } <= names
-    assert ('RequestDeadline.iterate' in names) == (layer == 'request_timeout')
+    assert ('RequestDeadline.iterate' in names) == deadline
     assert ('_restored_events' in names) == (layer == 'special_tokens')
     assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
 
