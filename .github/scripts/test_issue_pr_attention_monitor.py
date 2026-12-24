@@ -3079,9 +3079,22 @@ def test_weekly_digest_workflow_is_monday_or_manual_read_only_and_secret_isolate
     assert 'issue_pr_attention_monitor.py weekly' in build_text
     for job_name in ('notify', 'alert'):
         assert 'environment' not in jobs[job_name]
-        action = jobs[job_name]['steps'][0]
+        action = jobs[job_name]['steps'][-1]
         assert action['uses'] == 'slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa'
         assert action['with']['webhook'] == '${{ secrets.PYDANTIC_AI_TRIAGE_SLACK_WEBHOOK_URL }}'
+    # A job output that happens to contain a secret's value is dropped, so the payload travels as an artifact.
+    assert 'outputs' not in jobs['build']
+    upload = jobs['build']['steps'][-1]
+    assert upload['uses'].startswith('actions/upload-artifact@')
+    assert upload['with']['name'] == 'weekly-maintainer-digest-payload'
+    assert upload['with']['if-no-files-found'] == 'error'
+    downloads = [
+        step['with']['name']
+        for step in jobs['notify']['steps']
+        if step.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert downloads == ['weekly-maintainer-digest-payload'] * 2
+    assert jobs['notify']['steps'][-1]['with']['payload-file-path'] == '${{ runner.temp }}/slack-payload/payload.json'
 
 
 class StubResponse(io.BytesIO):
@@ -3663,7 +3676,7 @@ def test_priority_sla_workflow_plans_read_only_and_posts_only_when_enabled():
         assert checkout['with']['ref'] == '${{ github.event.repository.default_branch }}'
         assert checkout['with']['persist-credentials'] is False
     assert jobs['post']['permissions'] == {'contents': 'read', 'issues': 'write', 'pull-requests': 'read'}
-    plan_step = jobs['plan']['steps'][-1]
+    plan_step = next(step for step in jobs['plan']['steps'] if step.get('id') == 'plan')
     assert plan_step['run'] == 'python3 .github/scripts/issue_pr_attention_monitor.py priority-sla'
     assert plan_step['env']['PRIORITY_SLA_POST'] == (
         "${{ (github.event_name == 'workflow_dispatch' && !inputs.dry_run) || "
@@ -3671,6 +3684,20 @@ def test_priority_sla_workflow_plans_read_only_and_posts_only_when_enabled():
     )
     assert "needs.plan.outputs.post == 'true'" in jobs['post']['if']
     assert jobs['post']['steps'][-1]['run'] == 'python3 .github/scripts/issue_pr_attention_monitor.py priority-sla-post'
+    # A job output that happens to contain a secret's value is dropped, so the list travels as an artifact.
+    assert 'items' not in jobs['plan']['outputs']
+    assert "needs.plan.outputs.has_items == 'true'" in jobs['post']['if']
+    upload = jobs['plan']['steps'][-1]
+    assert upload['uses'].startswith('actions/upload-artifact@')
+    assert upload['with']['name'] == 'priority-sla-items'
+    assert upload['with']['if-no-files-found'] == 'error'
+    downloads = [
+        step['with']['name']
+        for step in jobs['post']['steps']
+        if step.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert downloads == ['priority-sla-items'] * 2
+    assert jobs['post']['steps'][-1]['env']['PRIORITY_SLA_ITEMS'] == '${{ steps.items.outputs.items }}'
     # Only the read-only job installs logfire, from the telemetry lock, or holds its token.
     post_text = json.dumps(jobs['post'])
     assert 'logfire' not in post_text and 'LOGFIRE' not in post_text
