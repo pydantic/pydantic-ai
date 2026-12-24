@@ -1335,12 +1335,11 @@ jobs:
             exit 1
           fi
 
-      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
-      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
-      # `quality`, `workflow-checks`, `docs-only`, `test-examples` and `test-harness-browser-use` restore
-      # it and never save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
-      # job saves the key, and the cache holds this whole environment. The key includes the runner's
-      # OS, so those jobs run on this job's image: on another, every install downloads the CUDA wheels.
+      # The jobs that install this environment, or all but a few packages of it, share this job's cache at
+      # each Python: `quality`, `workflow-checks`, `docs-only`, `test-examples` and `test-harness-browser-use`
+      # restore it and never save it. The first save fixes a key's contents and an exact hit saves nothing, so
+      # only this job saves the key, and the cache holds this whole environment. The key includes the runner's
+      # OS, so those jobs run on this job's image: on another, every install downloads the whole environment.
       - uses: $/.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
@@ -1745,10 +1744,9 @@ jobs:
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
       # synced above, so `--no-sync` there keeps its resolution.
-      # `sentence-transformers` is the exception: it brings torch and the CUDA wheels, about
-      # 2.6 GB of a 3.2 GB install, and no test here imports it. A slow download of them has
-      # run this job past `timeout-minutes` (#12625). Keep every `uv` call in this job on the
-      # same extras, so none of them syncs it back in.
+      # `sentence-transformers` is the exception: it brings torch, a 190 MB wheel, and no
+      # test here imports it. A slow download has run this job past `timeout-minutes` (#12625).
+      # Keep every `uv` call in this job on the same extras, so none of them syncs it back in.
       # A sharded leg runs its share of the `tests/durable_exec` modules, split as in `test-all-extras`.
       - name: run tests
         shell: bash
@@ -2491,10 +2489,9 @@ jobs:
       # is the only BlockBuster-on lane that uploads coverage. `tests/test_history_append_only.py`
       # builds the core `MCP` case, whose FastMCP import lives in `tests/capability_cases.py`, where
       # the pattern doesn't look.
-      # `--no-extra sentence-transformers`: no MCP test module imports it, and its torch and CUDA
-      # wheels are about 2.6 GB of the 3.2 GB this step downloads on a uv cache miss. A slow download
-      # of them has run this job past `timeout-minutes` (#13931), as in `test-durable-exec`. The
-      # combine step drops it too, so it doesn't sync it back in.
+      # `--no-extra sentence-transformers`: no MCP test module imports it, and it brings torch,
+      # a 190 MB wheel. A slow download has run this job past `timeout-minutes` (#13931), as in
+      # `test-durable-exec`. The combine step drops it too, so it doesn't sync it back in.
       - name: run tests
         shell: bash
         run: |
