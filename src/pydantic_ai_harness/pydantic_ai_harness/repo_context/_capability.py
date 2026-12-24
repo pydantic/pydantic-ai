@@ -223,8 +223,9 @@ class ContextFileState(StatePart, namespace='repo_context', name='context_file_s
     The walk-up states an ancestor's or extra source's file this way when it's below `'operator'`: as repository data,
     keyed by the file's label, such as `repo_context:file:../AGENTS.md` for an ancestor's file or
     `repo_context:file:extra:shared/AGENTS.md` for an extra source's. A label no key can hold, such as
-    `~/.claude/CLAUDE.md`, or one a second file has too, is keyed `repo_context:file_sha256:` and a digest instead; the
-    framework's note still names the file. The walk-up reads its files at each run's start.
+    `~/.claude/CLAUDE.md`, is keyed `repo_context:file_sha256:` and a digest instead, and the framework's note can't
+    name the file either. A label a second file has too is keyed by a digest the same way, and the note still names
+    that file. The walk-up reads its files at each run's start.
     """
 
 
