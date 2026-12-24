@@ -11,7 +11,7 @@ import sys
 import threading
 import warnings
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -34,6 +34,7 @@ from pydantic_ai import (
     DeferredToolRequests,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
+    EndStrategy,
     ExternalToolset,
     FinalResultEvent,
     FunctionToolCallEvent,
@@ -69,6 +70,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
     _run_context,
+    _tool_execution,
     _utils,
     capture_run_messages,
     models,
@@ -8406,31 +8408,114 @@ async def test_node_stream_early_exit_closes_event_stream(usage_limits: UsageLim
             yield piece
 
     agent = Agent(FunctionModel(stream_function=stream_function))
-    event_stream_modules = {result_module.__file__, _run_context.__file__}
-    layers: list[AsyncGeneratorType[Any, Any]] = []
     # The consumer's own iterator is the consumer's to close.
     consumers: list[AsyncIterator[AgentStreamEvent]] = []
-    firstiter, finalizer = sys.get_asyncgen_hooks()
-
-    def track(agen: AsyncGenerator[Any]) -> None:
-        if isinstance(agen, AsyncGeneratorType) and agen.ag_code.co_filename in event_stream_modules:
-            layers.append(agen)
-        if firstiter is not None:  # pragma: no branch
-            firstiter(agen)
 
     async with agent.iter('Hello', usage_limits=usage_limits) as run:
         async for node in run:  # pragma: no branch
             if agent.is_model_request_node(node):
-                sys.set_asyncgen_hooks(track, finalizer)
-                try:
+                with _tracked_async_generators(result_module.__file__, _run_context.__file__) as started:
                     async with node.stream(run.ctx) as stream:
                         consumers.append(aiter(stream))
                         await anext(consumers[0])
-                finally:
-                    sys.set_asyncgen_hooks(firstiter, finalizer)
-                layers = [agen for agen in layers if agen not in consumers]
+                layers = [agen for agen in started if agen not in consumers]
                 assert sorted(agen.ag_code.co_qualname for agen in layers) == expected_layers
                 assert [agen.ag_code.co_qualname for agen in layers if agen.ag_frame is not None] == []
+                break
+
+
+@contextmanager
+def _tracked_async_generators(*modules: str) -> Iterator[list[AsyncGeneratorType[Any, Any]]]:
+    """Hold every async generator started in `modules` while the block runs.
+
+    Held, so the garbage collector can't close one its consumer left suspended: a generator its consumer closed has no
+    frame left, and one it abandoned still has one.
+    """
+    started: list[AsyncGeneratorType[Any, Any]] = []
+    firstiter, finalizer = sys.get_asyncgen_hooks()
+
+    def track(agen: AsyncGenerator[Any]) -> None:
+        if isinstance(agen, AsyncGeneratorType) and agen.ag_code.co_filename in modules:
+            started.append(agen)
+        if firstiter is not None:  # pragma: no branch
+            firstiter(agen)
+
+    sys.set_asyncgen_hooks(track, finalizer)
+    try:
+        yield started
+    finally:
+        sys.set_asyncgen_hooks(firstiter, finalizer)
+
+
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+async def test_a_tool_error_closes_the_tool_call_event_stream(end_strategy: EndStrategy) -> None:
+    """A tool error ending the run closes the generator that yields the parallel calls' events, rather than the GC."""
+
+    def call_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart('fine', {}, tool_call_id='a'), ToolCallPart('broken', {}, tool_call_id='b')]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    def fine() -> str:
+        return 'ok'
+
+    @agent.tool_plain
+    def broken() -> str:
+        raise RuntimeError('the tool broke')
+
+    with _tracked_async_generators(_tool_execution.__file__) as started:
+        with pytest.raises(RuntimeError, match='the tool broke'):
+            await agent.run('go')
+    pulls = [agen for agen in started if agen.ag_code.co_qualname == '_iter_completed_or_buffered']
+    assert pulls
+    assert [agen for agen in pulls if agen.ag_frame is not None] == []
+
+
+@pytest.mark.parametrize('method', ['stream_text', 'stream_output', 'stream_response'])
+async def test_closing_a_run_stream_iterator_closes_what_it_reads(
+    method: Literal['stream_text', 'stream_output', 'stream_response'],
+) -> None:
+    """Closing one of `StreamedRunResult`'s iterators early closes the generators beneath it, down to the event pull."""
+
+    async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str]:
+        for piece in ('aa', 'bb', 'cc'):  # pragma: no branch
+            yield piece
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    with _tracked_async_generators(result_module.__file__) as started:
+        async with agent.run_stream('Hello') as result:
+            items = getattr(result, method)(debounce_by=None)
+            await anext(items)
+            await items.aclose()
+    assert {'AgentStream._pull_shared', f'AgentStream.{method}', f'StreamedRunResult.{method}'} <= {
+        agen.ag_code.co_qualname for agen in started
+    }
+    assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
+
+
+async def test_closing_stream_response_closes_the_shared_event_pull() -> None:
+    """Closing an `AgentStream`'s `stream_response()` early closes the event pull beneath its model-event filter."""
+
+    async def stream_function(_messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str]:
+        for piece in ('aa', 'bb', 'cc'):  # pragma: no branch
+            yield piece
+
+    agent = Agent(FunctionModel(stream_function=stream_function))
+    async with agent.iter('Hello') as run:
+        async for node in run:  # pragma: no branch
+            if agent.is_model_request_node(node):
+                with _tracked_async_generators(result_module.__file__) as started:
+                    async with node.stream(run.ctx) as stream:
+                        responses = stream.stream_response(debounce_by=None)
+                        await anext(responses)
+                        await responses.aclose()
+                assert {'AgentStream._model_response_events', 'AgentStream._pull_shared'} <= {
+                    agen.ag_code.co_qualname for agen in started
+                }
+                assert [agen.ag_code.co_qualname for agen in started if agen.ag_frame is not None] == []
                 break
 
 
