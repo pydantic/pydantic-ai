@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -373,3 +374,25 @@ class TestToolOutputLimitsOnWindows:
         assert 'line 100' in result.output
         assert 'Tool output too large' not in result.output
         assert await WorkspaceOverflowStore().read(Workspace(WindowsWorkspaceBackend(work)), handle) == payload.encode()
+
+    async def test_spills_are_owner_only(self, tmp_path: Path) -> None:
+        """A spill doesn't inherit the working directory's ACL, and one from an earlier release loses what it inherited."""
+
+        def acl(path: Path) -> str:
+            return subprocess.run(['icacls', str(path)], check=True, capture_output=True, text=True).stdout
+
+        grant = ['icacls', str(tmp_path), '/grant', '*S-1-5-32-545:(OI)(CI)R']
+        await anyio.run_process(grant)
+        old = tmp_path / '.pydantic-ai-harness' / 'tool-output' / 'run' / 'call.0'
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b'old')
+        assert 'BUILTIN\\Users' in acl(old)
+
+        workspace = Workspace(WindowsWorkspaceBackend(tmp_path))
+        store = WorkspaceOverflowStore()
+        new = Path(await store.write(workspace, 'run/call.1', b'new'))
+
+        for path in (old, new, *new.parents[:3]):
+            assert 'BUILTIN\\Users' not in acl(path), path
+        assert await store.read(workspace, 'run/call.0') == b'old'
+        assert await store.read(workspace, str(new)) == b'new'
