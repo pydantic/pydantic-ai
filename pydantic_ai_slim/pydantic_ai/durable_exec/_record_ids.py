@@ -50,7 +50,7 @@ class _ReplayStableRecordIds:
         """
 
     def __call__(self) -> str:
-        now = now_utc()
+        now = now_utc()  # workflow-nondeterminism-ok: the replay-safe clock the engine installs
         # `timegm` reads a naive reading as UTC, where `datetime.timestamp` would read it in the worker's time zone.
         microseconds = calendar.timegm(now.utctimetuple()) * 1_000_000 + now.microsecond
         sequence = self._sequences.get(microseconds, 0)
