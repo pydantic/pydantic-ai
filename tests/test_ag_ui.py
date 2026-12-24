@@ -5443,7 +5443,7 @@ def test_dump_load_roundtrip_binary_content() -> None:
     ],
 )
 def test_dump_load_roundtrip_file_part(original: list[ModelMessage]) -> None:
-    """Test round-trip for FilePart variants: full attributes, minimal, and file-only response.
+    """Test round-trip for FilePart variants: full attributes, minimal, and file-only response; unread `provider_details` keys are dropped.
 
     Note: BinaryImage is used because from_data_uri() returns BinaryImage for image/* media types.
     """

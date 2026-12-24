@@ -2371,6 +2371,8 @@ async def test_openai_tool_search_identity_survives_vercel_round_trip() -> None:
 
     Not VCR-backed: this pins the request payload built from hand-built history.
     """
+    pytest.importorskip('openai')
+
     model = OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(())))
     history: list[ModelMessage] = [
         ModelResponse(

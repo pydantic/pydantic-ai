@@ -2570,8 +2570,8 @@ async def test_custom_event_passes_through_data_chunk():
     )
 
 
-async def test_event_stream_thinking_end_with_full_metadata():
-    """Test handle_thinking_end with all metadata fields (signature, provider_name, provider_details, id)."""
+async def test_event_stream_thinking_end_with_metadata():
+    """Test handle_thinking_end with metadata fields (signature, provider_name, id); unread `provider_details` keys are dropped."""
 
     async def event_generator():
         part = ThinkingPart(
@@ -10034,7 +10034,7 @@ async def test_enqueued_structured_content_round_trips_through_stream():
 
 
 async def test_adapter_dump_messages_thinking_with_metadata():
-    """Test dumping and loading messages with ThinkingPart metadata preservation."""
+    """Test dumping and loading a ThinkingPart with metadata: id, signature and provider_name round-trip; unread `provider_details` keys are dropped."""
     original_messages = [
         ModelResponse(
             parts=[
@@ -10078,7 +10078,7 @@ async def test_adapter_dump_messages_thinking_with_metadata():
         ]
     )
 
-    # Test roundtrip - verify metadata is preserved when loading back
+    # Test roundtrip - verify the kept metadata is preserved when loading back
     reloaded_messages = VercelAIAdapter.load_messages(ui_messages)
     _sync_load_bookkeeping(original_messages, reloaded_messages)
     # The unread `provider_details` key doesn't come back.
@@ -10178,7 +10178,7 @@ async def test_adapter_dump_messages_with_cache_point():
 
 
 async def test_adapter_text_part_with_provider_metadata():
-    """Test TextPart with provider_name and provider_details preserves metadata and roundtrips."""
+    """Test a TextPart with provider metadata round-trips with its id and provider_name; unread `provider_details` keys are dropped."""
     messages: list[ModelMessage] = [
         ModelResponse(
             parts=[
@@ -19224,11 +19224,15 @@ def test_dump_load_keeps_a_google_interactions_step_whole():
     }
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('q')]),
-        ModelResponse(parts=_native_pair(step)),
+        ModelResponse(parts=_native_pair(step, step)),
     ]
     reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(history))
     found = next(part for message in reloaded for part in message.parts if isinstance(part, NativeToolCallPart))
     assert found.provider_details == step
+    found_return = next(
+        part for message in reloaded for part in message.parts if isinstance(part, NativeToolReturnPart)
+    )
+    assert found_return.provider_details == step
 
 
 def test_dump_load_drops_tool_search_keys_on_a_non_search_native_call():
