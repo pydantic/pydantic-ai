@@ -726,24 +726,27 @@ def test_map_usage_matches_standard_google_typed_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    'metadata,unmeasured_requests',
+    'metadata,expected',
     [
-        ({}, 1),
-        ({'total_token_count': 4200}, 1),
-        ({'prompt_tokens_details': [{'modality': 'TEXT'}]}, 1),
-        ({'response_tokens_details': [{'modality': 'AUDIO'}]}, 1),
-        ({'prompt_token_count': 0, 'response_token_count': 0}, 0),
-        ({'prompt_tokens_details': [{'modality': 'TEXT', 'token_count': 0}]}, 0),
-        ({'response_tokens_details': [{'modality': 'AUDIO', 'token_count': 5}]}, 0),
+        ({}, RequestUsage(unmeasured_requests=1)),
+        ({'total_token_count': 4200}, RequestUsage(unmeasured_requests=1)),
+        ({'prompt_tokens_details': [{'modality': 'TEXT'}]}, RequestUsage(unmeasured_requests=1)),
+        ({'response_tokens_details': [{'modality': 'AUDIO'}]}, RequestUsage(unmeasured_requests=1)),
+        ({'prompt_token_count': 0, 'response_token_count': 0}, RequestUsage()),
+        ({'prompt_tokens_details': [{'modality': 'TEXT', 'token_count': 0}]}, RequestUsage(input_text_tokens=0)),
+        (
+            {'response_tokens_details': [{'modality': 'AUDIO', 'token_count': 5}]},
+            RequestUsage(output_audio_tokens=5, details={'audio_response_tokens': 5}),
+        ),
     ],
 )
-def test_map_usage_distinguishes_missing_counts_from_zero(metadata: dict[str, Any], unmeasured_requests: int) -> None:
+def test_map_usage_distinguishes_missing_counts_from_zero(metadata: dict[str, Any], expected: RequestUsage) -> None:
     mapped = rt_google._map_usage(  # pyright: ignore[reportPrivateUsage]
         genai_types.UsageMetadata.model_validate(metadata),
         provider_name='google',
         provider_url=_GOOGLE_API_URL,
     )
-    assert mapped.unmeasured_requests == unmeasured_requests
+    assert mapped == expected
 
 
 def test_ws_trace_context_injects_and_restores_headers() -> None:
