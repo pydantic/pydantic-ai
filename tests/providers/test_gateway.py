@@ -173,8 +173,8 @@ def test_init_gateway_without_api_key_raises_error(env: TestEnv):
         UserError,
         match=re.escape(
             'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
-            ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway'
-            ' provider.'
+            ' that names a region and has Gateway access, with `LOGFIRE_BASE_URL` not set) or pass it via'
+            ' `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway provider.'
         ),
     ):
         gateway_provider('openai')

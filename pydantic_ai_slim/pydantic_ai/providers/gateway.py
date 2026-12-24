@@ -493,8 +493,8 @@ def _raise_for_missing_gateway_key(base_url: str | None) -> NoReturn:
         )
     raise UserError(
         'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
-        ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)`'
-        ' to use the Pydantic AI Gateway provider.'
+        ' that names a region and has Gateway access, with `LOGFIRE_BASE_URL` not set) or pass it via'
+        ' `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway provider.'
     )
 
 
