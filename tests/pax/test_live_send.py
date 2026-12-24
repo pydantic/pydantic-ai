@@ -9,6 +9,7 @@ import sys
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import anyio
@@ -16,8 +17,8 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from pydantic_ai import Agent, AgentStreamEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai import Agent, AgentRunResult, AgentStreamEvent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -534,6 +535,38 @@ async def test_an_interrupt_holds_peer_messages_unless_told_not_to(
     assert peer_parts(runtime.session.messages) == [('bob', 'after')]
     # The model gets the message as prepared for it, not as the stored `PeerMessagePart`.
     assert len(seen) == 2 and 'after' in str(seen[-1][-1]), 'one turn after the interrupt read it'
+
+
+async def test_a_message_after_the_run_s_last_read_starts_the_next_turn(tmp_path: Path) -> None:
+    """A message that comes as the run completes, after `Peers` last read, isn't left waiting for the user."""
+    calls = 0
+    deliveries: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal calls
+        calls += 1
+        yield 'ok'
+
+    hooks = Hooks[None]()
+
+    @hooks.on.after_run
+    async def send(ctx: RunContext[None], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        if not deliveries:
+            deliveries.append(home.send_message('look', sender='bob'))
+        return result
+
+    fleet = Fleet(tmp_path)
+    fleet.agents['home'] = Agent(
+        FunctionModel(stream_function=stream), deps_type=type(None), instructions='Be brief.', capabilities=[hooks]
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with fleet.live.serving():
+            home = await fleet.live.new(directory=fleet.folder('home'))
+            runtime = fleet.runtimes[home.id]
+            home.send_input('typed')
+            await until(fleet.live, lambda: calls == 2 and runtime.idle)
+    assert deliveries == ['queued']
+    assert peer_parts(runtime.session.messages) == [('bob', 'look')]
 
 
 async def test_a_message_read_by_an_interrupted_run_is_not_read_again(tmp_path: Path) -> None:

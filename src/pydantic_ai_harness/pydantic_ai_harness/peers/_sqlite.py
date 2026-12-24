@@ -18,10 +18,10 @@ from uuid import NAMESPACE_URL, uuid5
 from anyio.to_thread import run_sync
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
-    DeliveryPriority,
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -595,7 +595,7 @@ class SqlitePeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
-        priority: DeliveryPriority = 'asap',
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 
@@ -612,7 +612,7 @@ class SqlitePeerNetwork:
         text: str,
         key: str,
         reply_to: str | None,
-        priority: DeliveryPriority,
+        priority: PendingMessagePriority,
     ) -> PeerDelivery:
         msg_id = _message_id(sender.id, key)
         sent_at = datetime.now(UTC).isoformat()
@@ -645,7 +645,7 @@ class SqlitePeerNetwork:
         text: str,
         sent_at: str,
         reply_to: str | None,
-        priority: DeliveryPriority = 'asap',
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         state = conn.execute(
             'SELECT accepting, owner_run_id FROM peer_addresses WHERE address = ?',

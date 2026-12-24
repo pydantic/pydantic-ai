@@ -31,9 +31,9 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import RetryModelRequest, UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers import (
     PEER_TOOL_NAMES,
-    DeliveryPriority,
     InMemoryPeerNetwork,
     PeerDelivery,
     PeerEndpoint,
@@ -613,7 +613,7 @@ class TestPeerNetworkConformance:
         """Not a VCR test: `FunctionModel` drives the run, and what is pinned is which request reads each message."""
         net = _make_network(kind, tmp_path)
 
-        async def deliver(text: str, priority: DeliveryPriority) -> None:
+        async def deliver(text: str, priority: PendingMessagePriority) -> None:
             await net.deliver(
                 sender=PeerSender(id='s', handle='s'),
                 recipient='bob',
@@ -680,7 +680,7 @@ class TestPeerNetworkConformance:
 
         @agent.tool_plain
         async def work() -> str:
-            messages: list[tuple[str, DeliveryPriority]] = [
+            messages: list[tuple[str, PendingMessagePriority]] = [
                 ('idle-1', 'when_idle'),
                 ('idle-2', 'when_idle'),
                 ('now', 'asap'),

@@ -60,6 +60,10 @@ class PeerInbox:
         self._messages.clear()
         self._taken.clear()
 
+    def _forget(self, message_id: str) -> None:
+        self._messages.pop(message_id, None)
+        self._taken.pop(message_id, None)
+
     def drop_read(self, history: Sequence[ModelMessage]) -> None:
         """Drop messages `history` holds: `Peers` acknowledges none from a request that failed or was cancelled."""
         if not self._messages:
@@ -67,7 +71,7 @@ class PeerInbox:
         for message in history:
             for part in message.parts if isinstance(message, ModelRequest) else ():
                 if (read := read_peer_message(part)) is not None:
-                    self._messages.pop(read.id, None)
+                    self._forget(read.id)
 
     def endpoint(self, address: str) -> Self:
         return self
@@ -87,8 +91,7 @@ class PeerInbox:
 
     async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
         for message_id in message_ids:
-            self._messages.pop(message_id, None)
-            self._taken.pop(message_id, None)
+            self._forget(message_id)
 
     async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
         self._taken = {message_id: run for message_id, run in self._taken.items() if run != run_id}

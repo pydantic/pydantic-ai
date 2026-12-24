@@ -13,11 +13,11 @@ from uuid import NAMESPACE_URL, uuid5
 import anyio
 
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.run import PendingMessagePriority
 from pydantic_ai_harness.peers._inbox import InMemoryInbox
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
-    DeliveryPriority,
     DeliveryStatus,
     PeerDelivery,
     PeerEndpoint,
@@ -319,7 +319,7 @@ class InMemoryPeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
-        priority: DeliveryPriority = 'asap',
+        priority: PendingMessagePriority = 'asap',
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 

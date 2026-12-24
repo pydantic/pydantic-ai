@@ -7,14 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, runtime_checkable
 
+from pydantic_ai.run import PendingMessagePriority
+
 PeerStatus = Literal['idle', 'running', 'waiting']
 """Host-reported activity: no run, an active run, or a run waiting for user input or approval."""
 
 DeliveryStatus = Literal['delivered', 'queued', 'refused']
 """Accepted by an active run, queued for the next run, or rejected without delivery."""
-
-DeliveryPriority = Literal['asap', 'when_idle']
-"""When a run already in progress reads a message: at its next request, or once it would otherwise end."""
 
 MAX_MESSAGE_BYTES = 16_384
 """Default UTF-8 text limit, shared with transports that reject oversized messages before inbox delivery."""
@@ -76,8 +75,8 @@ class PeerMessage:
     """The sending host's timestamp."""
     reply_to: str | None = None
     """Identifier of an earlier message this one answers, if any."""
-    priority: DeliveryPriority = 'asap'
-    """When a run already in progress reads it. One waiting when a run starts is read at its first request either way."""
+    priority: PendingMessagePriority = 'asap'
+    """When a run already in progress reads it: at its next request, or once it would end. One waiting when a run starts is read at its first request either way."""
 
 
 @dataclass(frozen=True, kw_only=True)

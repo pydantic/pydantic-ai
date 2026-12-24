@@ -30,7 +30,7 @@ from ._compaction_requests import RequestedCompaction
 from ._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePriority,
+    PendingMessagePriority as PendingMessagePriority,
     PendingMessageQueue,
 )
 from ._instrumentation import current_otel_traceparent

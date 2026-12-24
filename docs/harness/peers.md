@@ -197,8 +197,6 @@ Unlike [Sub-agents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does
 
 ::: pydantic_ai_harness.peers.read_peer_message
 
-::: pydantic_ai_harness.peers.DeliveryPriority
-
 ::: pydantic_ai_harness.peers.DeliveryStatus
 
 ::: pydantic_ai_harness.peers.PeerStatus

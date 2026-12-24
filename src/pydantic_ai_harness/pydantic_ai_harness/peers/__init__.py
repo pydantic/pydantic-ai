@@ -7,7 +7,6 @@ from pydantic_ai_harness.peers._sqlite import SqlitePeerNetwork
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
-    DeliveryPriority,
     DeliveryStatus,
     PeerDelivery,
     PeerEndpoint,
@@ -23,7 +22,6 @@ __all__ = [
     'MAX_MESSAGE_BYTES',
     'MAX_PENDING',
     'PEER_TOOL_NAMES',
-    'DeliveryPriority',
     'DeliveryStatus',
     'InMemoryPeerNetwork',
     'PeerDelivery',
