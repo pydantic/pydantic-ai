@@ -18,6 +18,10 @@ after the last test finalizes it, where no test can be blamed, and reports it on
 pytest's own end-of-session collection, it would fail the session with no test to point at. The freeze has no effect on
 an object in no cycle, which is freed as it's dropped, even in a later test.
 
+After that collection, a `pytest-xdist` worker freezes what's left. Otherwise pytest collects twice more and the
+interpreter again as it exits, each time walking the whole heap, and the controller waits up to 10 seconds for that.
+Those collections still finalize garbage made after the freeze.
+
 Frozen objects are invisible to `gc.get_referrers()` and `gc.get_objects()`. Hypothesis's `register_random()` notices, on
 Python 3.14 and later: the frozen thread-local holding its own random leaves `gc.get_referrers()` finding nothing, so the
 first derandomized Hypothesis test in a worker would fail on the warning this plugin ignores. That warning means something
@@ -60,7 +64,7 @@ def _finalize_this_tests_garbage(request: pytest.FixtureRequest) -> Iterator[Non
 
 
 @pytest.hookimpl(wrapper=True)
-def pytest_runtestloop() -> Generator[None, object, object]:
+def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, object]:
     try:
         return (yield)
     finally:
@@ -76,3 +80,5 @@ def pytest_runtestloop() -> Generator[None, object, object]:
             gc.collect()
         for leak in (*leaks, *(warning.message for warning in warned)):  # pragma: lax no cover
             print(f'Leaked by a test, and dropped after it ended: {leak}', file=sys.stderr)
+        if hasattr(session.config, 'workerinput'):  # set by `pytest-xdist` on workers
+            gc.freeze()
