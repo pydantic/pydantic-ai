@@ -183,22 +183,31 @@ class Failures:
     """Fails tasks of one `Tasks` view."""
 
     def __init__(self, console: Console) -> None:
-        self.tasks = Tasks(console=console, conversation_id=lambda: 'root')
+        self.conversation = 'root'
+        self.tasks = Tasks(console=console, conversation_id=lambda: self.conversation)
         self.count = 0
 
-    async def fail(self, *, reason: str = 'Out of quota.', started_at: float = 0.0) -> None:
+    async def fail(
+        self,
+        *,
+        reason: str = 'Out of quota.',
+        started_at: float = 0.0,
+        parent_id: str | None = None,
+        outcome: DelegationOutcome = 'failed',
+    ) -> None:
         self.count += 1
         record = DelegationTask(
             id=str(self.count) * 32,
             agent_name='worker',
             prompt='inspect',
-            conversation_id='root',
+            conversation_id=self.conversation,
+            parent_id=parent_id,
             started_at=started_at,
         )
         self.tasks.owner.records[record.id] = record
         event = DelegationFinishedEvent(
             agent_name='worker',
-            outcome='failed',
+            outcome=outcome,
             output=reason,
             truncated=False,
             usage=None,
@@ -207,6 +216,18 @@ class Failures:
             error_summary=reason,
         )
         await self.tasks.observe(DelegationTaskEvent(task=record, event=event))
+
+
+async def test_failures_of_another_parent_outcome_or_conversation_get_their_own_row() -> None:
+    console, surface = live_console()
+    failures = Failures(console)
+    await failures.fail()
+    await failures.fail(parent_id='p')
+    await failures.fail(outcome='error')
+    failures.conversation = 'other'
+    await failures.fail()
+    row = '  └ failed: Out of quota. · 1s · /tasks to inspect'
+    assert transcript_rows(surface) == [row, row, row.replace('failed', 'error'), row]
 
 
 async def test_only_identical_failures_of_tasks_already_running_share_a_row() -> None:
