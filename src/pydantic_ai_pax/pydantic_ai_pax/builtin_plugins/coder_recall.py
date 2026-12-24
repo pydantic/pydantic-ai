@@ -5,7 +5,11 @@ Every saved session through the step store's search index, and this repository's
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -207,6 +211,9 @@ class RepoHistorySource:
         self._step_runs: dict[str, _StepRunSpec] = {}
         self._step_cache: dict[str, _StepCacheEntry] = {}
         self._saved_cache: dict[str, _SavedCacheEntry] = {}
+        # A load a scan that ran out of time left running, kept, with what it loads once done, until a later scan reads
+        # that session or no longer lists it: at most one load for each listed session.
+        self._saved_loads: dict[str, tuple[_ConvCacheKey, Future[list[ModelMessage]]]] = {}
 
     async def _step_messages(self, run_id: str, *, cacheable: bool, key: _ConvCacheKey | None) -> list[ModelMessage]:
         assert self._snapshot_source is not None
@@ -260,14 +267,34 @@ class RepoHistorySource:
             if cached is not None and cached[0] == key:
                 return cached[1]
             self._saved_cache.pop(entry.id, None)
+        load = self._saved_loads.get(entry.id)
+        if load is None or load[0] != key:
+            # One load of a session at a time: a scan that runs out of time leaves it loading, and the next scan waits
+            # for that load rather than starting another.
+            load = self._saved_loads[entry.id] = (key, _start_load(self._sessions, entry.id))
         try:
-            saved = await self._sessions.saved(entry.id)
+            messages = await _load_result(load[1])
         except LookupError:
+            self._forget_load(entry.id, load)
             return []
-        messages = without_compaction_artifacts(saved.messages)
+        except BaseException:
+            # A failed load, such as one that found the database locked, is tried again by the next scan. A cancelled
+            # read leaves a load that hasn't finished for the next scan to wait for.
+            if load[1].done():
+                self._forget_load(entry.id, load)
+            raise
+        self._forget_load(entry.id, load)
         if cacheable and _fits(self._saved_cache, messages):
             self._saved_cache[entry.id] = (key, messages)
         return messages
+
+    def _forget_load(self, conversation_id: str, load: tuple[_ConvCacheKey, Future[list[ModelMessage]]]) -> None:
+        """Drop `load` once its result was taken.
+
+        Unless another reader of the same load already dropped it, or a load of a newer revision replaced it.
+        """
+        if self._saved_loads.get(conversation_id) is load:
+            del self._saved_loads[conversation_id]
 
     async def _load_saved_runs(
         self,
@@ -301,6 +328,9 @@ class RepoHistorySource:
             runs.append(RunRecord(run_id=synthetic_id, conversation_id=entry.id, started_at=started_at))
         for stale in self._saved_cache.keys() - cached_saved_ids:
             del self._saved_cache[stale]
+        # A load left running for a session no longer listed is forgotten: its thread finishes on its own.
+        listed = {entry.id for entry, _ in session_runs.values()}
+        self._saved_loads = {key: load for key, load in self._saved_loads.items() if key in listed}
         return runs, session_runs
 
     async def list_runs(self) -> list[RunRecord]:
@@ -347,6 +377,48 @@ class RepoHistorySource:
             return []
         cacheable, key = spec
         return list(await self._step_messages(run_id, cacheable=cacheable, key=key))
+
+
+def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[ModelMessage]]:
+    """Load a saved session's messages in a daemon thread of its own, which runs until it has, waited for or not.
+
+    The thread runs `sessions.saved` on an event loop of its own (#20065), so `saved` must not depend on the caller's
+    event loop. Pax's own catalog doesn't: its store and media store open a connection for each read, in the thread
+    that reads. The thread starts from an empty context, not the caller's, whose running-loop marker would stop
+    `anyio.run`: a span the load records is a root span, not nested under the search's.
+    """
+    loaded: Future[list[ModelMessage]] = Future()
+
+    def load() -> None:
+        try:
+            saved = anyio.run(sessions.saved, conversation_id)
+            loaded.set_result(without_compaction_artifacts(saved.messages))
+        except BaseException as exc:  # noqa: BLE001
+            # Any exception, `KeyboardInterrupt` included, is handed to whoever waits for the load, who'd otherwise
+            # wait forever. It isn't raised again: the thread would only print it, over the TUI.
+            loaded.set_exception(exc)
+
+    threading.Thread(target=load, name='pax-recall-load', daemon=True).start()
+    return loaded
+
+
+async def _load_result(loaded: Future[list[ModelMessage]]) -> list[ModelMessage]:
+    """The messages `loaded` loads, waited for on this event loop rather than in a worker thread.
+
+    So a cancel ends the wait at once, and a scan that runs out of time leaves only the load's own thread behind: a
+    read waiting in a worker thread would hold one of the event loop's shared worker threads until the load finished.
+    """
+    if not loaded.done():
+        loop = asyncio.get_running_loop()
+        finished = asyncio.Event()
+
+        def wake(_: Future[list[ModelMessage]]) -> None:
+            with suppress(RuntimeError):  # The event loop closed while the session loaded, so nothing waits for it.
+                loop.call_soon_threadsafe(finished.set)
+
+        loaded.add_done_callback(wake)
+        await finished.wait()
+    return loaded.result()
 
 
 def _fits(cache: Mapping[str, tuple[object, list[ModelMessage]]], messages: list[ModelMessage]) -> bool:

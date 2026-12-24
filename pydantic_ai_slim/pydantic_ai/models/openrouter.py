@@ -1658,7 +1658,10 @@ class OpenRouterModel(OpenAIChatModel):
         it to Anthropic.
         """
         tool_def = super()._map_tool_definition(f, model_settings)
-        if self.model_name.startswith('anthropic/') and model_settings.get('anthropic_eager_input_streaming'):
+        # A `~anthropic/...` latest alias routes to an Anthropic model too, as in `_caching_not_enabled`.
+        if self.model_name.removeprefix('~').startswith('anthropic/') and model_settings.get(
+            'anthropic_eager_input_streaming'
+        ):
             tool_def['eager_input_streaming'] = True  # type: ignore[typeddict-item]
         return tool_def
 
