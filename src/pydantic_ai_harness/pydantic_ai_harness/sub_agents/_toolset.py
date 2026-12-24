@@ -2014,7 +2014,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         finally:
             ctx.usage.tool_calls -= reserved
         if isinstance(result, ToolDenied):
-            return f'Task {record.id} was not resumed: {result.message}'
+            return replace(result, message=f'Task {record.id} was not resumed: {result.message}')
         return result
 
     async def answer_task(self, ctx: RunContext[AgentDepsT], task_id: str, answer: str) -> str:

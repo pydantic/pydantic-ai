@@ -7,11 +7,11 @@ Cap how many times the model can call each tool, or any tool, in one run, and re
 ```mermaid
 flowchart TB
     accTitle: Tool Budgets: cap tool calls and refuse exact repeats
-    accDescr: The model makes a tool call to ToolBudgets, which checks refuse_repeats, per_tool, and total limits. If within budget, your tool is counted and run, and the tool result returns to the model. If the call is a repeat or over budget, a dotted edge leads to refused: the tool does not run, the model gets a ToolReturn naming the budget and usage, and the run continues.
+    accDescr: The model makes a tool call to ToolBudgets, which checks refuse_repeats, per_tool, and total limits. If within budget, your tool is counted and run, and the tool result returns to the model. If the call is a repeat or over budget, a dotted edge leads to refused: the tool does not run, the model gets a denied result naming the budget and usage, and the run continues.
     model(["model"])
     budgets{"ToolBudgets()<br/>repeat, per_tool,<br/>or total limit?"}:::capability
     tool["your tool<br/>counted and run"]
-    refused["refused: tool does not run,<br/>model gets ToolReturn<br/>naming budget and usage"]:::blocked
+    refused["refused: tool does not run,<br/>model gets denied result<br/>naming budget and usage"]:::blocked
     model -->|"tool call"| budgets
     budgets -->|"within budget"| tool
     tool -->|"tool result"| model
@@ -62,7 +62,7 @@ A refused call doesn't run. Its tool result names the budget and how much of it 
 `web_search` already ran with these exact arguments in this run (tool call `call_abc`); its result, or a summary of it, is earlier in this conversation. Don't call it again with the same arguments.
 ```
 
-The refusal is a [`ToolReturn`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ToolReturn) whose `metadata`, which the model doesn't see, is `{'origin': 'pydantic-ai-harness.tool_budgets.refusal.v1', 'reason': reason}`, with `reason` one of `'per_tool'`, `'total'` or `'repeat'` (`ToolBudgetReason`). Find refusals in history by that `origin`, not by their text.
+The refusal is a [`ToolReturnPart`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ToolReturnPart) with `outcome='denied'` whose `metadata`, which the model doesn't see, is `{'origin': 'pydantic-ai-harness.tool_budgets.refusal.v1', 'reason': reason}`, with `reason` one of `'per_tool'`, `'total'` or `'repeat'` (`ToolBudgetReason`). Find refusals in history by that `origin`, not by their text. In [`CodeMode`](https://pydantic.dev/docs/ai/harness/code-mode/) code, a refused call raises an error carrying the message, as a `Permissions` denial does.
 
 ## How calls are counted
 

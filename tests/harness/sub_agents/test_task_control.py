@@ -990,7 +990,9 @@ class TestSubAgentsTaskControl:
 
         def deny(ctx: RunContext[object], requests: DeferredToolRequests) -> DeferredToolResults:
             return DeferredToolResults(
-                approvals={call.tool_call_id: ToolDenied('Not now.') for call in requests.approvals}
+                approvals={
+                    call.tool_call_id: ToolDenied('Not now.', metadata={'rule': 'r1'}) for call in requests.approvals
+                }
             )
 
         def follow_up(messages: list[ModelMessage]) -> ModelResponse:
@@ -1008,6 +1010,11 @@ class TestSubAgentsTaskControl:
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         assert expected in result.output
+        [*_, returned] = [
+            part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)
+        ]
+        assert (returned.outcome == 'denied') is handled
+        assert returned.metadata == ({'rule': 'r1'} if handled else None)
         assert not recorder.of(TaskResumedEvent)
 
     async def test_a_message_to_a_finished_one_shot_task_says_it_cannot_resume(self) -> None:

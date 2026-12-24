@@ -2647,9 +2647,9 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     - `'success'`: The tool executed successfully.
     - `'failed'`: The tool call failed — the tool raised an error during execution (the common case), or
       an args validator or tool hook reported a failure via [`ToolFailed`][pydantic_ai.exceptions.ToolFailed].
-    - `'denied'`: The tool call was denied — either by the approval mechanism or by a
-      [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler
-      returning [`ToolDenied`][pydantic_ai.tools.ToolDenied].
+    - `'denied'`: The tool call was denied with [`ToolDenied`][pydantic_ai.tools.ToolDenied] — by the approval
+      mechanism, a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler, or a
+      tool hook raising [`SkipToolExecution`][pydantic_ai.exceptions.SkipToolExecution].
     - `'interrupted'`: The tool call did not produce a result because the run was interrupted (e.g. a
       cancelled stream or a crash mid-execution); synthesized during message-history repair.
     - `'retried'`: The call has to be made again — its arguments failed validation, the tool raised

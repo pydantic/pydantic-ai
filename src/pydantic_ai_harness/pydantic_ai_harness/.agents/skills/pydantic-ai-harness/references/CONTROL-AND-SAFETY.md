@@ -397,7 +397,7 @@ Gotchas:
   `requires_approval=True` reaches the judge only after a person approves it; both gates must allow.
   An escalation records the judge's `answer`, `confidence` and `question` under
   `requests.metadata[tool_call_id]['tool_call_judge']`, the same shape a blocked call writes to
-  `ToolReturn.metadata`; `answer` is `None` when the judge failed.
+  its denied `ToolReturnPart.metadata`; `answer` is `None` when the judge failed.
 - Judge usage counts against the outer run's `usage` and `usage_limits`. Each selected call adds a
   model request, so scope `tools` to calls where the verdict can change what happens.
 - Provider-native tools execute remotely and do not pass through this hook. This is a model-based
@@ -995,7 +995,7 @@ except LoopDetectedError as error:
 
 In `wrap_tool_execute`, refuses a function tool call that is over its `per_tool` budget, over the run's
 `total`, or (for tools in `refuse_repeats`) an exact repeat of a call that already ran in this run.
-The refused call doesn't run: `SkipToolExecution` answers it with a `ToolReturn` naming the budget
+The refused call doesn't run: it is recorded with `outcome='denied'` and a message naming the budget
 ("3 of 3 `web_search` calls used; no more are allowed in this run."), and the run continues.
 
 ```python

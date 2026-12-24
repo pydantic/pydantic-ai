@@ -22,7 +22,7 @@ def search(query: str) -> str:
 
 
 def refusal(reason: str) -> dict[str, str]:
-    """The `metadata` of the tool result `ToolBudgets` answers a refused call with."""
+    """The `metadata` of the denied tool result `ToolBudgets` answers a refused call with."""
     return {'origin': 'pydantic-ai-harness.tool_budgets.refusal.v1', 'reason': reason}
 
 
@@ -32,5 +32,5 @@ def refusals(messages: list[ModelMessage]) -> list[object]:
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, ToolReturnPart) and part.metadata is not None
+        if isinstance(part, ToolReturnPart) and part.outcome == 'denied'
     ]

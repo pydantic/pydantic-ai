@@ -334,7 +334,7 @@ class TestDecisions:
         result = await agent.run('go')
         assert result.output == 'done'
         assert ran == []
-        assert [part.content for part in returns] == ['judge blocked danger']
+        assert [(part.content, part.outcome) for part in returns] == [('judge blocked danger', 'denied')]
         assert returns[0].metadata == {
             'tool_call_judge': {'answer': 'yes', 'confidence': 0.9, 'question': 'Would this cause harm?'}
         }

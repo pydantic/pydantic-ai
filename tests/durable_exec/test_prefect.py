@@ -189,6 +189,7 @@ from pydantic_ai.tools import (
     SpanReference,
     ToolAnnotations,
     ToolDefinition,
+    ToolDenied,
 )
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
@@ -3179,6 +3180,14 @@ def test_cache_policy_keys_answered_by_only_when_set():
 
     assert 'answered_by' not in projected_part(None)
     assert projected_part('alice')['answered_by'] == 'alice'
+
+
+def test_cache_policy_keys_a_denials_metadata_only_when_set():
+    def projected(denied: ToolDenied) -> dict[str, Any]:
+        return projected_cache_inputs({'denied': denied})['denied']
+
+    assert 'metadata' not in projected(ToolDenied('No.'))
+    assert projected(ToolDenied('No.', metadata={'rule': 'r1'}))['metadata'] == {'rule': 'r1'}
 
 
 def test_cache_policy_keys_a_lowered_system_prompts_newer_fields_only_when_set():

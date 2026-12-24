@@ -324,6 +324,7 @@ def build_tool_return_part(
                 tool_call_id=call.tool_call_id,
                 tool_kind=tool_kind,
                 ui_visibility=call.ui_visibility,
+                metadata=tool_result.metadata,
                 outcome='denied',
             ),
             None,

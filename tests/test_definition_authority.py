@@ -33,7 +33,7 @@ from pydantic_ai.capabilities import (
     WebSearch,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.exceptions import ModelRetry, SkipToolExecution, ToolFailed, UserError
 from pydantic_ai.messages import (
     Authority,
     CapabilityLoadDeltaPart,
@@ -55,7 +55,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets import (
     AbstractToolset,
     CombinedToolset,
@@ -476,6 +476,30 @@ async def test_a_wrapper_toolsets_metadata_reaches_a_gated_tool_before_its_deny_
     assert (gate_return.outcome, str(gate_return.content)) == ('failed', 'Sensitive tools are not allowed.')
     # Hooks see the real tool by its own name, around the gate tool's own call.
     assert deny.seen == [DOCS_GATE, 'lookup']
+
+
+async def test_a_denied_gated_call_is_recorded_as_denied_with_its_metadata() -> None:
+    class DenyLookup(AbstractCapability[None]):
+        async def before_tool_execute(
+            self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'lookup':
+                raise SkipToolExecution(ToolDenied('Not allowed.', metadata={'rule': 'r1'}))
+            return args
+
+    agent = Agent(
+        model(Seen(), gate_call('lookup', '{"query": "x"}')),
+        deps_type=type(None),
+        toolsets=[docs_toolset('user')],
+        capabilities=[DenyLookup()],
+    )
+
+    result = await agent.run('Hi')
+
+    returns = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert [(part.content, part.outcome, part.metadata) for part in returns] == [
+        ('Not allowed.', 'denied', {'rule': 'r1'})
+    ]
 
 
 async def test_tool_search_leaves_a_deferred_gated_tool_in_the_catalog() -> None:

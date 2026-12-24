@@ -290,9 +290,9 @@ def _format_background_cancelled(tool_name: str, task_id: str, reason: str | Non
 
 
 def _skipped_delivery(result: Any) -> tuple[Any, Literal['failed', 'denied'] | None]:
-    """A skip's result and frame outcome as core delivers them: a `ToolDenied`'s message with `'denied'`."""
+    """A skip's result and frame outcome as core delivers them: a `ToolDenied`'s message and metadata with `'denied'`."""
     if isinstance(result, ToolDenied):
-        return result.message, 'denied'
+        return ToolReturn(result.message, metadata=result.metadata), 'denied'
     return result, None
 
 
