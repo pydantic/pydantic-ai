@@ -235,21 +235,6 @@ def _pooling(
     return None
 
 
-def _pool_member_usable(
-    store: SettingsStore,
-    member: 'Account',
-    *,
-    model_name: str,
-    keys: Collection[str],
-    checked: dict[str, bool],
-) -> bool:
-    """Whether a pooled `Account` can run `model_name`, by the same rule as a single account."""
-    pinned = member.pinned(model_name)
-    return not _saved_settings_refused(store, pinned) and _account_has_credentials(
-        store, parse_model(pinned), name=pinned, keys=keys, checked=checked
-    )
-
-
 def _pool_has_credentials(
     store: SettingsStore,
     ref: ModelRef,
@@ -268,15 +253,18 @@ def _pool_has_credentials(
     members = pool(store, ref.provider, listed_accounts)
     if mode == 'several' and len(members) <= 1:
         return None
-    # Like `ModelResolver._usable`, a pool skips a plugin account that can't be built, and fails on any other.
-    members = [
-        member
-        for member in members
-        if member.plugin_login is None or not _saved_settings_refused(store, member.pinned(ref.name))
-    ]
-    return bool(members) and all(
-        _pool_member_usable(store, member, model_name=ref.name, keys=keys, checked=checked) for member in members
-    )
+    usable = False
+    for member in members:
+        pinned = member.pinned(ref.name)
+        if _saved_settings_refused(store, pinned):
+            # Like `ModelResolver._usable`, a pool skips a plugin account that can't be built, and fails on any other.
+            if member.plugin_login is None:
+                return False
+        elif _account_has_credentials(store, parse_model(pinned), name=pinned, keys=keys, checked=checked):
+            usable = True
+        else:
+            return False
+    return usable
 
 
 def model_has_credentials(
@@ -323,8 +311,6 @@ def model_has_credentials(
     ref = parse_model(name)
     if not ref.provider:
         return True
-    if _saved_settings_refused(store, name):
-        return False
     if (
         pooled := _pool_has_credentials(
             store,
@@ -336,7 +322,9 @@ def model_has_credentials(
         )
     ) is not None:
         return pooled
-    return _account_has_credentials(store, ref, name=name, keys=keys, checked=checked)
+    return not _saved_settings_refused(store, name) and _account_has_credentials(
+        store, ref, name=name, keys=keys, checked=checked
+    )
 
 
 class CodexProviderHold:

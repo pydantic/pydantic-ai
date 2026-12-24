@@ -807,6 +807,10 @@ def test_delegate_pool_follows_each_members_saved_settings(tmp_path: Path) -> No
     assert model_has_credentials(store, 'claude-code@*:sonnet')
     store.save_model_settings('claude-code@home:sonnet', {'api_key': 'WORK_KEY'})
     assert not model_has_credentials(store, 'claude-code@*:sonnet')
+    # A plain name's saved key is the default account's, not the pooled ones'.
+    store.save_model_settings('claude-code:opus', {'api_key': 'WORK_KEY'})
+    assert not model_has_credentials(store, 'claude-code:opus')
+    assert model_has_credentials(store, 'claude-code:opus', pool_accounts=True)
 
     credential_store.save_credentials(account='openai-codex@one', value='tok')
     credential_store.save_credentials(account='openai-codex@two', value='tok')
