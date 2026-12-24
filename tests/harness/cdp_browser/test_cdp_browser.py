@@ -178,10 +178,11 @@ class TestCDPBrowser:
                 'Browser.close',
             ]
         )
-        assert commands(chrome, PAGE_SESSION)[:8] == snapshot(
+        assert commands(chrome, PAGE_SESSION)[:9] == snapshot(
             [
                 'Fetch.enable',
                 'Page.enable',
+                'Page.addScriptToEvaluateOnNewDocument',
                 'Page.addScriptToEvaluateOnNewDocument',
                 'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
@@ -373,6 +374,7 @@ class TestCDPBrowser:
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
                 'Fetch.failRequest',
@@ -410,7 +412,17 @@ class TestCDPBrowser:
             'source': 'delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;',
             'runImmediately': True,
         }
-        assert scripts == ([(PAGE_SESSION, script), ('iframe-session', script)] if removed else [])
+        in_driver_world = {**script, 'worldName': 'pydantic_ai_driver'}
+        assert scripts == (
+            [
+                (PAGE_SESSION, script),
+                (PAGE_SESSION, in_driver_world),
+                ('iframe-session', script),
+                ('iframe-session', in_driver_world),
+            ]
+            if removed
+            else []
+        )
 
     async def test_a_redirect_is_guarded_hop_by_hop(self, chrome: FakeChrome):
         """Chrome pauses each redirect hop as a request of its own, so a hop to a refused host fails the navigation."""

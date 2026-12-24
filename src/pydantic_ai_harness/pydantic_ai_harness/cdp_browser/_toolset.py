@@ -42,7 +42,7 @@ from pydantic_ai_harness.cdp_browser._client import (
     CDPSession,
     connect_or_launch_chrome,
 )
-from pydantic_ai_harness.cdp_browser._driver import PageDriver
+from pydantic_ai_harness.cdp_browser._driver import DRIVER_WORLD, PageDriver
 from pydantic_ai_harness.cdp_browser._driver_config import MAX_STEPS, MIN_STEPS, CDPDriver
 from pydantic_ai_harness.cdp_browser._overlay import DRIVER_OVERLAY_DELAY, OverlaySession
 
@@ -614,9 +614,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             await session.send('Page.enable')
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
             if self.policy.enforced():
-                await session.send(
-                    'Page.addScriptToEvaluateOnNewDocument', {'source': REMOVE_WEBRTC, 'runImmediately': True}
-                )
+                script: dict[str, object] = {'source': REMOVE_WEBRTC, 'runImmediately': True}
+                await session.send('Page.addScriptToEvaluateOnNewDocument', script)
+                # Each JavaScript world has its own globals, and the model can evaluate in the driver's.
+                await session.send('Page.addScriptToEvaluateOnNewDocument', {**script, 'worldName': DRIVER_WORLD})
         if target.type in PAGE_TARGET_TYPES and self.user_data_dir is not None:
             # A service worker a kept profile stored can preload navigations, which `Fetch` never pauses. The bypass
             # only takes effect with the `Network` domain enabled.
