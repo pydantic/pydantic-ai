@@ -188,19 +188,19 @@ def _host_only_capability_agent(model: FunctionModel) -> Agent[Any, Any]:
     agent = Agent(model, instructions='Answer briefly.', capabilities=[ops, _Summarize()])
 
     @agent.tool
-    def open_ops(ctx: RunContext[Any]) -> str:
+    def open_ops(ctx: RunContext[object]) -> str:
         """Open the operations workflow."""
         ctx.load_capability('ops')
         return 'opened'
 
     @agent.tool
-    def close_ops(ctx: RunContext[Any]) -> str:
+    def close_ops(ctx: RunContext[object]) -> str:
         """Close the operations workflow."""
         ctx.unload_capability('ops')
         return 'closed'
 
     @agent.tool
-    def compact_now(ctx: RunContext[Any]) -> str:
+    def compact_now(ctx: RunContext[object]) -> str:
         """Compact the conversation."""
         ctx.request_compaction(focus='the operations workflow')
         return 'compacting'
