@@ -764,8 +764,13 @@ async def test_an_incomplete_list_of_files_over_the_size_limit_says_so(
     assert isinstance(tools, FileSystemToolset)
     result = await tools.search_files('needle', workspace=LocalWorkspaceBackend(root))
     assert result == '[1 files skipped (too large or unreadable): a.txt, ... (list incomplete)]'
-    # Without `find`, the sizes cannot be checked.
-    no_find = LocalWorkspaceBackend(root, env={'PATH': tools_path(tmp_path / 'bin', exclude=frozenset({'find'}))})
+    # Without `find`, the sizes cannot be checked. `rg` is linked in by hand, since a runner may install it outside
+    # the directories `tools_path` links.
+    bin_dir = Path(tools_path(tmp_path / 'bin', exclude=frozenset({'find', 'rg'})))
+    rg = shutil.which('rg')
+    assert rg is not None
+    (bin_dir / 'rg').symlink_to(rg)
+    no_find = LocalWorkspaceBackend(root, env={'PATH': str(bin_dir)})
     result = await tools.search_files('needle', workspace=no_find)
     assert result == '[files skipped (too large or unreadable) could not be listed]'
 
