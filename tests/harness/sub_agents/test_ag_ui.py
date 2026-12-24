@@ -205,5 +205,15 @@ async def test_a_cancelled_run_closes_its_delegation_as_an_error() -> None:
     }
 
 
+async def test_a_failed_run_sends_nothing_after_its_error() -> None:
+    """`RUN_ERROR` ends the stream, so a delegation still open isn't closed after it."""
+    stream = SubAgentsAGUIEventStream[object, str](_run_input())
+    started = [event.type.value async for event in stream.handle_event(_started(None))]
+    failed = [event.type.value async for event in stream.on_error(ValueError('boom'))]
+    assert started == ['SUBAGENT_STARTED']
+    assert failed == ['RUN_ERROR']
+    assert [event async for event in stream.after_stream()] == []
+
+
 async def test_an_event_without_a_matching_start_or_id_is_left_out() -> None:
     assert await _transform(_started(None, call=None), _finished('unknown')) == []
