@@ -9,6 +9,7 @@ from pydantic_ai_harness.skills._loader import (
     SkippedSkill,
     SkipReason,
     UnknownNames,
+    skill_source,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     'SkippedSkill',
     'Skills',
     'UnknownNames',
+    'skill_source',
 ]

@@ -9,6 +9,7 @@ prompt to wake.
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -18,6 +19,7 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.timers import TimerRegistry, Timers
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins import (
+    BackgroundWork,
     ConversationChanged,
     ConversationDeleted,
     DepsT,
@@ -78,6 +80,18 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
 
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (self._status_segment,)
+
+    def background_work(self) -> Sequence[BackgroundWork]:
+        conversation_id = self.host.conversation.conversation_id
+        return [
+            BackgroundWork(
+                id=timer.id, kind='timer', name=timer.prompt, stop=partial(self._cancel, timer.id, conversation_id)
+            )
+            for timer in self.timers.list_timers(conversation_id=conversation_id)
+        ]
+
+    async def _cancel(self, timer_id: str, conversation_id: str) -> None:
+        self.timers.cancel(timer_id, conversation_id=conversation_id)
 
     async def on_session_start(self, event: SessionStart) -> None:
         if self._runner is not None or not self.host.can_wake:

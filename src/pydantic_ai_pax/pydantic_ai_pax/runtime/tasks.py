@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -67,7 +68,7 @@ from pydantic_ai_harness.sub_agents import (
     TaskQuestionAskedEvent,
 )
 from pydantic_ai_harness.sub_agents._errors import error_summary_line
-from pydantic_ai_pax.plugins import TaskInfo, TaskProgress, TaskRenderer
+from pydantic_ai_pax.plugins import BackgroundWork, TaskInfo, TaskProgress, TaskRenderer
 from pydantic_ai_pax.runtime.memory import release_freed_memory
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent
 from pydantic_ai_pax.runtime.session import folder_lowered_paths
@@ -279,20 +280,22 @@ class TaskRouter:
                 # Held while this session's tasks cancel, so the last session closes the owner only after them.
                 async with self._lock:
                     self._users -= 1
-                    # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                     if self._users:
                         for record in [record for record in self.owner.records.values() if view.runs(record)]:
-                            try:
-                                await self.owner.cancel(record.id, user=False)
-                            except RuntimeError:
-                                logging.getLogger(__name__).exception(
-                                    'Delegated task %s did not cancel cleanly', record.id
-                                )
+                            await self.cancel(record.id, user=False)
                     else:
+                        # The owner's drain timeout: a task that ignores cancellation must not crash Pax.
                         try:
                             await self._stack.aclose()
                         except RuntimeError:
                             logging.getLogger(__name__).exception('Delegated tasks did not close cleanly')
+
+    async def cancel(self, task_id: str, *, user: bool = True) -> None:
+        """Cancel the task, logging one that ignores its cancellation so it can't crash Pax or cut short the others."""
+        try:
+            await self.owner.cancel(task_id, user=user)
+        except RuntimeError:
+            logging.getLogger(__name__).exception('Delegated task %s did not cancel cleanly', task_id)
 
     async def observe(self, update: DelegationTaskEvent) -> None:
         """Record the task's progress, then tell the session holding its conversation."""
@@ -1390,6 +1393,31 @@ class Tasks:
         record = self._record(task_id)
         await self.owner.cancel(record.id)
         await self.owner.save(record)
+
+    def background_work(self) -> list[BackgroundWork]:
+        """This conversation's running background tasks and backgrounded tool calls."""
+        return [
+            *(
+                BackgroundWork(
+                    id=record.id,
+                    kind='background task',
+                    name=f'{record.agent_name} {record.id[:8]}',
+                    stop=partial(self.stop, record.id),
+                )
+                for record in self.records()
+                if record.background and record.status == 'running'
+            ),
+            *(
+                BackgroundWork(
+                    id=tool.id,
+                    kind='tool call',
+                    name=tool.preview or tool.tool_name,
+                    stop=partial(self.stop, tool.id),
+                )
+                for tool in self.tool_records()
+                if tool.status == 'running'
+            ),
+        ]
 
     def background(self, task_id: str) -> None:
         record = self._record(task_id)

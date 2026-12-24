@@ -6127,7 +6127,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             try:
                 # In-flight work may still be using what `on_deactivate` releases, and the toolset, so it
                 # stops first. A `cancel` callback's error is raised only if the run itself didn't fail.
-                await graph_deps.in_flight._aclose(raise_callback_errors=run_error is None)  # pyright: ignore[reportPrivateUsage]
+                await graph_deps.in_flight._aclose(run_error=run_error)  # pyright: ignore[reportPrivateUsage]
             finally:
                 if agent_run.result is not None:
                     self.resolve_metadata(agent_run.ctx)
@@ -6141,13 +6141,17 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             if graph_deps.activated_capabilities and (run_error is None or not suspends_run(run_ctx, run_error)):
                 teardown_ctx = _agent_graph.build_run_context(agent_run.ctx, for_teardown=True)
                 teardown_ctx.validation_context = run_ctx.validation_context
+                if run_error is not None and ending_error is not None and not isinstance(ending_error, Exception):
+                    # A cancellation while a failed run ends is what it leaves with, not the run's failure.
+                    run_error = ending_error
                 if run_error is not None:
-                    # The node's own error, as `on_run_error` gets it, not what the graph's exit turned it into.
-                    node_error = agent_run._node_error  # pyright: ignore[reportPrivateUsage]
-                    teardown_ctx._run_error = node_error or run_error  # pyright: ignore[reportPrivateUsage]
+                    # The error `on_run_error` gets: the node's own, unless the run is leaving with a cancellation.
+                    teardown_ctx._run_error = _run_error(run_error, agent_run, [])  # pyright: ignore[reportPrivateUsage]
                 else:
                     teardown_ctx._run_error = ending_error  # pyright: ignore[reportPrivateUsage]
-                await _deactivate_recording_failure(teardown_ctx, run_error, deactivation_errors)
+                # A run abandoned without a result can be cancelled while the close waits for its in-flight work: the
+                # cancellation is then what it leaves with, so a failing `on_deactivate` mustn't replace it either.
+                await _deactivate_recording_failure(teardown_ctx, run_error or ending_error, deactivation_errors)
 
 
 async def _deactivate_recording_failure(
@@ -6156,14 +6160,15 @@ async def _deactivate_recording_failure(
     """Deactivate the run's capabilities, adding what `on_deactivate` raised to `failures` before raising it.
 
     When the run is leaving with a cancellation, or another error that isn't an `Exception`, that stays what it leaves
-    with and what `on_deactivate` raised isn't raised, as when `CombinedCapability` rolls back a cancelled activation:
-    raising it would hide the cancellation from the scope that cancelled the run, and let `on_run_error` recover a
-    cancelled run.
+    with and what `on_deactivate` raised is added to its notes instead, as when `CombinedCapability` rolls back a
+    cancelled activation: raising it would hide the cancellation from the scope that cancelled the run, and let
+    `on_run_error` recover a cancelled run.
     """
     try:
         await deactivate_capabilities(run_context)
     except Exception as error:
         if run_error is not None and not isinstance(run_error, Exception):
+            _utils.note_dropped_errors(run_error, 'Deactivating the capabilities', [error])
             return
         failures.append(error)
         raise
@@ -6177,8 +6182,11 @@ def _run_error(
     # error mustn't hide it.
     if any(error is failure for failure in deactivation_errors):
         return error
-    # Use the original node error if available, since context manager __aexit__ chains
-    # (GraphRun → anyio TaskGroup) may transform it into CancelledError or ExceptionGroup.
+    # A cancellation, or another error that isn't an `Exception`, is what the run leaves with even when a node failed
+    # before it: handing on the node error would hide it from the scope that cancelled the run.
+    if not isinstance(error, Exception):
+        return error
+    # Otherwise the node's own error, even when the body raised another error in its place.
     return agent_run._node_error or error  # pyright: ignore[reportPrivateUsage]
 
 

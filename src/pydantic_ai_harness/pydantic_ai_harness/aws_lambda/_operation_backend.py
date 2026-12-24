@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import functools
+import json
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import fields, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+from aws_durable_execution_sdk_python import exceptions as sdk_exceptions
 from aws_durable_execution_sdk_python.concurrency.models import BatchResult
 from aws_durable_execution_sdk_python.config import Duration, ParallelConfig, StepConfig, StepSemantics
+from aws_durable_execution_sdk_python.exceptions import DurableExecutionsError
+from aws_durable_execution_sdk_python.lambda_service import ErrorObject
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import SerDes, SerDesContext
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from pydantic_ai.durable_exec import (
     DurableOperationId,
@@ -19,12 +25,20 @@ from pydantic_ai.durable_exec import (
     is_non_retryable,
     model_error_retry_after,
 )
-from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.durable_exec._toolset import FAILED_UNIT_SIDE_EFFECTS_KEY, failed_unit_side_effects
+from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest, UserError
 from pydantic_ai.toolsets import ToolsetTool
 
 from .._model_errors import ModelErrorCrossing, fails_every_attempt, model_error_in
 from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
-from ._bridge import ENGINE_NAME, current_bridge, current_step_attempt
+from ._bridge import ENGINE_NAME, StepBridge, current_bridge, current_step_attempt
+
+if TYPE_CHECKING:
+    from aws_durable_execution_sdk_python.exceptions import DurableOperationError, StepError
+else:
+    # SDK 1.x has neither: there, `_FailedUnitError` is never raised (see `_KEEPS_ERROR_DATA`).
+    DurableOperationError = getattr(sdk_exceptions, 'DurableOperationError', DurableExecutionsError)
+    StepError = getattr(sdk_exceptions, 'StepError', DurableExecutionsError)
 
 TOOL_CONFIG_KEY = 'aws_lambda'
 # Derived rather than listed so a new SDK `StepConfig` field is accepted, not rejected as unknown.
@@ -114,7 +128,7 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
         # Execution in a durable context guarantees a bridge.
         assert bridge is not None
         if not isinstance(operation_id, MODEL_OPERATION_IDS):
-            return await bridge.run_step(name, body, _not_retrying_non_retryable(config, is_non_retryable))
+            return await _run_unit_step(bridge, name, body, config)
         config = _deciding_on_model_errors(
             _waiting_retry_after(_not_retrying_non_retryable(config, fails_every_attempt))
         )
@@ -126,6 +140,169 @@ class AWSLambdaOperationBackend(JournalCallableOperationBackend[StepConfig | Non
             if (model_error := model_error_in(error)) is not None:
                 raise model_error from error
             raise
+
+
+async def _run_unit_step(
+    bridge: StepBridge, name: str, body: Callable[[], Awaitable[object]], config: StepConfig | None
+) -> object:
+    """Run a step that isn't a model request, raising a failure that carries side effects with the original's type.
+
+    The SDK fails the step with its own `StepError`, rebuilt from what it checkpointed, on the first run and on a
+    replay alike. When the body's error carried what the body enqueued and emitted, the step checkpointed them as a
+    `_FailedUnitError` (see `_failed_unit_side_effects_in_data`): the error is raised again as the `StepError` the
+    SDK would have raised for the original error, carrying them for `AWSLambdaDurability` to deliver. So hooks,
+    fallbacks and the handler see the original error's type, never the harness class.
+    """
+    step_config = _looking_through_failed_units(_not_retrying_non_retryable(config, is_non_retryable))
+    # The SDK checkpoints an error's data as is, without the step's `serdes`, which may encrypt what it records: under
+    # one, a failed step drops them rather than checkpoint them in the clear.
+    carry = _KEEPS_ERROR_DATA and _serdes(config) is None
+    try:
+        return await bridge.run_step(name, functools.partial(_raising_failed_unit, body, carry=carry), step_config)
+    except DurableOperationError as error:
+        if not _KEEPS_ERROR_DATA or (failed_unit := _failed_unit_in(error)) is None:
+            raise
+        failed = error
+    # Rebuilt outside the `except`, so the SDK's error for the `_FailedUnitError` isn't left on it as `__context__`.
+    raise _rebuilt_step_error(failed, failed_unit)
+
+
+def _rebuilt_step_error(error: DurableOperationError, failed_unit: _FailedUnit) -> Exception:
+    """The `StepError` the SDK would have raised for the original error, carrying what its step enqueued and emitted.
+
+    The SDK checkpoints no stack trace for an error it didn't raise itself, the original's or the `_FailedUnitError`'s,
+    so the rebuilt error has the same, empty, one.
+    """
+    try:
+        _recorded_error(error, failed_unit['type']).raise_as_operation_error(StepError)
+    except StepError as rebuilt:
+        setattr(rebuilt, FAILED_UNIT_SIDE_EFFECTS_KEY, failed_unit['side_effects'])
+        return rebuilt
+    raise AssertionError('`raise_as_operation_error` always raises.')  # pragma: no cover
+
+
+_FAILED_UNIT_DATA_LIMIT = 32 * 1024
+"""The longest checkpointed error data that carries what a failed step's body enqueued and emitted, in characters.
+
+The data counts toward the execution's checkpoint budget like a step result, so a larger one, like that of a tool that
+enqueued a file, fails the step without them, as a body whose side effects can't be dumped as JSON does.
+"""
+
+_KEEPS_ERROR_DATA = hasattr(sdk_exceptions, 'DurableOperationError')
+"""Whether the SDK checkpoints a failed step's error data, which it does for a `DurableOperationError` from SDK 2.0.
+
+Checked by the class rather than the SDK's version, as that's what `ErrorObject.from_exception` keeps the data for.
+On SDK 1.x it records the error's message and class name only, so a failed step drops what its body enqueued and
+emitted, as before.
+"""
+
+_DECIDED_BY_TYPE = (RetryModelRequest, ModelAPIError, DurableExecutionsError)
+"""The errors a step fails with as themselves, whatever their body enqueued and emitted, with those `is_non_retryable`.
+
+The retry strategy and the run decide on them by their class: a model error, a request for another model attempt, an
+error a retry can't fix, and the SDK's own errors, like a fatal `ExecutionError`, which the SDK doesn't retry.
+"""
+
+
+class _FailedUnit(TypedDict):
+    type: str
+    """The error type the SDK would have checkpointed for the original error."""
+    side_effects: JsonValue
+    """What the step's body enqueued and emitted, as `carrying_unit_side_effects` put it on the error."""
+
+
+_FAILED_UNIT_ADAPTER: TypeAdapter[_FailedUnit] = TypeAdapter(_FailedUnit)
+
+
+class _FailedUnitError(DurableOperationError):
+    """A step body's error that carries what the body enqueued and emitted, with both encoded in its `data`.
+
+    The SDK checkpoints a failed step's error as its message, its class's qualified name and, for a
+    `DurableOperationError` only, its `data`, and raises a `StepError` rebuilt from them. The retry strategy decides
+    on `error`, the original.
+    """
+
+    def __init__(self, error: Exception, data: str) -> None:
+        super().__init__(message=str(error), data=data)
+        self.error = error
+
+
+_FAILED_UNIT_ERROR_TYPE = f'{_FailedUnitError.__module__}.{_FailedUnitError.__qualname__}'
+"""The error type the SDK checkpoints a `_FailedUnitError` with, its qualified name like any other error's."""
+
+
+async def _raising_failed_unit(body: Callable[[], Awaitable[object]], *, carry: bool) -> object:
+    with _failed_unit_side_effects_in_data(carry=carry):
+        return await body()
+
+
+@contextmanager
+def _failed_unit_side_effects_in_data(*, carry: bool) -> Generator[None]:
+    """Raise a step body's error that carries what the body enqueued and emitted as a `_FailedUnitError`.
+
+    What it carried is taken off every error, so an enclosing unit the error goes on to end doesn't carry it too.
+    An error decided on by its class (`_DECIDED_BY_TYPE`), or whose encoding is over the limit, is raised as itself,
+    and its step drops them, on the first run as on a replay of the checkpointed failure.
+    """
+    try:
+        yield
+    except Exception as error:
+        side_effects = failed_unit_side_effects(error)
+        if side_effects is None or not carry or _decided_by_type(error):
+            raise
+        failed_unit: _FailedUnit = {'type': _recorded_error_type(error), 'side_effects': side_effects}
+        # `json.dumps` without an indent writes a single line.
+        data = json.dumps(failed_unit)
+        if len(data) > _FAILED_UNIT_DATA_LIMIT:
+            raise
+        raise _FailedUnitError(error, data) from error
+
+
+def _decided_by_type(error: Exception) -> bool:
+    return isinstance(error, _DECIDED_BY_TYPE) or is_non_retryable(error)
+
+
+def _recorded_error_type(error: Exception) -> str:
+    """The error type the SDK checkpoints for a step that failed with `error`."""
+    error_type = ErrorObject.from_exception(error).type
+    # `ErrorObject.from_exception` always records the type.
+    assert error_type is not None
+    return error_type
+
+
+def _failed_unit_in(error: DurableOperationError) -> _FailedUnit | None:
+    """What a step that failed with a `_FailedUnitError` checkpointed, if `error` is the SDK's error for one.
+
+    Only this module's `_FailedUnitError` is trusted to carry side effects, by the qualified name the SDK checkpointed:
+    any other error's data, like an application error's of the same name, isn't.
+    """
+    if error.error_type != _FAILED_UNIT_ERROR_TYPE or error.data is None:
+        return None
+    try:
+        return _FAILED_UNIT_ADAPTER.validate_json(error.data)
+    except ValidationError:  # pragma: no cover
+        # Only `_failed_unit_side_effects_in_data` raises the class, with valid data.
+        return None
+
+
+def _recorded_error(error: DurableOperationError, error_type: str) -> ErrorObject:
+    """The error the SDK would have checkpointed for the original error of the `_FailedUnitError` `error` stands for."""
+    return ErrorObject(message=error.message, type=error_type, data=None, stack_trace=error.stack_trace)
+
+
+def _looking_through_failed_units(config: StepConfig) -> StepConfig:
+    """A step's config whose retry strategy decides on the original error a `_FailedUnitError` carries.
+
+    So the strategy a user configured sees the error the body raised, as it would if the body hadn't enqueued or
+    emitted anything.
+    """
+    strategy = config.retry_strategy
+    assert strategy is not None
+
+    def retry_strategy(error: Exception, attempts_made: int) -> RetryDecision:
+        return strategy(error.error if isinstance(error, _FailedUnitError) else error, attempts_made)
+
+    return replace(config, retry_strategy=retry_strategy)
 
 
 async def _raising_crossing(body: Callable[[], Awaitable[object]]) -> object:

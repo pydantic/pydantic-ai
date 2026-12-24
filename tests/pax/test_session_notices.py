@@ -14,6 +14,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai_harness.compaction import SlidingWindowCompaction
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import Session
+from pydantic_ai_pax.runtime.prompt_plugins import PromptPlugins, saved_prompt_plugins
 from pydantic_ai_pax.runtime.session_notices import (
     MODEL,
     NEW_PROCESS_NOTICE,
@@ -126,6 +127,17 @@ async def test_a_turn_with_several_requests_is_told_once() -> None:
     result = await session.prompt('two')
     assert _notices(session.messages) == [_switched(f'`{A}`', f'`{B}`')]
     assert result.usage.requests == 2
+
+
+async def test_the_request_a_notice_joins_keeps_its_prompt_plugins() -> None:
+    session = _Models().session()
+    session.plugins = [PromptPlugins[None](['before'])]
+    await session.prompt('one')
+    session.model = B
+    session.plugins = [PromptPlugins[None](['after'])]
+    await session.prompt('two')
+    assert _notices(session.messages) == [_switched(f'`{A}`', f'`{B}`')]
+    assert saved_prompt_plugins(session.messages) == ['after']
 
 
 async def test_a_switch_after_the_first_turn_failed_is_told(store: SqliteSessionStore) -> None:

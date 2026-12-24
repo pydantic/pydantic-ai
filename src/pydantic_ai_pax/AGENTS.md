@@ -29,7 +29,7 @@ in the same way core's `AbstractCapability` is: every contribution is a method
 with a default that contributes nothing, and a plugin overrides only what it
 needs. `get_capabilities` for tools, instructions, and agent-run hooks (a `Hooks`
 capability, or `@on_event` on your own capability); `get_commands` for
-`/commands`; `render` and `render_task` for custom output; `get_status_segments`, `get_spinners`,
+`/commands`; `render` and `render_task` for custom output; `background_work` for what Ctrl+X stops after Esc; `get_status_segments`, `get_spinners`,
 `get_model_providers`, `get_logins`, and `get_side_panels` (pages the web UI shows beside the
 chat); `settings_menu` for a settings menu; `on_session_start`,
 `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_history_replaced`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`, and `on_transcript_selection` for Pax's own moments;
@@ -137,7 +137,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   serves, from the next step, the tools of a capability `is_plain` accepts that has
   operator authority, no `id`, isn't deferred and has no `requires`; everything else
   waits for the next prompt, where plain instruction-only capabilities join the
-  deferred `plugin_<name>` group. Other eligible plain capabilities keep
+  deferred `pax_plugin_<name>` group. Other eligible plain capabilities keep
   `AppendedInstructions`; one that hooks the run binds as itself, and its instructions
   rewrite the prompt. `load_plugin` won't reload a plugin this turn didn't load itself
   that hooks the run or handles `turn_start`; that's left to `/plugins reload`. Served
@@ -300,7 +300,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   to), and only when the folder is trusted, whatever the workspace is: saved as trusted, at startup;
   undecided, after Yes at a trust question about its trust scope; otherwise not at all, with a notice.
   `cli/cli.py` reads the trust decision before loading, and a `.env` never sets the variables that locate
-  Pax's own folders, pick its browser or set its telemetry export (`dotenv_loading.IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`). [Environment variables](docs/reference.md#environment-variables)
+  Pax's own folders, pick its browser, set its telemetry export or hand `/update` a web UI port and token (`dotenv_loading.IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`). [Environment variables](docs/reference.md#environment-variables)
   documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared

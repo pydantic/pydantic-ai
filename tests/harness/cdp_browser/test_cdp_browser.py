@@ -178,10 +178,12 @@ class TestCDPBrowser:
                 'Browser.close',
             ]
         )
-        assert commands(chrome, PAGE_SESSION)[:7] == snapshot(
+        assert commands(chrome, PAGE_SESSION)[:9] == snapshot(
             [
                 'Fetch.enable',
                 'Page.enable',
+                'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
                 'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
@@ -213,7 +215,15 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_preferences(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert chrome.preferences == [{'net': {'network_prediction_options': 2}}]
+        assert chrome.preferences == [
+            {
+                'net': {'network_prediction_options': 2},
+                'policy': {
+                    'url_blocklist': ['*'],
+                    'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+                },
+            }
+        ]
 
     async def test_devtools_skips_a_proxy_from_the_environment(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -371,6 +381,8 @@ class TestCDPBrowser:
                 'Fetch.enable',
                 'Page.enable',
                 'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
+                'Page.addScriptToEvaluateOnNewDocument',
                 'Target.setAutoAttach',
                 'Runtime.runIfWaitingForDebugger',
                 'Fetch.failRequest',
@@ -384,6 +396,41 @@ class TestCDPBrowser:
         assert {params['errorReason'] for _, method, params in chrome.received if method == 'Fetch.failRequest'} == {
             'BlockedByClient'
         }
+
+    @pytest.mark.parametrize(
+        ('policy', 'removed'),
+        [
+            pytest.param(EgressPolicy(), True, id='address-block'),
+            pytest.param(EgressPolicy(['example.com'], block_private_addresses=False), True, id='domains'),
+            pytest.param(EgressPolicy(block_private_addresses=False), False, id='nothing-enforced'),
+        ],
+    )
+    async def test_pages_lose_webrtc_under_an_enforced_policy(
+        self, chrome: FakeChrome, policy: EgressPolicy, removed: bool
+    ):
+        chrome.child_targets = [{'sessionId': 'iframe-session', 'targetId': 'IFRAME-TARGET', 'type': 'iframe'}]
+        await Agent(calls_then_reply(evaluate('1')), capabilities=[CDPBrowser(policy=policy)]).run('go')
+        scripts = [
+            (session, params)
+            for session, method, params in chrome.received
+            if method == 'Page.addScriptToEvaluateOnNewDocument' and 'RTCPeerConnection' in str(params['source'])
+        ]
+        # `runImmediately` covers the blank page a tab or popup starts on.
+        script = {
+            'source': 'delete self.RTCPeerConnection; delete self.webkitRTCPeerConnection;',
+            'runImmediately': True,
+        }
+        in_driver_world = {**script, 'worldName': 'pydantic_ai_driver'}
+        assert scripts == (
+            [
+                (PAGE_SESSION, script),
+                (PAGE_SESSION, in_driver_world),
+                ('iframe-session', script),
+                ('iframe-session', in_driver_world),
+            ]
+            if removed
+            else []
+        )
 
     async def test_a_redirect_is_guarded_hop_by_hop(self, chrome: FakeChrome):
         """Chrome pauses each redirect hop as a request of its own, so a hop to a refused host fails the navigation."""
@@ -966,15 +1013,22 @@ async def socks_reply(port: int, destination: bytes) -> bytes:
 
 
 class TestConnectionGuard:
-    """With the private-address block on, Chrome sends `http` and `https` to a proxy that checks what it dials."""
+    """Under an enforced policy, Chrome sends `http` and `https` to a proxy, which applies the address block if it is on."""
 
-    @pytest.mark.parametrize('block_private_addresses', [True, False], ids=['block', 'no-block'])
+    @pytest.mark.parametrize(
+        ('policy', 'proxied'),
+        [
+            pytest.param(EgressPolicy(), True, id='address-block'),
+            pytest.param(EgressPolicy(['example.com'], block_private_addresses=False), True, id='domains'),
+            pytest.param(EgressPolicy(block_private_addresses=False), False, id='nothing-enforced'),
+        ],
+    )
     async def test_chrome_is_launched_with_its_connections_on_the_proxies(
-        self, chrome: FakeChrome, block_private_addresses: bool
+        self, chrome: FakeChrome, policy: EgressPolicy, proxied: bool
     ):
-        async with CDPBrowserToolset[None](policy=EgressPolicy(block_private_addresses=block_private_addresses)):
+        async with CDPBrowserToolset[None](policy=policy):
             socket = f'socks5://127.0.0.1:{proxy_port(chrome)}'
-            http = f'socks5://127.0.0.1:{http_proxy_port(chrome)}' if block_private_addresses else 'direct://'
+            http = f'socks5://127.0.0.1:{http_proxy_port(chrome)}' if proxied else 'direct://'
             assert http != socket
             assert [arg for arg in chrome.launches[-1] if 'proxy' in arg] == [
                 f'--proxy-server=http={http};https={http};socks={socket}',
@@ -1002,6 +1056,14 @@ class TestConnectionGuard:
             reply = await socks_reply(http_proxy_port(chrome), address(host, echo_server.port))
         assert reply == b'\x05\x02'
         assert echo_server.connections == []
+
+    async def test_a_private_destination_is_reached_without_the_address_block(
+        self, chrome: FakeChrome, echo_server: EchoServer
+    ):
+        policy = EgressPolicy(['example.com'], block_private_addresses=False)
+        async with CDPBrowserToolset[None](policy=policy):
+            reply = await socks_reply(http_proxy_port(chrome), ipv4('127.0.0.1', echo_server.port))
+        assert reply == b'\x05\x00'
 
     @pytest.mark.parametrize(
         ('ttl', 'reply', 'dialed'),
@@ -1501,7 +1563,8 @@ class TestCDPBrowserProfile:
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
-        assert f'--user-data-dir={profile}' in args and {'--disable-extensions', '--disable-quic'} <= set(args)
+        kept = {'--disable-extensions', '--disable-quic', '--profile-directory=Default'}
+        assert f'--user-data-dir={profile}' in args and kept <= set(args)
         assert args.index('--window-size=1280,900') > args.index(
             '--disable-features=FedCm,Reporting,NetworkErrorLogging,WebPayments'
         )
@@ -1588,6 +1651,10 @@ class TestCDPBrowserProfile:
             'profile': {'content_settings': {}},
             'protocol_handler': {},
             'net': {'network_prediction_options': 2},
+            'policy': {
+                'url_blocklist': ['*'],
+                'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
+            },
         }
         assert sorted(path.name for path in (profile / 'Default').iterdir()) == [
             'Cookies',

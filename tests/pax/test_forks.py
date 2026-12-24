@@ -164,7 +164,7 @@ async def test_fork_copies_history_and_reports(tmp_path: Path) -> None:
     assert record.session_id != shell.session.summary.id
     forked = (await shell.process.conversations.get(conversation_id=record.session_id)).messages
     assert len(forked) > len(before)
-    assert forked[-2].metadata == {MODEL: '', PROCESS: shell.process.id}
+    assert (forked[-2].metadata or {}).items() >= {MODEL: '', PROCESS: shell.process.id}.items()
     assert not any(isinstance(part, NewProcessPart) for message in forked for part in message.parts)
     text = output.getvalue()
     assert 'FORK #1 RESPONSE' in text
