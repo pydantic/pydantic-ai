@@ -937,6 +937,32 @@ async def test_a_listed_keyed_default_account_uses_the_environment(
         Settings.model_validate({'accounts': [{'account': 'codex@work'}, {'account': 'openai-codex@work'}]})
 
 
+def test_a_gateway_default_account_uses_a_logfire_key_on_gateway_terms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = store_at(tmp_path)
+    for name in (
+        'PYDANTIC_AI_GATEWAY_API_KEY',
+        'PAIG_API_KEY',
+        'PYDANTIC_AI_GATEWAY_BASE_URL',
+        'PAIG_BASE_URL',
+        'LOGFIRE_BASE_URL',
+    ):
+        monkeypatch.delenv(name, raising=False)
+    save_credentials(account='gateway/openai@team', value='{}')
+    settings = Settings.model_validate(
+        {'accounts': [{'account': 'gateway/openai'}, {'account': 'gateway/openai@team'}]}
+    )
+    # A regional `LOGFIRE_API_KEY` signs the default account in, as `gateway_provider()` reads it.
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_secret')
+    assert [item.signed_in for item in accounts(store, settings.accounts)] == [True, True]
+    assert [item.profile for item in pool(store, 'gateway/openai', settings.accounts)] == [None, 'team']
+    # With a custom Gateway base URL that key does not count, so the default account is signed out and skipped.
+    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://proxy.example.com')
+    assert [item.signed_in for item in accounts(store, settings.accounts)] == [False, True]
+    assert [item.profile for item in pool(store, 'gateway/openai', settings.accounts)] == ['team']
+
+
 def test_the_accounts_menu_follows_accounts_added_while_it_is_open(tmp_path: Path) -> None:
     async def sign_in(target: str, dialogs: Dialogs) -> str:
         raise AssertionError(target)  # pragma: no cover
