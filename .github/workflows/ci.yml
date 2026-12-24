@@ -1234,8 +1234,9 @@ jobs:
       # Rebenchmark after https://github.com/cbornet/blockbuster/pull/61 is released in a
       # compatible version; re-enable if a shard then stays comfortably within its timeout.
       BLOCKBUSTER_ENABLED: false
-      # `tests/test_examples.py` type-checks the docs examples with pyright; once per run is enough.
-      TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
+      # `tests/test_examples.py` type-checks the docs examples with pyright in `test-examples` on 3.14;
+      # keep it off here because `_typecheck_enabled()` defaults to true when the variable is unset.
+      TYPECHECK_EXAMPLES: false
       # Every leg except 3.11 enforces the `FunctionModel` prefix check; skip its per-test
       # overhead on 3.11's legacy coverage tracer.
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
@@ -1377,12 +1378,13 @@ jobs:
 
       # `-n logical` (see note on the `test` job). Split into `SPLITS` shards so this, the slowest
       # install shape, keeps pace with the rest of the matrix. `shard_durations.py select` assigns
-      # whole test modules to shards by the `test-durations-baseline` durations and `--ignore`s the
-      # other shards' modules, so a shard's workers never collect them (`pytest-split` would have
-      # every worker collect the whole suite, then deselect most of it). The 3.11 cells use four
-      # shards (three on a harness-only change), and the 3.14 cells three (two on a harness-only
-      # change): each worker holds every module of its shard, and with two shards the 16 GB 3.14
-      # runner ran out of memory late in shard 2 (https://github.com/pydantic/pydantic-ai/issues/19821).
+      # whole test modules to shards by the `test-durations-baseline` durations and writes the
+      # other shards' paths to an ignore file read via `--shard-ignore-file`, so a shard's workers
+      # never collect them (`pytest-split` would have every worker collect the whole suite, then
+      # deselect most of it). The 3.11 cells use four shards (three on a harness-only change), and
+      # the 3.14 cells three (two on a harness-only change): each worker holds every module of its
+      # shard, and with two shards the 16 GB 3.14 runner ran out of memory late in shard 2
+      # (https://github.com/pydantic/pydantic-ai/issues/19821).
       # Every test module runs in exactly one shard per version.
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
@@ -1397,7 +1399,7 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
-          # On 3.14, `tests/test_examples.py` runs in the `run the docs examples` step below instead.
+          # On 3.14, `tests/test_examples.py` runs in parallel in `test-examples` instead.
           # On 3.12 and 3.15 (non-coverage, non-budget legs), 3.11/3.13/3.14 already cover doc examples.
           examples_args=()
           shard_exclude_args=(--exclude tests/durable_exec)
@@ -1408,31 +1410,16 @@ jobs:
           # `--all-packages` so the extras of every workspace member are installed, not just the
           # root package's: that is where `pydantic-ai-harness`'s optional integrations get tested.
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" > "$RUNNER_TEMP/shard-args.txt"
-          mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           # `--store-durations` (from `pytest-split`) records this shard's durations for the next run.
           uv run --all-packages --all-extras "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" \
+            --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-all-extras-${{ matrix.shard }}
           PYTHON_VERSION: ${{ matrix.python-version }}
-
-      # On 3.14, where `TYPECHECK_EXAMPLES` is on, `tests/test_examples.py` starts with one pyright run per Python
-      # version the docs examples target, while the workers wait for its result. Inside a shard, after the workers had
-      # grown on the shard's other modules, that peak took the runner down (#18659), so the module runs here instead, on
-      # fresh workers, once per run. Not on a harness-only change, whose shards don't run it either.
-      - name: run the docs examples
-        if: >-
-          matrix.python-version == '3.14' && matrix.shard == 1 && needs.classify.outputs.harness_only != 'true'
-        shell: bash
-        run: |
-          export COVERAGE_PROCESS_START="$PWD/pyproject.toml"
-          uv run --all-packages --all-extras coverage run -m pytest --durations=100 -n logical --dist=loadgroup \
-            tests/test_examples.py
-        env:
-          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-all-extras-${{ matrix.shard }}
 
       - name: stop PostgreSQL 16
         if: ${{ always() && steps.postgres.outcome != 'skipped' }}
@@ -1756,9 +1743,13 @@ jobs:
             shard_args=()
             if (( SPLITS > 1 )); then
               uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-                --shards "$SPLITS" --shard "$SHARD" --path tests/durable_exec > "$RUNNER_TEMP/shard-args.txt"
-              mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
-              shard_args+=(--store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json")
+                --shards "$SPLITS" --shard "$SHARD" --path tests/durable_exec --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
+              shard_args+=(
+                --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt"
+                --store-durations
+                --clean-durations
+                --durations-path "$RUNNER_TEMP/test-durations.json"
+              )
             fi
             uv run ${{ matrix.resolution == 'lowest' && '--no-sync' || '--all-packages --all-extras --no-extra sentence-transformers' }} \
               "${runner[@]}" --durations=20 -n logical --dist=loadgroup "${shard_args[@]}" tests/durable_exec
@@ -1957,14 +1948,14 @@ jobs:
             shard_exclude_args+=(--exclude tests/test_examples.py)
           fi
           uv run --no-project python .github/scripts/shard_durations.py select --durations "$RUNNER_TEMP/$DURATIONS_BASELINE" \
-            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" > "$RUNNER_TEMP/shard-args.txt"
-          mapfile -t shard_args < "$RUNNER_TEMP/shard-args.txt"
+            --shards "$SPLITS" --shard "$SHARD" "${shard_exclude_args[@]}" --ignore-file "$RUNNER_TEMP/shard-ignore.txt"
           read -ra test_paths <<< "$TEST_PATHS"
           (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
           logger=$!
           trap 'kill "$logger" 2>/dev/null || true' EXIT
           uv run --no-sync "${runner[@]}" --durations=100 -n logical --dist=loadgroup \
-            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" "${shard_args[@]}" "${test_paths[@]}" \
+            --ignore=tests/durable_exec "${examples_args[@]}" -m "not temporal" \
+            --shard-ignore-file="$RUNNER_TEMP/shard-ignore.txt" "${test_paths[@]}" \
             --store-durations --clean-durations --durations-path "$RUNNER_TEMP/test-durations.json"
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-lowest-versions-${{ matrix.shard }}
@@ -2035,7 +2026,7 @@ jobs:
       && needs.classify.outputs.reuse != 'true'
     # The image `test-all-extras` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       # Lets a merge group's companion `cancel-after-` job act on the first failed leg; pull
       # requests run every leg.
@@ -2053,6 +2044,11 @@ jobs:
             python-version: "3.13"
     env:
       CI: true
+      BLOCKBUSTER_ENABLED: false
+      # `tests/test_examples.py` type-checks the docs examples with pyright on 3.14 and collects coverage here
+      # in parallel with `test-all-extras` instead of sequentially at the end of 3.14 shard 1.
+      TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
+      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2067,6 +2063,31 @@ jobs:
           save-cache: false
 
       - run: uv run --all-extras python tests/import_examples.py
+
+      - name: run the docs examples
+        if: env.COLLECT_COVERAGE == 'true'
+        shell: bash
+        run: |
+          mkdir -p .coverage
+          export COVERAGE_PROCESS_START="$PWD/pyproject.toml"
+          uv run --all-packages --all-extras coverage run -m pytest --durations=100 -n logical --dist=loadgroup \
+            tests/test_examples.py
+        env:
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.3.14-docs-examples
+
+      - name: combine coverage files
+        if: env.COLLECT_COVERAGE == 'true'
+        run: uv run --all-packages --all-extras coverage combine
+        env:
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.3.14-docs-examples
+
+      - name: store coverage files
+        if: env.COLLECT_COVERAGE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-3.14-docs-examples
+          path: .coverage
+          include-hidden-files: true
 
   # `browser-use` pins every one of its dependencies exactly, so the workspace lock excludes it
   # (`exclude-dependencies` in pyproject.toml) and no other job installs it. This one installs it on
@@ -2855,6 +2876,7 @@ jobs:
         test-all-extras,
         test-durable-exec,
         test-lowest-versions,
+        test-examples,
         test-fastmcp-3,
         test-harness-browser-use,
         test-windows-workspace,
