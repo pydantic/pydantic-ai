@@ -18,6 +18,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from subprocess import DEVNULL, PIPE
+from typing import TYPE_CHECKING
 
 import anyio
 import anyio.abc
@@ -26,6 +27,10 @@ from pydantic_ai._utils import run_in_executor
 
 from ._host import HostWorkspaceBackend
 from .protocol import CommandResult, SupportsPlatform, SupportsRunInDirectory, WorkspaceCommand, WorkspacePlatform
+
+if TYPE_CHECKING:
+    import ctypes
+    from ctypes import wintypes
 
 __all__ = ('WindowsWorkspaceBackend', 'make_directory_private', 'powershell_script')
 
@@ -111,11 +116,7 @@ def make_directory_private(directory: str | Path) -> None:
     import ctypes
     from ctypes import wintypes
 
-    # `WinDLL` exists only on Windows; it is a `CDLL` subclass.
-    win_dll: type[ctypes.CDLL] = getattr(ctypes, 'WinDLL')
-    advapi32 = win_dll('advapi32')
-    kernel32 = win_dll('kernel32', use_last_error=True)
-    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32, advapi32 = _file_security_api()
     get_last_error = getattr(ctypes, 'get_last_error')
     directory = os.fspath(directory)
 
@@ -128,7 +129,7 @@ def make_directory_private(directory: str | Path) -> None:
     current, private = ctypes.c_void_p(), ctypes.c_void_p()
     text = wintypes.LPWSTR()
     try:
-        if not _has_acls(handle):
+        if not _has_acls(kernel32, handle):
             return
 
         # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
@@ -149,7 +150,7 @@ def make_directory_private(directory: str | Path) -> None:
             handle, 1, information, ctypes.byref(owner), None, None, None, ctypes.byref(current)
         ):  # pragma: no cover - the handle has `READ_CONTROL`
             raise OSError(None, 'could not read the owner', directory, status)
-        if not _is_current_account(owner):
+        if not _is_current_account(advapi32, owner):
             raise PermissionError(errno.EACCES, 'is not owned by the current user; refusing to use it', directory)
 
         advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -178,24 +179,72 @@ def make_directory_private(directory: str | Path) -> None:
         kernel32.CloseHandle(handle)
 
 
-def _has_acls(handle: object) -> bool:
+def _file_security_api() -> tuple[ctypes.CDLL, ctypes.CDLL]:
+    """`kernel32` and `advapi32`, with the functions `make_directory_private` uses declared."""
+    import ctypes
+    from ctypes import wintypes
+
+    # `WinDLL` exists only on Windows; it is a `CDLL` subclass.
+    win_dll: type[ctypes.CDLL] = getattr(ctypes, 'WinDLL')
+    kernel32, advapi32 = win_dll('kernel32', use_last_error=True), win_dll('advapi32')
+    handle, dword, flag, pointer, text = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+    )
+    out_dword, out_flag, out_pointer = ctypes.POINTER(dword), ctypes.POINTER(flag), ctypes.POINTER(pointer)
+    declare = (
+        (kernel32.CreateFileW, handle, (text, dword, dword, pointer, dword, dword, handle)),
+        (kernel32.GetFileInformationByHandleEx, flag, (handle, ctypes.c_int, pointer, dword)),
+        (
+            kernel32.GetVolumeInformationByHandleW,
+            flag,
+            (handle, pointer, dword, pointer, pointer, out_dword, pointer, dword),
+        ),
+        (kernel32.LocalFree, pointer, (pointer,)),
+        (kernel32.CloseHandle, flag, (handle,)),
+        (
+            advapi32.GetSecurityInfo,
+            dword,
+            (handle, ctypes.c_int, dword, out_pointer, out_pointer, out_pointer, out_pointer, out_pointer),
+        ),
+        (advapi32.SetSecurityInfo, dword, (handle, ctypes.c_int, dword, pointer, pointer, pointer, pointer)),
+        (
+            advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW,
+            flag,
+            (pointer, dword, dword, ctypes.POINTER(wintypes.LPWSTR), out_dword),
+        ),
+        (
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            flag,
+            (text, dword, out_pointer, out_dword),
+        ),
+        (advapi32.GetSecurityDescriptorDacl, flag, (pointer, out_flag, out_pointer, out_flag)),
+        (advapi32.GetTokenInformation, flag, (handle, ctypes.c_int, pointer, dword, out_dword)),
+        (advapi32.EqualSid, flag, (pointer, pointer)),
+    )
+    for function, result, arguments in declare:
+        function.restype, function.argtypes = result, arguments
+    return kernel32, advapi32
+
+
+def _has_acls(kernel32: ctypes.CDLL, handle: wintypes.HANDLE) -> bool:
     """Whether the filesystem `handle` is on stores ACLs; `True` when Windows can't tell."""
     import ctypes
     from ctypes import wintypes
 
-    win_dll: type[ctypes.CDLL] = getattr(ctypes, 'WinDLL')
     flags = wintypes.DWORD()
-    known = win_dll('kernel32').GetVolumeInformationByHandleW(handle, None, 0, None, None, ctypes.byref(flags), None, 0)
+    known = kernel32.GetVolumeInformationByHandleW(handle, None, 0, None, None, ctypes.byref(flags), None, 0)
     return not known or bool(flags.value & 0x8)  # `FILE_PERSISTENT_ACLS`
 
 
-def _is_current_account(sid: object) -> bool:
+def _is_current_account(advapi32: ctypes.CDLL, sid: ctypes.c_void_p) -> bool:
     """Whether `sid` is this process's user, or what owns the files it creates (Administrators, when elevated)."""
     import ctypes
     from ctypes import wintypes
 
-    win_dll: type[ctypes.CDLL] = getattr(ctypes, 'WinDLL')
-    advapi32 = win_dll('advapi32')
     token = wintypes.HANDLE(-6)  # `GetCurrentThreadEffectiveToken()`
     for token_information in (1, 4):  # `TokenUser`, `TokenOwner`: each starts with a pointer to a SID
         buffer = ctypes.create_string_buffer(256)

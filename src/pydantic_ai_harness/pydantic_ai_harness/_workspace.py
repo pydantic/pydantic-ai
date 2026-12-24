@@ -367,11 +367,12 @@ async def metadata_dir(workspace: Workspace, name: str, *, temp_fallback: bool =
 
 
 async def restrict_metadata_dir(workspace: Workspace, file: Sequence[str] = ()) -> None:
-    """On a `LocalWorkspaceBackend` or `WindowsWorkspaceBackend`, make the `.pydantic-ai-harness` directory owner-only.
+    """On a `LocalWorkspaceBackend` or `WindowsWorkspaceBackend`, keep other accounts out of `.pydantic-ai-harness`.
 
-    On POSIX that is mode `0700`. With `file`, the parts of a path below it, also create that file `0600` when it
+    On POSIX it is made owner-only (`0700`). With `file`, the parts of a path below it, also create that file `0600` when it
     does not exist, before its bytes are written; no file's mode is changed afterwards. On Windows,
-    `make_directory_private` sets its ACL, which its contents inherit, so `file` is not needed. Refuses a directory
+    `make_directory_private` gives only the owner, SYSTEM and Administrators access, which its contents inherit, so
+    `file` is not needed. Refuses a directory
     that another user owns, with `PermissionError`. Other backends are left alone. This is host I/O the workspace's
     filesystem operations cannot express, so call it only from code a durable engine runs as a unit, such as a
     `durable_operation`, never from workflow code. A wrapper such as a sandbox does not confine it, which is why
