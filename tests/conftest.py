@@ -1458,7 +1458,9 @@ try:
         # sampling then marks all descendant spans unsampled and exporters silently drop them
         # (seen as `context_subtree()` returning an empty tree in `tests/evals/test_otel.py`).
         # Skip `attach`/`detach` on the common empty-to-empty path while still shielding and resetting
-        # whenever a pre-existing or leaked context is present.
+        # whenever a pre-existing or leaked context is present. Note that attaching a fresh context
+        # here only shields sync test bodies: async bodies run in `anyio`'s runner task, whose
+        # context was copied before this fixture attaches.
         token = otel_context.attach(otel_context.Context()) if otel_context.get_current() else None
         try:
             yield
@@ -1943,9 +1945,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
                 defs = fixture_manager.getfixturedefs(fixture_name, item)
                 if defs is not None:  # pragma: no branch
                     name2defs[fixture_name] = defs
-        item.fixturenames.append('close_httpx_clients')
+        # Insert at the front (matching autouse setup/teardown ordering) so tracked clients stay open
+        # while the test's own async fixtures tear down.
+        item.fixturenames.insert(0, 'close_httpx_clients')
         if 'anyio_backend' not in item.fixturenames:
-            item.fixturenames.append('anyio_backend')
+            item.fixturenames.insert(0, 'anyio_backend')
 
 
 @pytest.fixture

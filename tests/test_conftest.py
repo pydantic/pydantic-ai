@@ -545,7 +545,10 @@ async def test_close_httpx_clients_attaches_to_async_tests(request: pytest.Fixtu
 
 @pytest.fixture
 async def _sample_async_fixture() -> AsyncIterator[int]:
+    client = pydantic_ai.models.create_async_http_client()
     yield 42
+    # `close_httpx_clients` is inserted before test fixtures so tracked clients stay open during fixture teardown.
+    assert not client.is_closed
 
 
 def test_sync_test_with_async_fixture_attaches_close_httpx_clients(
@@ -555,6 +558,9 @@ def test_sync_test_with_async_fixture_attaches_close_httpx_clients(
     assert _sample_async_fixture == 42
     assert 'close_httpx_clients' in request.node.fixturenames
     assert 'anyio_backend' in request.node.fixturenames
+    assert request.node.fixturenames.index('close_httpx_clients') < request.node.fixturenames.index(
+        '_sample_async_fixture'
+    )
 
     # Also exercise `pytest_collection_modifyitems` skipping non-Function items and already-attached items.
     conftest.pytest_collection_modifyitems([cast(pytest.Item, SimpleNamespace()), request.node])
