@@ -160,7 +160,10 @@ def _make_kubectl(directory: Path) -> Path:
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX `execvp` semantics')
 def test_absolute_program_skips_a_relative_path_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A relative entry such as `.` is skipped, so the working directory can't supply the program."""
+    """A relative entry such as `.` is skipped, so the working directory can't supply the program.
+
+    Not a VCR test: program lookup reads local `PATH` and files, with no model request.
+    """
     planted = _make_kubectl(tmp_path / 'planted')
     trusted = _make_kubectl(tmp_path / 'trusted')
     monkeypatch.chdir(planted.parent)
@@ -175,7 +178,10 @@ def test_absolute_program_skips_a_relative_path_entry(tmp_path: Path, monkeypatc
 def test_shadowing_program_returns_what_a_relative_entry_would_run_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`execvp` runs the first `PATH` entry that has the program, so a relative one ahead of the absolute wins."""
+    """`execvp` runs the first `PATH` entry that has the program, so a relative one ahead of the absolute wins.
+
+    Not a VCR test: program lookup reads local `PATH` and files, with no model request.
+    """
     work = tmp_path / 'work'
     relative = _make_kubectl(work / 'rel')
     absolute = _make_kubectl(tmp_path / 'bin')
@@ -192,7 +198,10 @@ def test_shadowing_program_returns_what_a_relative_entry_would_run_first(
 def test_shadowing_program_returns_what_an_absolute_entry_inside_the_working_directory_would_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An absolute entry inside the working directory, or an alias of it, is the working directory's to plant in."""
+    """An absolute entry inside the working directory, or an alias of it, is the working directory's to plant in.
+
+    Not a VCR test: program lookup reads local `PATH` and files, with no model request.
+    """
     work = tmp_path / 'work'
     inside = _make_kubectl(work / 'bin')
     outside = _make_kubectl(tmp_path / 'bin')
@@ -213,7 +222,10 @@ def test_shadowing_program_returns_what_an_absolute_entry_inside_the_working_dir
 def test_shadowing_program_is_none_when_the_absolute_entry_wins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No shadow when the absolute entry comes first, when the relative entry has no match, or when nothing has it."""
+    """No shadow when the absolute entry comes first, when the relative entry has no match, or when nothing has it.
+
+    Not a VCR test: program lookup reads local `PATH` and files, with no model request.
+    """
     work = tmp_path / 'work'
     absolute = _make_kubectl(tmp_path / 'bin')
     (work / 'rel').mkdir(parents=True)

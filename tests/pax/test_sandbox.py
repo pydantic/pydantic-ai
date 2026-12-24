@@ -2876,7 +2876,10 @@ class TestKubernetes:
     def test_a_kubectl_shadowed_by_an_earlier_relative_path_entry_is_refused(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """`k8s_agent_sandbox` runs `kubectl` by bare name, so an entry the working directory controls would win."""
+        """`k8s_agent_sandbox` runs `kubectl` by bare name, so an entry the working directory controls would win.
+
+        Not a VCR test: checking for `kubectl` reads local `PATH` and files, with no provider request.
+        """
         work = tmp_path / 'work'
         self._plant_kubectl(work / 'rel')
         inside = self._plant_kubectl(work / 'bin')
@@ -2896,7 +2899,10 @@ class TestKubernetes:
     def test_a_kubectl_not_shadowed_is_allowed(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, order: str
     ) -> None:
-        """A relative entry after the absolute one, or one without `kubectl`, doesn't shadow the real `kubectl`."""
+        """A relative entry after the absolute one, or one without `kubectl`, doesn't shadow the real `kubectl`.
+
+        Not a VCR test: checking for `kubectl` reads local `PATH` and files, with no provider request.
+        """
         work = tmp_path / 'work'
         absolute = self._plant_kubectl(tmp_path / 'bin')
         if order == 'relative-after':
