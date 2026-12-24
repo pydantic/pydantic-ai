@@ -78,6 +78,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -178,6 +179,11 @@ pytestmark = [
 class RunOutput(BaseModel):
     output: str
     run_id: str
+
+
+@dataclass(kw_only=True)
+class ServiceDown(CustomEvent, name='pydantic_ai_test_hatchet_service_down'):
+    service: str
 
 
 @dataclass
@@ -1679,7 +1685,8 @@ async def _replay_to_the_end(app: App, workflow_run_id: str) -> tuple[list[tuple
 
 
 async def test_failed_tool_tasks_deliver_what_they_enqueued_on_the_run_and_its_replay(app: App):
-    """Each tool's task fails after its tool enqueued, and the run that recovers gets each message, in call order.
+    """Each tool's task fails after its tool enqueued, and the run that recovers gets each message, in call order,
+    and the event the first tool emitted.
 
     The replay gets the same from the recorded failures, though the tasks complete in another order. Not a VCR test:
     it pins what Hatchet records and replays; the model is a `FunctionModel`.
@@ -1698,6 +1705,8 @@ async def test_failed_tool_tasks_deliver_what_they_enqueued_on_the_run_and_its_r
             'Recovered from RuntimeError: second failed',
             'The second service is down.',
         ],
+        # The event the first tool emitted before it raised, observed once.
+        'events': ['first'],
     }
     assert sorted(scenario.calls) == ['first', 'second']
 
@@ -1735,6 +1744,7 @@ async def test_failed_tool_tasks_recorded_before_delivering_replay_without_it(
     assert [content.partition('{')[0] for content in first['contents']] == [
         'Recovered from _FailedUnitError: pydantic_ai_error:'
     ] * 2
+    assert first['events'] == []
 
     log, outputs = await _replay_to_the_end(app, ref.workflow_run_id)
     # No marker: the run's start time, the model request, both tool calls and the last model request.
@@ -2893,8 +2903,10 @@ RELEASED_PATCH = 'pydantic_ai:compacted_size'
 
 
 def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
-    """Two parallel tool calls that each enqueue a message and then raise, with a hook that recovers each error."""
+    """Two parallel tool calls that each enqueue a message and then raise, the first after emitting an event, with a
+    hook that recovers each error and an observer of the event."""
     calls: list[str] = []
+    events: list[str] = []
 
     def call_both(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -2906,6 +2918,16 @@ def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
             )
         return ModelResponse(parts=[TextPart('done')])
 
+    async def stream_both(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        # The event observer makes the run's model requests streamed.
+        if len(messages) == 1:
+            yield {
+                0: DeltaToolCall(name='first', json_args='{}', tool_call_id='call-first'),
+                1: DeltaToolCall(name='second', json_args='{}', tool_call_id='call-second'),
+            }
+            return
+        yield 'done'
+
     async def recover(
         ctx: RunContext[None],
         *,
@@ -2916,18 +2938,25 @@ def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
     ) -> str:
         return f'Recovered from {getattr(error, "exc_type", None)}: {getattr(error, "exc", None)}'
 
+    hooks = Hooks[None](tool_execute_error=recover)
+
+    @hooks.on.event(ServiceDown)
+    async def observe(ctx: RunContext[None], event: ServiceDown) -> None:
+        events.append(event.service)
+
     durability = HatchetDurability[None](hatchet)
     agent = Agent(
-        FunctionModel(call_both),
+        FunctionModel(call_both, stream_function=stream_both),
         name='enqueue_then_raise',
         deps_type=type(None),
-        capabilities=[Hooks[None](tool_execute_error=recover), durability],
+        capabilities=[hooks, durability],
     )
 
     @agent.tool
     async def first(ctx: RunContext[None]) -> str:
         calls.append('first')
         ctx.enqueue('The first service is down.')
+        await ctx.emit(ServiceDown(service='first'))
         raise RuntimeError('first failed')
 
     @agent.tool
@@ -2940,6 +2969,8 @@ def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
         name='pydantic_ai_test_enqueue_then_raise', input_validator=Prompt, idempotency=one_run_per_prompt()
     )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        # The events this run observed, a replay included: `events` holds every run's.
+        observed = len(events)
         result = await agent.run(input.prompt)
         contents = [
             str(part.content)
@@ -2947,7 +2978,7 @@ def _build_enqueue_then_raise(hatchet: Hatchet) -> Scenario:
             for part in message.parts
             if isinstance(part, UserPromptPart | ToolReturnPart)
         ]
-        return {'output': result.output, 'contents': contents[1:]}
+        return {'output': result.output, 'contents': contents[1:], 'events': events[observed:]}
 
     return Scenario(run=run, calls=calls, workflows=[run, *durability.workflows])
 
