@@ -8406,7 +8406,7 @@ def _is_request_scoped(part: ModelRequestPart) -> bool:  # pyright: ignore[repor
 
 
 def _clean_message_history(
-    messages: list[ModelMessage], *, repair_last_response: bool = False, keep_run_ids: bool = False
+    messages: list[ModelMessage], *, repair_last_response: bool = False, keep_run_id: bool = False
 ) -> list[ModelMessage]:
     """Make the message history provider-valid and normalize its shape, out of the box.
 
@@ -8426,11 +8426,11 @@ def _clean_message_history(
        before the merge changes message boundaries. Frontier-gated by `repair_last_response` so
        the last response's still-answerable calls are left alone.
     3. `_merge_consecutive_messages` (normalize) — last, once call/result pairing is valid, so it
-       never separates a result from its call. `keep_run_ids` keeps the `run_id` of requests of one run it merges.
+       never separates a result from its call. `keep_run_id` keeps the `run_id` of requests of one run it merges.
     """
     messages = _drop_orphaned_tool_results(messages)
     messages = _repair_dangling_tool_calls(messages, repair_last_response=repair_last_response)
-    messages = _merge_consecutive_messages(messages, keep_run_id=keep_run_ids)
+    messages = _merge_consecutive_messages(messages, keep_run_id=keep_run_id)
     return messages
 
 
