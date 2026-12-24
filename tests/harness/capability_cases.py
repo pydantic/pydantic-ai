@@ -1871,9 +1871,15 @@ CASES: dict[str, CapabilityCase] = {
     'PlanModeGuard': CapabilityCase(
         Combines(
             'one plan-mode guard and `exit_plan_mode` tool per agent; the later configuration wins',
-            lambda: (PlanModeGuard[None](instructions='first'), PlanModeGuard[None](instructions='second')),
+            # Bound without `PlanMode`, so `active=False`: the application loads a bare guard, and one left active
+            # warns that nothing will load it.
+            lambda: (
+                PlanModeGuard[None](active=False, instructions='first'),
+                PlanModeGuard[None](active=False, instructions='second'),
+            ),
             _check_plan_mode_guard,
         ),
+        build=lambda _: PlanModeGuard[None](active=False),
         calls=CALLS['PlanModeGuard'],
         durable_steps=DurableSteps(
             dbos=(),
@@ -1897,6 +1903,9 @@ CASES: dict[str, CapabilityCase] = {
             pgtask=('function_toolset__plan_mode.call_tool:exit_plan_mode',),
             azure_durable_task=('function_toolset__plan_mode.call_tool',),
         ),
+    ),
+    '_PlanModeStart': CapabilityCase(
+        Anonymous('`PlanMode` adds one beside its guard to load it as a run starts; each loads its own guard')
     ),
     '_InheritedPermissions': CapabilityCase(
         Anonymous(

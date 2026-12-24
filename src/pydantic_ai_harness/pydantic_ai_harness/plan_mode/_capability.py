@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import inspect
+import warnings
 from collections.abc import Awaitable, Callable, Sequence
-from copy import copy
-from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from dataclasses import KW_ONLY, dataclass, field
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
+from typing_extensions import deprecated
 
-from pydantic_ai import ModelRequestNode
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability
-from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability, WrapperCapability
+from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution, UserError
 from pydantic_ai.messages import (
     _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
-    InstructionPart,
+    CompactionSurvival,
+    InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
+    ModelResponse,
+    OperatorSource,
     ToolCallPart,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -44,15 +48,13 @@ from pydantic_ai_harness._plan_mode_kinds import (
 from pydantic_ai_harness._plan_mode_markers import DENIED_IN_PLAN_MODE_METADATA_KEY
 from pydantic_ai_harness._shell_command import shell_command
 from pydantic_ai_harness._tool_names import tool_name_exposes
+from pydantic_ai_harness._warn import HarnessDeprecationWarning
 from pydantic_ai_harness.capability_creation._toolset import AUTHORING_TOOL_METADATA_KEY, WRITING_AUTHORING_TOOL_NAMES
 from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.planning import Planning
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, DelegationTasks, SubAgents
 from pydantic_ai_harness.sub_agents._toolset import ANSWER_TASK_TOOL_NAME, MESSAGE_TASK_TOOL_NAME
-
-if TYPE_CHECKING:
-    from pydantic_ai.capabilities import AgentNode, NodeResult
 
 DEFAULT_PLAN_MODE_INSTRUCTIONS = (
     'Plan mode is active. Explore the codebase with read-only tools, clarify requirements when a choice '
@@ -67,13 +69,6 @@ _PlanAction = Literal['write', 'command', 'delegate', 'exit']
 _APPROVED_KEY = 'plan_mode_approved'
 
 
-class _AnyRun:
-    pass
-
-
-_ANY_RUN = _AnyRun()
-
-
 class _PlanAsked(BaseModel):
     summary: str
 
@@ -85,9 +80,34 @@ class _PlanAskedMetadata(BaseModel):
 
 
 class _PlanApproved(BaseModel):
-    """What `PlanMode` records under `ModelRequest.metadata['__pydantic_ai__']['plan_mode_approved']`."""
+    """What earlier versions recorded under `ModelRequest.metadata['__pydantic_ai__']['plan_mode_approved']`.
+
+    Only read, so a conversation approved before plan mode was switched off by unloading `PlanModeGuard` stays approved.
+    """
 
     run_id: str | None
+
+
+@dataclass(kw_only=True)
+class _PlanApprovedForRunPart(
+    InstructionCapabilityPart,
+    namespace='plan_mode',
+    name='plan_approved_for_run',
+    compaction_survival=CompactionSurvival(keep_latest_by=('plan_mode_id',), lifetime='run'),
+):
+    """What `PlanMode` records when a plan is approved while its `active` function still returns `True`.
+
+    It keeps plan mode off for the rest of the run that recorded it: a compaction in that run adds it again, and a
+    later run doesn't read it. An approval after which `active` returns `False` records none, so plan mode loads again
+    when `active` next returns `True`, in the same run too.
+    """
+
+    plan_mode_id: str
+    """The id the approved `PlanModeGuard` is registered under. Never sent to the model."""
+
+    run_id: str | None
+    """The run the plan was approved in, which a compaction doesn't change wherever it adds the part again. Never sent
+    to the model."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -118,28 +138,60 @@ PlanApprover = Callable[[PlanApprovalRequest], Awaitable[PlanApprovalDecision]]
 
 @dataclass
 class PlanModeGuard(AbstractCapability[AgentDepsT]):
-    """Filter write, shell, IPython, and non-read-only delegation tools, state plan-mode guidance, and expose `exit_plan_mode`."""
+    """Filter write, shell, IPython, and non-read-only delegation tools, state plan-mode guidance, and expose `exit_plan_mode`.
+
+    Plan mode is on while this capability is loaded. It's an [on-demand capability only application code
+    loads](https://pydantic.dev/docs/ai/capabilities/on-demand/#host-only): `defer_loading` is `True` and
+    `model_loadable` is `False`, so the model can't switch plan mode on or off itself. `PlanMode` loads it as a run
+    starts, following `active`, and it unloads itself when the user approves `exit_plan_mode`. Your code switches plan
+    mode on or off with [`AgentRun.load_capability`][pydantic_ai.run.AgentRun.load_capability] and
+    [`AgentRun.unload_capability`][pydantic_ai.run.AgentRun.unload_capability], or `ctx.load_capability()` and
+    `ctx.unload_capability()` from a hook. On its own, without `PlanMode`, nothing loads it until your code does: pass
+    `active=False` to say so, as a guard on its own with `active` set emits a `HarnessDeprecationWarning`.
+    """
 
     telemetry_namespace = 'plan_mode'
 
     active: bool | Callable[[RunContext[AgentDepsT]], bool] = True
-    """Whether plan mode is active, or a function reading that state on each request and tool call."""
+    """Whether `PlanMode` starts plan mode in a new conversation, or a function plan mode follows.
+
+    With `True`, `PlanMode` loads this capability as a run starts, unless the conversation's history records it
+    unloaded since, as after an approved plan. A function is read as each run starts and before each model request:
+    plan mode is loaded while it returns `True` and unloaded while it returns `False`. It's also read before each tool
+    call while plan mode isn't loaded, so a call made before plan mode loads, such as one of the response the function
+    started returning `True` during, is denied as plan mode would deny it.
+
+    An approval switches plan mode off. If the function still returns `True` once `on_approve` has run, plan mode stays
+    off for the rest of that run, compaction included; if `on_approve` made it return `False`, plan mode loads again
+    when it next returns `True`, in the same run too.
+    """
 
     _: KW_ONLY
 
     instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS
-    """Instructions stated while plan mode is active, appended and withdrawn without rewriting earlier history."""
+    """Instructions stated while plan mode is on: stated when it's loaded and withdrawn when it's unloaded."""
 
     on_approve: Callable[[RunContext[AgentDepsT]], None | Awaitable[None]] | None = None
     """Optional sync or async callback run when `exit_plan_mode` is approved."""
 
-    id: str | None = 'plan_mode'
-    """Stable capability ID so the `mode` instruction block supports `on_change='append'` and merging."""
+    # Narrower than `AbstractCapability.id`: the guard is deferred, so it can't go without one.
+    id: str = 'plan_mode'  # pyright: ignore[reportIncompatibleVariableOverride]
+    """Stable capability ID, which history records the loads and unloads of plan mode under. Can't be `None`."""
 
-    _approved: bool = field(default=False, init=False, repr=False, compare=False)
-    _pending_approval_record: bool = field(default=False, init=False, repr=False, compare=False)
-    _approved_conversations: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    defer_loading: bool = field(default=True, init=False)
+    model_loadable: bool = field(default=False, init=False)
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
+    _started: bool = field(default=False, init=False, repr=False, compare=False)
+    """Whether a `_PlanModeStart` loads this guard as a run starts, as in `PlanMode`."""
+
+    def __post_init__(self) -> None:
+        # Untyped code and specs can still pass `id=None`, which core would refuse with a message about
+        # `defer_loading`, an argument the user never passed.
+        if not isinstance(self.id, str):
+            raise UserError(
+                'Plan mode needs an `id` to record its loads and unloads in message history under: '
+                "pass a string `id`, or leave it at its default `'plan_mode'`, instead of `id=None`."
+            )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:
@@ -149,51 +201,40 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         """Run outside `Permissions` so plan-mode denials happen before permission prompts."""
         return CapabilityOrdering(wraps=[Permissions])
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> PlanModeGuard[AgentDepsT]:
-        """Return a per-run clone sharing this capability's single toolset."""
-        # Build the toolset first so durable execution sees the leaf registered on the original capability.
-        self.get_toolset()
-        clone = copy(self)
-        clone._approved = False
-        clone._pending_approval_record = False
-        return clone
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        """Warn when `active` asks for plan mode but nothing loads this guard, as it's bound without `PlanMode`."""
+        if self.active and not self._started:
+            # TODO(harness 2.0): raise a UserError instead of warning
+            warnings.warn(
+                '`PlanModeGuard` on its own does nothing until application code loads it with '
+                '`AgentRun.load_capability` (or `ctx.load_capability()` from a hook), so its `active` is never read. '
+                'Use `PlanMode` to start plan mode as `active` says, or pass `PlanModeGuard(active=False)` if your '
+                'code loads it. This will raise an error in the next major version of Pydantic AI Harness.',
+                category=HarnessDeprecationWarning,
+                # `for_run` is called from the run's setup, so no caller frame is the user's binding.
+                stacklevel=1,
+            )
+        return self
 
+    @deprecated(
+        '`PlanModeGuard.is_active(ctx)` is deprecated; plan mode is on while the guard is loaded, so check '
+        "`'plan_mode' in ctx.active_capability_ids` (with the guard's `id`) instead.",
+        category=HarnessDeprecationWarning,
+    )
     def is_active(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Whether plan mode is active for `ctx` right now."""
-        if not self.active or self._is_approved(ctx):
-            return False
-        return self.active(ctx) if callable(self.active) else True
+        """Deprecated: whether plan mode is on for `ctx`, which is whether this capability is active in it."""
+        return plan_mode_loaded(self, ctx)
 
     def requires_read_only_mounts(self, ctx: RunContext[AgentDepsT]) -> bool:
-        """Downgrade writable `CodeMode` mounts while plan mode is active."""
-        return self.is_active(ctx)
-
-    def _is_approved(self, ctx: RunContext[AgentDepsT]) -> bool:
-        if self._approved:
-            return True
-        if callable(self.active):
-            return _approved_in(ctx.messages, run_id=ctx.run_id)
-        if (
-            ctx.conversation_id is not None
-            and not ctx.durability.active
-            and ctx.conversation_id in self._approved_conversations
-        ):
-            return True
-        return _approved_in(ctx.messages)
+        """Downgrade writable `CodeMode` mounts while plan mode is on."""
+        return plan_mode_loaded(self, ctx)
 
     def _is_exit_plan_mode(self, tool_def: ToolDefinition) -> bool:
-        return tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id or (
-            self.id is not None and tool_def.capability_id == self.id
-        )
+        return tool_def.tool_kind == EXIT_PLAN_MODE_KIND.id or tool_def.capability_id == self.id
 
-    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], InstructionPart]:
-        """State `instructions` while active, and withdraw them with an append-only delta once off."""
-
-        def _instructions(ctx: RunContext[AgentDepsT]) -> InstructionPart:
-            text = self.instructions if self.is_active(ctx) else ''
-            return InstructionPart(text, dynamic=True, name='mode', on_change='append')
-
-        return _instructions
+    def get_instructions(self) -> str:
+        """State `instructions` while plan mode is on."""
+        return self.instructions
 
     def get_toolset(self) -> AgentToolset[AgentDepsT]:
         """Provide the `exit_plan_mode` tool on a stable toolset matching `self.id`."""
@@ -215,9 +256,8 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             ctx: The run context.
             summary: Concise summary of the proposed plan for the user to review.
         """
-        del summary
-        if not ctx.tool_call_approved:
-            return 'Plan mode is already off; normal permissions apply.'
+        del ctx, summary
+        # Only reached once approved: `after_tool_validate` holds the call until then.
         return 'Plan approved. Plan mode is now off and normal permissions apply. Proceed with implementing the plan.'
 
     async def after_tool_validate(
@@ -230,7 +270,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     ) -> dict[str, Any]:
         """Hold `exit_plan_mode` for user approval before any execute hooks run."""
         del call
-        if self._is_exit_plan_mode(tool_def) and self.is_active(ctx) and not ctx.tool_call_approved:
+        if self._is_exit_plan_mode(tool_def) and not ctx.tool_call_approved:
             raise _plan_approval_required(args)
         return args
 
@@ -240,31 +280,22 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             result = self.on_approve(ctx)
             if inspect.isawaitable(result):
                 await result
-        if not callable(self.active) and ctx.conversation_id is not None and not ctx.durability.active:
-            self._approved_conversations.add(ctx.conversation_id)
-        # If the caller's `on_approve` already switched a dynamic `active` flag off, leave `_approved`
-        # unset so re-entering plan mode later in the same run takes effect immediately.
-        if not callable(self.active) or self.active(ctx):
-            self._approved = True
-            self._pending_approval_record = True
-
-    async def after_node_run(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        node: AgentNode[AgentDepsT],
-        result: NodeResult[AgentDepsT],
-    ) -> NodeResult[AgentDepsT]:
-        """Record the approval marker under `ModelRequest.metadata['__pydantic_ai__']` for history and durable replay."""
-        del node
-        if not self._pending_approval_record:
-            return result
-        self._pending_approval_record = False
-        if isinstance(result, ModelRequestNode):
-            result.request = _with_approval(result.request, ctx.run_id)
-        else:
-            _record_approval(ctx.messages, ctx.run_id)
-        return result
+        capability_id = _registered_id(self, ctx)
+        if callable(self.active) and self.active(ctx):
+            # `PlanMode` would load plan mode again before the next request, so the approval keeps it off for the rest
+            # of the run, recorded in history so a compaction in the run keeps it.
+            ctx.enqueue(
+                _PlanApprovedForRunPart(
+                    content='The user approved the plan, so plan mode stays off for the rest of this run.',
+                    source=OperatorSource(),
+                    plan_mode_id=capability_id,
+                    run_id=ctx.run_id,
+                )
+            )
+        # From a tool hook, which runs outside durable units, so the unload is recorded on the next request, or at the
+        # end of the history if the run ends first. The calls of this response that run after this one still run under
+        # plan mode: the model made them before it knew the plan was approved.
+        ctx.unload_capability(capability_id)
 
     async def before_tool_execute(
         self,
@@ -274,21 +305,110 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        """Deny writes, commands, IPython cells, and writable delegations while active; exit on approval."""
+        """Deny writes, commands, IPython cells, and writable delegations; leave plan mode on approval."""
         del call
-        if not self.is_active(ctx):
-            return args
         if self._is_exit_plan_mode(tool_def):
-            if not ctx.tool_call_approved:
-                raise _plan_approval_required(args)
+            # Only reached once approved: `after_tool_validate` holds the call until then, and a call the guard was
+            # loaded too late to validate isn't run, as the run refuses the calls a load reaches before they start.
             await self._approve_exit(ctx)
             return args
-        denied = _denied_action(ctx, tool_def, args)
-        if denied is not None:
-            action, message = denied
-            _trace(ctx, decision='deny', action=action)
-            raise SkipToolExecution(ToolDenied(message))
+        _deny_as_plan_mode(ctx, tool_def, args)
         return args
+
+
+@dataclass
+class _PlanModeStart(AbstractCapability[AgentDepsT]):
+    """Load `guard` as a run starts, following its `active`, and keep it in step with an `active` function.
+
+    `PlanModeGuard` is deferred, so its own hooks don't run until it's loaded: this always-on part of `PlanMode` loads
+    it, and denies what it would for a call made while an `active` function wants it but it isn't loaded yet.
+    Everything it decides is read from the run: which capabilities are active, which the application unloaded, and
+    the approvals in history. It follows the guard the run registers under `guard`'s id, which is another one when a
+    run-level `PlanMode` replaces an agent-level one's guard: this starter, having no `id`, isn't replaced with it.
+    """
+
+    guard: PlanModeGuard[AgentDepsT]
+
+    telemetry_namespace = 'plan_mode'
+
+    def __post_init__(self) -> None:
+        self.guard._started = True  # pyright: ignore[reportPrivateUsage]
+
+    @classmethod
+    def get_serialization_name(cls) -> str | None:
+        return None
+
+    def get_ordering(self) -> CapabilityOrdering:
+        """Run outside `Permissions`, as the guard does, so its denials happen before permission prompts."""
+        return CapabilityOrdering(wraps=[Permissions])
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Load plan mode for a new conversation, or as `active` says."""
+        guard = _run_guard(self.guard, ctx)
+        if guard is None:
+            return
+        active = guard.active
+        if callable(active):
+            self._follow(ctx, guard, active(ctx), ctx.messages)
+        elif not plan_mode_loaded(guard, ctx) and _stays_on(guard, ctx):
+            ctx.load_capability(guard)
+
+    async def before_model_request(
+        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        """Follow an `active` function before each model request, or load plan mode again if it's on but not loaded.
+
+        A history processor that drops the request holding the load leaves plan mode on but its guard unloaded, so
+        it's loaded again. The guard counts as loaded until the step that dropped its load ends, so this reloads it
+        on the next request, and `before_tool_execute` denies the calls in between.
+        """
+        guard = _run_guard(self.guard, ctx)
+        if guard is None:
+            return request_context
+        active = guard.active
+        if callable(active):
+            self._follow(ctx, guard, active(ctx), request_context.messages)
+        elif not plan_mode_loaded(guard, ctx) and _stays_on(guard, ctx):
+            ctx.load_capability(guard)
+        return request_context
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Deny what plan mode would for a call made while plan mode is on but `guard` isn't loaded yet.
+
+        `guard` loads before the next model request, so the calls of the response an `active` function started
+        returning `True` during, or of one whose history a processor dropped the load from, would otherwise run
+        unguarded. `exit_plan_mode` is `guard`'s own tool, which can't be called while it isn't loaded.
+        """
+        del call
+        guard = _run_guard(self.guard, ctx)
+        if guard is None or plan_mode_loaded(guard, ctx):
+            return args
+        active = guard.active
+        if (active(ctx) and not _approval_latched(guard, ctx)) if callable(active) else _stays_on(guard, ctx):
+            _deny_as_plan_mode(ctx, tool_def, args)
+        return args
+
+    def _follow(
+        self,
+        ctx: RunContext[AgentDepsT],
+        guard: PlanModeGuard[AgentDepsT],
+        wanted: bool,
+        messages: Sequence[ModelMessage],
+    ) -> None:
+        """Load or unload `guard` as `wanted` says, with `messages` the history the next model request is made from."""
+        loaded = plan_mode_loaded(guard, ctx)
+        if wanted and not loaded and not _approval_latched(guard, ctx):
+            ctx.load_capability(guard)
+        elif not wanted and loaded and not _continues_suspended(messages):
+            # An unload can't reach the calls of a suspended response being continued, so it waits for the next request.
+            ctx.unload_capability(guard)
 
 
 @dataclass(init=False)
@@ -308,8 +428,13 @@ class PlanMode(CombinedCapability[AgentDepsT]):
     [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] so a
     [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler built with
     `plan_approval_ask(approver)` (or a caller resuming with `DeferredToolResults`) can approve it in-run.
-    On approval, plan mode turns off for the rest of the conversation (or via `on_approve` for dynamic
-    `active` callbacks) and the same run continues immediately under normal permissions.
+    On approval, the same run continues under normal permissions from its next model request.
+
+    Plan mode is on while its `PlanModeGuard` is loaded. `PlanMode` loads the guard as a run starts and unloads it on
+    approval, recording both in message history, so plan mode stays off for the rest of the conversation, compaction
+    included. `Planning` stays on throughout. Your code switches plan mode back on, or off, with
+    [`AgentRun.load_capability`][pydantic_ai.run.AgentRun.load_capability] and
+    [`AgentRun.unload_capability`][pydantic_ai.run.AgentRun.unload_capability], passing the guard's `id`.
 
     ```python
     from pydantic_ai import Agent
@@ -340,22 +465,23 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         planning: bool | Planning[AgentDepsT] = True,
         instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS,
         on_approve: Callable[[RunContext[AgentDepsT]], None | Awaitable[None]] | None = None,
-        id: str | None = 'plan_mode',
+        id: str = 'plan_mode',
     ) -> None:
         """Build `PlanMode`, optionally bundling `Planning` alongside the read-only guard.
 
         Args:
-            active: Whether plan mode starts active, or a callable queried on every request and tool call.
+            active: Whether plan mode starts on in a new conversation, or a function read as each run starts and
+                before each model request, which plan mode follows. See `PlanModeGuard.active`.
             planning: Include `Planning()`, which a configured `Planning` elsewhere on the agent or run overrides.
                 Pass a configured `Planning(...)` to share a store, or `False` when planning is bound separately
                 or omitted.
             instructions: Guidance stated while plan mode is active.
             on_approve: Optional sync or async callback invoked when the user approves `exit_plan_mode`.
-            id: Stable capability ID for the guard and its `exit_plan_mode` toolset.
+            id: Stable capability ID for the guard and its `exit_plan_mode` toolset, which history records the
+                loads and unloads of plan mode under. Can't be `None`.
         """
-        capabilities: list[AbstractCapability[AgentDepsT]] = [
-            PlanModeGuard[AgentDepsT](active, instructions=instructions, on_approve=on_approve, id=id)
-        ]
+        guard = PlanModeGuard[AgentDepsT](active, instructions=instructions, on_approve=on_approve, id=id)
+        capabilities: list[AbstractCapability[AgentDepsT]] = [guard, _PlanModeStart[AgentDepsT](guard)]
         if isinstance(planning, Planning):
             capabilities.append(planning)
         elif planning:
@@ -374,7 +500,7 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         *,
         planning: bool = True,
         instructions: str = DEFAULT_PLAN_MODE_INSTRUCTIONS,
-        id: str | None = 'plan_mode',
+        id: str = 'plan_mode',
     ) -> PlanMode[AgentDepsT]:
         """Build the serializable configuration of `PlanMode`."""
         return cls(active, planning=planning, instructions=instructions, id=id)
@@ -491,22 +617,92 @@ def _denied_action(
     return None
 
 
-def _with_approval(message: ModelRequest, run_id: str | None) -> ModelRequest:
-    """Return `message` with `plan_mode_approved` stamped under `metadata['__pydantic_ai__']`."""
-    metadata = message.metadata or {}
-    existing: Any = metadata.get(_PYDANTIC_AI_METADATA_KEY)
-    framework: dict[str, Any] = dict(existing) if is_str_dict(existing) else {}
-    framework[_APPROVED_KEY] = _PlanApproved(run_id=run_id).model_dump()
-    return replace(message, metadata={**metadata, _PYDANTIC_AI_METADATA_KEY: framework})
+def _deny_as_plan_mode(ctx: RunContext[Any], tool_def: ToolDefinition, args: dict[str, Any]) -> None:
+    """Skip this tool call with plan mode's denial, when plan mode denies it."""
+    denied = _denied_action(ctx, tool_def, args)
+    if denied is not None:
+        action, message = denied
+        _trace(ctx, decision='deny', action=action)
+        raise SkipToolExecution(ToolDenied(message))
 
 
-def _record_approval(history: list[ModelMessage], run_id: str | None) -> None:
-    """Stamp `plan_mode_approved` into `__pydantic_ai__` on the latest `ModelRequest` in `history`."""
-    requests = [i for i, message in enumerate(history) if isinstance(message, ModelRequest)]
-    index = requests[-1]
-    message = history[index]
-    assert isinstance(message, ModelRequest)
-    history[index] = _with_approval(message, run_id)
+def plan_mode_loaded(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
+    """Whether `guard` is active in `ctx`, which is whether plan mode is on."""
+    return _registered_id(guard, ctx) in ctx.active_capability_ids
+
+
+def plan_mode_started(guard: PlanModeGuard[Any]) -> bool:
+    """Whether `guard` is bound with what loads it as a run starts, as in `PlanMode`, rather than on its own."""
+    return guard._started  # pyright: ignore[reportPrivateUsage]
+
+
+def _registered_id(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> str:
+    """The id `guard` is registered under in `ctx`: that of a wrapper standing in for it, or its own.
+
+    A wrapper such as `PrefixTools` given an `id` of its own is registered in place of the deferred guard, so it's what
+    loads and unloads.
+    """
+    for capability_id, capability in ctx.capabilities.items():
+        while isinstance(capability, WrapperCapability):
+            capability = capability.wrapped
+            if capability is guard:
+                return capability_id
+    return guard.id
+
+
+def _run_guard(guard: PlanModeGuard[AgentDepsT], ctx: RunContext[AgentDepsT]) -> PlanModeGuard[AgentDepsT] | None:
+    """The guard `ctx` registers in `guard`'s place: a run-level namesake that replaced it, else `guard` itself.
+
+    `None` when the namesake is a `PlanModeGuard` no `PlanMode` starts: the run has no `PlanMode` for this id, and
+    only application code loads that guard, as its own warning says.
+
+    A run-level capability replaces an agent-level one with the same `id`, so a run-level `PlanMode` replaces an
+    agent-level one's guard, but not its `_PlanModeStart`, which has no `id`. Following its own guard's `active`, that
+    starter would load or unload the guard that replaced it against the run's configuration.
+    """
+    registered = ctx.capabilities.get(_registered_id(guard, ctx))
+    found = plan_mode_guards((registered,)) if registered is not None else ()
+    run_guard = found[0] if found else guard
+    # This starter's own `guard` is started, and so is a copy of it, such as `with_authority` makes, which keeps it.
+    return run_guard if plan_mode_started(run_guard) else None
+
+
+def _stays_on(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
+    """Whether plan mode is on for a `guard` whose `active` isn't a function: `True`, and not switched off since.
+
+    Neither the application unloaded it nor history holds an approval an earlier version recorded. An approval
+    unloads the guard without letting the model load it again, and such an unload is recorded again when compaction or
+    a history processor drops its record. An earlier version's marker isn't, so plan mode comes back on once a
+    processor drops it, which errs on the side of plan mode.
+    """
+    return (
+        bool(guard.active)
+        and _registered_id(guard, ctx) not in ctx.unloaded_capability_ids
+        and not _approved_in(ctx.messages)
+    )
+
+
+def _approval_latched(guard: PlanModeGuard[Any], ctx: RunContext[Any]) -> bool:
+    """Whether an approval in this run keeps `guard` unloaded for the rest of it: see `_PlanApprovedForRunPart`.
+
+    A marker an earlier version recorded for an approval in this run does too, as it did then.
+    """
+    run_id = ctx.run_id
+    capability_id = _registered_id(guard, ctx)
+    return run_id is not None and (
+        _approved_in(ctx.messages, run_id=run_id)
+        or any(
+            isinstance(part, _PlanApprovedForRunPart) and part.plan_mode_id == capability_id and part.run_id == run_id
+            for message in ctx.messages
+            for part in message.parts
+        )
+    )
+
+
+def _continues_suspended(messages: Sequence[ModelMessage]) -> bool:
+    """Whether the request `messages` are for only continues a suspended response, which then ends them."""
+    last = messages[-1] if messages else None
+    return isinstance(last, ModelResponse) and last.state == 'suspended'
 
 
 def _approval_from(message: ModelMessage) -> _PlanApproved | None:
@@ -521,12 +717,12 @@ def _approval_from(message: ModelMessage) -> _PlanApproved | None:
         return None
 
 
-def _approved_in(messages: Sequence[ModelMessage], *, run_id: str | None | _AnyRun = _ANY_RUN) -> bool:
-    for message in messages:
-        approved = _approval_from(message)
-        if approved is not None and (isinstance(run_id, _AnyRun) or approved.run_id == run_id):
-            return True
-    return False
+def _approved_in(messages: Sequence[ModelMessage], *, run_id: str | None = None) -> bool:
+    """Whether `messages` hold an approval an earlier version recorded as a marker, in run `run_id` when given."""
+    return any(
+        (approval := _approval_from(message)) is not None and (run_id is None or approval.run_id == run_id)
+        for message in messages
+    )
 
 
 def _trace(

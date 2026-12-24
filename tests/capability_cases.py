@@ -1014,6 +1014,9 @@ UNSET_ID = Contract(
         'Shell': Exempt(_NO_DEFAULT_ID),
         'BrowserUse': Exempt(_NO_DEFAULT_ID),
         'Skills': Exempt(_SKILLS_ID),
+        'PlanModeGuard': Exempt(
+            'history records its loads and unloads under its id, so it refuses `id=None` rather than run anonymous'
+        ),
     },
 )
 """Built with its defaults, and with `id=None`, a capability's id is the id of every toolset it builds.

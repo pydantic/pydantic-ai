@@ -19,7 +19,6 @@ from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.messages import (
     InstructionBaselinePart,
     InstructionDeltaPart,
-    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -40,6 +39,7 @@ from pydantic_ai_harness.plan_mode import (
     PlanApprovalDecision,
     PlanApprovalRequest,
     PlanMode,
+    PlanModeGuard,
     plan_approval_ask,
 )
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, SqlitePlanStore
@@ -158,19 +158,20 @@ async def test_plan_mode_off_by_default_and_command_toggles(tmp_path: Path) -> N
     assert 'write_plan' not in seen_tools[0]
     requests = [msg for msg in result.all_messages() if isinstance(msg, ModelRequest)]
     assert all(DEFAULT_PLAN_MODE_INSTRUCTIONS not in (req.instructions or '') for req in requests)
+    # Plan mode's instruction block, under its id now and the one earlier versions used.
     plan_baselines = [
         ip
         for req in requests
         for part in req.parts
         if isinstance(part, InstructionBaselinePart)
         for ip in part.instructions
-        if str(ip.id) == 'capability:plan_mode:mode'
+        if str(ip.id) in ('capability:plan_mode', 'capability:plan_mode:mode')
     ]
     plan_deltas = [
         part
         for req in requests
         for part in req.parts
-        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode:mode'
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode'
     ]
     assert plan_baselines == []
     assert plan_deltas == []
@@ -644,6 +645,59 @@ async def test_mid_turn_toggle_drops_permissions_to_read_only(tmp_path: Path) ->
     assert shell.plan_mode.pending_on is False
 
 
+async def test_mid_turn_toggle_with_plan_mode_bound_reaches_the_next_request(tmp_path: Path) -> None:
+    """With `PlanMode` bound, `/plan on` mid-turn switches plan mode on before the next model request is prepared."""
+    seen_tools: list[set[str]] = []
+    calls = [
+        ToolCallPart('read_file', {'path': 'notes.txt'}),
+        ToolCallPart('write_file', {'path': 'notes.txt', 'content': 'changed'}),
+    ]
+    (tmp_path / 'notes.txt').write_text('original')
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        seen_tools.append({tool.name for tool in info.function_tools})
+        if len(seen_tools) == 1:
+            # The user switches plan mode on while the model is answering, before its call is dispatched.
+            assert 'ask first until full plan mode starts on the next model request' in shell.plan_mode.set_active(True)
+        if calls:
+            return ModelResponse(parts=[calls.pop(0)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(_streamed(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), FileSystem()])
+    shell, _ = _shell(tmp_path, agent)
+    # Plan mode was used earlier in the conversation, so `PlanMode` stays bound with plan mode off.
+    shell.plan_mode.set_active(True)
+    shell.plan_mode.set_active(False)
+    shell.session.plugins = shell.run_plugins()
+    with shell.plan_mode.turn(bound=True):
+        result = await shell.session.prompt('edit the notes')
+    returns = [
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    # The read the model was answering with runs; the next request is in plan mode, which denies the write.
+    assert [part.outcome for part in returns] == ['success', 'denied']
+    assert EXIT_PLAN_MODE_TOOL_NAME not in seen_tools[0]
+    assert EXIT_PLAN_MODE_TOOL_NAME in seen_tools[1]
+    assert (tmp_path / 'notes.txt').read_text() == 'original'
+    # Switching it off again unloads it before the next request of the next turn.
+    shell.plan_mode.set_active(False)
+    calls.append(ToolCallPart('write_file', {'path': 'notes.txt', 'content': 'changed'}))
+    shell.session.plugins = shell.run_plugins()
+    followup = await shell.session.prompt('now edit')
+    assert [
+        part.outcome
+        for msg in followup.new_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ] == ['success']
+
+
 async def test_headless_denies_unanswered_plan_approval_and_terminal_agent_gets_fallback(tmp_path: Path) -> None:
     calls = [ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'My plan'})]
 
@@ -768,41 +822,38 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
     # `exit_plan_mode` stayed native outside `run_code`, and prefixed `PlanMode` stated then withdrew its guidance.
     assert f'pm_{EXIT_PLAN_MODE_TOOL_NAME}' in seen_tools[0]
     requests = [msg for msg in result.all_messages() if isinstance(msg, ModelRequest)]
-    baselines = [
-        ip.content
-        for req in requests
-        for part in req.parts
-        if isinstance(part, InstructionBaselinePart)
-        for ip in part.instructions
-        if isinstance(ip, InstructionPart) and str(ip.id) == 'capability:plan_mode:mode'
-    ]
     deltas = [
         part.content
         for req in requests
         for part in req.parts
-        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode:mode'
+        if isinstance(part, InstructionDeltaPart) and str(part.id) == 'capability:plan_mode'
     ]
-    assert baselines == [DEFAULT_PLAN_MODE_INSTRUCTIONS]
-    assert deltas == [None]
+    assert deltas == [DEFAULT_PLAN_MODE_INSTRUCTIONS, None]
     # Both native `write_file` and `run_code` `pathlib` writes succeed immediately after plan approval in the same run.
     assert (tmp_path / 'after.txt').read_text() == 'ok'
     assert 'wrote' in str(returns[3].content)
     assert secret.read_text() == 'hacked'
 
-    # Re-entering `/plan on` mid-turn when `PlanMode` is bound immediately downgrades a writable sandbox mount.
+    # Re-entering `/plan on` mid-turn when `PlanMode` is bound downgrades a writable sandbox mount at once: for the
+    # call the model is answering with through the session's permissions at `read-only`, and from the next model
+    # request through plan mode itself.
     secret.write_text('guarded')
     shell, _ = _shell(tmp_path / 'mid_turn_cm', settings=Settings(model=None, code_mode=True))
     shell.plan_mode.set_active(True)
     shell.plan_mode.set_active(False)
     plan_caps = shell.plan_mode.capabilities(has_planning=True, has_panels=True)
     step = 0
+    plan_mode_on: list[bool] = []
 
     def mid_turn_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        del messages, info
+        del messages
         nonlocal step
         step += 1
+        plan_mode_on.append(EXIT_PLAN_MODE_TOOL_NAME in {tool.name for tool in info.function_tools})
         if step == 1:
             shell.plan_mode.set_active(True)
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
+        if step == 2:
             return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
         return ModelResponse(parts=[TextPart('done')])
 
@@ -810,10 +861,12 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
     mid_agent = Agent(
         _streamed(mid_turn_respond),
         deps_type=type(None),
-        capabilities=[file_system, *plan_caps, *mid_sandbox, LocalWorkspace(tmp_path)],
+        capabilities=[file_system, *plan_caps, *shell.permissions, *mid_sandbox, LocalWorkspace(tmp_path)],
     )
     with shell.plan_mode.turn(bound=True):
         mid_result = await mid_agent.run('go')
+        assert shell.plan_mode.pending_on is True
+    assert shell.plan_mode.pending_on is False
     mid_returns = [
         part
         for msg in mid_result.all_messages()
@@ -821,8 +874,10 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
         for part in msg.parts
         if isinstance(part, ToolReturnPart)
     ]
-    assert 'blocked' in str(mid_returns[0].content)
+    assert ['blocked' in str(part.content) for part in mid_returns] == [True, True]
     assert secret.read_text() == 'guarded'
+    # Plan mode itself was off for the first request and on from the second.
+    assert plan_mode_on == [False, True, True]
 
 
 async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path: Path) -> None:
@@ -844,8 +899,45 @@ async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path:
 
     assert has_plan_mode_guard([_cap_fn, PrefixTools(PlanMode[None](planning=False), prefix='pm')]) is True
     assert has_plan_mode_guard([_cap_fn]) is False
+    # A guard on its own counts for nothing: without `PlanMode`, nothing loads it.
+    assert has_plan_mode_guard([PrefixTools(PlanModeGuard[None](), prefix='pm')]) is False
     assert has_planning_capability([_cap_fn, PrefixTools(Planning[None](), prefix='p')]) is True
     assert has_planning_capability([_cap_fn]) is False
+
+
+async def test_lone_plan_mode_guard_does_not_block_slash_plan(tmp_path: Path) -> None:
+    """A `PlanModeGuard` bound without `PlanMode` enforces nothing, so `/plan` stays Pax's to switch."""
+    calls = [ToolCallPart('write_file', {'path': 'blocked.txt', 'content': 'nope'})]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        if calls:
+            return ModelResponse(parts=[calls.pop(0)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    guard_agent = Agent(
+        _streamed(respond),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanModeGuard[None](active=False)],
+    )
+    shell, _ = _shell(tmp_path, guard_agent)
+
+    assert 'Plan mode on' in await shell.commands.execute_async('/plan on')
+    assert shell.plan_mode.active is True
+    assert has_plan_mode_guard(shell.run_plugins())
+
+    shell.session.plugins = shell.run_plugins()
+    result = await shell.session.prompt('try to write')
+    returns = [
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    # Pax's own `PlanMode` is bound and denies the write.
+    assert [part.outcome for part in returns] == ['denied']
+    assert not (tmp_path / 'blocked.txt').exists()
 
 
 async def test_external_agent_plan_mode_cannot_be_overridden_by_slash_plan(tmp_path: Path) -> None:

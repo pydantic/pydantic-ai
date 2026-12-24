@@ -34,6 +34,7 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolse
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_harness.plan_mode._capability import plan_mode_loaded
 from pydantic_ai_pax.plugins import DepsT, LoadedPlugin, PluginError, PluginSettingsError, TurnStart
 from pydantic_ai_pax.plugins.appended_instructions import is_plain
 from pydantic_ai_pax.plugins.compatibility import parts
@@ -343,7 +344,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
             return
         bound = [] if ctx.root_capability is None else list(parts(ctx.root_capability))
         modes = [part.mode_for(ctx) for part in bound if isinstance(part, Permissions)]
-        planning = any(isinstance(part, PlanModeGuard) and part.is_active(ctx) for part in bound)
+        planning = any(isinstance(part, PlanModeGuard) and plan_mode_loaded(part, ctx) for part in bound)
         if modes and all(mode == 'full' for mode in modes) and not planning:
             return
         held[call_id] = path

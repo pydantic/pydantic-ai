@@ -51,7 +51,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai_harness.permissions import PermissionRule, Permissions
-from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins.plugin_loading import PluginLoadingPlugin
 from pydantic_ai_pax.commands import Commands
@@ -352,7 +352,7 @@ async def converse(
     extra = (
         Permissions[None](mode=mode, rules=rules),
         HandleDeferredToolCalls[None](approve),
-        *(() if planning is None else (PlanModeGuard[None](),)),
+        *(() if planning is None else (PlanMode[None](planning=False),)),
     )
     session.plugins = [*drop_ins(loader), loading, *extra]
     async with loader.turn() if live else nullcontext():

@@ -16,8 +16,8 @@ Explore and plan with read-only tools and bundled [`Planning`](planning.md) unti
 - **Denies while active**: checks and denies [`FileSystem`](filesystem.md) writes (`write_file`, `edit_file`, `create_directory` by tool kind) and the ACP editor's `write_file`, [`Shell`](shell.md) commands (tools declaring `code_arg_language='shell'` and `code_arg_name`), [`IPythonCodeMode`](ipython-code-mode.md) cells, [`DynamicWorkflow`](dynamic-workflow.md) workflows, [`CapabilityCreation`](capability-creation.md)'s `author_capability` and `disable_authored_capability`, [`LocalStack`](localstack.md)'s `aws_cli` commands, and [`SubAgents`](subagents.md) delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
 - **Code Mode mounts**: downgrades [`CodeMode`](code-mode.md) `'read-write'` mounts to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and keeps `exit_plan_mode` native outside `run_code`.
 - **Planning**: bundles `Planning()` by default, which a configured `Planning` elsewhere on the agent or run replaces, so `Agent(capabilities=[Planning(store=...)])` with a run-level `PlanMode()` keeps that store. Or pass a configured `Planning(...)`, or `planning=False`.
-- **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
-- **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired]. Approving it leaves plan mode, so the same run continues immediately under normal permissions. For static `PlanMode()`, approval holds for the rest of the conversation and is recorded in history metadata for follow-up turns and durable replay (see [Dynamic toggling and `Permissions`](#dynamic-toggling-and-permissions) for dynamic `active=` callbacks). Declining stays in plan mode and forwards optional feedback so the model can revise.
+- **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` when plan mode is switched on and withdraws them when it is switched off, both appended to message history, leaving the earlier prompt-cache prefix intact.
+- **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired]. Approving it switches plan mode off, so the same run continues under normal permissions from its next model request. The approval is recorded in message history, so plan mode stays off for the rest of the conversation, compaction included. Declining stays in plan mode and forwards optional feedback so the model can revise.
 
 ## Quick start
 
@@ -51,9 +51,33 @@ agent = Agent(
 
 Without a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler, the run pauses and returns the `exit_plan_mode` call as a [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output, which requires `DeferredToolRequests` in `output_type` (extractable with `plan_approval_requests(requests)`; see [deferred tools](../deferred-tools.md)). In durable engines without external event support (such as DBOS or Prefect; see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)), use the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approve))`.
 
-## Dynamic toggling and `Permissions`
+## Switching plan mode on and off
 
-Pass a callable to `active` and an optional `on_approve` callback to drive plan mode from session state (as [Pax](pax.md) does with `/plan` and `Shift+Tab`), allowing a conversation to re-enter plan mode on later turns:
+Plan mode is on while `PlanModeGuard` is loaded. The guard is an [on-demand capability only your code loads](../capabilities/on-demand.md#host-only): the model can't switch plan mode on or off itself. `PlanMode` loads the guard as a run starts, so a new conversation starts in plan mode, and approving `exit_plan_mode` unloads it. Both are recorded in message history, so a conversation resumed from its history is in plan mode exactly when it was before, also after [compaction](compaction.md), and [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops them from untrusted client-supplied history. A conversation approved with an earlier version of `PlanMode`, which recorded a `plan_mode_approved` marker under `ModelRequest.metadata['__pydantic_ai__']` instead, stays approved.
+
+To switch plan mode back on, or off, while you drive the run with `agent.iter()`, call [`AgentRun.load_capability()`][pydantic_ai.run.AgentRun.load_capability] or [`unload_capability()`][pydantic_ai.run.AgentRun.unload_capability] with the guard's `id`, `'plan_mode'` by default. A change made while the model is answering also applies to the tool calls it answers with:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai_harness import PlanMode
+
+agent = Agent('{{ anthropic:medium }}', capabilities=[PlanMode()])
+
+
+async def plan_again(history: list[ModelMessage]) -> str:
+    async with agent.iter('Rework the plan before changing anything else.', message_history=history) as agent_run:
+        # The user switched plan mode back on.
+        agent_run.load_capability('plan_mode')
+        async for _ in agent_run:
+            pass
+    assert agent_run.result is not None
+    return agent_run.result.output
+```
+
+`PlanMode(active=False)` starts a conversation with plan mode off, for your code to switch on. `PlanModeGuard` on its own, without `PlanMode`, is never loaded unless your code loads it, so it enforces nothing until then. Pass `PlanModeGuard(active=False)` to say your code loads it: a guard on its own with `active` set emits a `HarnessDeprecationWarning` as each run starts, since nothing reads `active` without `PlanMode`, and will raise an error in the next major version of Pydantic AI Harness.
+
+To drive plan mode from your own session state instead (as [Pax](pax.md) does with `/plan` and `Shift+Tab`), pass a function as `active` and clear that state in `on_approve`:
 
 ```python
 from pydantic_ai import RunContext
@@ -73,15 +97,11 @@ plan_mode = PlanMode(
 )
 ```
 
+`PlanMode` reads the function as each run starts and before each model request, switching plan mode on while it returns `True` and off while it returns `False`. Switching it off reaches the next model request: the tool calls of a response the model was already answering still run under plan mode. Switching it on denies right away: until plan mode loads, a tool call made while the function returns `True`, such as one of the response it started returning `True` during, is denied as plan mode would deny it.
+
+An approval switches plan mode off. If the function still returns `True` once `on_approve` has run, plan mode stays off for the rest of that run, compaction included, and the next run switches it on again. If `on_approve` made it return `False`, as `leave_plan_mode` above does, plan mode switches back on when the function next returns `True`, in the same run too.
+
 `PlanMode` orders itself outside [`Permissions`](permissions.md) so active plan-mode denials happen before permission prompts, and normal permissions take over automatically once approved.
-
-How approval persists depends on `active` and `on_approve`:
-
-- **Static `PlanMode()` (`active=True`)**: approval holds for the rest of the run (even across mid-run compaction), is remembered in-process per `conversation_id` for the capability instance's lifetime (long-lived multi-conversation servers should prefer dynamic `active=` + `on_approve` backed by session state), and is recorded under `ModelRequest.metadata['__pydantic_ai__']['plan_mode_approved']` for trusted server-side follow-up runs and durable replay (`sanitize_messages` strips that namespace from untrusted client-supplied history).
-- **Dynamic `active=` with a flag-clearing `on_approve`**: your state owns approval (including across durable replay), and `PlanMode` writes no marker so the same run can re-enter plan mode later.
-- **Dynamic `active=` without `on_approve` (or with an observer-only callback that leaves `active` truthy)**: `PlanMode` falls back to run-scoped approval with a `run_id`-scoped `plan_mode_approved` marker for the rest of that run.
-
-When combining static `PlanMode()` with [compaction](compaction.md) that drops or replaces the `ModelRequest` carrying `plan_mode_approved` across separate runs without `conversation_id` (or in durable workflows), use the dynamic `active=` + `on_approve` form above so dropping or replacing that request does not re-arm plan mode.
 
 `PlanMode` guards `FileSystem` writes, the ACP editor's `write_file`, shell-declared commands, `CodeMode` `'read-write'` mounts, `IPythonCodeMode`, `DynamicWorkflow`, `CapabilityCreation` authoring, `LocalStack`'s `aws_cli`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, [`Permissions`](permissions.md) rules, a [`ToolGuardrail`](guardrails.md), or a read-only workspace when hard isolation is required.
 

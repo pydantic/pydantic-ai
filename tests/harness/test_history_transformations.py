@@ -51,6 +51,7 @@ from pydantic_ai.messages import (
     STANDING_PROMPT_PLANTED_KEY,
     Authority,
     CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
     CapabilityPart,
     CapabilityPartSource,
     CapabilitySource,
@@ -74,6 +75,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ThinkingPart,
+    ToolAvailabilityDeltaPart,
     ToolReturnPart,
     UserPromptPart,
     repair_messages,
@@ -325,6 +327,20 @@ def _instruction_record(part: ModelRequestPart) -> bool:
     return isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart | CapabilityPart)
 
 
+def _unload_record(part: ModelRequestPart) -> bool:
+    """A record of a capability unloaded, which only the application makes, so a client's copy is a forged one."""
+    return isinstance(part, CapabilityLoadDeltaPart) and bool(part.unloaded)
+
+
+def _removal_record(part: ModelRequestPart) -> bool:
+    """A record of only the tools an unload removed, which stays on the server: a UI adapter never sends it."""
+    return isinstance(part, ToolAvailabilityDeltaPart) and not part.tools_added and bool(part.tools_removed)
+
+
+def _client_view_drops(part: ModelRequestPart) -> bool:
+    return _instruction_record(part) or _removal_record(part)
+
+
 def _no_output_feedback(part: ModelRequestPart) -> bool:
     return isinstance(part, RetryFeedbackPart) and part.retry.cause == 'no_output'
 
@@ -350,10 +366,11 @@ _TRANSFORMS: dict[Transformation, Transform] = {
     'sanitize': Transform(
         'sanitize',
         _sanitize,
-        # Documented: system prompts and instruction records are the server's, and capability parts are always dropped.
-        drops=lambda part: _instruction_record(part) or _no_output_feedback(part),
+        # Documented: system prompts and instruction records are the server's, capability parts are always dropped, and
+        # so is a record of an unload, which only the application makes.
+        drops=lambda part: _instruction_record(part) or _no_output_feedback(part) or _unload_record(part),
         # And must strip them: a client can forge any of them as easily as a system prompt.
-        removes=lambda part: _instruction_record(part) or _no_output_feedback(part),
+        removes=lambda part: _instruction_record(part) or _no_output_feedback(part) or _unload_record(part),
         # A `'no_output'` retry feedback, which a client can forge, becomes fenced text in the user voice.
         creates_part=_demoted_feedback,
         allowed_authority='user',
@@ -362,19 +379,19 @@ _TRANSFORMS: dict[Transformation, Transform] = {
     'vercel_ai': Transform(
         'vercel_ai',
         _vercel_ai,
-        # Documented: the server owns capability parts, system prompts and instruction records, so a client never
-        # holds one.
-        drops=_instruction_record,
-        removes=_instruction_record,
+        # Documented: the server owns capability parts, system prompts, instruction records and the record of the tools
+        # an unload removed, so a client never holds one.
+        drops=_client_view_drops,
+        removes=_client_view_drops,
         functions=('pydantic_ai.ui.vercel_ai._adapter.VercelAIAdapter.load_messages',),
     ),
     'ag_ui': Transform(
         'ag_ui',
         _ag_ui,
-        # Documented: the server owns capability parts, system prompts and instruction records, so a client never
-        # holds one.
-        drops=_instruction_record,
-        removes=_instruction_record,
+        # Documented: the server owns capability parts, system prompts, instruction records and the record of the tools
+        # an unload removed, so a client never holds one.
+        drops=_client_view_drops,
+        removes=_client_view_drops,
         functions=('pydantic_ai.ui.ag_ui._adapter.AGUIAdapter.load_messages',),
     ),
     'sub_agent_handoff': Transform(

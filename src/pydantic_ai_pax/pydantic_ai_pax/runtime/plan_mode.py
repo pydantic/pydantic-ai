@@ -4,6 +4,11 @@ Harness `PlanMode` filters mutating built-in tools, bundles `Planning`, and expo
 tracks the per-session toggle (off by default, reset on conversation switch), binds `PlanMode` only once
 activated in a conversation so turning it off stays cache-prefix-stable, and translates `PlanApprovalRequest`
 into an `ask_user` question shared by the terminal picker, composer, and web UI.
+
+Plan mode is on while the bound `PlanMode`'s guard is loaded. `PlanMode` follows the toggle by loading and unloading
+the guard as each run starts and before each model request, so a toggle mid-turn reaches the next model request. The
+calls of a response the model was already answering when the user switched plan mode on run with permissions at
+`read-only` instead (see `pending_on`).
 """
 
 from collections.abc import Callable, Generator, Sequence
@@ -18,6 +23,7 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, plan_mode_guards
+from pydantic_ai_harness.plan_mode._capability import plan_mode_started
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, PlanStore, SqlitePlanStore
 from pydantic_ai_pax.builtin_plugins.planning import PlanPanels, clear_plan
 from pydantic_ai_pax.runtime.permissions import is_capability, printable
@@ -85,8 +91,12 @@ def plan_approval_decision(response: AskUserResponse) -> PlanApprovalDecision:
 
 
 def has_plan_mode_guard(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
-    """Whether `capabilities` already binds harness `PlanMode` (e.g. via `pax --agent`)."""
-    return bool(plan_mode_guards([capability for capability in capabilities if is_capability(capability)]))
+    """Whether `capabilities` already binds harness `PlanMode` (e.g. via `pax --agent`).
+
+    A `PlanModeGuard` bound on its own doesn't count: nothing loads it as a run starts, so it enforces nothing.
+    """
+    guards = plan_mode_guards([capability for capability in capabilities if is_capability(capability)])
+    return any(plan_mode_started(guard) for guard in guards)
 
 
 def has_planning_capability(capabilities: Sequence[AgentCapability[DepsT]]) -> bool:
@@ -118,6 +128,7 @@ class SessionPlanMode(Generic[DepsT]):
         self._used_in: str | None = None
         self._in_turn = False
         self._bound_for_turn = False
+        self._switched_on_in_turn = False
         self._memory_stores: dict[str, InMemoryPlanStore] = {}
         self._panels = PlanPanels[DepsT](fallback_conversation=conversation_id, database=database)
         self._planning = Planning[DepsT](store_resolver=self._store)
@@ -134,8 +145,12 @@ class SessionPlanMode(Generic[DepsT]):
 
     @property
     def pending_on(self) -> bool:
-        """Whether plan mode was switched on mid-turn before `PlanMode` was bound for that turn."""
-        return self._in_turn and self.active and not self._bound_for_turn
+        """Whether plan mode was switched on mid-turn, so the rest of the turn runs with permissions at `read-only`.
+
+        Without `PlanMode` bound for the turn, nothing loads plan mode until the next prompt. With it bound, plan mode
+        loads on the next model request, which leaves the calls of the response the model is answering unguarded.
+        """
+        return self._in_turn and self.active and (not self._bound_for_turn or self._switched_on_in_turn)
 
     @property
     def bound_for_conversation(self) -> bool:
@@ -149,7 +164,10 @@ class SessionPlanMode(Generic[DepsT]):
         self.active = enabled
         if enabled:
             self._used_in = self._conversation_id()
+            self._switched_on_in_turn = self._in_turn
         self._on_change()
+        if enabled and self.pending_on and self._bound_for_turn:
+            return 'Plan mode on: writes and commands ask first until full plan mode starts on the next model request.'
         if enabled and self.pending_on:
             return (
                 'Plan mode on: writes and commands ask first for this turn; full plan mode starts on the next prompt.'
@@ -202,11 +220,13 @@ class SessionPlanMode(Generic[DepsT]):
         """Track whether the running turn already has `PlanMode` bound."""
         self._in_turn = True
         self._bound_for_turn = bound
+        self._switched_on_in_turn = False
         try:
             yield
         finally:
             self._in_turn = False
             self._bound_for_turn = False
+            self._switched_on_in_turn = False
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         """Render the updated plan panel after plan-changing tool calls when `planning` plugin is not loaded."""

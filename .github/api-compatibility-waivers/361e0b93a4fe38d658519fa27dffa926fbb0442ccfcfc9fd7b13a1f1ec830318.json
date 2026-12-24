@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "Harness 1.x: `PlanModeGuard` no longer overrides `after_node_run`, which recorded the old `plan_mode_approved` marker; an approval now unloads the guard. The method is still there, inherited from `AbstractCapability`, so code that calls or overrides it keeps working.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19588"
+}

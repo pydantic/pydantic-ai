@@ -145,7 +145,14 @@ agent = Agent(
 Key parameters: `active=True` (`bool | Callable[[RunContext], bool]`), `planning=True` (`bool | Planning`),
 `instructions=DEFAULT_PLAN_MODE_INSTRUCTIONS`, `on_approve=None` (sync or async callback), `id='plan_mode'`.
 Approving `exit_plan_mode` turns plan mode off and continues the same run under normal `Permissions`;
-declining keeps plan mode active and sends `feedback` to the model. Without `HandleDeferredToolCalls`, include
+declining keeps plan mode active and sends `feedback` to the model. Plan mode is on while `PlanModeGuard` is loaded:
+it's deferred with `model_loadable=False`, so only code loads or unloads it. `PlanMode` loads it as a run starts
+(unless history records it unloaded, or an earlier version's `plan_mode_approved` marker) and approval unloads it,
+both recorded in history, so approval holds for the conversation, across compaction. Switch it on or off mid-run with
+`AgentRun.load_capability('plan_mode')` / `unload_capability('plan_mode')`; an `active` function is followed as each
+run starts and before each model request. After an approval, plan mode stays off for the rest of that run unless
+`on_approve` made the function return `False`. Read whether it's on with
+`guard.id in ctx.active_capability_ids`; `PlanModeGuard.is_active(ctx)` is deprecated. Without `HandleDeferredToolCalls`, include
 `DeferredToolRequests` in `output_type` so the run pauses and returns the held `exit_plan_mode` call instead of
 raising. On durable engines without external events (DBOS, Prefect), pass
 `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approver))`.
