@@ -147,6 +147,7 @@ with try_import() as imports_successful:
         RagChunk,
         SafetyRating,
         Segment,
+        TrafficType,
         UploadToFileSearchStoreConfigDict,
     )
 
@@ -3623,6 +3624,32 @@ def test_map_usage():
         provider_url='',
     ) == RequestUsage(unmeasured_requests=1)
 
+    # Metadata present without input/output token counts is unmeasured, like omitted metadata:
+    # an empty object, a trafficType-only block (e.g. a Model Armor refusal), or a total that
+    # cannot be split into input/output for pricing.
+    for metadata in [
+        GenerateContentResponseUsageMetadata(),
+        GenerateContentResponseUsageMetadata(traffic_type=TrafficType.ON_DEMAND),
+        GenerateContentResponseUsageMetadata(total_token_count=4200),
+    ]:
+        assert _metadata_as_usage(
+            GenerateContentResponse(usage_metadata=metadata), provider='', provider_url=''
+        ) == RequestUsage(unmeasured_requests=1)
+
+    # Explicitly reported zeros are measured, not unmeasured.
+    assert (
+        _metadata_as_usage(
+            GenerateContentResponse(
+                usage_metadata=GenerateContentResponseUsageMetadata(
+                    prompt_token_count=0, candidates_token_count=0, total_token_count=0
+                )
+            ),
+            provider='',
+            provider_url='',
+        )
+        == RequestUsage()
+    )
+
     response = GenerateContentResponse(
         usage_metadata=GenerateContentResponseUsageMetadata(
             prompt_token_count=1,
@@ -3652,6 +3679,87 @@ def test_map_usage():
             output_reasoning_tokens=9500,
         )
     )
+
+
+def test_google_image_model_tokenless_usage_is_unmeasured(google_provider: GoogleProvider):
+    """Image generation runs through `GoogleModel._process_response`, so it inherits `_metadata_as_usage`."""
+    model = GoogleModel('gemini-3-pro-image', provider=google_provider)
+    response = GenerateContentResponse(
+        candidates=[
+            Candidate(
+                content=Content(parts=[Part(text='hello')], role='model'),
+                finish_reason=GoogleFinishReason.STOP,
+            )
+        ],
+        response_id='resp-1',
+        model_version='gemini-3-pro-image',
+        usage_metadata=GenerateContentResponseUsageMetadata(total_token_count=4200),
+    )
+
+    processed = model._process_response(response, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
+
+    assert processed.usage == RequestUsage(unmeasured_requests=1)
+
+
+async def test_google_tokenless_usage_metadata_is_unpriced_under_spend_limits(
+    allow_model_requests: None, google_provider: GoogleProvider, mocker: MockerFixture
+):
+    """End to end: metadata without token counts must not pass `SpendLimits(on_unpriced='raise')` as priced $0,
+    streamed or not (#20073). Mocked because the API sends split counts on demand; the wire shape is the SDK's."""
+    from pydantic_ai_harness.spend_limits import Budget, InMemorySpendStore, SpendLimits, UnpricedModelError
+
+    def response_with(metadata: GenerateContentResponseUsageMetadata) -> GenerateContentResponse:
+        return GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(parts=[Part(text='hello')], role='model'),
+                    finish_reason=GoogleFinishReason.STOP,
+                )
+            ],
+            response_id='resp-1',
+            model_version='gemini-2.5-flash',
+            usage_metadata=metadata,
+        )
+
+    tokenless = GenerateContentResponseUsageMetadata(total_token_count=4200)
+    zeros = GenerateContentResponseUsageMetadata(prompt_token_count=0, candidates_token_count=0, total_token_count=0)
+
+    for response, stream in [
+        (response_with(tokenless), False),
+        (response_with(tokenless), True),
+    ]:
+        model = GoogleModel('gemini-2.5-flash', provider=google_provider)
+        if stream:
+            mocker.patch.object(
+                model.client.aio.models, 'generate_content_stream', return_value=_aiter_chunks([response])
+            )
+        else:
+            mocker.patch.object(
+                model.client.aio.models, 'generate_content', new_callable=mocker.AsyncMock, return_value=response
+            )
+        limits = SpendLimits(
+            budgets=[Budget(name='cap', usd=Decimal('10'))], store=InMemorySpendStore(), on_unpriced='raise'
+        )
+        agent = Agent(model, capabilities=[limits])
+        with pytest.raises(UnpricedModelError):
+            if stream:
+                async with agent.run_stream('hi') as result:
+                    await result.get_output()
+            else:
+                await agent.run('hi')
+
+    # Explicitly reported zeros stay measured and priced, so the run completes.
+    model = GoogleModel('gemini-2.5-flash', provider=google_provider)
+    mocker.patch.object(
+        model.client.aio.models,
+        'generate_content',
+        new_callable=mocker.AsyncMock,
+        return_value=response_with(zeros),
+    )
+    limits = SpendLimits(
+        budgets=[Budget(name='cap', usd=Decimal('10'))], store=InMemorySpendStore(), on_unpriced='raise'
+    )
+    assert (await Agent(model, capabilities=[limits]).run('hi')).output == 'hello'
 
 
 def test_google_vertex_skips_include_server_side_tool_invocations(
@@ -4485,6 +4593,53 @@ _USAGE_RETENTION_CASES = [
                 details={'cached_content_tokens': 16365, 'thoughts_tokens': 100},
             )
         ),
+    ),
+    _UsageRetentionCase(
+        id='empty_metadata_on_every_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata()}
+            ),
+            _usage_chunk(candidates=0, text='lo').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata()}
+            ),
+        ],
+        expected=snapshot(RequestUsage(unmeasured_requests=1)),
+    ),
+    _UsageRetentionCase(
+        id='total_only_metadata_on_every_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata(total_token_count=4200)}
+            ),
+            _usage_chunk(candidates=0, text='lo').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata(total_token_count=4200)}
+            ),
+        ],
+        expected=snapshot(RequestUsage(unmeasured_requests=1)),
+    ),
+    _UsageRetentionCase(
+        id='reported_zero_metadata_on_every_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={
+                    'usage_metadata': GenerateContentResponseUsageMetadata(
+                        prompt_token_count=0, candidates_token_count=0, total_token_count=0
+                    )
+                }
+            ),
+        ],
+        expected=snapshot(RequestUsage()),
+    ),
+    _UsageRetentionCase(
+        id='empty_metadata_then_measured_chunk',
+        make_chunks=lambda: [
+            _usage_chunk(candidates=0, text='hel').model_copy(
+                update={'usage_metadata': GenerateContentResponseUsageMetadata()}
+            ),
+            _usage_chunk(candidates=5, text='lo'),
+        ],
+        expected=snapshot(RequestUsage(input_tokens=20025, output_tokens=5)),
     ),
 ]
 
