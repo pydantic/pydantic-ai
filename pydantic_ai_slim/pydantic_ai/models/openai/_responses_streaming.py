@@ -179,23 +179,8 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
                 'timestamp': number_to_datetime(response.created_at),
             }
         self._track_background_completion(response)
-        # Only terminal events report the tier that served the request; earlier ones echo the requested tier.
-        if service_tier := response.service_tier:
-            self.provider_details = {**(self.provider_details or {}), 'service_tier': service_tier}
-        # OpenAI reports moderation results on whichever terminal event ends the stream, `incomplete` included.
-        if response.moderation:
-            self.provider_details = {**(self.provider_details or {}), 'moderation': response.moderation.model_dump()}
-        # Likewise, earlier events can report prompt cache diagnostics as `unavailable` before the comparison has finished.
-        if (diagnostics := response.prompt_cache_diagnostics) is not None:
-            self.provider_details = {
-                **(self.provider_details or {}),
-                'prompt_cache_diagnostics': diagnostics.model_dump(mode='json'),
-            }
-        if response.input_transformations:
-            self.provider_details = {
-                **(self.provider_details or {}),
-                'input_transformations': report_input_transformations(response.input_transformations),
-            }
+        if terminal_details := _terminal_provider_details(response):
+            self.provider_details = {**(self.provider_details or {}), **terminal_details}
         if (store := echoed_store(response, self._model_settings)) is not None:
             self.provider_details = {**(self.provider_details or {}), 'store': store}
         # Merged last so built-in provider details win on collisions, as in `_process_response`; those set later in
@@ -967,6 +952,23 @@ class OpenAIResponsesStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+def _terminal_provider_details(response: responses.Response) -> dict[str, Any]:
+    """The provider details only the response that ends a stream reports reliably, read as `_process_response` does."""
+    details: dict[str, Any] = {}
+    # Only terminal events report the tier that served the request; earlier ones echo the requested tier.
+    if service_tier := response.service_tier:
+        details['service_tier'] = service_tier
+    # OpenAI reports moderation results on whichever terminal event ends the stream, `incomplete` included.
+    if response.moderation:
+        details['moderation'] = response.moderation.model_dump()
+    # Earlier events can report prompt cache diagnostics as `unavailable` before the comparison has finished.
+    if (diagnostics := response.prompt_cache_diagnostics) is not None:
+        details['prompt_cache_diagnostics'] = diagnostics.model_dump(mode='json')
+    if response.input_transformations:
+        details['input_transformations'] = report_input_transformations(response.input_transformations)
+    return details
 
 
 def make_raw_content_updater(delta: str, entry: int) -> Callable[[dict[str, Any] | None], dict[str, Any]]:
