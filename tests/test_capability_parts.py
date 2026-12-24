@@ -7779,6 +7779,39 @@ def test_content_a_tool_hook_hands_on_that_cant_be_compared_is_held_to_the_hooks
     assert [part.source for part in lowered] == [CapabilitySource('plugin', authority='none')]
 
 
+@dataclass
+class _NoToolHooks(AbstractCapability[Any]):
+    """A capability with no code of its own in any tool hook."""
+
+
+def test_a_capability_without_its_own_tool_hooks_leaves_the_tools_content_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A capability at `'none'` that doesn't override a tool hook hands the result on, so nothing of it is held.
+
+    Its content isn't copied either, so content that can't be compared, such as an array, stays the tool's.
+    """
+    snapshots: list[object] = []
+    content_snapshot = combined_capability._content_snapshot  # pyright: ignore[reportPrivateUsage]
+
+    def counting(content: Any) -> Any:
+        snapshots.append(content)
+        return content_snapshot(content)
+
+    monkeypatch.setattr(combined_capability, '_content_snapshot', counting)
+    table = StructuredContent(_ArrayLike(), content='A table of results.')
+    tool_result = ToolReturn(return_value='page', content=[table])
+    history = _run_with_tool_hook(_NoToolHooks(id='plugin').with_authority('none'), tool_result)
+
+    parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
+    prompt, returned = [part.content for part in parts if isinstance(part, UserPromptPart)]
+    assert prompt == 'Run the tests.'
+    # Compared by text: the value's `==` won't give a `bool`.
+    assert [item.content for item in returned if isinstance(item, StructuredContent)] == ['A table of results.']
+    assert [part for part in parts if isinstance(part, CapabilityPart)] == []
+    assert snapshots == []
+
+
 class _Uncopyable:
     """An application object `deepcopy` can't copy, such as a handle."""
 

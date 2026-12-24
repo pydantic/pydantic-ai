@@ -1299,7 +1299,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
     ) -> Any:
         for capability in reversed(self._dispatch):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
-                capability_id = _tool_hook_held(cap_ctx, 'after_tool_execute')
+                capability_id = _tool_hook_held(capability, cap_ctx, 'after_tool_execute')
                 handed = None if capability_id is None else _tool_return_content(result)
                 result = await capability.after_tool_execute(
                     cap_ctx, call=call, tool_def=tool_def, args=args, result=result
@@ -1345,7 +1345,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
                     error = new_error
                     continue
                 # The tool returned nothing, so all the content of what the hook recovers with is the hook's.
-                capability_id = _tool_hook_held(cap_ctx, 'on_tool_execute_error')
+                capability_id = _tool_hook_held(capability, cap_ctx, 'on_tool_execute_error')
                 return recovered if capability_id is None else _hook_content_held(recovered, None, capability_id)
             raise error
         finally:
@@ -1517,11 +1517,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         return accumulated if any_handled else None
 
 
-def _tool_hook_held(cap_ctx: RunContext[Any], hook: _ToolHook) -> str | None:
-    """The run id of the capability running the tool hook `hook` with `cap_ctx`, when it's at `'none'`.
+def _tool_hook_held(capability: AbstractCapability[Any], cap_ctx: RunContext[Any], hook: _ToolHook) -> str | None:
+    """The run id of `capability`, running the tool hook `hook` with `cap_ctx`, when it's at `'none'` and overrides it.
 
-    At `'user'`, the content goes out as plain user text whoever wrote it, as a deferred-call handler's does.
+    At `'user'`, the content goes out as plain user text whoever wrote it, as a deferred-call handler's does. A
+    capability without code of its own in `hook` hands the result on as it got it, so nothing is held, and the content
+    isn't copied to tell: a tool's content that can't be compared, such as an array, stays the tool's.
     """
+    if not _overrides_hook(capability, hook):
+        return None
     held = _held_to_ceiling(cap_ctx, hook)
     return held[0] if held is not None and held[1] == 'none' else None
 
@@ -1881,7 +1885,7 @@ def _make_tool_execute_wrap(
 ) -> Callable[[dict[str, Any]], Awaitable[Any]]:
     async def wrapped(args: dict[str, Any]) -> Any:
         cap_ctx = _ctx_for_cap(cap, ctx)
-        if (capability_id := _tool_hook_held(cap_ctx, 'wrap_tool_execute')) is None:
+        if (capability_id := _tool_hook_held(cap, cap_ctx, 'wrap_tool_execute')) is None:
             return await cap.wrap_tool_execute(cap_ctx, call=call, tool_def=tool_def, args=args, handler=inner)
         # What the tool returned, as the hook got it from `handler`, so content it passes on unchanged stays the tool's.
         handed: _ContentSnapshot | None = None
