@@ -987,6 +987,15 @@ async def test_in_context_compaction_writes_the_summary_with_the_conversations_m
     await session.prompt('new')
     assert any(summary in (content or '') for content in compaction_contents(session.messages))
     assert (model.records, model.summaries) == (records, summaries)
+    # The record request that compacted, or else the summary, counts as `compaction` usage; an unusable record doesn't.
+    assert [entry.source for entry in session.auxiliary_usage] == ['compaction']
+    assert session.auxiliary_usage[0].usage.requests == 1
+
+
+def test_in_context_compaction_stays_when_the_summarization_model_is_dropped() -> None:
+    """It doesn't use `summarization_model`, so a `claude-agent:` one that couldn't be built leaves it in the chain."""
+    built = build_chain(CompactionSettings(in_context=True, native=False), drop_summarizer=True)
+    assert [type(strategy) for strategy in built.fallback_chain] == [InContextCompaction, SlidingWindowCompaction]
 
 
 @pytest.mark.parametrize(

@@ -55,6 +55,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.messages import CompactionEndEvent
 from pydantic_ai.models import Model
 from pydantic_ai_harness.compaction import (
     ContextUsageMeasuredEvent,
@@ -147,7 +148,8 @@ class CompactionSettings(BaseModel):
         default=50_000,
         ge=0,
         description='Tokens of the most recent messages that are never compacted; /compact caps it at half. '
-        '`reset` keeps the last two messages instead.',
+        '`reset` keeps the last two messages instead, and native and in-context compaction keep the turn being '
+        'answered.',
     )
     context_window: int | None = Field(
         default=None,
@@ -466,8 +468,9 @@ def _reducing_chain(
     chain: list[AbstractCapability[None]] = [SlidingWindowCompaction[None](keep_tokens=config.protected_tokens)]
     if summarizer is not None:
         chain = [summarizer, *chain]
-        if config.in_context and not explicit:
-            chain = [InContextCompaction[None](), *chain]
+    # It doesn't use `summarization_model`, so it stays when that model couldn't be built and the summary is dropped.
+    if config.in_context and config.strategy == 'summarization' and not explicit:
+        chain = [InContextCompaction[None](), *chain]
     if judge is not None:
         chain = [_relevance(config, judge, summarizer=summarizer, judge_capabilities=judge_capabilities), *chain]
     return chain
@@ -614,6 +617,27 @@ class _RecordCompactionUsage(AbstractCapability[None]):
         return response
 
 
+@dataclass
+class _RecordInContextUsage(AbstractCapability[None]):
+    """Record an in-context compaction's record request as auxiliary usage, since its response stays out of history.
+
+    `_RecordCompactionUsage` sees only the summary and judge agents' requests; this one reads the cost
+    `InContextCompaction` reports on its `CompactionEndEvent`.
+    """
+
+    conversation: Conversation
+
+    @on_event(CompactionEndEvent)
+    async def _record(self, ctx: RunContext[None], event: CompactionEndEvent) -> None:
+        record = event.record
+        if record.handler != InContextCompaction.strategy_id:
+            return
+        response = ModelResponse(
+            parts=[], usage=event.usage, model_name=record.model_name, provider_name=record.provider_name
+        )
+        await self.conversation.record_usage('compaction', (response,), conversation_id=ctx.conversation_id)
+
+
 class CompactionPlugin(Plugin[CompactionSettings]):
     """Automatic compaction, a gauge of the remaining context, and `/compact [focus]`.
 
@@ -722,6 +746,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 threshold_tokens=self.settings.threshold_tokens,
             ),
             *self._history_search(),
+            *((_RecordInContextUsage(self.host.conversation),) if self.settings.in_context else ()),
             _InheritForkWorkLog(self._logs)
             if reset
             else _WorkLogAfterAReset(CombinedCapability[None]([self.work_log, _InheritForkWorkLog(self._logs)])),
