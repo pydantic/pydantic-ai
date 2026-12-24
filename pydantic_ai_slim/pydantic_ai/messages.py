@@ -8279,7 +8279,7 @@ def _move_parts_from_between_tool_results(request: ModelRequest) -> ModelRequest
     return replace(request, parts=[*request.parts[:first], *kept, *moved, *request.parts[last + 1 :]])
 
 
-def _merge_consecutive_messages(messages: list[ModelMessage], *, keep_run_id: bool = False) -> list[ModelMessage]:
+def _merge_consecutive_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
     """Normalize the history's shape by merging consecutive same-role messages into one.
 
     Neither adds nor removes content — it only combines adjacent `ModelRequest`s (or adjacent
@@ -8288,20 +8288,17 @@ def _merge_consecutive_messages(messages: list[ModelMessage], *, keep_run_id: bo
     merged only has the parts between its tool results moved after them. Runs last, after
     the repair passes have settled call/result pairing, so it operates on a valid history and never
     separates a result from the call it answers.
-
-    With `keep_run_id`, requests of one run merge into a request with that run's `run_id`, as a run's own history
-    needs: a run resumed on merged requests an earlier run recorded would otherwise stamp them with its own id.
     """
     clean_messages: list[ModelMessage] = []
     for message in messages:
         if isinstance(message, ModelRequest):
-            _append_request(clean_messages, message, keep_run_id=keep_run_id)
+            _append_request(clean_messages, message)
         elif isinstance(message, ModelResponse):  # pragma: no branch
             _append_response(clean_messages, message)
     return clean_messages
 
 
-def _append_request(clean_messages: list[ModelMessage], message: ModelRequest, *, keep_run_id: bool) -> None:
+def _append_request(clean_messages: list[ModelMessage], message: ModelRequest) -> None:
     """Append `message` to `clean_messages`, merged into the last message if that's a request it can join."""
     last_message = clean_messages[-1] if len(clean_messages) > 0 else None
     if (
@@ -8325,7 +8322,6 @@ def _append_request(clean_messages: list[ModelMessage], message: ModelRequest, *
             parts=parts,
             instructions=last_message.instructions or message.instructions,
             timestamp=message.timestamp or last_message.timestamp,
-            run_id=last_message.run_id if keep_run_id and last_message.run_id == message.run_id else None,
             metadata=_merged_reserved_metadata(last_message, message),
         )
         clean_messages[-1] = merged_message
@@ -8405,9 +8401,7 @@ def _is_request_scoped(part: ModelRequestPart) -> bool:  # pyright: ignore[repor
     return isinstance(part, SystemPromptPart | CapabilityPart) and part.scope == 'request'
 
 
-def _clean_message_history(
-    messages: list[ModelMessage], *, repair_last_response: bool = False, keep_run_id: bool = False
-) -> list[ModelMessage]:
+def _clean_message_history(messages: list[ModelMessage], *, repair_last_response: bool = False) -> list[ModelMessage]:
     """Make the message history provider-valid and normalize its shape, out of the box.
 
     An ordered pipeline of pure `list[ModelMessage] -> list[ModelMessage]` passes over regular,
@@ -8426,11 +8420,11 @@ def _clean_message_history(
        before the merge changes message boundaries. Frontier-gated by `repair_last_response` so
        the last response's still-answerable calls are left alone.
     3. `_merge_consecutive_messages` (normalize) — last, once call/result pairing is valid, so it
-       never separates a result from its call. `keep_run_id` keeps the `run_id` of requests of one run it merges.
+       never separates a result from its call.
     """
     messages = _drop_orphaned_tool_results(messages)
     messages = _repair_dangling_tool_calls(messages, repair_last_response=repair_last_response)
-    messages = _merge_consecutive_messages(messages, keep_run_id=keep_run_id)
+    messages = _merge_consecutive_messages(messages)
     return messages
 
 
