@@ -415,6 +415,25 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
 
 
 @dataclass
+class _ConsumerError:
+    """Records an exception raised in the `async with` block `run_stream()` yielded its result to, and lets it through.
+
+    Once the result is yielded, `wrap_run` and `on_run_error` can no longer hand the block a recovered result, so their
+    recovery mustn't suppress the block's exception: `run_stream()` raises it again after the run ends (#11573).
+    """
+
+    error: BaseException | None = None
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        self.error = exc_value
+
+
+@dataclass
 class _FinalResultCut:
     """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event.
 
@@ -1350,6 +1369,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler = event_stream_handler or self.event_stream_handler
 
         yielded = False
+        consumer = _ConsumerError()
         async with (
             self.iter(
                 user_prompt,
@@ -1382,11 +1402,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             # Handle wrap_run short-circuit: result is already available
             if agent_run.result is not None:
                 graph_ctx = agent_run.ctx
-                yield StreamedRunResult(
-                    graph_ctx.state.message_history,
-                    graph_ctx.deps.new_message_index,
-                    run_result=agent_run.result,
-                )
+                with consumer:
+                    yield StreamedRunResult(
+                        graph_ctx.state.message_history,
+                        graph_ctx.deps.new_message_index,
+                        run_result=agent_run.result,
+                    )
                 yielded = True
 
             first_node = agent_run.next_node  # start with the first node
@@ -1447,7 +1468,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                                 graph_ctx.state,
                                 len(messages),
                             )
-                            yield streamed_result
+                            with consumer:
+                                yield streamed_result
                             # Note: wrap_node_run/after_node_run are intentionally skipped here.
                             # before_node_run fired above; on_complete() later runs
                             # SetFinalResult(...) through the full node lifecycle, which fires it
@@ -1477,11 +1499,12 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                         # A final output could have been produced by the CallToolsNode rather than the ModelRequestNode,
                         # if a tool function raised CallDeferred or ApprovalRequired.
                         # In this case there's no response to stream, but we still let the user access the output etc as normal.
-                        yield StreamedRunResult(
-                            graph_ctx.state.message_history,
-                            graph_ctx.deps.new_message_index,
-                            run_result=agent_run.result,
-                        )
+                        with consumer:
+                            yield StreamedRunResult(
+                                graph_ctx.state.message_history,
+                                graph_ctx.deps.new_message_index,
+                                run_result=agent_run.result,
+                            )
                         yielded = True
                         break
                     case _agent_graph.AgentNode():
@@ -1496,6 +1519,11 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     'A model request hook rejected the streamed response with `ModelRetry`, and retries are not supported in `run_stream()`'
                 )
 
+        if consumer.error is not None:
+            # The run's recovery suppressed an exception raised in the caller's block, which can't get the recovered
+            # result any more, so it's raised as it would be without the recovering capability, and as
+            # `run_stream_sync()` raises it.
+            raise consumer.error
         if not yielded:
             # The loop above only ends without yielding by raising, so the run failed before it streamed a final
             # result, and `wrap_run` or `on_run_error` recovered it with a result, which `iter()` sets on the run as
