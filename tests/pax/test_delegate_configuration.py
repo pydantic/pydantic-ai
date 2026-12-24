@@ -1271,6 +1271,12 @@ async def test_a_chain_out_of_quota_is_refused_and_skips_its_exhausted_models(tm
         await Agent(first).run('go')
     assert (asked, refused.value.retry_after) == (['b:y'], 1200.0)
 
+    # With `a:x` alone in cooldown, both of its chains can run, so there's nothing to report.
+    cooldowns.clear('b:y')
+    assert 'ran on c:z' in await delegate('spare')
+    assert cooldowns.remaining('a:x') is not None
+    assert 'quota exhausted' not in instructions[-1]
+
 
 class _AcmeModelPlugin(Plugin[NoSettings, object]):
     def get_model_providers(self) -> list[ModelProvider]:
