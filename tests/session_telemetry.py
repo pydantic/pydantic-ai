@@ -292,7 +292,8 @@ class SessionTelemetry:
             self._announce(self._add_phase('session finish hooks', start, end))
             self._report.peak_rss_kb = end.peak_rss_kb
             if self._worker_output is not None:
-                self._worker_output[_WORKER_OUTPUT_KEY] = [asdict(self._report)]
+                # Only workers run this, after `tests/worker_coverage.py` stopped measuring them.
+                self._worker_output[_WORKER_OUTPUT_KEY] = [asdict(self._report)]  # pragma: no cover
 
     def _finish(self) -> None:
         self._announce(self._add_phase('rest of the unconfigure step', self._previous, _snapshot()))
@@ -308,7 +309,7 @@ class SessionTelemetry:
 
     def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
         if self._worker_output is not None:  # Workers have a terminal reporter too, which prints nowhere.
-            return
+            return  # pragma: no cover - workers are no longer measured here, see `tests/worker_coverage.py`
         lines = list(_render([*sorted(self._worker_reports, key=lambda r: r.process), self._report]))
         terminalreporter.section('session telemetry')
         for line in lines:
