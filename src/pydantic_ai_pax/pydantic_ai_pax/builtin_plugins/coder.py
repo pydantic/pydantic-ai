@@ -71,7 +71,7 @@ from pydantic_ai_pax.plugins import (
     TurnStart,
 )
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns, cooldowns_for
+from pydantic_ai_pax.runtime.model_cooldowns import CooldownModel, ModelCooldowns, cooldowns_for
 from pydantic_ai_pax.runtime.session import (
     ClampOversizedParts,
     InheritedSelectionFallback,
@@ -737,6 +737,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             models=models,
             include_self=True,
             agent_folders=settings.folders(home=Path.home()) or None,
+            # Pax asks you about each delegation to an untrusted folder's sub-agent, through its approval handling.
+            untrusted_agents='ask',
             task_control=TaskControl() if settings.task_control else None,
             workspace_resolver=review_workspace if settings.review_agent else None,
             shared_capabilities=shared,
@@ -758,7 +760,9 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if sub_agents is not None:
             offered = self._offered_model_targets()
             if offered:
-                capabilities.append(_CooldownNotice[DepsT](self._cooldowns, offered, id='pax.delegate_model_cooldowns'))
+                capabilities.append(
+                    _CooldownNotice[DepsT](self._cooldowns, offered, self._runs_on, id='pax.delegate_model_cooldowns')
+                )
         if self._cache_monitor is not None:
             capabilities.append(self._cache_monitor)
         if settings.require_verification:
@@ -782,18 +786,38 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             )
         return capabilities
 
+    async def _runs_on(self, name: str) -> Sequence[str]:
+        """The models `name` runs on, or `name` alone when it can't run, which resolving it reports."""
+        try:
+            return await self.host.expand_model(name)
+        except Exception:  # noqa: BLE001 -- a plugin's account check can raise anything; it mustn't fail the turn.
+            return (name,)
+
     async def _resolve_delegate_model(self, ctx: ModelResolutionContext[DepsT], name: str) -> Model | None:
-        if (cooldowns := self._cooldowns()) is not None and (label := cooldowns.status_label(name)) is not None:
+        """Build `name` without the models of a chain or pool in quota cooldown, refusing it when all of them are."""
+        if (cooldowns := self._cooldowns()) is None:
+            return await resolve_model_name(self.host.resolve_model, name)
+        members = await self._runs_on(name)
+        if (label := cooldowns.status_label(*members)) is not None:
             alternatives = [
                 key
                 for key, target in self._offered_model_targets()
-                if target != name and cooldowns.remaining(target) is None
+                if target != name and cooldowns.remaining(*await self._runs_on(target)) is None
             ]
             alt_text = (
                 f' Try one of: {", ".join(alternatives)}.' if alternatives else ' Omit `model` or handle directly.'
             )
             raise ModelRetry(f'Model {name!r} is unavailable ({label}).{alt_text}')
-        return await resolve_model_name(self.host.resolve_model, name)
+        if list(members) == [name]:
+            return await resolve_model_name(self.host.resolve_model, name)
+        from pydantic_ai_pax.models.resolver import fallback_model
+
+        first, *rest = [
+            CooldownModel(await self.host.resolve_model(member), name=member, cooldowns=cooldowns)
+            for member in members
+            if cooldowns.remaining(member) is None
+        ]
+        return fallback_model(first, *rest) if rest else first
 
     def get_commands(self) -> Sequence[Command]:
         return tuple(
@@ -982,17 +1006,28 @@ class _CooldownNotice(AbstractCapability[DepsT]):
 
     get_cooldowns: Callable[[], ModelCooldowns | None]
     offered: tuple[tuple[str, str], ...]
+    runs_on: Callable[[str], Awaitable[Sequence[str]]]
+    _members: dict[str, Sequence[str]] = field(default_factory=dict[str, Sequence[str]], init=False, repr=False)
+    """What each offered model runs on, read at most once per run."""
 
-    def get_instructions(self) -> Callable[[RunContext[DepsT]], InstructionPart]:
-        def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
+    async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
+        return replace(self)
+
+    async def _runs_on(self, target: str) -> Sequence[str]:
+        if target not in self._members:
+            self._members[target] = await self.runs_on(target)
+        return self._members[target]
+
+    def get_instructions(self) -> Callable[[RunContext[DepsT]], Awaitable[InstructionPart]]:
+        async def _instructions(ctx: RunContext[DepsT]) -> InstructionPart:
             del ctx
             cooldowns = self.get_cooldowns()
-            if cooldowns is None:
+            if cooldowns is None or not cooldowns.active():
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')
             unavailable = [
                 f'- `{key}` ({label})'
                 for key, target in self.offered
-                if (label := cooldowns.notice_label(target)) is not None
+                if (label := cooldowns.notice_label(*await self._runs_on(target))) is not None
             ]
             if not unavailable:
                 return InstructionPart(name='delegate_model_cooldowns', content='', on_change='append')

@@ -437,13 +437,17 @@ folder itself, an untrusted session therefore treats these files as yours too. A
 inside a `workspace.untrusted_paths` entry, a dependency folder or a git submodule (see below) gets
 no authority, as it would in a trusted folder. A `/workspace` conversation does not keep these files
 yours: its workspace is a copy of the folder, and takes only the folder's trust. The read-only
-Review specialist keeps the authority for the directory it is sent to. The folder's own agent folders are
-not loaded while it is untrusted; your personal ones are.
+Review specialist keeps the authority for the directory it is sent to. While the folder is untrusted, the
+sub-agents defined in its own agent folders are listed to the model only by the `list_repository_agents`
+tool, as tool output, and each delegation to one waits for your approval, which no session approval covers;
+once approved, the sub-agent gets its definition as the repository's data. Trusting the folder gives them
+full authority. Your personal agent folders are yours either way.
 
 Pax uses the session folder, not the sandbox workspace, to set the maximum authority
 for project MCP servers, even in a `/workspace` conversation. The same cap applies to
 `.mcp.json` and `.pax/mcp_servers.json` (including the `.clai` fallback) from the
-session folder up to the repository root. If you haven't
+session folder up to the repository root, or in the session folder alone outside a Git
+repository. If you haven't
 trusted the session folder, the server's authority is `'none'`,
 even if you accepted it with `/mcp trust accept` and its `authority` setting asks for more,
 and the model calls its tools through one gate tool, with the server's tools as a catalog sent as data.
@@ -788,7 +792,8 @@ directory and each parent, stopping at the first directory that contains
 `.git`, and uses the nearest file it finds. When both `.pax/settings.json` and
 `.clai/settings.json` exist in the same folder, `.pax/settings.json` wins and
 `.clai/settings.json` is ignored rather than merged. Nothing is loaded from above the
-repository.
+repository. Outside a Git repository, only the launch directory is checked, so a file in a
+parent folder such as your home directory doesn't apply.
 
 ```json
 {
@@ -1090,7 +1095,8 @@ The currently configured model is kept in the list when upgrading.
 
 A model whose provider quota ran out shows `quota exhausted, resets in ...` in `/model` until
 the reset time the provider reported, or for 15 minutes when it reported none. Pax keeps this
-in the settings database, so a restart remembers it, and clears it once the model answers.
+in the settings database, so a restart remembers it, and clears it once the model answers. A fallback chain shows it once
+every model listed in it does; an account pool in the chain isn't expanded for this.
 
 Press `/` to search the `/model` lists; Esc clears the search. In `/model` and a
 provider's model list, Enter keeps the matches so Tab and the Ctrl keys act on them;
@@ -3709,7 +3715,9 @@ Nested children join their descendants and receive their reports before settling
 
 `delegate_task` offers your saved models, their variants on signed-in named profiles
 (`claude-agent@work:...`), and the active model. A model in quota cooldown is listed as
-unavailable until its reset and refused if the model picks it. A failed task's row,
+unavailable until its reset and refused if the model picks it. Each model a fallback chain or account
+pool runs on has its own cooldown: the chain or pool is unavailable only while all of them are in
+cooldown, and otherwise a task skips the exhausted ones and runs on the rest. A failed task's row,
 `/tasks` and `check_task` give the classified reason, such as
 `Usage limit reached on MODEL (resets in 3 days)`, with what to do next.
 
@@ -4783,7 +4791,7 @@ reading it as a provider.
 
 The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/workspace` from: in an
 untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
-its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/workspace` if the
+its agent folders' sub-agents are listed to the model only by a tool, and each delegation to one waits for your approval, as on this machine. Run `/trust` before `/workspace` if the
 repository is yours: once a sandbox conversation has run a turn, `/trust yes` does not raise its trust, for the
 rest of that conversation, including resumes and forks. `/trust no` lowers it, and a new `/workspace` picks up the
 new decision. The lowest trust a sandbox conversation has run with is kept in `sessions.db`, so rewinding or

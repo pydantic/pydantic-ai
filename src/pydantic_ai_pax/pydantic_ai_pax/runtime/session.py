@@ -278,8 +278,8 @@ async def scope_authority(directory: Path) -> Authority:
     """The most `authority` folder trust gives the files in `directory` during the running session's run.
 
     In the session's trust scope, `'operator'`: the session's own decision is what `workspace_authority` gives. In
-    another scope, such as a folder above a session outside a Git repository, the decision you made for that folder,
-    and `'none'` without one. `'operator'` outside a session's run, and for a host that decides trust itself.
+    another scope, the decision you made for that folder, and `'none'` without one. `'operator'` outside a session's
+    run, and for a host that decides trust itself.
     """
     if (folder := _FOLDER_AUTHORITY.get()) is None or folder.trust is None:
         return 'operator'
@@ -1084,8 +1084,10 @@ class SelectionFallback(ModelFallback[DepsT]):
     """The models the selection's steps ran on, with the name each ran as, shared by every run of the agent."""
     _judged_step: int | None = field(repr=False)
     _on_selection: bool = field(repr=False)
+    _cooldowns: ModelCooldowns | None = field(repr=False, compare=False)
+    """Where each model that hits its quota is recorded: outer capabilities see only the whole chain fail."""
 
-    def __init__(self, *models: str) -> None:
+    def __init__(self, *models: str, cooldowns: ModelCooldowns | None = None) -> None:
         # Every model, the first included: an inherited model may be any of them, and core skips the ones tried.
         super().__init__(*models)
         self.selection = frozenset(models)
@@ -1093,6 +1095,7 @@ class SelectionFallback(ModelFallback[DepsT]):
         self._ran_as = []
         self._judged_step = None
         self._on_selection = False
+        self._cooldowns = cooldowns
 
     @property
     def token(self) -> object:
@@ -1101,7 +1104,9 @@ class SelectionFallback(ModelFallback[DepsT]):
 
     def for_delegate(self) -> 'SelectionFallback[object]':
         """A `SelectionFallback` sharing this selection's identity and ran-as map, usable by any delegate."""
-        copy: SelectionFallback[object] = SelectionFallback(*(model for model in self.models if isinstance(model, str)))
+        copy: SelectionFallback[object] = SelectionFallback(
+            *(model for model in self.models if isinstance(model, str)), cooldowns=self._cooldowns
+        )
         copy._reselect = self._reselect
         copy._ran_as = self._ran_as
         return copy
@@ -1120,6 +1125,9 @@ class SelectionFallback(ModelFallback[DepsT]):
     def _ran_as_name(self, model: Model) -> str | None:
         model = _unwrapped(model)
         return next((name for ref, name in self._ran_as if ref() is model), None)
+
+    def _name_of(self, request_context: ModelRequestContext) -> str | None:
+        return request_context.model_id or self._ran_as_name(request_context.model)
 
     def _kept_in_child(self) -> bool:
         """Whether a delegated task keeps this suppressed fallback: yes, unless the turn hands it another one."""
@@ -1152,6 +1160,8 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelResponse:
         if not self._on_selection:
             raise error
+        if self._cooldowns is not None:
+            self._cooldowns.record_error(self._name_of(request_context), error)
         return await super().on_model_request_error(ctx, request_context=request_context, error=error)
 
     async def after_model_request(
@@ -1159,7 +1169,10 @@ class SelectionFallback(ModelFallback[DepsT]):
     ) -> ModelResponse:
         if not self._on_selection:
             return response
-        return await super().after_model_request(ctx, request_context=request_context, response=response)
+        accepted = await super().after_model_request(ctx, request_context=request_context, response=response)
+        if self._cooldowns is not None:
+            self._cooldowns.clear(self._name_of(request_context))
+        return accepted
 
 
 @dataclass
@@ -2922,7 +2935,7 @@ class Session(Generic[DepsT, OutputT]):
         if selected is not None:
             selection.append(SessionModels[DepsT](self._resolve_model_id))
         if len(models) > 1:
-            selection.append(SelectionFallback[DepsT](*models))
+            selection.append(SelectionFallback[DepsT](*models, cooldowns=self.model_cooldowns))
         run_model = selected
         capabilities = [*self.plugins, *selection]
         if isinstance(self._base_agent, StockAgent):
@@ -2985,7 +2998,7 @@ class Session(Generic[DepsT, OutputT]):
         if not is_stock or selected is None:
             additions.append(SessionModels[DepsT](self._resolve_model_id))
         if len(override_models) > 1:
-            additions.append(SelectionFallback[DepsT](*override_models))
+            additions.append(SelectionFallback[DepsT](*override_models, cooldowns=self.model_cooldowns))
         if not additions:
             return override_models[0], capabilities
         base = capabilities if is_stock else [*self.plugins]

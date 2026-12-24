@@ -14,7 +14,7 @@ import pytest
 
 from pydantic_ai import Agent, AgentStreamEvent, ModelRequestContext, PartDeltaEvent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, NativeCompaction
-from pydantic_ai.exceptions import ModelHTTPError, ModelQuotaExceededError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError, ModelQuotaExceededError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -538,6 +538,36 @@ async def test_failed_parent_turn_persists_framework_failure_notice_and_reaches_
     ]
     assert [str(p.content) for p in unclassified_parts] == ['The previous turn failed (RuntimeError).']
     assert 'SECRET_TOOL_NAME_IN_EXC' not in str(unclassified_parts[0].content)
+
+
+async def test_a_turn_whose_whole_chain_is_out_of_quota_says_so_and_cools_each_model_down(tmp_path: Path) -> None:
+    """A session on a chain records each model's own cooldown, and its failure notice names the quota.
+
+    Not a VCR test: the quota errors are scripted.
+    """
+    resets = {'a@work:x': 3600, 'a:x': 7200}
+
+    async def resolve(name: str) -> FunctionModel:
+        async def fail_quota(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            raise ModelQuotaExceededError('x', 'usage limit reached', body={'resets_in_seconds': resets[name]})
+            yield ''  # pragma: no cover
+
+        return FunctionModel(stream_function=fail_quota, model_name='x')
+
+    session = Session(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'),
+    )
+    session.model = 'chain:pair'
+    session.resolve_model, session.expand_model = resolve, lambda _: list(resets)
+    session.model_cooldowns = ModelCooldowns(clock=lambda: 1000.0)
+    with pytest.raises(FallbackExceptionGroup):
+        await session.prompt('go')
+    await session.close_models()
+    assert session.model_cooldowns.active() == resets
+    [notice] = [part for message in session.messages for part in message.parts if isinstance(part, TurnFailurePart)]
+    assert 'Usage limit reached on every model tried for a@work:x (resets at ' in str(notice.content)
 
 
 async def test_a_cooldown_save_error_still_saves_the_failed_turn(

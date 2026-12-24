@@ -415,24 +415,38 @@ async def test_a_trusted_project_server_can_lower_its_authority(tmp_path: Path) 
     assert output.getvalue() == ''
 
 
-@pytest.mark.parametrize(
-    ('parent', 'expected'),
-    [(True, 'operator'), (False, 'none'), (None, 'none')],
-    ids=['trusted-parent', 'untrusted-parent', 'undecided-parent'],
-)
 @pytest.mark.parametrize('kind', ['claude', 'pax'])
-async def test_a_project_file_in_a_parent_folder_has_at_most_that_folders_trust(
-    tmp_path: Path, parent: bool | None, expected: Authority, kind: Literal['claude', 'pax']
+async def test_a_project_file_in_a_parent_folder_is_not_the_sessions_outside_a_repository(
+    tmp_path: Path, kind: Literal['claude', 'pax']
 ) -> None:
-    """Outside a Git repository a folder's trust decision is its own, so a session in a trusted subfolder doesn't
-    lend it to the `.mcp.json` Pax finds in the folder above: that file has at most what its own folder's decision
-    gives it, `'none'` without one."""
+    """Outside a Git repository only the session's own folder is the project, so a trusted parent folder's project
+    file runs no server in a session started below it (#14979)."""
     project_file(tmp_path, eager=False, kind=kind)
     child = tmp_path / 'child'
     child.mkdir()
+    assert MCPStore(tmp_path / 'config', workspace=child).project_files() == []
+    recorded = Recorded()
+    await run_session(child, recorded, trusted=True, decided={tmp_path: True})
+    assert len(recorded.history) == 1
+    assert 'mcp_repo' not in recorded.authorities
+
+
+@pytest.mark.parametrize('kind', ['claude', 'pax'])
+async def test_a_project_file_in_a_home_folder_under_git_has_none_of_a_trusted_subfolders_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: Literal['claude', 'pax']
+) -> None:
+    """With your home folder under Git, as a dotfiles repository, a session in a folder below it finds the home
+    folder's project file: the folder is in that repository. Folder trust never covers your home folder's subfolders,
+    so the session's trust is its folder's alone and doesn't reach the file, which gets the home folder's own: `'none'`,
+    since a decision there is never kept."""
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path.resolve()))
+    (tmp_path / '.git').mkdir()
+    project_file(tmp_path, eager=False, kind=kind)
+    child = tmp_path / 'scratch'
+    child.mkdir()
     recorded = Recorded(load='mcp_repo')
-    await run_session(child, recorded, trusted=True, decided={} if parent is None else {tmp_path: parent})
-    assert recorded.authorities == {'mcp_repo': expected}
+    await run_session(child, recorded, trusted=True)
+    assert recorded.authorities == {'mcp_repo': 'none'}
 
 
 def test_an_invalid_authority_is_a_validation_error() -> None:
