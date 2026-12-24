@@ -14,6 +14,7 @@ from typing import cast
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 
+from pydantic_ai._utils import redact_url
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.realtime.settings import RealtimeModelSettings
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
@@ -55,18 +56,21 @@ _INHERITED_RUN_SETTINGS: frozenset[str] = (
 ) | {'extra_headers'}
 
 
-# What a nested request turns off, so defaults on the run's model, which the run may have overridden, don't make it
-# continue a stored conversation or offer provider-native tools.
+# What a nested request turns off, since the run's model can carry these as its own settings. Merging settings can't
+# remove a key, so each gets the value its adapter reads as unset, which for the IDs is outside their declared type.
 _ISOLATED_SETTINGS = cast(
     ModelSettings,
     {
+        # A fixed ID appends to that conversation, or continues that response; `None` sends no ID.
         'openai_conversation_id': None,
         'openai_previous_response_id': None,
-        'openai_native_tools': [],
-        'anthropic_previous_message_id': None,
-        'anthropic_container': False,
         'xai_previous_response_id': None,
+        # A fixed container is sent even without code execution; `False` sends none.
+        'anthropic_container': False,
+        # Sent beside the request's own tools; an empty list adds none.
+        'openai_native_tools': [],
         'google_interactions_native_tools': [],
+        # Offers the user's own MCP servers unless the request turns tools off; `False` offers none.
         'claude_agent_inherit_mcp_servers': False,
     },
 )
@@ -114,8 +118,8 @@ def _model_endpoint_answered(ctx: RunContext[AgentDepsT]) -> bool:
     After a fallback, `ctx.model` stays the step's model while `ctx.model_settings` holds the fallback's settings.
     """
     response = next((message for message in reversed(ctx.messages) if isinstance(message, ModelResponse)), None)
-    # Built as a response, so it's redacted the way a recorded `provider_url` is.
-    endpoint = ModelResponse(parts=[], provider_url=ctx.model.base_url).provider_url
+    # A recorded `provider_url` is redacted.
+    endpoint = None if ctx.model.base_url is None else redact_url(ctx.model.base_url)
     # A model without a URL, such as a `FunctionModel`, is told apart by its ID.
     return (
         response is not None

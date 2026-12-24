@@ -1,4 +1,8 @@
-"""What a harness capability's nested request on the run's own model sends to the provider."""
+"""What a harness capability's nested request on the run's own model sends to the provider.
+
+These aren't VCR tests: a recording can't make one host refuse the run's request yet answer the review, and a stored
+conversation, response or container ID only exists in the account it was made in.
+"""
 
 from __future__ import annotations
 
@@ -10,20 +14,43 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
-from pydantic_ai_harness.compaction import SummarizingCompaction
+from pydantic_ai_harness.compaction import SummarizingCompaction, compact_now
 from tests.conftest import try_import
 
-with try_import() as imports_successful:
+with try_import() as openai_imports:
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
 
-pytestmark = [
-    pytest.mark.anyio,
-    pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
-    pytest.mark.usefixtures('allow_model_requests'),
+with try_import() as anthropic_imports:
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
+
+    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+    from tests.models.mock_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+
+with try_import() as google_imports:
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel, GoogleInteractionsModelSettings
+    from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as xai_imports:
+    from pydantic_ai.models.xai import XaiModel, XaiModelSettings
+    from pydantic_ai.providers.xai import XaiProvider
+    from tests.models.mock_xai import MockXai, create_response, get_mock_chat_create_kwargs
+
+with try_import() as claude_agent_imports:
+    from pydantic_ai.models.claude_agent import ClaudeAgentModel, ClaudeAgentModelSettings
+    from pydantic_ai.providers.claude_agent import ClaudeAgentProvider
+    from tests.models.claude_code_fake import FakeClaudeCode, FakeResponse, text
+
+pytestmark = pytest.mark.usefixtures('allow_model_requests')
+
+_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart('first ' * 100)]),
+    ModelResponse(parts=[TextPart('answer ' * 100)]),
+    ModelRequest(parts=[UserPromptPart('second')]),
 ]
 
 
@@ -116,6 +143,7 @@ def _endpoint_key(ctx: RunContext[None]) -> ModelSettings:
     return {'extra_headers': {'x-tenant-key': f'key for {ctx.model.base_url}'}}
 
 
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize('primary_down', [False, True], ids=['primary-answers', 'fallback-answers'])
 async def test_a_review_never_sends_a_fallbacks_headers_to_the_primary_endpoint(primary_down: bool) -> None:
     """The fallback is the same model on another endpoint, so only the endpoint tells them apart."""
@@ -136,6 +164,7 @@ async def test_a_review_never_sends_a_fallbacks_headers_to_the_primary_endpoint(
     assert (api.requests[-1].host, api.requests[-1].tenant_key) == (answered_by, f'key for https://{answered_by}/v1/')
 
 
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 async def test_a_nested_request_stays_out_of_the_models_conversation_and_native_tools() -> None:
     """The model's own settings continue a stored conversation and add web search, which the run overrides."""
     api = _ResponsesAPI()
@@ -150,10 +179,7 @@ async def test_a_nested_request_stays_out_of_the_models_conversation_and_native_
     await agent.run(
         'go',
         compact=True,
-        message_history=[
-            ModelRequest(parts=[UserPromptPart('first ' * 100)]),
-            ModelResponse(parts=[TextPart('answer ' * 100)]),
-        ],
+        message_history=_HISTORY[:2],
         model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_run', openai_native_tools=[]),
     )
 
@@ -162,3 +188,85 @@ async def test_a_nested_request_stays_out_of_the_models_conversation_and_native_
         assert 'conversation' not in request.body
         assert 'web_search' not in json.dumps(request.body.get('tools', []))
         assert request.body['store'] is False
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+async def test_a_summary_leaves_the_models_previous_openai_response() -> None:
+    api = _ResponsesAPI()
+    model = api.model('primary.test', OpenAIResponsesModelSettings(openai_previous_response_id='resp_model'))
+
+    await compact_now(SummarizingCompaction[None](keep_messages=1), _HISTORY, model=model)
+
+    [request] = api.requests
+    assert 'previous_response_id' not in request.body
+
+
+@pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
+async def test_a_summary_leaves_the_models_anthropic_container() -> None:
+    client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='Summary.', type='text')], BetaUsage(input_tokens=5, output_tokens=5))
+    )
+    model = AnthropicModel(
+        'claude-sonnet-4-5',
+        provider=AnthropicProvider(anthropic_client=client),
+        settings=AnthropicModelSettings(anthropic_container='container_model'),
+    )
+
+    await compact_now(SummarizingCompaction[None](keep_messages=1), _HISTORY, model=model)
+
+    [request] = get_mock_chat_completion_kwargs(client)
+    assert not request.get('container')
+
+
+@pytest.mark.skipif(not xai_imports(), reason='xai-sdk not installed')
+async def test_a_summary_leaves_the_models_previous_xai_response() -> None:
+    client = MockXai.create_mock([create_response('Summary.')])
+    model = XaiModel(
+        'grok-4-1-fast-non-reasoning',
+        provider=XaiProvider(xai_client=client),
+        settings=XaiModelSettings(xai_previous_response_id='resp_model'),
+    )
+
+    await compact_now(SummarizingCompaction[None](keep_messages=1), _HISTORY, model=model)
+
+    [request] = get_mock_chat_create_kwargs(client)
+    assert request.get('previous_response_id') is None
+
+
+@pytest.mark.skipif(not google_imports(), reason='google-genai not installed')
+async def test_a_summary_leaves_the_models_google_native_tools() -> None:
+    bodies: list[dict[str, object]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        output = {'type': 'model_output', 'content': [{'type': 'text', 'text': 'Summary.'}]}
+        return httpx2.Response(200, json={'status': 'completed', 'steps': [output]})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    model = GoogleInteractionsModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(api_key='test', http_client=client),
+        settings=GoogleInteractionsModelSettings(google_interactions_native_tools=[{'type': 'google_search'}]),
+    )
+
+    await compact_now(SummarizingCompaction[None](keep_messages=1), _HISTORY, model=model)
+
+    [body] = bodies
+    assert 'tools' not in body
+
+
+@pytest.mark.skipif(not claude_agent_imports(), reason='claude-agent-sdk not installed')
+async def test_a_summary_leaves_the_users_claude_code_mcp_servers() -> None:
+    provider = ClaudeAgentProvider()
+    fake = FakeClaudeCode([FakeResponse([text('Summary.')])])
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = ClaudeAgentModel(
+        'claude-sonnet-5-5',
+        provider=provider,
+        settings=ClaudeAgentModelSettings(claude_agent_inherit_mcp_servers=True),
+    )
+
+    await compact_now(SummarizingCompaction[None](keep_messages=1), _HISTORY, model=model)
+
+    [session] = fake.sessions
+    assert session.options.strict_mcp_config
