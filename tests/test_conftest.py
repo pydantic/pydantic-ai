@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import anyio.pytest_plugin
 import httpx2
 import pytest
 from cassetter import Body, Cassette, RecordMode, WsFrame
 from coverage.python import get_python_source
+
+import pydantic_ai.models
 
 from . import conftest, main_module_guard
 from .conftest import (
@@ -166,12 +170,47 @@ def test_blockbuster_disabled_when_explicitly_configured(monkeypatch: pytest.Mon
 def test_function_model_prefix_check_disabled_when_explicitly_configured(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
-    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, monkeypatch)  # pyright: ignore[reportPrivateUsage]
+    installed: list[bool] = []
 
+    @contextmanager
+    def fake_install() -> Generator[None]:
+        installed.append(True)
+        yield
+
+    monkeypatch.setattr(conftest, 'install_session_recorder', fake_install)
+    monkeypatch.setenv('FUNCTION_MODEL_PREFIX_CHECK', 'false')
+
+    session_fixture = conftest._install_function_model_recorder._fixture_function(request)  # pyright: ignore[reportPrivateUsage]
+    assert next(session_fixture) is None
+    with pytest.raises(StopIteration):
+        next(session_fixture)
+    assert installed == []
+
+    fixture = conftest.fail_function_model_prefix_violations._fixture_function(request, None)  # pyright: ignore[reportPrivateUsage]
     assert next(fixture) is None
     with pytest.raises(StopIteration):
         next(fixture)
+
+    monkeypatch.delenv('FUNCTION_MODEL_PREFIX_CHECK', raising=False)
+
+    def _has_benchmark_marker(_name: str) -> object:
+        return object()
+
+    benchmark_only_request = cast(
+        pytest.FixtureRequest,
+        SimpleNamespace(session=SimpleNamespace(items=[SimpleNamespace(get_closest_marker=_has_benchmark_marker)])),
+    )
+    benchmark_fixture = conftest._install_function_model_recorder._fixture_function(benchmark_only_request)  # pyright: ignore[reportPrivateUsage]
+    assert next(benchmark_fixture) is None
+    with pytest.raises(StopIteration):
+        next(benchmark_fixture)
+    assert installed == []
+
+    enabled_fixture = conftest._install_function_model_recorder._fixture_function(request)  # pyright: ignore[reportPrivateUsage]
+    assert next(enabled_fixture) is None
+    with pytest.raises(StopIteration):
+        next(enabled_fixture)
+    assert installed == [True]
 
 
 @pytest.mark.subprocess(reason='asserts what a fresh interpreter imports')
@@ -512,3 +551,153 @@ def test_shard_ignore_file_skips_listed_paths(pytester: pytest.Pytester, monkeyp
     result.stdout.fnmatch_lines(['*<Function test_ok>*'])
     assert 'test_skipped' not in result.stdout.str()
     assert 'sub_skipped' not in result.stdout.str()
+
+
+def test_close_httpx_clients_skips_plain_sync_tests_and_closes_tracked_clients(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Plain sync tests do not attach `close_httpx_clients`, and `track_httpx_clients` closes their clients."""
+    assert 'close_httpx_clients' not in request.node.fixturenames
+    assert 'anyio_backend' not in request.node.fixturenames
+
+    # Exercise `track_httpx_clients`'s sync cleanup directly on an unclosed client without disturbing the session loop.
+    loop_before = asyncio.get_event_loop()
+    gen = conftest.track_httpx_clients._fixture_function(None)  # pyright: ignore[reportPrivateUsage]
+    cache = next(gen)
+    client = pydantic_ai.models.create_async_http_client()
+    assert not client.is_closed
+    assert client in cache.values()
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert client.is_closed
+    assert asyncio.get_event_loop() is loop_before
+
+
+async def test_close_httpx_clients_attaches_to_async_tests(request: pytest.FixtureRequest) -> None:
+    """Async tests attach `close_httpx_clients` so tracked clients close inside the active event loop."""
+    assert 'close_httpx_clients' in request.node.fixturenames
+    assert 'anyio_backend' in request.node.fixturenames
+
+
+@pytest.fixture
+async def _sample_async_fixture() -> AsyncIterator[int]:
+    client = pydantic_ai.models.create_async_http_client()
+    yield 42
+    # `close_httpx_clients` is inserted before test fixtures so tracked clients stay open during fixture teardown.
+    assert not client.is_closed
+
+
+def test_sync_test_with_async_fixture_attaches_close_httpx_clients(
+    _sample_async_fixture: int, request: pytest.FixtureRequest
+) -> None:
+    """Sync tests using an async fixture without explicit `anyio_backend` still receive `close_httpx_clients`."""
+    assert _sample_async_fixture == 42
+    assert 'close_httpx_clients' in request.node.fixturenames
+    assert 'anyio_backend' in request.node.fixturenames
+    assert request.node.fixturenames.index('_finalize_this_tests_garbage') < request.node.fixturenames.index(
+        'close_httpx_clients'
+    )
+    assert request.node.fixturenames.index('close_httpx_clients') < request.node.fixturenames.index(
+        '_sample_async_fixture'
+    )
+
+    # Also exercise `pytest_collection_modifyitems` skipping non-Function items and already-attached items.
+    conftest.pytest_collection_modifyitems([cast(pytest.Item, SimpleNamespace()), request.node])
+
+
+def test_fresh_logfire_skips_redundant_shutdown_and_resets_otel_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fresh_logfire` skips redundant `shutdown()` calls when unchanged and still isolates OTel context."""
+    logfire = pytest.importorskip('logfire')
+    from opentelemetry import context as otel_context
+
+    shutdown_calls = 0
+    original_shutdown = logfire.shutdown
+
+    def counting_shutdown(*, flush: bool = True) -> bool:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        return original_shutdown(flush=flush)
+
+    monkeypatch.setattr(logfire, 'shutdown', counting_shutdown)
+    logfire.configure(send_to_logfire=False, console=False)
+
+    # First run after `configure` shuts down once; second run with unchanged providers skips shutdown.
+    gen1 = conftest.fresh_logfire._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    next(gen1)
+    with pytest.raises(StopIteration):
+        next(gen1)
+    assert shutdown_calls == 1
+
+    gen2 = conftest.fresh_logfire._fixture_function()  # pyright: ignore[reportPrivateUsage]
+    next(gen2)
+    # Leak an OTel context value during the test and verify teardown clears it.
+    otel_context.attach(otel_context.set_value('leaked_key', 'leaked_value'))
+    assert otel_context.get_value('leaked_key') == 'leaked_value'
+    with pytest.raises(StopIteration):
+        next(gen2)
+    assert shutdown_calls == 1
+    assert not otel_context.get_current()
+
+    # Pre-existing OTel context is shielded inside the fixture and restored on teardown.
+    outer_token = otel_context.attach(otel_context.set_value('outer_key', 'outer_value'))
+    try:
+        gen3 = conftest.fresh_logfire._fixture_function()  # pyright: ignore[reportPrivateUsage]
+        next(gen3)
+        assert not otel_context.get_current()
+        with pytest.raises(StopIteration):
+            next(gen3)
+        assert otel_context.get_value('outer_key') == 'outer_value'
+    finally:
+        otel_context.detach(outer_token)
+
+
+def test_pytest_runtest_setup_restores_session_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pytest_runtest_setup` restores `_session_event_loop` only when AnyIO has no active runner."""
+    original_loop = asyncio.get_event_loop()
+    session_loop = asyncio.new_event_loop()
+    other_loop = asyncio.new_event_loop()
+    try:
+        monkeypatch.setattr(conftest, '_session_event_loop', session_loop)
+        monkeypatch.setattr(anyio.pytest_plugin, '_current_runner', None)
+        asyncio.set_event_loop(None)
+        conftest.pytest_runtest_setup()
+        assert asyncio.get_event_loop() is session_loop
+
+        # Active AnyIO runner: keep the runner's current loop untouched.
+        monkeypatch.setattr(anyio.pytest_plugin, '_current_runner', object())
+        asyncio.set_event_loop(other_loop)
+        conftest.pytest_runtest_setup()
+        assert asyncio.get_event_loop() is other_loop
+
+        # No session loop recorded yet: leave the current loop untouched.
+        monkeypatch.setattr(conftest, '_session_event_loop', None)
+        monkeypatch.setattr(anyio.pytest_plugin, '_current_runner', None)
+        asyncio.set_event_loop(other_loop)
+        conftest.pytest_runtest_setup()
+        assert asyncio.get_event_loop() is other_loop
+    finally:
+        asyncio.set_event_loop(original_loop)
+        session_loop.close()
+        other_loop.close()
+
+
+def test_configure_deprecated_model_warning_filters_skips_when_recording() -> None:
+    """Session-level deprecated-model warning filters are installed only for playback, not recording."""
+    lines: list[tuple[str, str]] = []
+
+    def make_config(record_mode: str | None) -> pytest.Config:
+        def getoption(name: str, default: str | None = None) -> str | None:
+            return record_mode if name == 'record_mode' else default  # pragma: no branch
+
+        def addinivalue_line(name: str, line: str) -> None:
+            lines.append((name, line))
+
+        return cast(pytest.Config, SimpleNamespace(getoption=getoption, addinivalue_line=addinivalue_line))
+
+    conftest._configure_deprecated_model_warning_filters(make_config('rewrite'))  # pyright: ignore[reportPrivateUsage]
+    assert lines == []
+
+    conftest._configure_deprecated_model_warning_filters(make_config('none'))  # pyright: ignore[reportPrivateUsage]
+    assert lines == [('filterwarnings', line) for line in conftest.deprecated_model_warning_filters('none')]
