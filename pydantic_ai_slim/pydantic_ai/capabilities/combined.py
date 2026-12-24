@@ -2298,9 +2298,11 @@ def _holds_the_same(history: Sequence[ModelMessage], messages: Sequence[ModelMes
 
 @contextmanager
 def _run_hook_held(
-    hook: _RunHook, capability: AbstractCapability[AgentDepsT], cap_ctx: RunContext[AgentDepsT]
+    hook: _RunHook | Literal['prepare_tools', 'prepare_output_tools'],
+    capability: AbstractCapability[AgentDepsT],
+    cap_ctx: RunContext[AgentDepsT],
 ) -> Generator[_RunHistory | None]:
-    """Around `capability`'s run or node `hook`: hold what it adds to the run's history when it's below `'operator'`.
+    """Around `capability`'s run, node or tool preparation `hook`: hold what it adds to the history below `'operator'`.
 
     `ctx.messages` is the history list itself, so what the hook appends there is stored with the run and sent from then
     on. The whole history is compared, as for the model request hooks: these hooks run between the run's steps, where
@@ -2624,7 +2626,8 @@ async def _prepare_tools_held(
     capability's: the definition gate then offers it as data rather than in the application's voice. Removing a
     definition, its description or its return schema, or lowering its authority, adds nothing; a definition whose text
     it keeps comes back at no more than the authority it was handed at. It's handed copies, so a change it makes in
-    place doesn't reach the definitions a toolset gives again next step.
+    place doesn't reach the definitions a toolset gives again next step. What it adds to the run's history, or changes
+    there in place, is held as from a run hook (`_run_hook_held`).
     """
     held = _held_to_ceiling(cap_ctx, 'prepare_tools')
     if held is None or type(capability).prepare_tools is AbstractCapability.prepare_tools:
@@ -2640,7 +2643,9 @@ async def _prepare_tools_held(
         )
         for tool_def in tool_defs
     ]
-    prepared = await capability.prepare_tools(cap_ctx, handed)
+    # Its `ctx.messages` is the run's history, as a run hook's: the tools are prepared before each request.
+    with _run_hook_held('prepare_tools', capability, cap_ctx):
+        prepared = await capability.prepare_tools(cap_ctx, handed)
     return [
         _kept(tool_def, authorities[tool_def.name])
         if _keeps_text(tool_def, texts.get(tool_def.name))
@@ -2658,6 +2663,7 @@ async def _prepare_output_tools_held(
     definition such a capability rewrites has no lower-authority form to offer it in, as `prepare_tools` has: adding a
     definition or changing one's text is refused. Removing a definition, its description or its return schema adds
     nothing. It's handed copies, so a change it makes in place doesn't reach the definitions the next step builds.
+    What it adds to the run's history, or changes there in place, is held as from a run hook (`_run_hook_held`).
     """
     held = _held_to_ceiling(cap_ctx, 'prepare_output_tools')
     if held is None or type(capability).prepare_output_tools is AbstractCapability.prepare_output_tools:
@@ -2671,7 +2677,9 @@ async def _prepare_output_tools_held(
         )
         for tool_def in tool_defs
     ]
-    prepared = await capability.prepare_output_tools(cap_ctx, handed)
+    # Its `ctx.messages` is the run's history, as `prepare_tools`'s.
+    with _run_hook_held('prepare_output_tools', capability, cap_ctx):
+        prepared = await capability.prepare_output_tools(cap_ctx, handed)
     if any(not _keeps_text(tool_def, texts.get(tool_def.name)) for tool_def in prepared):
         capability_id, ceiling = held
         raise UserError(
