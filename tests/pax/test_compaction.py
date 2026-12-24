@@ -1001,6 +1001,21 @@ def test_in_context_compaction_stays_when_the_summarization_model_is_dropped() -
     assert [type(strategy) for strategy in built.fallback_chain] == [InContextCompaction, SlidingWindowCompaction]
 
 
+def test_relevance_compaction_runs_before_the_in_context_record() -> None:
+    """With `run.decision_model` set, relevance compaction comes after native compaction and before the record.
+
+    Not a VCR test: it checks which strategies the chain is built from, before any model request.
+    """
+    built = build_chain(CompactionSettings(in_context=True), judge=StubDecisionModel())
+    assert [type(strategy) for strategy in built.fallback_chain] == [
+        NativeFirst,
+        RelevanceCompaction,
+        InContextCompaction,
+        SummarizingCompaction,
+        SlidingWindowCompaction,
+    ]
+
+
 @pytest.mark.parametrize(
     ('model', 'command', 'settings', 'contents'),
     [

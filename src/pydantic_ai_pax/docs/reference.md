@@ -3398,8 +3398,8 @@ with `native` set to `false`, the chain above runs instead.
 
 #### In-context compaction
 
-With `in_context` set to `true`, automatic compaction next asks the model running the conversation for the summary
-itself, with harness [`InContextCompaction`](../../../docs/harness/compaction.md#incontextcompaction-the-conversations-model-compacts-in-place): the request is the conversation's
+With `in_context` set to `true`, automatic compaction asks the model running the conversation for the summary
+itself, after native and relevance compaction, with harness [`InContextCompaction`](../../../docs/harness/compaction.md#incontextcompaction-the-conversations-model-compacts-in-place): the request is the conversation's
 own history and settings plus one message asking for a record, so on a warm prompt cache only that message and the
 record are new tokens. The record replaces the older messages as a summary with verbatim quotes, keeping only the
 turn being answered: `protected_tokens` doesn't apply to it, since the request has to be the conversation's own
@@ -3408,9 +3408,11 @@ when a `claude-agent:` `summarization_model` couldn't be built. The cost of a re
 compaction then tries, in order, until one compacts:
 
 1. native compaction, while `native` is on and the model compacts on demand;
-2. the in-context record;
-3. the summary, written by `summarization_model` or the model in use;
-4. the sliding window, which drops the oldest messages.
+2. relevance compaction, while `run.decision_model` names a model ([A decision model](#a-decision-model)); it writes its
+   summaries with `summarization_model`, and once it compacts, the in-context record doesn't run;
+3. the in-context record;
+4. the summary, written by `summarization_model` or the model in use;
+5. the sliding window, which drops the oldest messages.
 
 A failed record request, a record that can't be read, or a record no smaller than the history moves on to the
 summary. `/compact` skips the in-context record, so a focus it is given reaches the summary. `in_context` applies
