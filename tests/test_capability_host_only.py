@@ -44,6 +44,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    repair_messages,
     sanitize_messages,
 )
 from pydantic_ai.models import ModelRequestContext
@@ -748,6 +749,29 @@ async def test_a_load_from_code_right_after_a_clients_request_stays_one_from_cod
     ]
 
     assert await _loaded_two_runs_later(history) == {'ops', 'refunds'}
+
+
+async def test_repairing_a_history_keeps_a_load_from_code_apart_from_a_clients_request() -> None:
+    """`repair_messages` doesn't merge a load from code into the client's marked request right before it.
+
+    Merged, the load from code would read as the client's on the next run, which drops it for a capability only
+    application code can load.
+    """
+    client = sanitize_messages(
+        [
+            ModelRequest(parts=[UserPromptPart('Hello')]),
+            ModelResponse(parts=[TextPart('Hi.')]),
+            ModelRequest(parts=[UserPromptPart('Refunds.'), CapabilityLoadDeltaPart(loaded=['refunds'])]),
+        ]
+    )
+    first = await Script([]).agent(_refunds(), _ops(), _LoadOpsBeforeRun()).run('Next', message_history=client)
+    repaired = repair_messages(first.all_messages())
+    assert [(record.loaded, message.metadata) for message in repaired for record in _records([message])] == [
+        (['refunds'], {'__pydantic_ai__': {'unstated_loads': True}}),
+        (['ops'], None),
+    ]
+
+    assert await _loaded_two_runs_later(repaired) == {'ops', 'refunds'}
 
 
 @dataclass
