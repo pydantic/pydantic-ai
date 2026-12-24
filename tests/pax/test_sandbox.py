@@ -2819,7 +2819,7 @@ class TestKubernetes:
         monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
-        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', lambda name: None)
+        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', not_installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
             'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
@@ -2853,7 +2853,7 @@ class TestKubernetes:
     ) -> None:
         """Windows would start it instead of the `kubectl` on `PATH`, and the SDK takes no path to `kubectl`."""
         monkeypatch.setattr(kubernetes_provider, 'absolute_program', installed)
-        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', lambda name: None)
+        monkeypatch.setattr(kubernetes_provider, 'shadowing_program', not_installed)
         monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform=platform))
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         monkeypatch.chdir(tmp_path)
