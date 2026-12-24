@@ -862,17 +862,6 @@ class TestPublicAgentPath:
         }
 
 
-async def test_write_memory_overlapping_old_text() -> None:
-    capability = Memory[None]()
-    toolset = MemoryToolset(capability)
-    await toolset.write_memory(_ctx('seed'), 'aaa')
-    before = await capability.store.read('main/MEMORY.md', max_chars=1_000)
-
-    with pytest.raises(ModelRetry, match='appears 2 times'):
-        await toolset.write_memory(_ctx('overlap'), 'bbb', old_text='aa')
-    assert await capability.store.read('main/MEMORY.md', max_chars=1_000) == before
-
-
 class TestWriteMemory:
     async def test_append_edit_and_content_free_results(self) -> None:
         capability = Memory[None]()
@@ -1003,6 +992,7 @@ class TestWriteMemory:
             pytest.param('a \na \na\n', 'a\na\n', 'appears 2 times', id='overlapping-trailing-whitespace'),
             pytest.param('- a\r\n- b\r\n- a\r\n- b\r\n', '- a\n- b', 'appears 2 times', id='ambiguous-crlf-normalized'),
             pytest.param('- 5\r\n- 5\r\n- 5\r\n', '- 5\n- 5', 'appears 2 times', id='overlapping-crlf-normalized'),
+            pytest.param('aaa\n', 'aa', 'appears 2 times', id='overlapping-exact'),
             pytest.param('- likes pip\n', '', 'was not found', id='empty-old-text'),
             pytest.param('- likes pip\n', '   \n', 'was not found', id='whitespace-only-old-text'),
             pytest.param('Intro.\n\n## Prefs\n', 'Intro. ## Prefs', 'was not found', id='does-not-match-across-lines'),
