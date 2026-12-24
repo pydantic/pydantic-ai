@@ -277,9 +277,11 @@ class RepoHistorySource:
         except LookupError:
             self._forget_load(entry.id, load)
             return []
-        except Exception:
-            # A failed load, such as one that found the database locked, is tried again by the next scan.
-            self._forget_load(entry.id, load)
+        except BaseException:
+            # A failed load, such as one that found the database locked, is tried again by the next scan. A cancelled
+            # read leaves a load that hasn't finished for the next scan to wait for.
+            if load[1].done():
+                self._forget_load(entry.id, load)
             raise
         self._forget_load(entry.id, load)
         if cacheable and _fits(self._saved_cache, messages):
@@ -391,7 +393,9 @@ def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[M
         try:
             saved = anyio.run(sessions.saved, conversation_id)
             loaded.set_result(without_compaction_artifacts(saved.messages))
-        except Exception as exc:  # noqa: BLE001 -- handed to whoever waits for the load.
+        except BaseException as exc:  # noqa: BLE001
+            # Any exception, `KeyboardInterrupt` included, is handed to whoever waits for the load, who'd otherwise
+            # wait forever. It isn't raised again: the thread would only print it, over the TUI.
             loaded.set_exception(exc)
 
     threading.Thread(target=load, name='pax-recall-load', daemon=True).start()

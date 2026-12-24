@@ -1053,12 +1053,22 @@ async def test_a_load_left_running_for_a_session_no_longer_listed_is_forgotten(
     assert slow.source._saved_loads == {}  # pyright: ignore[reportPrivateUsage]
 
 
+class _LoadInterrupted(BaseException):
+    """A `BaseException` raised in the thread loading a saved session, as `KeyboardInterrupt` can be."""
+
+
+@pytest.mark.parametrize(
+    'error',
+    [sqlite3.OperationalError('database is locked'), _LoadInterrupted('database is locked')],
+    ids=['exception', 'base-exception'],
+)
 async def test_a_saved_session_whose_load_failed_is_loaded_again_by_the_next_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
 ) -> None:
     """A load that failed, such as on a database another Pax had locked, isn't kept: the next read tries again.
 
-    Not a VCR test: loading a saved session makes no model request.
+    A `BaseException` reaches the reader too, rather than leaving it waiting for a load that never finishes. Not a VCR
+    test: loading a saved session makes no model request.
     """
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     catalog = _StoreCatalog(store)
@@ -1079,11 +1089,11 @@ async def test_a_saved_session_whose_load_failed_is_loaded_again_by_the_next_rea
     async def locked_once(conversation_id: str) -> SavedConversation:
         loads.append(conversation_id)
         if len(loads) == 1:
-            raise sqlite3.OperationalError('database is locked')
+            raise error
         return await store.get(conversation_id=conversation_id)
 
     monkeypatch.setattr(catalog, 'saved', locked_once)
-    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+    with pytest.raises(type(error), match='database is locked'):
         await source.run_history(run_id='session:conv-locked')
     assert 'locked-session-detail' in str(await source.run_history(run_id='session:conv-locked'))
     assert loads == ['conv-locked', 'conv-locked']
