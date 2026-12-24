@@ -104,6 +104,7 @@ from .conftest import capture_bedrock_request_bodies, stream_bedrock_converse_mo
 with try_import() as imports_successful:
     from botocore.awsrequest import AWSPreparedRequest, AWSResponse, HTTPHeaders
     from botocore.client import BaseClient
+    from botocore.config import Config
     from botocore.credentials import RefreshableCredentials
     from botocore.eventstream import ParserError as EventStreamParserError
     from botocore.exceptions import (
@@ -159,7 +160,7 @@ class _StubBedrockClient:
 
     def __init__(self, error: ClientError | BotoCoreError):
         self._error = error
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config())
 
     def converse(self, **_: Any) -> None:
         raise self._error
@@ -531,7 +532,9 @@ class _RecordingBedrockClient:
         events: HierarchicalEmitter | None = None,
         initial_headers: dict[str, str] | None = None,
     ) -> None:
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=events or HierarchicalEmitter())
+        self.meta = SimpleNamespace(
+            endpoint_url='https://bedrock.stub', events=events or HierarchicalEmitter(), config=Config()
+        )
         self.initial_headers = initial_headers or {}
         self.calls: list[tuple[str, dict[str, str]]] = []
 
@@ -10190,7 +10193,7 @@ class _CountTokensCapturingClient:
 
     def __init__(self):
         self.calls: list[dict[str, Any]] = []
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config())
 
     def count_tokens(self, **kwargs: Any) -> dict[str, int]:
         self.calls.append(kwargs)

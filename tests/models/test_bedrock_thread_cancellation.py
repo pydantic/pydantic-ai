@@ -12,10 +12,12 @@ botocore's own retry loop decides what to send after the request was given up on
 from __future__ import annotations
 
 import asyncio
+import io
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -88,7 +90,7 @@ class _BlockingBedrockClient:
     """A Bedrock client whose call, or its stream's first read, blocks until released."""
 
     def __init__(self, blocks: Blocks) -> None:
-        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter(), config=Config())
         self.blocks = blocks
         self.on_blocked: Callable[[], None] | None = None
         """Called on the event loop once the call or read is blocked, to cancel the request from there."""
@@ -430,3 +432,244 @@ async def test_embedding_response_after_abandonment_is_closed(allow_model_reques
         assert scope.cancelled_caught
     assert await anyio.to_thread.run_sync(endpoint.success.closed.wait, READINESS_WAIT_TIMEOUT)
     assert endpoint.attempts == 1
+
+
+class _MeetingBedrockClient:
+    """A Bedrock client whose calls, and first stream reads, only return once `parties` of them are blocked at once."""
+
+    def __init__(self, max_pool_connections: int, parties: int) -> None:
+        self.meta = SimpleNamespace(
+            endpoint_url='https://bedrock.stub',
+            events=HierarchicalEmitter(),
+            config=Config(max_pool_connections=max_pool_connections),
+        )
+        self.call = threading.Barrier(parties, timeout=RELEASE_TIMEOUT)
+        self.read = threading.Barrier(parties, timeout=RELEASE_TIMEOUT)
+
+    def converse(self, **_: Any) -> dict[str, Any]:
+        self.call.wait()
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'ResponseMetadata': {},
+        }
+
+    def converse_stream(self, **_: Any) -> dict[str, Any]:
+        self.call.wait()
+        return {'stream': _MeetingEventStream(self.read), 'ResponseMetadata': {}}
+
+    def invoke_model(self, **_: Any) -> dict[str, Any]:
+        self.call.wait()
+        return {'body': io.BytesIO(b'{"embedding": [0.1, 0.2]}'), 'ResponseMetadata': {}}
+
+
+@dataclass
+class _MeetingEventStream:
+    barrier: threading.Barrier
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        self.barrier.wait()
+        yield {'messageStart': {'role': 'assistant'}}
+        yield {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'hi'}}}
+        yield {'messageStop': {'stopReason': 'end_turn'}}
+
+    def close(self) -> None:
+        pass
+
+
+class _GatedBedrockClient:
+    """A Bedrock client whose `converse` calls block until released, recording how many were blocked at once."""
+
+    def __init__(self, max_pool_connections: int, reached_target: int) -> None:
+        self.meta = SimpleNamespace(
+            endpoint_url='https://bedrock.stub',
+            events=HierarchicalEmitter(),
+            config=Config(max_pool_connections=max_pool_connections),
+        )
+        self.release = threading.Event()
+        self.reached_target = reached_target
+        self.on_reached: Callable[[], None] | None = None
+        """Called on the event loop once `reached_target` calls are blocked at once."""
+        self._lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+
+    def converse(self, **_: Any) -> dict[str, Any]:
+        reached = False
+        with self._lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            reached = self.active >= self.reached_target
+        if reached and self.on_reached is not None:
+            anyio.from_thread.run_sync(self.on_reached)
+        self.release.wait(READINESS_WAIT_TIMEOUT)
+        with self._lock:
+            self.active -= 1
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'hi'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 1, 'outputTokens': 1, 'totalTokens': 2},
+            'ResponseMetadata': {},
+        }
+
+
+@contextmanager
+def _default_thread_tokens(tokens: int) -> Generator[None]:
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    total_tokens = limiter.total_tokens
+    limiter.total_tokens = tokens
+    try:
+        yield
+    finally:
+        limiter.total_tokens = total_tokens
+
+
+@pytest.mark.parametrize(
+    ('default_threads', 'max_pool_connections', 'expected'),
+    [
+        pytest.param(40, 10, None, id='pool-below-default'),
+        pytest.param(40, 40, None, id='pool-equal-to-default'),
+        pytest.param(40, 41, 41, id='pool-just-above-default'),
+        pytest.param(40, 100, 100, id='pool-above-default'),
+        pytest.param(100, 100, None, id='default-raised-to-pool'),
+        pytest.param(150, 100, None, id='default-raised-past-pool'),
+        pytest.param(41, 100, 100, id='default-raised-still-below-pool'),
+        pytest.param(39, 100, None, id='default-lowered-just-below-40'),
+        pytest.param(10, 100, None, id='default-lowered-below-40'),
+        pytest.param(1, 2, None, id='default-lowered-to-one'),
+    ],
+)
+async def test_thread_limiter_size(default_threads: int, max_pool_connections: int, expected: int | None):
+    """A dedicated limiter of the pool size exists only when the default limiter is at least 40 and below the pool."""
+    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
+
+    client = cast(Any, _MeetingBedrockClient(max_pool_connections, parties=1))
+    with _default_thread_tokens(default_threads):
+        limiter = _thread_limiter(client)
+    assert limiter is None if expected is None else limiter is not None and limiter.total_tokens == expected
+
+
+def test_thread_limiter_is_per_client_and_cached():
+    """The same client on one event loop keeps one limiter; a different client gets its own."""
+    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
+
+    first = cast(Any, _MeetingBedrockClient(100, parties=1))
+    second = cast(Any, _MeetingBedrockClient(100, parties=1))
+
+    async def main() -> None:
+        limiter = _thread_limiter(first)
+        assert limiter is not None
+        assert _thread_limiter(first) is limiter
+        assert _thread_limiter(second) is not limiter
+
+    asyncio.run(main())
+
+
+def test_thread_limiter_is_per_event_loop():
+    """Each event loop gets its own limiter for the same client."""
+    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
+
+    client = cast(Any, _MeetingBedrockClient(100, parties=1))
+    limiters: list[object] = []
+
+    async def main() -> None:
+        limiters.append(_thread_limiter(client))
+
+    asyncio.run(main())
+    asyncio.run(main())
+    assert limiters[0] is not None and limiters[1] is not None and limiters[0] is not limiters[1]
+
+
+async def test_thread_limiter_created_after_default_is_raised():
+    """The default limiter's size is read on every call: raising it to 40 or more creates the client's limiter,
+    and lowering it below 40 again puts the client back on the shared limiter.
+    """
+    from pydantic_ai.models.bedrock import _thread_limiter  # pyright: ignore[reportPrivateUsage]
+
+    client = cast(Any, _MeetingBedrockClient(100, parties=1))
+    with _default_thread_tokens(10):
+        assert _thread_limiter(client) is None
+    with _default_thread_tokens(40):
+        limiter = _thread_limiter(client)
+        assert limiter is not None and limiter.total_tokens == 100
+    with _default_thread_tokens(10):
+        assert _thread_limiter(client) is None
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_concurrent_requests_use_pool_sized_limiter(allow_model_requests: None, stream: bool):
+    """41 requests are blocked at once when the client's pool is 41 and the default limiter is 40."""
+    parties = 41
+    client = _MeetingBedrockClient(max_pool_connections=parties, parties=parties)
+    model = BedrockConverseModel(
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
+    )
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
+    texts: list[str | None] = []
+
+    async def request() -> None:
+        if stream:
+            async with model_request_stream(model, messages) as response:
+                async for _ in response:
+                    pass
+            texts.append(response.get().text)
+        else:
+            texts.append((await model_request(model, messages)).text)
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(parties):
+            tg.start_soon(request)
+    assert texts == ['hi'] * parties
+
+
+async def test_concurrent_embeddings_use_pool_sized_limiter(allow_model_requests: None):
+    """41 embedding calls are blocked at once when the client's pool is 41 and the default limiter is 40."""
+    parties = 41
+    client = _MeetingBedrockClient(max_pool_connections=parties, parties=parties)
+    model = BedrockEmbeddingModel(
+        'amazon.titan-embed-text-v2:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
+    )
+    embeddings: list[list[float]] = []
+
+    async def embed() -> None:
+        assert (await model.embed('hi', input_type='query')).embeddings == [[0.1, 0.2]]
+        embeddings.append([0.1, 0.2])
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(parties):
+            tg.start_soon(embed)
+    assert len(embeddings) == parties
+
+
+@pytest.mark.parametrize(
+    ('default_threads', 'max_pool_connections', 'parties', 'expected_max_active'),
+    [
+        pytest.param(1, 100, 2, 1, id='default-lowered-below-40-large-pool'),
+        pytest.param(2, 1, 3, 2, id='default-raised-past-pool'),
+        pytest.param(2, 10, 3, 2, id='pool-at-or-below-40'),
+    ],
+)
+async def test_concurrent_requests_stay_on_default_limiter(
+    allow_model_requests: None, default_threads: int, max_pool_connections: int, parties: int, expected_max_active: int
+):
+    """Requests never block at once beyond the shared default limiter in these configurations."""
+    client = _GatedBedrockClient(max_pool_connections, reached_target=expected_max_active)
+    model = BedrockConverseModel(
+        'us.amazon.nova-micro-v1:0', provider=BedrockProvider(bedrock_client=cast(Any, client))
+    )
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hi')]
+
+    async def request() -> None:
+        await model_request(model, messages)
+
+    reached = anyio.Event()
+    client.on_reached = reached.set
+    with _default_thread_tokens(default_threads):
+        async with anyio.create_task_group() as tg:
+            for _ in range(parties):
+                tg.start_soon(request)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await reached.wait()
+            client.release.set()
+    assert client.max_active == expected_max_active
