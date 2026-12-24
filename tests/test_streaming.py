@@ -6048,7 +6048,7 @@ async def test_deferred_tool_requests_and_results_events():
     assert len(results_event.results.approvals) == 1
 
 
-async def _crash_during_deferred_wait() -> tuple[Agent, list[str], list[ModelMessage]]:
+async def _crash_during_deferred_wait() -> tuple[Agent[None, str], list[str], list[ModelMessage]]:
     """Crash while a handler waits, and return the agent, the calls it ran and the history saved at the wait."""
     ran: list[str] = []
 
@@ -6065,7 +6065,7 @@ async def _crash_during_deferred_wait() -> tuple[Agent, list[str], list[ModelMes
     async def crash(ctx: RunContext, requests: DeferredToolRequests) -> DeferredToolResults:
         raise RuntimeError('crashed while waiting')
 
-    agent = Agent(FunctionModel(respond))
+    agent = Agent(FunctionModel(respond), deps_type=type(None))
 
     @agent.tool_plain
     def send_email(to: str) -> ToolReturn[str]:
