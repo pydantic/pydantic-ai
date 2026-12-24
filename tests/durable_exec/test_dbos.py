@@ -4911,6 +4911,59 @@ async def test_dbos_dynamic_tool_model_retry_crosses_step_without_engine_retries
     assert calls == 2
 
 
+@pytest.mark.parametrize('retries', [False, True], ids=['no retries', 'retries used up'])
+async def test_dbos_dynamic_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
+    dbos: DBOS, retries: bool
+) -> None:
+    """A step that raised after its tool enqueued delivers the message, as a run without DBOS does (#19681).
+
+    With retries, DBOS raises its own `DBOSMaxStepRetriesExceeded` once they're used up: only the last attempt's
+    message is delivered, as the earlier attempts' are dropped with them.
+    Not a VCR test: it reads the history a `TestModel` run records.
+    """
+    attempts = 0
+
+    async def look_up(ctx: RunContext[None]) -> str:
+        nonlocal attempts
+        attempts += 1
+        ctx.enqueue(f'Attempt {attempts} found the service down.')
+        raise RuntimeError('lookup failed')
+
+    async def recover(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        return f'Recovered from {type(error).__name__}.'
+
+    step_config = StepConfig(retries_allowed=True, max_attempts=2, interval_seconds=0.01) if retries else StepConfig()
+    agent = Agent(
+        TestModel(call_tools='all'),
+        name=f'enqueue_then_raise_dynamic_{"retries" if retries else "once"}',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([look_up]), id='enqueue_then_raise_dynamic')],
+        capabilities=[Hooks[None](tool_execute_error=recover), DBOSDurability(mcp_step_config=step_config)],
+    )
+
+    @DBOS.workflow()
+    async def run_workflow() -> list[str]:
+        result = await agent.run('Look it up')
+        return [
+            str(part.content)
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, UserPromptPart | ToolReturnPart)
+        ]
+
+    contents = await run_workflow()
+    assert attempts == (2 if retries else 1)
+    error_name = 'DBOSMaxStepRetriesExceeded' if retries else 'RuntimeError'
+    assert contents == ['Look it up', f'Recovered from {error_name}.', f'Attempt {attempts} found the service down.']
+
+
 @pytest.mark.parametrize(
     ('rebuilt', 'difference'),
     [

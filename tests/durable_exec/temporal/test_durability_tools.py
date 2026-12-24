@@ -55,6 +55,7 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
+    Hooks,
     Instrumentation,
     ModelFallback,
     NativeTool,
@@ -65,6 +66,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
     CapabilityOrdering,
+    ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import (
     ModelHTTPError,
@@ -3182,4 +3184,119 @@ async def test_durable_false_set_by_prepare_tools_runs_the_tool_in_the_workflow(
     replay = await Replayer(workflows=[PreparedPlacementWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(
         history
     )
+    assert replay.replay_failure is None
+
+
+enqueue_then_raise_toolset = FunctionToolset[None](id='enqueue_then_raise_tools')
+
+
+@enqueue_then_raise_toolset.tool
+async def look_up_status(ctx: RunContext[None], kind: str) -> str:
+    ctx.enqueue('The status service is flaky today.')
+    if kind == 'application':
+        raise ApplicationError('The status service is down.', 'from the tool', type='StatusDown')
+    raise ValueError('The status lookup failed.')
+
+
+_enqueue_then_raise_errors: list[tuple[str | None, tuple[Any, ...]]] = []
+
+
+async def _recover_status_lookup(
+    ctx: RunContext[None],
+    *,
+    call: ToolCallPart,
+    tool_def: ToolDefinition,
+    args: ValidatedToolArgs,
+    error: Exception,
+) -> str:
+    cause = error.cause if isinstance(error, ActivityError) else None
+    if isinstance(cause, ApplicationError):
+        _enqueue_then_raise_errors.append((cause.type, cause.details[:-1]))
+    return 'Recovered.'
+
+
+def _look_up_status_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        [prompt] = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
+        return ModelResponse(parts=[ToolCallPart('look_up_status', {'kind': prompt})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+enqueue_then_raise_agent = Agent(
+    FunctionModel(_look_up_status_once),
+    name='durability_enqueue_then_raise',
+    deps_type=type(None),
+    toolsets=[enqueue_then_raise_toolset],
+    capabilities=[
+        Hooks[None](tool_execute_error=_recover_status_lookup),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+def _prompts_and_returns(messages: list[ModelMessage]) -> list[str]:
+    return [
+        str(part.content)
+        for message in messages
+        for part in message.parts
+        if isinstance(part, UserPromptPart | ToolReturnPart)
+    ]
+
+
+@workflow.defn
+class EnqueueThenRaiseWorkflow:
+    @workflow.run
+    async def run(self, kind: str) -> list[str]:
+        return _prompts_and_returns((await enqueue_then_raise_agent.run(kind)).all_messages())
+
+
+@pytest.mark.parametrize('kind', ['value', 'application'])
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_durability_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
+    client: Client, monkeypatch: pytest.MonkeyPatch, kind: str, patched: bool
+) -> None:
+    """A tool activity that raised after it enqueued delivers the message, as a run outside Temporal does (#19681).
+
+    The message crosses as one more detail of the activity's failure, after any the tool's own `ApplicationError`
+    has, so the hook sees the failure the tool raised. A history recorded before the patch didn't deliver it, so its
+    replay doesn't either: faking `workflow.patched` off for this patch stands in for that code. Unsandboxed, so the
+    fake reaches workflow code. Not a VCR test: the model is a `FunctionModel`.
+    """
+    in_process = _prompts_and_returns((await enqueue_then_raise_agent.run(kind)).all_messages())
+    assert in_process == [kind, 'Recovered.', 'The status service is flaky today.']
+
+    if not patched:
+        real_patched = workflow.patched
+
+        def before_the_patch(patch_id: str) -> bool:
+            return patch_id != 'pydantic_ai:failed_unit_side_effects' and real_patched(patch_id)
+
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    _enqueue_then_raise_errors.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[EnqueueThenRaiseWorkflow],
+        plugins=[AgentPlugin(enqueue_then_raise_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            EnqueueThenRaiseWorkflow.run,
+            args=[kind],
+            id=f'{EnqueueThenRaiseWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+        contents = await handle.result()
+    monkeypatch.undo()
+
+    assert contents == (in_process if patched else [kind, 'Recovered.'])
+    # The failure keeps the tool's class name, or its own `ApplicationError`'s type and details.
+    assert _enqueue_then_raise_errors == (
+        [('StatusDown', ('from the tool',))] if kind == 'application' else [('ValueError', ())]
+    )
+    replay = await Replayer(
+        workflows=[EnqueueThenRaiseWorkflow],
+        plugins=[AgentPlugin(enqueue_then_raise_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(await handle.fetch_history())
     assert replay.replay_failure is None

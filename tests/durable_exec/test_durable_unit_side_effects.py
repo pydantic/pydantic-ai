@@ -19,7 +19,7 @@ import pytest
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
 from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Hooks, durable_operation
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
@@ -343,6 +343,141 @@ async def test_tool_that_enqueues_then_asks_for_a_retry_delivers_its_message_on_
     ]
     assert _shape(first.all_messages()) == _shape(plain.all_messages())
     assert _shape(replayed.all_messages()) == _shape(plain.all_messages())
+
+
+async def _recovered(
+    ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs, error: Exception
+) -> str:
+    return f'Recovered from {type(error).__name__}.'
+
+
+async def test_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers():
+    """A tool that raises after it enqueued and emitted leaves both, as in a plain run, when a hook recovers the error.
+
+    The engine records no result for a unit whose body raised, so the error carries them to the container (#19681).
+    The body ran in the run's process, so its event was delivered live, and isn't emitted again.
+    Not a VCR test: it compares the history a `FunctionModel` run records with and without the journaling engine.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('look_up', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('looked up')])
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        agent = Agent(
+            FunctionModel(model),
+            name='enqueue_then_raise',
+            deps_type=type(None),
+            capabilities=[Hooks[None](tool_execute_error=_recovered), *durability],
+        )
+
+        @agent.tool
+        async def look_up(ctx: RunContext[None]) -> str:
+            tool_runs.append('look_up')
+            await ctx.emit(SyncProgress(done=1, total=1))
+            ctx.enqueue('The lookup service is flaky today.')
+            raise RuntimeError('lookup failed')
+
+        return agent
+
+    plain_messages, _ = await _run(build())
+    first_messages, first_events = await _run(build(JournalDurability(journal)))
+
+    assert _shape(plain_messages) == [
+        [('user-prompt', 'Sync the repo')],
+        [('tool-call', None)],
+        [('tool-return', 'Recovered from RuntimeError.'), ('user-prompt', 'The lookup service is flaky today.')],
+        [('text', 'looked up')],
+    ]
+    assert _shape(first_messages) == _shape(plain_messages)
+    assert _event_shape(first_events).count((1, 1, 'call-1')) == 1
+    # Nothing was recorded for the failed unit, so a replay runs the tool again, and delivers the same.
+    assert not [name for name, _ in journal if 'call_tool' in name]
+    replay_messages, _ = await _run(build(JournalDurability(journal)))
+    assert tool_runs == ['look_up', 'look_up', 'look_up']
+    assert _shape(replay_messages) == _shape(plain_messages)
+
+
+class _StatusCheck(AbstractCapability[Any]):
+    """Checks a status from its durable operation, which raises after enqueueing; `before_run` recovers."""
+
+    id = 'status_check'
+
+    @durable_operation('check_status')
+    async def check_status(self, ctx: RunContext[Any]) -> None:
+        ctx.enqueue('The status page is unreachable.')
+        raise RuntimeError('status check failed')
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        try:
+            await self.check_status(ctx)
+        except RuntimeError:
+            pass
+
+
+async def test_durable_operation_that_enqueues_then_raises_delivers_its_message_when_the_caller_recovers():
+    """A durable operation's error carries what it enqueued too, so a hook that catches it leaves its message (#19681).
+
+    Not a VCR test: it compares the history a `FunctionModel` run records with and without the journaling engine.
+    """
+    journal: dict[tuple[str, int], object] = {}
+
+    def build(*durability: JournalDurability) -> Agent[None, str]:
+        return Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            name='status',
+            capabilities=[_StatusCheck(), *durability],
+        )
+
+    plain = await build().run('Check it')
+    durable = await build(JournalDurability(journal)).run('Check it')
+
+    prompts = [part[1] for message in _shape(plain.all_messages()) for part in message if part[0] == 'user-prompt']
+    assert prompts == ['Check it', 'The status page is unreachable.']
+    assert _shape(durable.all_messages()) == _shape(plain.all_messages())
+
+
+async def test_tool_that_raises_without_enqueueing_carries_nothing_on_its_error():
+    """Only a body that enqueued or emitted marks its error, so an error from any other unit reaches the run as is.
+
+    Not a VCR test: it reads the error a `FunctionModel` run's hook receives.
+    """
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fail', {}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    seen: list[Exception] = []
+
+    async def record(
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        error: Exception,
+    ) -> str:
+        seen.append(error)
+        return 'recovered'
+
+    agent = Agent(
+        FunctionModel(model),
+        name='raise_only',
+        deps_type=type(None),
+        capabilities=[Hooks[None](tool_execute_error=record), JournalDurability({})],
+    )
+
+    @agent.tool_plain
+    async def fail() -> str:
+        raise RuntimeError('failed')
+
+    await agent.run('Go')
+    [error] = seen
+    assert error.__dict__ == {}
 
 
 class _HouseStyleNote(AbstractCapability[Any]):
