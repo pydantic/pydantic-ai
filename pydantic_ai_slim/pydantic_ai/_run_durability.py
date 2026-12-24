@@ -128,13 +128,14 @@ class RunDurability:
     async def replay_patched(self, patch_id: str, /) -> bool:
         """Whether this run takes the code path that the change identified by `patch_id` introduced.
 
-        For a change to what a durable run records, such as a durable unit added or removed. `False` only when the
-        engine replays a run it recorded before the change, which must keep its old path so its replay finds its
-        recorded results. Outside a durable workflow or flow, inside a durable unit, and on engines that can't tell
-        such a run apart, it's `True`.
+        For a change to what a durable run records, such as a durable unit added or removed. `False` when the engine
+        replays a run it recorded before the change, which must keep its old path so its replay finds its recorded
+        results. Outside a durable workflow or flow, inside a durable unit, and on engines that can't tell such a run
+        apart, it's `True`.
 
         An engine may record its answer, so the first call for a `patch_id` must come at the same point of the run
-        every time, and not race other durable units. Declare a patch that `for_run` asks about in
+        every time, and not race other durable units. Make it before the run can first suspend: pgtask answers `False`
+        to a patch first asked after a wait, even in a new run. Declare a patch that `for_run` asks about in
         [`DurableTraits.replay_patches`][pydantic_ai.capabilities.DurableTraits.replay_patches]. Once released, never
         reuse a `patch_id` for another change.
         """

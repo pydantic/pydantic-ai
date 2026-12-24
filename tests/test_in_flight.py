@@ -23,7 +23,6 @@ from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, EndStrategy, ModelRetry, RunCancelled, RunContext, ToolOutput
 from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, WrapperCapability, WrapRunHandler
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import ApprovalRequired, UserError
@@ -51,7 +50,7 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.run import AgentRunResult
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunDurability
 from pydantic_ai.usage import RunUsage
 
 from ._timeouts import READINESS_WAIT_TIMEOUT

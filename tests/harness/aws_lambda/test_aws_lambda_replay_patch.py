@@ -17,10 +17,10 @@ from aws_durable_execution_sdk_python.lambda_service import Operation as SDKOper
 from aws_durable_execution_sdk_python.state import CheckpointedResult
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai._run_durability import RunDurability
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
 from pydantic_ai.messages import AgentStreamEvent, ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
