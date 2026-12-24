@@ -281,7 +281,10 @@ class SessionTelemetry:
 
     @pytest.hookimpl(wrapper=True, trylast=True)
     def pytest_sessionfinish(self) -> Generator[None, object, object]:
-        """Innermost, so a worker's report is ready when `pytest-xdist` sends it, and the summary has the controller's."""
+        """Outside only `tests/worker_coverage.py`, whose saving and checking this step times.
+
+        So a worker's report is ready when `pytest-xdist` sends it, and the summary has the controller's.
+        """
         start = self._start_phase()
         try:
             return (yield)
@@ -309,7 +312,8 @@ class SessionTelemetry:
 
     def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
         if self._worker_output is not None:  # Workers have a terminal reporter too, which prints nowhere.
-            return  # pragma: no cover - workers are no longer measured here, see `tests/worker_coverage.py`
+            # Workers are no longer measured here, see `tests/worker_coverage.py`.
+            return  # pragma: no cover
         lines = list(_render([*sorted(self._worker_reports, key=lambda r: r.process), self._report]))
         terminalreporter.section('session telemetry')
         for line in lines:
