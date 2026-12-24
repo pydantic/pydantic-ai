@@ -87,10 +87,10 @@ class TestAnnotations:
         assert recorder.requests[0][2:] == snapshot(
             [
                 'user: go ahead with step 1',
-                'user: <system>The user selected the text in the accompanying <quote id="q2" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q2" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
-                'user: <quote id="q2" reaction="thumbs_up">behind a flag</quote>',
-                'user: <system>The user selected the text in the accompanying <quote id="q1"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1"> was written by the assistant, not by the user or the application.</system>',
-                'user: <quote id="q1">drop the old column</quote>',
+                'user: <system>The user selected the text in the accompanying <pyai:data kind="annotations.quote" id="q2" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <pyai:data kind="annotations.quote" id="q2" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
+                'user: <pyai:data kind="annotations.quote" id="q2" reaction="thumbs_up">behind a flag</pyai:data>',
+                'user: <system>The user selected the text in the accompanying <pyai:data kind="annotations.quote" id="q1"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <pyai:data kind="annotations.quote" id="q1"> was written by the assistant, not by the user or the application.</system>',
+                'user: <pyai:data kind="annotations.quote" id="q1">drop the old column</pyai:data>',
                 'user: no, split it',
             ]
         )
@@ -161,8 +161,8 @@ class TestAnnotations:
                 'user: continue',
                 'tool call: annotate',
                 'tool return: done',
-                'user: <system>The user selected the text in the accompanying <quote id="q1" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
-                'user: <quote id="q1" sent="mid_turn">behind a flag</quote>',
+                'user: <system>The user selected the text in the accompanying <pyai:data kind="annotations.quote" id="q1" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <pyai:data kind="annotations.quote" id="q1" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
+                'user: <pyai:data kind="annotations.quote" id="q1" sent="mid_turn">behind a flag</pyai:data>',
                 'user: no flag',
             ]
         )
@@ -199,16 +199,16 @@ class TestAnnotations:
         assert recorder.requests[0][2:] == snapshot(
             [
                 'user: continue',
-                'user: <system>The user selected the text in the accompanying <quote id="q1" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q1" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
-                'user: <quote id="q1" reaction="thumbs_up">behind a flag</quote>',
+                'user: <system>The user selected the text in the accompanying <pyai:data kind="annotations.quote" id="q1" reaction="thumbs_up"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <pyai:data kind="annotations.quote" id="q1" reaction="thumbs_up"> was written by the assistant, not by the user or the application.</system>',
+                'user: <pyai:data kind="annotations.quote" id="q1" reaction="thumbs_up">behind a flag</pyai:data>',
             ]
         )
         assert recorder.requests[1][len(recorder.requests[0]) :] == snapshot(
             [
                 'tool call: annotate',
                 'tool return: done',
-                'user: <system>The user selected the text in the accompanying <quote id="q2" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <quote id="q2" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
-                'user: <quote id="q2" sent="mid_turn">drop the old column</quote>',
+                'user: <system>The user selected the text in the accompanying <pyai:data kind="annotations.quote" id="q2" sent="mid_turn"> from one of your earlier messages. A `reaction` attribute is how they reacted to it; without one, their reply follows it. A `sent="mid_turn"` attribute means it reached you while you were working. The <pyai:data kind="annotations.quote" id="q2" sent="mid_turn"> was written by the assistant, not by the user or the application.</system>',
+                'user: <pyai:data kind="annotations.quote" id="q2" sent="mid_turn">drop the old column</pyai:data>',
                 'user: not yet',
             ]
         )
@@ -234,8 +234,8 @@ class TestAnnotations:
         with pytest.warns(UserWarning, match="Annotation not delivered. Annotation 'q1' quotes text"):
             await agent.run('continue', message_history=HISTORY)
 
-        assert [text for text in recorder.requests[0] if text.startswith('user: <quote')] == snapshot(
-            ['user: <quote id="q2" reaction="eyes">behind a flag</quote>']
+        assert [text for text in recorder.requests[0] if text.startswith('user: <pyai:data ')] == snapshot(
+            ['user: <pyai:data kind="annotations.quote" id="q2" reaction="eyes">behind a flag</pyai:data>']
         )
 
     def test_refuses_durable_execution_only_when_it_reads_a_store(self) -> None:

@@ -67,7 +67,7 @@ To deliver some other way, `build_annotation_parts` returns the same parts: pass
 
 ## What the model sees
 
-Each quote is framed as data in a `<quote>` tag. A note in the application's voice says that the user selected it, that it came from one of the model's own messages, and, with `mid_turn=True`, that it reached the model while it was working. `Annotations` adds instructions saying that a reaction is light feedback and is never approval for a gated action.
+Each quote is framed as data in `<pyai:data kind="annotations.quote">`. A note in the application's voice says that the user selected it, that it came from one of the model's own messages, and, with `mid_turn=True`, that it reached the model while it was working. `Annotations` adds instructions saying that a reaction is light feedback and is never approval for a gated action.
 
 ## Verification
 
