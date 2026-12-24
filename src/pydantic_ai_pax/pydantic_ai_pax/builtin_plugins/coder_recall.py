@@ -382,7 +382,8 @@ def _start_load(sessions: SessionCatalog, conversation_id: str) -> Future[list[M
 
     The thread runs `sessions.saved` on an event loop of its own (#20065), so `saved` must not depend on the caller's
     event loop. Pax's own catalog doesn't: its store and media store open a connection for each read, in the thread
-    that reads.
+    that reads. The thread starts from an empty context, not the caller's, whose running-loop marker would stop
+    `anyio.run`: a span the load records is a root span, not nested under the search's.
     """
     loaded: Future[list[ModelMessage]] = Future()
 
