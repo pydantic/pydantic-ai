@@ -4923,17 +4923,20 @@ class _CustomSerializer(Serializer):
 
 
 @pytest.mark.parametrize(
-    ('retries', 'serializer'),
+    ('where', 'retries', 'serializer'),
     [
-        pytest.param(False, 'default', id='no retries'),
-        pytest.param(True, 'default', id='retries used up'),
-        pytest.param(False, 'custom', id='custom serializer'),
+        pytest.param('step', False, 'default', id='no retries'),
+        pytest.param('step', True, 'default', id='retries used up'),
+        pytest.param('step', False, 'custom', id='custom serializer'),
+        pytest.param('child_workflow', False, 'default', id='child workflow'),
     ],
 )
-async def test_dbos_dynamic_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, retries: bool, serializer: str
+async def test_dbos_tool_that_enqueues_then_raises_delivers_its_message_when_the_run_recovers(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, where: str, retries: bool, serializer: str
 ) -> None:
-    """A step that raised after its tool enqueued delivers the message, as a run without DBOS does (#19681).
+    """A step or child workflow that raised after its tool enqueued delivers the message, as a run without DBOS does.
+
+    Fixes #19681. A `DynamicToolset` tool runs in a step, and a tool with `child_workflow` metadata in a child workflow.
 
     With retries, DBOS raises its own `DBOSMaxStepRetriesExceeded` once they're used up: only the last attempt's
     message is delivered, as the earlier attempts' are dropped with them. DBOS's default serializer records the
@@ -4965,17 +4968,25 @@ async def test_dbos_dynamic_tool_that_enqueues_then_raises_delivers_its_message_
         return f'Recovered from {type(error).__name__}.'
 
     step_config = StepConfig(retries_allowed=True, max_attempts=2, interval_seconds=0.01) if retries else StepConfig()
+    toolset: AbstractToolset[None] = DynamicToolset(
+        lambda ctx: FunctionToolset([look_up]), id='enqueue_then_raise_dynamic'
+    )
+    if where == 'child_workflow':
+        toolset = FunctionToolset(
+            [Tool(look_up, metadata={'dbos': {'child_workflow': {}}})], id='enqueue_then_raise_child_workflow'
+        )
+    label = f'{where}_{"retries" if retries else "once"}_{serializer}'
     agent = Agent(
         TestModel(call_tools='all'),
-        name=f'enqueue_then_raise_dynamic_{"retries" if retries else "once"}_{serializer}',
+        name=f'enqueue_then_raise_{label}',
         deps_type=type(None),
-        toolsets=[DynamicToolset(lambda ctx: FunctionToolset([look_up]), id='enqueue_then_raise_dynamic')],
+        toolsets=[toolset],
         capabilities=[Hooks[None](tool_execute_error=recover), DBOSDurability(mcp_step_config=step_config)],
     )
     crash = threading.Event()
     crash.set()
 
-    @DBOS.workflow(name=f'enqueue_then_raise_workflow_{"retries" if retries else "once"}_{serializer}')
+    @DBOS.workflow(name=f'enqueue_then_raise_workflow_{label}')
     async def run_workflow() -> list[str]:
         result = await agent.run('Look it up')
         if crash.is_set():

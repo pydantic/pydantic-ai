@@ -3197,7 +3197,7 @@ async def look_up_status(ctx: RunContext[None], kind: str) -> str:
         raise ApplicationError('The status service is down.', 'from the tool', type='StatusDown')
     if kind == 'spoofed':
         # A detail under the framework's key, as an upstream response the tool passed on could hold.
-        spoofed = {'_pydantic_ai_failed_unit_side_effects': {'enqueued': [], 'emitted': []}}
+        spoofed: dict[str, Any] = {'_pydantic_ai_failed_unit_side_effects': {'enqueued': [], 'emitted': []}}
         raise ApplicationError('The status service is down.', spoofed, type='StatusDown')
     raise ValueError('The status lookup failed.')
 
@@ -3215,7 +3215,7 @@ async def _recover_status_lookup(
 ) -> str:
     cause = error.cause if isinstance(error, ActivityError) else None
     if isinstance(cause, ApplicationError):
-        _enqueue_then_raise_errors.append((cause.type, cause.details[:-1]))
+        _enqueue_then_raise_errors.append((cause.type, tuple(cause.details[:-1])))
     return 'Recovered.'
 
 
