@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
@@ -957,6 +958,42 @@ async def test_cancelling_the_load_of_a_saved_session_stops_waiting_for_it(
         again = await source.run_history(run_id='session:conv-huge')
     assert 'huge-session-detail' in str(again)
     assert loads == ['conv-huge']
+
+
+async def test_a_saved_session_whose_load_failed_is_loaded_again_by_the_next_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A load that failed, such as on a database another Pax had locked, isn't kept: the next read tries again.
+
+    Not a VCR test: loading a saved session makes no model request.
+    """
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
+    catalog = _StoreCatalog(store)
+    repo = _init_repo(tmp_path / 'repo')
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    await store.save(
+        summary=ConversationSummary(
+            id='conv-locked', workspace=str(repo), created_at=t0, updated_at=t0, outcome='completed'
+        ),
+        messages=_exchange('locked-session-detail', 'ok'),
+    )
+    source = RepoHistorySource(
+        step_store=None, sessions=catalog, workspace=lambda: repo, conversation_id=lambda: 'conv-now'
+    )
+    assert [run.run_id for run in await source.list_runs()] == ['session:conv-locked']
+    loads: list[str] = []
+
+    async def locked_once(conversation_id: str) -> SavedConversation:
+        loads.append(conversation_id)
+        if len(loads) == 1:
+            raise sqlite3.OperationalError('database is locked')
+        return await store.get(conversation_id=conversation_id)
+
+    monkeypatch.setattr(catalog, 'saved', locked_once)
+    with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+        await source.run_history(run_id='session:conv-locked')
+    assert 'locked-session-detail' in str(await source.run_history(run_id='session:conv-locked'))
+    assert loads == ['conv-locked', 'conv-locked']
 
 
 def _retained_messages(source: RepoHistorySource) -> int:

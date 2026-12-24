@@ -276,6 +276,10 @@ class RepoHistorySource:
         except LookupError:
             self._forget_load(entry.id, load)
             return []
+        except Exception:
+            # A failed load, such as one that found the database locked, is tried again by the next scan.
+            self._forget_load(entry.id, load)
+            raise
         self._forget_load(entry.id, load)
         if cacheable and _fits(self._saved_cache, messages):
             self._saved_cache[entry.id] = (key, messages)
