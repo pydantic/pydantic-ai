@@ -283,8 +283,8 @@ in an untrusted or undecided folder, `"operator"` in a trusted one. For `.mcp.js
 `.pax/mcp_servers.json` (including the `.clai` fallback) from the session folder
 up to the repository root, or in the session folder alone outside a Git repository,
 Pax uses the session folder's trust level, even when a `/workspace` conversation runs
-in a sandbox. A project file never gets more trust than its own folder's. If you omit `authority`, the server gets the
-maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
+in a sandbox. A project file never gets more trust than its own folder's. If you omit
+`authority`, the server gets the maximum its folder allows. Accepting a file with `/mcp trust accept` lets its servers
 run; it doesn't raise the cap. A server that asks for more than its folder allows
 is capped, and Pax prints a line naming the server, the level it asked for and the
 level it got.
