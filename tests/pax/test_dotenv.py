@@ -1430,6 +1430,8 @@ def test_commands_do_not_inherit_variables_loaded_from_dotenv(
     assert command_env['SHELL_EXPORTED'] == 'from shell'
     # Provider patterns still strip exported keys.
     assert 'OPENAI_API_KEY' not in command_env
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_exported')
+    assert 'LOGFIRE_API_KEY' not in without_api_keys(os.environ)
 
 
 def test_a_dotenv_loaded_after_yes_stays_out_of_commands(tmp_path: Path) -> None:
