@@ -111,6 +111,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.result import RunUsage, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tool_manager import ParallelExecutionMode
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
@@ -13625,6 +13626,27 @@ def test_sequential_calls(mode: Literal['argument', 'contextmanager']):
         )
     )
     assert integer_holder == 2
+
+
+@pytest.mark.parametrize('mode', ['parallel', 'sequential', 'parallel_ordered_events'])
+async def test_run_hooks_read_the_parallel_execution_mode(mode: ParallelExecutionMode):
+    """`wrap_run` and `before_run` read the run's mode from `ctx.tool_manager`, though it has no prepared tools yet."""
+    seen: list[ParallelExecutionMode] = []
+
+    class ReadsMode(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            assert ctx.tool_manager is not None
+            seen.append(ctx.tool_manager.get_parallel_execution_mode())
+
+        async def wrap_run(self, ctx: RunContext[None], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+            assert ctx.tool_manager is not None
+            seen.append(ctx.tool_manager.get_parallel_execution_mode())
+            return await handler()
+
+    agent = Agent(TestModel(), deps_type=type(None), capabilities=[ReadsMode()])
+    with agent.parallel_tool_call_execution_mode(mode):
+        await agent.run('go')
+    assert seen == [mode, mode]
 
 
 @pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
