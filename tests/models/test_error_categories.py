@@ -3,7 +3,9 @@
 Not VCR tests: providers don't return rate limits, overloads, dropped connections, or context window overflows on
 demand, so each case replays the error's wire shape (taken from a real response where one was recorded) through the
 provider SDK, using a mock transport where the SDK has an HTTP one and a stub where it doesn't (Bedrock, xAI).
-Mock transports use `localhost` base URLs, which VCR ignores.
+Mock transports use `localhost` base URLs, which VCR ignores. Exception: the `invalid_tool_name_hint` unit tests below pin matcher
+negatives and its five-tool cap, which are not responses a provider can be made to return; the four positive wordings are recorded
+live in the provider tests.
 """
 
 from __future__ import annotations as _annotations
@@ -4016,7 +4018,10 @@ _INVALID_NAME_TOOL_DEFS: dict[str, ToolDefinition] = {
     ],
 )
 def test_invalid_tool_name_hint_wordings(message: str):
-    """A 400 naming a tool definition's `name` field gets a hint naming the request's offending tools."""
+    """A 400 naming a tool definition's `name` field gets a hint naming the request's offending tools.
+
+    Not a VCR test: the four providers' recorded wordings are pinned against the helper together, which no single recording covers.
+    """
     assert invalid_tool_name_hint(400, message, _INVALID_NAME_TOOL_DEFS) == _TOOL_NAME_HINT
 
 
@@ -4074,12 +4079,18 @@ def test_invalid_tool_name_hint_wordings(message: str):
     ],
 )
 def test_invalid_tool_name_hint_none(status_code: int, message: object, tool_defs: dict[str, ToolDefinition]):
-    """Anything but a 400 naming a tool definition's `name` while an offending tool was sent gets no hint."""
+    """Anything but a 400 naming a tool definition's `name` while an offending tool was sent gets no hint.
+
+    Not a VCR test: the matcher negatives (history, schema-property and `tool_choice` paths) are messages no provider returns for these requests.
+    """
     assert invalid_tool_name_hint(status_code, message, tool_defs) is None
 
 
 def test_invalid_tool_name_hint_names_and_caps_tools():
-    """The hint names up to five offending tools, counts the rest, names a toolset only when the user chose its id."""
+    """The hint names up to five offending tools, counts the rest, names a toolset only when the user chose its id.
+
+    Not a VCR test: the five-tool cap is library behaviour no provider response distinguishes.
+    """
     tool_defs: dict[str, ToolDefinition] = {
         'a.b': ToolDefinition(name='a.b', toolset_id='<agent>'),
         **{f'tool.{i}': ToolDefinition(name=f'tool.{i}') for i in range(6)},
@@ -4091,7 +4102,10 @@ def test_invalid_tool_name_hint_names_and_caps_tools():
 
 
 def test_invalid_tool_name_hint_never_names_url_derived_toolset_ids():
-    """An MCP toolset id derived from its server URL identifies a private endpoint, so the hint omits it."""
+    """An MCP toolset id derived from its server URL identifies a private endpoint, so the hint omits it.
+
+    Not a VCR test: the URL-derived id is request state a recording does not carry.
+    """
     hint = invalid_tool_name_hint(
         400,
         "Invalid 'tools[0].name': string does not match pattern.",
