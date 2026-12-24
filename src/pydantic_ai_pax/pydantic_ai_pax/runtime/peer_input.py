@@ -1,94 +1,94 @@
-"""Messages another local process sends a live session, delivered as peer data with no user authority."""
+"""Messages another local process sends a live session, which harness `Peers` delivers as data with no user authority."""
 
-from collections import deque
-from dataclasses import dataclass, field, replace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Self
 from uuid import uuid4
 
-from pydantic_ai import AgentRunResult
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
-from pydantic_ai.messages import EnqueuedMessagesEvent, ModelResponse, ModelSource
-from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.peers import MAX_MESSAGE_BYTES, MAX_PENDING, PeerMessage, PeerMessagePart, PeerSender
+from pydantic_ai.messages import ModelMessage, ModelRequest
+from pydantic_ai_harness.peers import (
+    MAX_MESSAGE_BYTES,
+    MAX_PENDING,
+    PeerDelivery,
+    PeerInfo,
+    PeerMessage,
+    PeerMessageBatch,
+    PeerSender,
+    read_peer_message,
+)
 
 NO_MESSAGES = 'This session takes no messages from other processes.'
 
 
-def peer_message(text: str, *, sender: str, recipient: str) -> PeerMessagePart:
-    """`text` from the local process calling itself `sender`, framed as that peer's words, never the user's."""
-    if not text.strip():
-        raise ValueError('A message needs text.')
-    if len(text.encode()) > MAX_MESSAGE_BYTES:
-        raise ValueError(f'A message is at most {MAX_MESSAGE_BYTES} UTF-8 bytes.')
-    message = PeerMessage(
-        id=uuid4().hex,
-        sender=PeerSender(id=f'local:{sender}', handle=sender),
-        recipient=recipient,
-        text=text,
-        sent_at=datetime.now(UTC),
-    )
-    return PeerMessagePart(
-        content=text, source=ModelSource(f'peer `{sender}`'), sender=sender, id=message.id, message=message
-    )
-
-
 @dataclass
-class PeerInput(AbstractCapability[AgentDepsT]):
-    """Enqueue a session's waiting peer messages into its runs, before and after each model request.
+class PeerInbox:
+    """One session's unread peer messages, as the receive-only `PeerNetwork` its runs' `Peers` reads.
 
-    Messages waiting when a run starts enter its first request; later ones enter when the run would end, or at the
-    next request when steered. Messages a run never delivered wait for the next.
+    Unlike `InMemoryPeerNetwork`, the host adds, lists and drops messages synchronously. Messages a run took but
+    never delivered wait for the next.
     """
 
-    pending: deque[tuple[PeerMessagePart, bool]] = field(default_factory=deque[tuple[PeerMessagePart, bool]])
-    _started: bool = field(default=False, repr=False)
-    _delivering: dict[str, tuple[PeerMessagePart, bool]] = field(
-        default_factory=dict[str, tuple[PeerMessagePart, bool]], repr=False
-    )
+    _messages: dict[str, PeerMessage] = field(default_factory=dict[str, PeerMessage])
+    _taken: dict[str, str] = field(default_factory=dict[str, str])
+    """The run that took each message it has not acknowledged yet."""
 
-    @classmethod
-    def get_serialization_name(cls) -> str | None:
-        """Not spec-serializable: it holds the session's live queue."""
-        return None
+    @property
+    def pending(self) -> list[PeerMessage]:
+        """Messages no run has taken, oldest first."""
+        return [message for message in self._messages.values() if message.id not in self._taken]
 
-    def put(self, part: PeerMessagePart, *, steer: bool) -> None:
-        """Hold `part` for the session's run; a steered one enters at its next request rather than at its end."""
-        if len(self.pending) + len(self._delivering) >= MAX_PENDING:
+    def put(self, text: str, *, sender: str, recipient: str, steer: bool) -> None:
+        """Hold `text` from `sender` for the session's run: at its next request when steered, else once it would end."""
+        if not text.strip():
+            raise ValueError('A message needs text.')
+        if len(text.encode()) > MAX_MESSAGE_BYTES:
+            raise ValueError(f'A message is at most {MAX_MESSAGE_BYTES} UTF-8 bytes.')
+        if len(self._messages) >= MAX_PENDING:
             raise ValueError(f'This session already holds {MAX_PENDING} unread messages.')
-        self.pending.append((part, steer))
+        message = PeerMessage(
+            id=uuid4().hex,
+            sender=PeerSender(id=sender, handle=sender),
+            recipient=recipient,
+            text=text,
+            sent_at=datetime.now(UTC),
+            priority='asap' if steer else 'when_idle',
+        )
+        self._messages[message.id] = message
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Self:
-        return replace(self, _started=False)
+    def clear(self) -> None:
+        self._messages.clear()
+        self._taken.clear()
 
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[object]:
-        try:
-            return await handler()
-        finally:
-            self.pending.extendleft(reversed(self._delivering.values()))
-            self._delivering.clear()
+    def drop_read(self, history: Sequence[ModelMessage]) -> None:
+        """Drop messages `history` holds: `Peers` acknowledges none from a request that failed or was cancelled."""
+        if not self._messages:
+            return
+        for message in history:
+            for part in message.parts if isinstance(message, ModelRequest) else ():
+                if (read := read_peer_message(part)) is not None:
+                    self._messages.pop(read.id, None)
 
-    async def before_model_request(
-        self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
-        self._take(ctx)
-        return request_context
+    def endpoint(self, address: str) -> Self:
+        return self
 
-    async def after_model_request(
-        self, ctx: RunContext[AgentDepsT], *, request_context: ModelRequestContext, response: ModelResponse
-    ) -> ModelResponse:
-        self._take(ctx)
-        return response
+    async def list_peers(self) -> list[PeerInfo]:
+        return []
 
-    def _take(self, ctx: RunContext[AgentDepsT]) -> None:
-        while self.pending:
-            item = self.pending.popleft()
-            enqueue_id = ctx.enqueue(item[0], priority='asap' if item[1] or not self._started else 'when_idle')
-            assert enqueue_id is not None
-            self._delivering[enqueue_id] = item
-        self._started = True
+    async def send(
+        self, recipient: str, text: str, *, idempotency_key: str, reply_to: str | None = None
+    ) -> PeerDelivery:
+        raise LookupError(f'No peer {recipient!r}.')
 
-    @on_event(EnqueuedMessagesEvent)
-    async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
-        self._delivering.pop(event.enqueue_id, None)
+    async def take(self, run_id: str, *, read_key: str, limit: int | None = None) -> PeerMessageBatch:
+        batch = self.pending[:limit]
+        self._taken.update((message.id, run_id) for message in batch)
+        return PeerMessageBatch(messages=batch)
+
+    async def acknowledge(self, run_id: str, message_ids: Sequence[str], *, claim_token: str | None = None) -> None:
+        for message_id in message_ids:
+            self._messages.pop(message_id, None)
+            self._taken.pop(message_id, None)
+
+    async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
+        self._taken = {message_id: run for message_id, run in self._taken.items() if run != run_id}

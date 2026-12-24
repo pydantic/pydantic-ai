@@ -127,7 +127,7 @@ from pydantic_ai_pax.runtime.forks import Forks
 from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
-from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES, peer_message
+from pydantic_ai_pax.runtime.peer_input import NO_MESSAGES
 from pydantic_ai_pax.runtime.permissions import (
     has_approval_handler,
     is_capability,
@@ -1475,7 +1475,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self._closing = True
         dropped = [
             *((text, ' (steering)') for text in self.session.unread_steering),
-            *((str(part.content), f' (from {one_line(part.sender)})') for part, _ in self.session.peer_input.pending),
+            *((peer.text, f' (from {one_line(peer.sender.handle)})') for peer in self.session.peer_input.pending),
             *((entry.text, '') for entry in self._queued_prompts()),
         ]
         out, where = self._dropped_console()
@@ -1939,7 +1939,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         interruption = self.interrupts.interruption(self) if self.turning else None
         running = self.turning and not self._run_over and interruption is None
         held = self._wakes_held_by_interrupt or bool(interruption)
-        self.session.peer_input.put(peer_message(text, sender=sender, recipient=self.live_session.id), steer=steer)
+        self.session.peer_input.put(text, sender=sender, recipient=self.live_session.id, steer=steer)
         if not running:
             self._peer_wake_requested = True
             self.wake()

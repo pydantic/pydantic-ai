@@ -446,7 +446,7 @@ Always pass both `allow_discover` and `allow_send` whenever one built-in network
 
 **3. Receive-only agent (Slack, webhooks, or CLI steering without peer tools):**
 
-Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions.
+Pass `tools=()` (or a subset of `PEER_TOOL_NAMES`: `'list_peers'`, `'send_message'`). The host writes messages via `await network.deliver(sender=PeerSender(id=..., handle=...), recipient=addr, text=..., idempotency_key=...)`, and `Peers` delivers them as untrusted `PeerMessagePart` items without exposing peer tools or instructions. Add `priority='when_idle'` so a run already in progress reads the message only once it would otherwise end.
 
 ### Implementing a custom `PeerNetwork` (e.g. Postgres)
 

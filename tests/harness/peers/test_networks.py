@@ -33,6 +33,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.peers import (
     PEER_TOOL_NAMES,
+    DeliveryPriority,
     InMemoryPeerNetwork,
     PeerDelivery,
     PeerEndpoint,
@@ -608,6 +609,57 @@ class TestPeerNetworkConformance:
         assert 'sender_id="org1:alice-1"' in seen_frames[0]
         assert 'reply_to="m-root"' in seen_frames[0]
 
+    async def test_when_idle_messages_wait_until_the_run_would_end(self, kind: str, tmp_path: Path) -> None:
+        """Not a VCR test: `FunctionModel` drives the run, and what is pinned is which request reads each message."""
+        net = _make_network(kind, tmp_path)
+
+        async def deliver(text: str, priority: DeliveryPriority) -> None:
+            await net.deliver(
+                sender=PeerSender(id='s', handle='s'),
+                recipient='bob',
+                text=text,
+                idempotency_key=text,
+                priority=priority,
+            )
+
+        seen: list[list[str]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent = str(messages)
+            seen.append([text for text in ('waiting', 'idle-1', 'idle-2', 'idle-3', 'now') if text in sent])
+            if len(seen) <= 2:
+                return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id=f'tc{len(seen)}')])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+            name='bob',
+            capabilities=[Peers(net, tools=(), max_received_per_request=2)],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            if len(seen) == 1:
+                await deliver('idle-1', 'when_idle')
+                await deliver('idle-2', 'when_idle')
+            else:
+                await deliver('idle-3', 'when_idle')
+                await deliver('now', 'asap')
+            return 'done'
+
+        # Already waiting when the run starts, so its first request reads it.
+        await deliver('waiting', 'when_idle')
+        result = await agent.run('go')
+        assert seen == [
+            ['waiting'],
+            ['waiting'],
+            ['waiting', 'now'],
+            ['waiting', 'idle-1', 'idle-2', 'now'],
+            ['waiting', 'idle-1', 'idle-2', 'idle-3', 'now'],
+        ]
+        assert _peer_texts(result.all_messages()) == ['s:waiting', 's:now', 's:idle-1', 's:idle-2', 's:idle-3']
+        assert await net.list_pending('bob') == []
+
     async def test_retry_model_request_does_not_prematurely_ack(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
         await net.deliver(
@@ -1140,6 +1192,21 @@ async def test_tokenless_endpoint_and_unregister_reuse() -> None:
     )
     reuse_res = await reused.run('hi')
     assert _peer_texts(reuse_res.all_messages()) == ['a:after-unreg']
+
+
+async def test_sqlite_adds_the_priority_column_to_a_1_0_database(tmp_path: Path) -> None:
+    """Not a VCR test: pure storage, with no model request."""
+    path = tmp_path / 'peers.sqlite'
+    sender = PeerSender(id='s', handle='s')
+    await SqlitePeerNetwork(path).deliver(sender=sender, recipient='bob', text='old', idempotency_key='k1')
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('ALTER TABLE peer_messages DROP COLUMN priority')
+        conn.commit()
+    net = SqlitePeerNetwork(path)
+    await net.deliver(sender=sender, recipient='bob', text='new', idempotency_key='k2', priority='when_idle')
+    assert [(m.text, m.priority) for m in await net.list_pending('bob')] == [('old', 'asap'), ('new', 'when_idle')]
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone() == (1,), 'a 1.0 process can still open it'
 
 
 async def test_sqlite_explicit_registration_and_bounded_dedup(tmp_path: Path) -> None:

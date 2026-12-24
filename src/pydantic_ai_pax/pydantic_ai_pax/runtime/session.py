@@ -95,6 +95,7 @@ from pydantic_ai.workspaces.workspace import workspace_layers
 from pydantic_ai_harness._workspace import WorkingDirWorkspace
 from pydantic_ai_harness.background_tools import BackgroundTools, RunningCalls
 from pydantic_ai_harness.compaction import ClampOversizedMessages
+from pydantic_ai_harness.peers import Peers
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -133,7 +134,7 @@ from pydantic_ai_pax.runtime.interrupt_note import with_interrupt_note
 from pydantic_ai_pax.runtime.memory import release_freed_memory_soon
 from pydantic_ai_pax.runtime.model_cooldowns import ModelCooldowns
 from pydantic_ai_pax.runtime.monty_cells import MONTY_CELL, MontyCell, MontyCellNotes, MontyCellPart
-from pydantic_ai_pax.runtime.peer_input import PeerInput
+from pydantic_ai_pax.runtime.peer_input import PeerInbox
 from pydantic_ai_pax.runtime.pending_deferred import (
     PendingCheckpoint,
     PendingDeferred,
@@ -1921,7 +1922,7 @@ class Session(Generic[DepsT, OutputT]):
             Callable[[str], AbstractAsyncContextManager[Sequence[ModelRequestPart]]] | None
         ) = None
         """Cancel/drain unresolved detached tool calls for the active conversation, committing only after persist."""
-        self.peer_input = PeerInput[DepsT]()
+        self.peer_input = PeerInbox()
         """Messages other local processes sent this session, which its runs read as peer data."""
         self.reads_peer_input = not _would_flatten_group(plugins)
         """Whether its last run read `peer_input`; one with a sole group capability cannot (#16708)."""
@@ -2300,7 +2301,7 @@ class Session(Generic[DepsT, OutputT]):
             self._auxiliary_usage.clear()
             self._drop_held_steering()
             # Peer messages were addressed to the conversation this replaces.
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             telemetry.record('conversation cleared', messages=cleared)
             self.summary = ConversationSummary(id=conversation_id or str(uuid4()), workspace=self.workspace)
             if self.write_diffs is not None:
@@ -2367,7 +2368,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(self._copy_write_diffs, source.id, saved.id, copied)
             self._auxiliary_usage.clear()
             self._drop_held_steering()
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             if not truncated:
                 await self._copy_repl(source.id, self.summary.id)
             elif self.repl_states is not None:
@@ -2645,7 +2646,7 @@ class Session(Generic[DepsT, OutputT]):
                 await to_thread.run_sync(partial(self.write_diffs.bind_store, self._write_diff_store(), load=True))
             self._auxiliary_usage = {entry.source: entry for entry in loaded_auxiliary}
             self._drop_held_steering()
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             self._record_resumed = partial(
                 telemetry.record,
                 'conversation resumed',
@@ -3372,7 +3373,7 @@ class Session(Generic[DepsT, OutputT]):
         self.reads_peer_input = not _would_flatten_group(capabilities)
         if not self.reads_peer_input and (unread := len(self.peer_input.pending)):
             # Taken while the last run could read them; this one never will, so they are dropped, not held.
-            self.peer_input.pending.clear()
+            self.peer_input.clear()
             logging.getLogger(__name__).warning('Dropped %d peer message(s) this run cannot read (#16708)', unread)
         if self.reads_peer_input:
             self._append_prompt_capabilities(capabilities, before_workspace=before_workspace)
@@ -3380,7 +3381,10 @@ class Session(Generic[DepsT, OutputT]):
 
     def _append_prompt_capabilities(self, capabilities: list[AgentCapability[DepsT]], *, before_workspace: int) -> None:
         # Before the workspace, so a sandbox plugin listed earlier still supplies it.
-        capabilities[before_workspace:before_workspace] = [self.peer_input, ClampOversizedParts[DepsT]()]
+        peers = Peers[DepsT](
+            self.peer_input, address='session', tools=(), max_received_per_request=None, id='pax_peer_input'
+        )
+        capabilities[before_workspace:before_workspace] = [peers, ClampOversizedParts[DepsT]()]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
         if (calls := self.running_calls()) is not None:
@@ -3541,6 +3545,7 @@ class Session(Generic[DepsT, OutputT]):
             self._pending_steering.clear()
             self._steering_requests.clear()
             self._delivered_steering = 0
+            self.peer_input.drop_read(self._messages)
             self._running = False
             self.typed_prompt = None
             if cancelled and self.on_cancel_stage is not None:

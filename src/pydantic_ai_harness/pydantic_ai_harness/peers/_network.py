@@ -17,6 +17,7 @@ from pydantic_ai_harness.peers._inbox import InMemoryInbox
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
+    DeliveryPriority,
     DeliveryStatus,
     PeerDelivery,
     PeerEndpoint,
@@ -318,6 +319,7 @@ class InMemoryPeerNetwork:
         text: str,
         idempotency_key: str,
         reply_to: str | None = None,
+        priority: DeliveryPriority = 'asap',
     ) -> PeerDelivery:
         """Deliver a host-authenticated message (e.g. from Slack, a webhook, or CLI) to `recipient`.
 
@@ -332,6 +334,7 @@ class InMemoryPeerNetwork:
             text=text,
             sent_at=datetime.now(UTC),
             reply_to=reply_to,
+            priority=priority,
         )
         return await self._receive(recipient, message, create=True)
 

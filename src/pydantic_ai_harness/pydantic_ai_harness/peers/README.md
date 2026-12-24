@@ -85,6 +85,8 @@ Both built-in networks keep deduplication history (`max_pending * 4` recent ackn
 
 For receive-only agents that accept messages delivered by the host (for example from Slack, a webhook, or a CLI) without giving the model peer tools, pass `tools=()`. The host writes incoming messages with `await network.deliver(...)`, and `Peers` delivers them into the run as untrusted `PeerMessagePart` items without adding peer tools or extra instructions. You can also expose a subset of `PEER_TOOL_NAMES`, such as `tools=['list_peers']` or `tools=['send_message']`.
 
+A message that arrives during a run is read at its next model request. To let the run finish its work first, pass `priority='when_idle'` to `deliver(...)`: the run reads the message once it would otherwise end. Messages already waiting when a run starts are read at its first request either way.
+
 ## Multi-process and custom networks
 
 `SqlitePeerNetwork` connects multiple processes on one machine using SQLite WAL mode. Unlike `InMemoryPeerNetwork` (which auto-registers static `Peers(network)` agents for the lifetime of the process), `SqlitePeerNetwork` persists across process exits, so the host calls `await network.register(address, ...)` when a session starts and `await network.unregister(address)` when it exits so departed sessions do not stay listed as idle peers. Pending messages survive process restarts, the database directory and file are created with `0700` and `0600` permissions (refusing symlinks, group- or world-writable directories even with the sticky bit, such as `/tmp`, and files another user owns), stale claims from crashed processes are reaped automatically after `claim_ttl_seconds` (default `300.0` seconds), and acknowledged message bodies are scrubbed on disk with older acknowledged IDs pruned past the dedup window:
@@ -125,7 +127,8 @@ Pass `max_received_per_request` on `Peers` (default `10`, or `None` for unlimite
   "recipient": "peer-bob",
   "text": "The migration is done.",
   "sent_at": "2026-11-13T12:00:00Z",
-  "reply_to": null
+  "reply_to": null,
+  "priority": "asap"
 }
 ```
 

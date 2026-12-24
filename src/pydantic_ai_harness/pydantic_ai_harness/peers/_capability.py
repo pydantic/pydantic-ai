@@ -36,6 +36,7 @@ from pydantic_ai_harness.peers._types import (
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
+    PeerMessage,
     PeerMessageBatch,
     PeerNetwork,
 )
@@ -95,6 +96,8 @@ class _ReadState:
     """Enqueue IDs of taken messages awaiting delivery into history, mapped to their message IDs."""
     pending_ack: list[str] = field(default_factory=list[str])
     """Message IDs delivered into a model request and awaiting acknowledgement once the node completes."""
+    when_idle: list[PeerMessage] = field(default_factory=list[PeerMessage])
+    """Taken `'when_idle'` messages, held until the run would otherwise end."""
     held_by_run: bool = False
     """Whether `wrap_run` holds this run, and releases the mailbox at its end, as for a copy active from the start."""
 
@@ -375,6 +378,7 @@ class Peers(AbstractCapability[AgentDepsT]):
             # Loaded again in the same run, it claims the mailbox afresh at its next request.
             state.reading = False
             state.claim_token = None
+            state.when_idle.clear()
 
     async def before_model_request(
         self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
@@ -423,6 +427,7 @@ class Peers(AbstractCapability[AgentDepsT]):
         state.read_seq += 1
         read_key = f'{state.read_seq}:{phase}:{ctx.run_step}:{attempt}'
         batch = await self._take_batch(ctx, address, ctx.run_id, read_key, limit)
+        run_started = state.reading
         # Track read lifecycle independently of optional fencing tokens so tokenless endpoints still release cleanly.
         state.reading = True
         if batch.claim_token is not None:
@@ -431,10 +436,19 @@ class Peers(AbstractCapability[AgentDepsT]):
         for message in batch.messages:
             if message.id in seen_in_history:
                 state.pending_ack.append(message.id)
-                continue
-            enqueue_id = ctx.enqueue(make_peer_message(message), priority='asap')
-            assert enqueue_id is not None
-            state.delivering[enqueue_id] = message.id
+            elif run_started and message.priority == 'when_idle':
+                state.when_idle.append(message)
+            else:
+                self._deliver(ctx, message)
+        if phase == 'after':
+            cap = self.max_received_per_request
+            while state.when_idle and (cap is None or len(state.delivering) < cap):
+                self._deliver(ctx, state.when_idle.pop(0))
+
+    def _deliver(self, ctx: RunContext[AgentDepsT], message: PeerMessage) -> None:
+        enqueue_id = ctx.enqueue(make_peer_message(message), priority='asap')
+        assert enqueue_id is not None
+        self._read_state(ctx).delivering[enqueue_id] = message.id
 
     @on_event(EnqueuedMessagesEvent)
     async def _delivered(self, ctx: RunContext[AgentDepsT], event: EnqueuedMessagesEvent) -> None:
