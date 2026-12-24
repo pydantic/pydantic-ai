@@ -975,6 +975,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             self._apply_retry_wins()
             # Before the deferred calls are closed for the final result, so a refused output leaves them pending.
             await self._refuse_output_while_pending()
+            # Also before the deferred calls are announced, so `completed_results` has what the run records.
+            self._apply_submission_refusals()
             async with aclosing(self._finalize_deferred()) as events:
                 async for event in events:
                     yield event
@@ -984,8 +986,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self._apply_retry_wins()
             self._raise_if_submission_exhausted()
             # After the deferred calls are resolved, so a tool a handler approved inline that submitted is covered.
-            for part, refusal in self.refused_submissions:
-                self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
+            self._apply_submission_refusals()
             await self._refuse_output_while_pending()
             self.ctx.deps.in_flight._record_refusal(self.refused_for)  # pyright: ignore[reportPrivateUsage]
         finally:
@@ -1804,6 +1805,12 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         self.output_parts[idx] = dataclasses.replace(self.winning_output_part, content=RETRY_WINS)
         self.final_result = None
 
+    def _apply_submission_refusals(self) -> None:
+        """Replace the content of each return whose `RunContext.submit_output` was refused with the refusal."""
+        for part, refusal in self.refused_submissions:
+            self.output_parts[self.output_parts.index(part)] = dataclasses.replace(part, content=refusal)
+        self.refused_submissions.clear()
+
     async def _pending(self, call: _messages.ToolCallPart | None = None) -> PendingOutput | None:
         """What an output can't be used without right now; `None` for an output `run_stream()` already committed.
 
@@ -2127,7 +2134,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # Emit the batch of deferred requests so stream consumers can observe the pending
         # interactions without coupling to the resolution handler. (Each deferred call already
         # emitted its own `FunctionToolCallEvent`.)
-        yield _messages.DeferredToolRequestsEvent(deferred_tool_requests)
+        yield _messages.DeferredToolRequestsEvent(
+            deferred_tool_requests, completed_results=self._completed_results(deferred_tool_requests)
+        )
 
         # Let capability handlers resolve deferred calls inline (one shot).
         # Results are fed back through the existing tool-execution pipeline so that
@@ -2181,6 +2190,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             )
 
         self._end_on_deferred_tool_requests(deferred_tool_requests)
+
+    def _completed_results(self, deferred_tool_requests: DeferredToolRequests) -> _messages.ModelRequest | None:
+        """The request the run would record for the calls that already ran if it paused on `deferred_tool_requests` now."""
+        from ._agent_graph import final_tool_results_request  # circular: `_agent_graph` imports this module
+
+        if not self.output_parts:
+            return None
+        return final_tool_results_request(list(self.output_parts), self.ctx.state, deferred_tool_requests)
 
     def _end_on_deferred_tool_requests(self, deferred_tool_requests: DeferredToolRequests | None) -> None:
         """Make the deferred calls still pending, if any, the final result."""

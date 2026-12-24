@@ -2530,7 +2530,7 @@ def _answered_at_pause(history: Sequence[_messages.ModelMessage]) -> tuple[_Tool
     metadata records (see `_DEFERRED_PAUSE_KEY` in `messages.py`), and some call of the response is still
     unanswered. Those requests hold the results of the step's other calls and content queued at the pause, by
     that run or by a later one that paused again. Returns `None` for any other history: a new message, or a
-    request whose model call failed, continues the run.
+    request whose model call failed, continues the run, and one marked `'interrupted'` abandons the pause.
     """
     index = last_response_index(history)
     if index is None or index == len(history) - 1:
@@ -2541,7 +2541,7 @@ def _answered_at_pause(history: Sequence[_messages.ModelMessage]) -> tuple[_Tool
     # A response whose stream ended before the provider's terminal event is `'incomplete'`, yet the run still ran its
     # calls and paused on it.
     if response.state not in ('complete', 'incomplete') or not all(
-        _is_deferred_pause_record(request) for request in requests
+        _is_deferred_pause_record(request) and request.state != 'interrupted' for request in requests
     ):
         return None
     call_ids = {call.tool_call_id for call in response.tool_calls}

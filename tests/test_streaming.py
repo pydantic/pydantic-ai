@@ -98,6 +98,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelRetry
+from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel, TestStreamedResponse as ModelTestStreamedResponse
@@ -6040,10 +6041,78 @@ async def test_deferred_tool_requests_and_results_events():
     assert isinstance(requests_event, DeferredToolRequestsEvent)
     assert len(requests_event.requests.approvals) == 1
     assert requests_event.requests.approvals[0].tool_name == 'my_tool'
+    assert requests_event.completed_results is None
 
     results_event = next(e for e in events if e.event_kind == 'deferred_tool_results')
     assert isinstance(results_event, DeferredToolResultsEvent)
     assert len(results_event.results.approvals) == 1
+
+
+async def _crash_during_deferred_wait() -> tuple[Agent, list[str], list[ModelMessage]]:
+    """Crash while a handler waits, and return the agent, the calls it ran and the history saved at the wait."""
+    ran: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[
+                ToolCallPart('send_email', {'to': 'a@example.com'}, tool_call_id='send'),
+                ToolCallPart('publish', {'version': 1}, tool_call_id='publish'),
+            ]
+        )
+
+    async def crash(ctx: RunContext, requests: DeferredToolRequests) -> DeferredToolResults:
+        raise RuntimeError('crashed while waiting')
+
+    agent = Agent(FunctionModel(respond))
+
+    @agent.tool_plain
+    def send_email(to: str) -> ToolReturn[str]:
+        ran.append('send_email')
+        return ToolReturn('sent', content='The receipt is attached.')
+
+    @agent.tool_plain(requires_approval=True)
+    def publish(version: int) -> str:
+        ran.append('publish')
+        return 'published'
+
+    saved: list[bytes] = []
+    with pytest.raises(RuntimeError, match='crashed while waiting'):
+        async with agent.iter('Send and publish', capabilities=[HandleDeferredToolCalls(handler=crash)]) as run:
+            async for node in run:
+                if agent.is_call_tools_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        async for event in stream:
+                            if isinstance(event, DeferredToolRequestsEvent):
+                                assert event.completed_results is not None
+                                pause = [*run.ctx.state.message_history, event.completed_results]
+                                saved.append(ModelMessagesTypeAdapter.dump_json(pause))
+    assert ran == ['send_email']
+    [history] = saved
+    return agent, ran, ModelMessagesTypeAdapter.validate_json(history)
+
+
+async def test_history_saved_during_a_deferred_wait_resumes_only_the_waiting_call():
+    agent, ran, history = await _crash_during_deferred_wait()
+    result = await agent.run(message_history=history, capabilities=[HandleDeferredToolCalls(handler=approve_all)])
+    assert result.output == 'done'
+    assert ran == ['send_email', 'publish']
+    assert [
+        part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, (ToolReturnPart, UserPromptPart))
+    ] == ['Send and publish', 'sent', 'The receipt is attached.', 'published']
+
+
+async def test_history_saved_during_a_deferred_wait_can_be_abandoned():
+    """Marked interrupted, the saved pause takes a new prompt, and the waiting call is closed out rather than run."""
+    agent, ran, history = await _crash_during_deferred_wait()
+    history[-1] = replace(history[-1], state='interrupted')
+    result = await agent.run('Never mind', message_history=history)
+    assert result.output == 'done'
+    assert ran == ['send_email']
 
 
 def approve_all_hook(ctx: RunContext, *, requests: DeferredToolRequests) -> DeferredToolResults:
