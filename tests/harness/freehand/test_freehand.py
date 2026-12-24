@@ -3290,7 +3290,12 @@ class TestFreehandEditableTranscript:
     ) -> None:
         agent = Agent(
             TestModel(call_tools=[], custom_output_text='done'),
-            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='transcript.json', meter=False)],
+            name='freehand_mismatch',
+            capabilities=[
+                _workspace_cap(tmp_path),
+                Freehand(transcript_path='transcript.json', meter=False),
+                RecordingDurability(),
+            ],
         )
         history = (await agent.run('original')).all_messages()
         transcript_file = tmp_path / 'transcript.json'
