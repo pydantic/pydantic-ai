@@ -64,6 +64,7 @@ with try_import() as openai_available:
 
 with try_import() as anthropic_available:
     from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 with try_import() as cohere_available:
@@ -607,6 +608,38 @@ async def test_fallback_model_moves_past_an_anthropic_uploaded_file_with_an_unsu
     assert attempt.model_name == 'claude-sonnet-4-5'
     assert attempt.error is not None
     assert "Unsupported media type 'audio/mpeg' for Anthropic file upload" in attempt.error
+
+
+@needs_anthropic
+async def test_fallback_model_moves_past_an_anthropic_client_that_cannot_take_a_files_api_file():
+    """A client without Files API support (Bedrock, Vertex, Foundry) rejects an Anthropic `UploadedFile` while mapping, so the chain falls past it.
+
+    Not a VCR test: the first model rejects the file before any request is sent, and the backup is a `FunctionModel`.
+    """
+    seen: list[ModelMessage] = []
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.extend(messages)
+        return ModelResponse(parts=[TextPart('saw the file')])
+
+    first = AnthropicModel(
+        'claude-sonnet-4-5',
+        provider=AnthropicProvider(api_key='test', base_url=LOCAL_BASE_URL),
+        profile=AnthropicModelProfile(anthropic_accepts_file_and_container_ids=False),
+    )
+    model = FallbackModel(first, FunctionModel(answer, model_name='backup'))
+    result = await Agent(model).run(
+        ['Analyze this file', UploadedFile(file_id='file-123', provider_name='anthropic', media_type='image/png')]
+    )
+
+    assert result.output == 'saw the file'
+    response = result.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.failed_attempts is not None
+    [attempt] = response.failed_attempts
+    assert attempt.model_name == 'claude-sonnet-4-5'
+    assert attempt.error is not None
+    assert 'is an Anthropic Files API file, which' in attempt.error
 
 
 @needs_cohere

@@ -3457,9 +3457,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     def _validate_uploaded_file_provider(self, item: UploadedFile) -> None:
         super()._validate_uploaded_file_provider(item)
         if not self.profile.get('anthropic_accepts_file_and_container_ids', True):
-            raise UserError(
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                'uploaded_file_input',
                 f'`UploadedFile` {item.file_id!r} is an Anthropic Files API file, which '
-                f'`{type(self.client).__name__}` does not support. Send the file content instead.'
+                f'`{type(self.client).__name__}` does not support. Send the file content instead.',
             )
 
     def _add_container_uploads(
