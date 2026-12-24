@@ -7,15 +7,13 @@ description: "Tell a Pydantic AI agent's model, on every request, how many reque
 
 Tell the model, on every model request, how much of the run's usage limits and the agent's spend budgets is left, so it can pace its work and answer before a limit stops the run. It only discloses the budget: core [`UsageLimits`](../agent.md#usage-limits) and [Spend Limits](spend.md) still enforce it.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ## Usage
 
 ```bash
 pip/uv-add pydantic-ai-harness
 ```
 
-```python
+```python {run_agent="skip - TestModel responses are unpriced, which SpendLimits warns about"}
 from decimal import Decimal
 
 from pydantic_ai import Agent
@@ -71,7 +69,7 @@ The status is enqueued from `before_model_request` as a `RemainingBudgetPart`, a
 
 - Pass the same `SpendLimits` instance the agent carries. Its store is read on every model request, which is one extra read per request for a shared store such as Redis or Postgres.
 - [Warn Near Limits](compaction.md) adds an escalating warning once a threshold is crossed; the two compose.
-- Several `ReportRemainingBudget` on one agent each send their own status.
+- Two `ReportRemainingBudget` on one agent share the default `id` `'report_remaining_budget'` and combine into one status per request; a `spend_limits` only one of them passes is kept. A `ReportRemainingBudget` passed to a run replaces the agent's. To keep two apart, give one its own `id`.
 
 ## Telemetry
 

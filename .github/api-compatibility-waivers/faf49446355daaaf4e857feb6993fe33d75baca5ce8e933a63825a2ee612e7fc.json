@@ -1,0 +1,5 @@
+{
+  "against": "v2.79.0",
+  "reason": "Not a compatibility impact: `USER_ONLY_SETTINGS` only gains the new `workspace_untrusted_paths` setting, which no earlier release had, so no existing project file sets it. Every setting it held before stays user-only.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16785"
+}

@@ -20,6 +20,7 @@ agent = Agent('openai:gpt-5', capabilities=[hooks])
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -32,11 +33,13 @@ from pydantic import ValidationError
 from pydantic_ai import _utils
 from pydantic_ai._history_mirroring import keep_mirroring
 from pydantic_ai._run_context import dispatched_immediately
+from pydantic_ai._utils import validate_before_model_request_context
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, RetryModelRequest
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
 
+from ._deactivation import raise_deactivation_errors, suspends_run
 from ._on_event import collect_on_event_methods, marked_listens_to
 from .abstract import (
     AbstractCapability,
@@ -124,6 +127,14 @@ class BeforeRunHookFunc(Protocol):
 class AfterRunHookFunc(Protocol):
     """Protocol for [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] hook functions."""
     def __call__(self, ctx: RunContext[Any], /, *, result: AgentRunResult[Any]) -> AgentRunResult[Any] | Awaitable[AgentRunResult[Any]]: ...
+
+class OnActivateHookFunc(Protocol):
+    """Protocol for [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] hook functions."""
+    def __call__(self, ctx: RunContext[Any], /) -> None | Awaitable[None]: ...
+
+class OnDeactivateHookFunc(Protocol):
+    """Protocol for [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] hook functions."""
+    def __call__(self, ctx: RunContext[Any], /) -> None | Awaitable[None]: ...
 
 class WrapRunHookFunc(Protocol):
     """Protocol for [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] hook functions."""
@@ -266,20 +277,71 @@ class HandleDeferredToolCallsHookFunc(Protocol):
 # --- Helpers ---
 
 
-async def _call_entry(entry: _HookEntry[Any], hook_name: str, *args: Any, **kwargs: Any) -> Any:
-    """Call a hook entry's function, with optional timeout and sync auto-wrapping."""
+class _HookDeadline:
+    """A hook function's deadline, paused while the handler of a wrap hook runs.
+
+    The deadline bounds the hook's own work, before and after it calls the handler, not the stage the handler runs.
+    """
+
+    def __init__(self, timeout: float):
+        self.scope = anyio.CancelScope(deadline=anyio.current_time() + timeout)
+        self.handler_timeout: TimeoutError | None = None
+        """The last `TimeoutError` the handler raised, which is the handler's and not this hook's."""
+        self._remaining = timeout
+        self._running_handlers = 0
+
+    def paused_during(self, handler: Callable[..., Any]) -> Callable[..., Any]:
+        """Wrap `handler` so the deadline is paused while it runs, and resumed with the time that was left."""
+
+        async def paused_handler(*args: Any, **kwargs: Any) -> Any:
+            if self._running_handlers == 0:
+                self._remaining = self.scope.deadline - anyio.current_time()
+                # A deadline that already passed stays in place, so the handler is cancelled right away.
+                if self._remaining > 0:
+                    self.scope.deadline = math.inf
+            self._running_handlers += 1
+            try:
+                return await handler(*args, **kwargs)
+            except TimeoutError as error:
+                self.handler_timeout = error
+                raise
+            finally:
+                self._running_handlers -= 1
+                if self._running_handlers == 0:
+                    self.scope.deadline = anyio.current_time() + self._remaining
+
+        return paused_handler
+
+
+async def _call_entry(
+    entry: _HookEntry[Any], hook_name: str, *args: Any, handler: Callable[..., Any] | None = None, **kwargs: Any
+) -> Any:
+    """Call a hook entry's function, with optional timeout and sync auto-wrapping.
+
+    A wrap hook's `handler` is passed on to the function. The timeout excludes the time the handler runs.
+    """
     func = entry.func
-    if entry.timeout is not None:
-        try:
-            with anyio.fail_after(entry.timeout), _utils.abandon_threads_on_cancel():
-                return await _call_func(func, *args, **kwargs)
-        except TimeoutError:
-            raise HookTimeoutError(
-                hook_name=hook_name,
-                func_name=getattr(func, '__name__', repr(func)),
-                timeout=entry.timeout,
-            ) from None
-    return await _call_func(func, *args, **kwargs)
+    if entry.timeout is None:
+        if handler is not None:
+            kwargs['handler'] = handler
+        return await _call_func(func, *args, **kwargs)
+
+    deadline = _HookDeadline(entry.timeout)
+    if handler is not None:
+        kwargs['handler'] = deadline.paused_during(handler)
+    try:
+        with deadline.scope, _utils.abandon_threads_on_cancel():
+            return await _call_func(func, *args, **kwargs)
+    except TimeoutError as error:
+        # A `TimeoutError` from the handler, such as an inner wrap hook's `HookTimeoutError`, isn't this hook's.
+        if error is deadline.handler_timeout:
+            raise
+    # Reached when the deadline cancelled the function, or the function itself raised `TimeoutError`.
+    raise HookTimeoutError(
+        hook_name=hook_name,
+        func_name=getattr(func, '__name__', repr(func)),
+        timeout=entry.timeout,
+    )
 
 
 async def _call_func(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -399,6 +461,20 @@ class _HookRegistration(Generic[AgentDepsT]):
     def run_error(self, *, timeout: float | None = None) -> Callable[[OnRunErrorHookFunc], OnRunErrorHookFunc]: ...
     def run_error(self, func: OnRunErrorHookFunc | None = None, *, timeout: float | None = None) -> Any:
         return _bare_or_parameterized(self._r, 'on_run_error', func, timeout=timeout)
+
+    @overload
+    def activate(self, func: OnActivateHookFunc, /) -> OnActivateHookFunc: ...
+    @overload
+    def activate(self, *, timeout: float | None = None) -> Callable[[OnActivateHookFunc], OnActivateHookFunc]: ...
+    def activate(self, func: OnActivateHookFunc | None = None, *, timeout: float | None = None) -> Any:
+        return _bare_or_parameterized(self._r, 'on_activate', func, timeout=timeout)
+
+    @overload
+    def deactivate(self, func: OnDeactivateHookFunc, /) -> OnDeactivateHookFunc: ...
+    @overload
+    def deactivate(self, *, timeout: float | None = None) -> Callable[[OnDeactivateHookFunc], OnDeactivateHookFunc]: ...
+    def deactivate(self, func: OnDeactivateHookFunc | None = None, *, timeout: float | None = None) -> Any:
+        return _bare_or_parameterized(self._r, 'on_deactivate', func, timeout=timeout)
 
     # --- Node lifecycle ---
 
@@ -829,6 +905,8 @@ class Hooks(AbstractCapability[AgentDepsT]):
         after_run: AfterRunHookFunc | None = None,
         run: WrapRunHookFunc | None = None,
         run_error: OnRunErrorHookFunc | None = None,
+        activate: OnActivateHookFunc | None = None,
+        deactivate: OnDeactivateHookFunc | None = None,
         # Node lifecycle
         before_node_run: BeforeNodeRunHookFunc | None = None,
         after_node_run: AfterNodeRunHookFunc | None = None,
@@ -886,6 +964,8 @@ class Hooks(AbstractCapability[AgentDepsT]):
             'after_run': after_run,
             'wrap_run': run,
             'on_run_error': run_error,
+            'on_activate': activate,
+            'on_deactivate': deactivate,
             'before_node_run': before_node_run,
             'after_node_run': after_node_run,
             'wrap_node_run': node_run,
@@ -965,6 +1045,11 @@ class Hooks(AbstractCapability[AgentDepsT]):
     def _has_after_model_request(self) -> bool:
         return type(self).after_model_request is not Hooks.after_model_request or bool(self._get('after_model_request'))
 
+    def _handles_deferred_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return type(self).handle_deferred_tool_calls is not Hooks.handle_deferred_tool_calls or bool(
+            self._get('handle_deferred_tool_calls')
+        )
+
     @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
@@ -1014,6 +1099,24 @@ class Hooks(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         for entry in self._get('before_run'):
             await _call_entry(entry, 'before_run', ctx)
+
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        for entry in self._get('on_activate'):
+            await _call_entry(entry, 'on_activate', ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        # A failing callback doesn't stop the others, which may release resources of their own: what failed is raised
+        # once they all ran, several together as an `ExceptionGroup`. The error a durable engine suspends the run with
+        # stops the others and is raised unwrapped, as `suspends_run` says.
+        errors: list[Exception] = []
+        for entry in self._get('on_deactivate'):
+            try:
+                await _call_entry(entry, 'on_deactivate', ctx)
+            except Exception as error:
+                if suspends_run(ctx, error):
+                    raise
+                errors.append(error)
+        raise_deactivation_errors(errors)
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         for entry in self._get('after_run'):
@@ -1131,7 +1234,9 @@ class Hooks(AbstractCapability[AgentDepsT]):
     ) -> ModelRequestContext:
         for entry in self._get('before_model_request'):
             messages = request_context.messages
-            request_context = await _call_entry(entry, 'before_model_request', ctx, request_context)
+            request_context = validate_before_model_request_context(
+                await _call_entry(entry, 'before_model_request', ctx, request_context)
+            )
             keep_mirroring(messages, request_context)
         return request_context
 

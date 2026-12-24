@@ -6,8 +6,6 @@ description: "Give a Pydantic AI agent Slack tools through Slack's hosted MCP se
 
 Let an agent read and send Slack messages, browse channels, and work with canvases. `Slack` gives the agent every tool Slack's hosted MCP server offers, including tools that make changes. The token you connect with decides what those tools can reach.
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Slack: read and send messages through Slack's MCP server
@@ -151,3 +149,7 @@ Pass `client` when you need control of the connection itself: your own FastMCP c
 A `client` is one connection shared by every run; see [Per-user credentials](#per-user-credentials) to connect each user separately. To use two connections, give each a distinct `id` and `tool_prefix`.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/slack/)
+
+## Telemetry
+
+`Slack` emits no spans of its own. Core's [instrumentation](../capabilities/instrumentation.md) records each Slack tool call as a tool span. With `read_only=True`, a server that marks none of its tools as read-only gives the agent no tools and emits an `MCPReadOnlyNoToolsWarning`.

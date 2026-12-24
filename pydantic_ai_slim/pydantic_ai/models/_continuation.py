@@ -48,7 +48,8 @@ import anyio
 from .. import _utils
 from .._fallback import request_stream_until_first_event
 from .._model_request_attempts import AttemptTiming, attempt_timing, carried_attempts, carried_partial_response
-from .._run_context import RunContext, set_current_request_attempt
+from .._run_context import RunContext, run_step_scope, set_current_request_attempt
+from .._run_user import bind_user_id
 from ..exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from ..messages import (
     FinalResultEvent,
@@ -484,8 +485,11 @@ class _ContinuationStreamedResponse(StreamedResponse):
     # consumer raises its own errors outside the iteration, so this tells a failed stream apart from them.
     iteration_error: Exception | None = field(default=None, init=False)
     # The inner segment stream owns each segment's `async with request_stream(...)`; keep it
-    # separately because the outer cancel-guard's `async for` does not forward `aclose()`.
+    # separately because the outer cancel-guard's `async for` does not forward `aclose()`. `aclose()` closes it
+    # directly, then the outer guard (`_event_iterator`) and the deadline pull between them.
     _segment_stream: _utils.PeekableAsyncStream[ModelResponseStreamEvent] | None = field(default=None, init=False)
+    # The `request_timeout` deadline's pull between the two, when there is one, closed with them for the same reason.
+    _deadline_events: AsyncIterator[ModelResponseStreamEvent] | None = field(default=None, init=False)
     # The first segment's sub-stream and the exit stack that closes it, when `prime()` opened it ahead
     # of iteration. Taken over by the first `_open_segment`, or closed by `aclose()` if iteration never starts.
     _primed_segment: tuple[AsyncExitStack, StreamedResponse] | None = field(default=None, init=False)
@@ -550,7 +554,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # The `request_timeout` deadline covers opening each segment, the waits between segments, and reading
             # each segment's events; the `first_event_timeout` one, all of that until the first event.
             if self._request_deadline is not None:
-                events = self._request_deadline.iterate(events)
+                events = self._deadline_events = self._request_deadline.iterate(events)
             self._event_iterator = self._iterator_with_cancel_guard(events)
         return self._event_iterator
 
@@ -704,12 +708,22 @@ class _ContinuationStreamedResponse(StreamedResponse):
                 partial if response is None else replace(response, usage=merge_responses(response, partial).usage)
             )
 
-    def _opening_segment(self) -> AbstractContextManager[None]:
+    @contextmanager
+    def _opening_segment(self) -> Generator[None]:
         """Entered while a segment's `request_stream(...)` is opened, for a model that reads the attempt it's for.
+
+        The run's `user_id` is bound too, and the run's context is current: later segments open while the caller
+        iterates the stream, outside the node that started the request, and the request (and anything it starts) is
+        still for the run's user and part of the run's request step.
 
         Only while it's opened: a segment can be closed from another task, which can't reset a context variable.
         """
-        return set_current_request_attempt(1 if self.request_context is None else self.request_context.attempt)
+        attempt = 1 if self.request_context is None else self.request_context.attempt
+        # Without a run context (a direct `model_request_stream()`), whatever user and run context are already bound
+        # stay bound.
+        user = nullcontext() if self.run_context is None else bind_user_id(self.run_context.user_id)
+        with set_current_request_attempt(attempt), user, run_step_scope(self.run_context):
+            yield
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         """Cancel-teardown errors to suppress, extended with the in-flight sub-stream's own.
@@ -804,8 +818,14 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     self._requested = True
                     self._current_sub = sub
                     self._time_segment(sub)
-                    async for event in sub:
-                        yield self._stitch_event(event, response, sub)
+                    # Closed on the way out, also when this generator is closed early, so the segment's event
+                    # chain isn't left to garbage collection.
+                    events = aiter(sub)
+                    try:
+                        async for event in events:
+                            yield self._stitch_event(event, response, sub)
+                    finally:
+                        await _utils.aclose_if_supported(events)
 
                 self._last_segment_start = self._segment_start or 0
 
@@ -1053,7 +1073,9 @@ class _ContinuationStreamedResponse(StreamedResponse):
         Closes the inner segment generator through a pull wrapper that cancels and drains any active
         `anext()` before closing it. The outer cancel-guard's `async for … in iterator` does not forward
         `aclose()` to the segment generator, so it must be closed directly to release each segment's
-        `request_stream(...)` context manager and connection.
+        `request_stream(...)` context manager and connection. The outer cancel-guard and the
+        `request_timeout` deadline's pull, when there is one, are closed after it, so no generator of the
+        stream is left for the garbage collector.
         """
         # Record that the consumer stopped and the stream was torn down without cancelling. `get()`
         # reads this to report a still-pending suspended job as resumable `'suspended'` rather than a
@@ -1067,6 +1089,10 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # this cleanup.
             with anyio.CancelScope(shield=True):
                 await self._segment_stream.aclose()
+        if self._event_iterator is not None:
+            await _utils.aclose_if_supported(self._event_iterator)
+        if self._deadline_events is not None:
+            await _utils.aclose_if_supported(self._deadline_events)
 
     @property
     def model_name(self) -> str:

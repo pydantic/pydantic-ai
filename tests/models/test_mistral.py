@@ -52,6 +52,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelEmptyResponseError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
     ModelRateLimitError,
     ModelRetry,
@@ -3157,8 +3158,10 @@ async def test_audio_as_binary_content_input(allow_model_requests: None):
     with pytest.raises(
         NotImplementedError,
         match='BinaryContent other than text-like, image, or PDF is not supported in Mistral user prompts',
-    ):
+    ) as exc_info:
         await agent.run(['hello', BinaryContent(data=base64_content, media_type='audio/wav')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_video_url_input(allow_model_requests: None):
@@ -3167,8 +3170,10 @@ async def test_video_url_input(allow_model_requests: None):
     m = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in Mistral user prompts'):
+    with pytest.raises(NotImplementedError, match='VideoUrl is not supported in Mistral user prompts') as exc_info:
         await agent.run(['hello', VideoUrl(url='https://www.google.com')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'video_input'
 
 
 async def test_uploaded_file_input(allow_model_requests: None):
@@ -3177,8 +3182,10 @@ async def test_uploaded_file_input(allow_model_requests: None):
     m = MistralModel('mistral-large-latest', provider=MistralProvider(mistral_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Mistral user prompts'):
+    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Mistral user prompts') as exc_info:
         await agent.run(['hello', UploadedFile(file_id='file-123', provider_name='anthropic')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'uploaded_file_input'
 
 
 class _StreamBreakingOff(httpx2.AsyncByteStream):

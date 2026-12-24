@@ -9,6 +9,7 @@ from pydantic_ai_harness.system_reminders._capability import (
     LLMReminder,
     Reminder,
     ReminderPart,
+    RestateChangedInstructions,
     SystemReminders,
 )
 from pydantic_ai_harness.system_reminders._events import SYSTEM_REMINDERS_EVENTS, ReminderFiredEvent
@@ -23,6 +24,7 @@ __all__ = [
     'Reminder',
     'ReminderFiredEvent',
     'ReminderPart',
+    'RestateChangedInstructions',
     'SYSTEM_REMINDERS_EVENTS',
     'SystemReminders',
 ]

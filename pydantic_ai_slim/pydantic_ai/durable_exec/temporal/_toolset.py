@@ -12,16 +12,19 @@ import anyio
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai._run_context import tool_function_scope
 from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
     CallToolResult,
     DurableToolsetBase,
+    failed_unit_side_effects,
     resolve_tool_durable_config,
     unwrap_tool_call_result,
     wrap_tool_call_result,
@@ -52,6 +55,23 @@ class CallToolParams:
     tool_def: ToolDefinition | None
     original_name: str | None = None
     """The name the toolset holds the tool under, when a `prepare` function renamed it in `tool_def.name`."""
+
+
+@dataclass(kw_only=True)
+@with_config(ConfigDict(arbitrary_types_allowed=True))
+class DynamicCallToolParams(CallToolParams):
+    """A dynamic toolset's tool call, which also carries the fingerprint of the definition the run discovered.
+
+    A class of its own, so the activity inputs of function and MCP tool calls stay byte-identical to what they were
+    before it existed. An activity worker running an earlier version decodes a dynamic call into `CallToolParams`,
+    which ignores the extra key, so on that worker the call runs unchecked, as it did before.
+    """
+
+    discovered_fingerprint: str | None = None
+    """A fingerprint of the definition the dynamic toolset returned at discovery.
+
+    It decodes as `None` from a payload recorded before it existed, which skips the check.
+    """
 
 
 @asynccontextmanager
@@ -239,6 +259,85 @@ def non_retryable_subclasses_as_application_errors(
         raise ApplicationError(str(error), type=type(error).__name__, next_retry_delay=next_retry_delay) from error
 
 
+def _is_failed_unit_side_effects_detail(detail: object) -> bool:
+    return isinstance(detail, dict) and FAILED_UNIT_SIDE_EFFECTS_KEY in detail
+
+
+def with_failed_unit_side_effects(error: Exception) -> ApplicationError | None:
+    """`error` as an `ApplicationError` that carries what the unit's body enqueued and emitted before it raised, if anything.
+
+    The body's error crosses to the workflow as a failure, which keeps its class name, message and details, but not
+    the attribute `carrying_unit_side_effects` set. So they ride as one more detail, after any the error already has,
+    which the workflow reads back with `failed_unit_side_effects_from_details`. The class name, the message and the
+    error it was raised from are what Temporal reports for an exception it converts itself, so a retry policy and a
+    workflow that catches the error see the same failure as without the detail.
+
+    A detail of the body's own `ApplicationError` under the same key, such as an upstream response it passed on, is
+    left out, even when the body enqueued nothing: only this says what the body enqueued and emitted. `None` when
+    there's nothing to add or leave out.
+    """
+    payload = failed_unit_side_effects(error)
+    added = () if payload is None else ({FAILED_UNIT_SIDE_EFFECTS_KEY: payload},)
+    if isinstance(error, ApplicationError):
+        details = [detail for detail in error.details if not _is_failed_unit_side_effects_detail(detail)]
+        if not added and len(details) == len(error.details):
+            return None
+        carried = ApplicationError(
+            error.message,
+            *details,
+            *added,
+            type=error.type,
+            non_retryable=error.non_retryable,
+            next_retry_delay=error.next_retry_delay,
+            category=error.category,
+        )
+    elif not added:
+        return None
+    else:
+        carried = ApplicationError(str(error), *added, type=type(error).__name__)
+    carried.__cause__ = error.__cause__
+    return carried.with_traceback(error.__traceback__)
+
+
+@contextmanager
+def failed_unit_side_effects_as_details() -> Generator[None]:
+    """In a durable unit's activity, raise an error that ends a body that enqueued or emitted with those as a detail.
+
+    See `with_failed_unit_side_effects`. Any other error is raised unchanged.
+    """
+    try:
+        yield
+    except Exception as error:
+        if (carried := with_failed_unit_side_effects(error)) is None:
+            raise
+        raise carried from error.__cause__
+
+
+def failed_unit_side_effects_from_details(error: BaseException) -> Any | None:
+    """In the workflow, what a unit's body enqueued and emitted before the error its activity or child workflow failed with.
+
+    Read from the last detail of the failure, where `with_failed_unit_side_effects` puts it. Looked up on `error`
+    and the errors it was raised from, as the workflow may raise a rebuilt error, like a `RetryModelRequest`, from
+    the activity's, but only down to the first activity or child workflow failure: one below that is a nested unit's,
+    such as a tool activity of an agent a child workflow ran, which that agent's run already delivered.
+    """
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ActivityError | ChildWorkflowError):
+            cause = current.cause
+            if (
+                isinstance(cause, ApplicationError)
+                and cause.details
+                and _is_failed_unit_side_effects_detail(detail := cause.details[-1])
+            ):
+                return cast(dict[str, Any], detail)[FAILED_UNIT_SIDE_EFFECTS_KEY]
+            return None
+        current = current.__cause__
+    return None
+
+
 @contextmanager
 def payload_size_errors(subject: str, remedy: str) -> Generator[None]:
     """Re-raise an over-limit activity payload as a `UserError` that points at the cause.
@@ -280,7 +379,7 @@ def payload_size_errors(subject: str, remedy: str) -> Generator[None]:
             'your tools or models return, configure Temporal external storage (or a claim-check '
             '`payload_codec`) on your `DataConverter` — `PydanticAIPlugin` preserves it, and it covers '
             'every payload in both directions. '
-            'See https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads'
+            'See https://pydantic.dev/docs/ai/harness/temporal/#large-payloads'
         ) from exc
 
 
@@ -428,7 +527,9 @@ async def call_tool_in_activity(
     tool: ToolsetTool[AgentDepsT],
 ) -> CallToolResult:
     args = revalidate_function_args(toolset, tool, tool_args)
-    return await wrap_tool_call_result(toolset.call_tool(name, args, ctx, tool))
+    # The activity restores the run's context, so mark it here: a run a toolset starts isn't asked about by it.
+    with tool_function_scope():
+        return await wrap_tool_call_result(toolset.call_tool(name, args, ctx, tool))
 
 
 def temporalize_toolset(

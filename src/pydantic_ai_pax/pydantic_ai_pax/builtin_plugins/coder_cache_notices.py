@@ -16,19 +16,19 @@ def _compact_tokens(count: int) -> str:
     return str(count)
 
 
-def cache_footer_label(event: CacheBustDetectedEvent, *, subagent: bool = False) -> str:
+def cache_footer_label(event: CacheBustDetectedEvent, *, sub_agent: bool = False) -> str:
     """Short footer notice for a prompt-cache collapse, e.g. `cache miss 0/166k`."""
     kind = 'miss' if event.cache_read_tokens == 0 else 'drop'
     label = f'cache {kind} {_compact_tokens(event.cache_read_tokens)}/{_compact_tokens(event.established_tokens)}'
-    return f'sub-agent {label}' if subagent else label
+    return f'sub-agent {label}' if sub_agent else label
 
 
-def cache_notice_row(event: CacheBustDetectedEvent, *, subagent: str | None = None) -> Text:
+def cache_notice_row(event: CacheBustDetectedEvent, *, sub_agent: str | None = None) -> Text:
     """Muted single-line transcript notice for a prompt-cache collapse."""
     source = 'tokens cached in an earlier turn' if event.earlier_run else 'previously cached tokens'
     model = '/'.join(part for part in (event.provider_name, event.model_name) if part)
     suffix = f' ({model})' if model else ''
-    prefix = f'Prompt cache ({subagent}):' if subagent else 'Prompt cache:'
+    prefix = f'Prompt cache ({sub_agent}):' if sub_agent else 'Prompt cache:'
     text = (
         f'{prefix} request {event.step} reused {event.cache_read_tokens:,} of '
         f'~{event.established_tokens:,} {source}{suffix}.'

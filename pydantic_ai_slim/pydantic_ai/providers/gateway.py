@@ -35,6 +35,18 @@ _ProviderT = TypeVar('_ProviderT', bound='Provider[Any]')
 _HTTPClientT = TypeVar('_HTTPClientT', bound=AsyncHTTPClient)
 
 
+API_KEY_ENV_VARS = ('PYDANTIC_AI_GATEWAY_API_KEY', 'PAIG_API_KEY')
+"""The environment variables `gateway_provider()` reads its API key from, in order."""
+
+
+def api_key_from_env() -> str | None:
+    """The Gateway API key in the environment, as `gateway_provider()` reads it.
+
+    The first of `API_KEY_ENV_VARS` that's set decides, even when it's empty.
+    """
+    return os.getenv(API_KEY_ENV_VARS[0], os.getenv(API_KEY_ENV_VARS[1]))
+
+
 @overload
 def gateway_provider(
     upstream_provider: Literal['openai', 'openai-chat', 'openai-responses', 'chat', 'responses', 'doubleword'],
@@ -155,9 +167,7 @@ def gateway_provider(
     """
     base_url = base_url or os.getenv('PYDANTIC_AI_GATEWAY_BASE_URL', os.getenv('PAIG_BASE_URL'))
     api_key = secret_value(api_key)
-    api_key = (
-        api_key or os.getenv('PYDANTIC_AI_GATEWAY_API_KEY', os.getenv('PAIG_API_KEY')) or _logfire_api_key(base_url)
-    )
+    api_key = api_key or api_key_from_env() or _logfire_api_key(base_url)
     if not api_key:
         raise UserError(
             'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
@@ -252,10 +262,9 @@ def gateway_provider(
 def _openai_gateway_provider(
     upstream_provider: str, *, api_key: str, base_url: str, http_client: AsyncHTTPClient | None
 ) -> OpenAIProvider:
-    from .openai import OpenAIProvider
-
+    openai_provider_cls = _openai_provider_cls(upstream_provider)
     provider = _build_gateway_provider(
-        lambda client: OpenAIProvider(api_key=api_key, base_url=base_url, http_client=client),
+        lambda client: openai_provider_cls(api_key=api_key, base_url=base_url, http_client=client),
         api_key=api_key,
         base_url=base_url,
         http_client=http_client,
@@ -301,6 +310,17 @@ def _build_gateway_provider(
     _gateway_providers.add(provider)
     provider._model_id_namespace = f'gateway/{provider.name}'  # pyright: ignore[reportPrivateUsage]
     return provider
+
+
+def _openai_provider_cls(upstream_provider: str) -> type[OpenAIProvider]:
+    """The `OpenAIProvider` class for an OpenAI-API Gateway route: `doubleword` has its own model profiles."""
+    if upstream_provider.removeprefix('gateway/') == 'doubleword':
+        from ._gateway_doubleword import DoublewordGatewayProvider
+
+        return DoublewordGatewayProvider
+    from .openai import OpenAIProvider
+
+    return OpenAIProvider
 
 
 def is_gateway_provider(provider: Provider[Any]) -> bool:

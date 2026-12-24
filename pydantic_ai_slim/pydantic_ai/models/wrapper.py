@@ -190,6 +190,9 @@ class WrapperModel(Model):
     def _withdraws_rejected_suspended_response(self, response: ModelResponse) -> bool:
         return self.wrapped._withdraws_rejected_suspended_response(response)
 
+    def _hands_requests_to_durable_unit(self) -> bool:
+        return self.wrapped._hands_requests_to_durable_unit()
+
     async def count_tokens(
         self,
         messages: list[ModelMessage],
@@ -281,6 +284,11 @@ class WrapperModel(Model):
 
     def _model_for_response(self, response: ModelResponse) -> Model:
         return self.wrapped._model_for_response(response)
+
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        return self.wrapped._durable_unit_messages(messages, model_settings)
 
     @property
     def model_id(self) -> str:

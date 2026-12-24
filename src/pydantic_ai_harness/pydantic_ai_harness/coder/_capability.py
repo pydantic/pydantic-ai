@@ -8,30 +8,50 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CombinedCapability,
+    CompactionRequest,
+    CompactionResult,
+    ValidatedToolArgs,
+    WrapperCapability,
+)
+from pydantic_ai.capabilities.abstract import (
+    _serves_compaction_for,  # pyright: ignore[reportPrivateUsage]
+)
+from pydantic_ai.capabilities.combined import (
+    _ctx_for_active_cap,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
-from pydantic_ai.messages import InstructionPart, ToolCallPart
+from pydantic_ai.messages import Authority, InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai_harness._warn import warn_argument_ignored
-from pydantic_ai_harness._workspace import RequireWorkspace
+from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness._coding_helpers import _DefaultCaching, _SetToolStrict
+from pydantic_ai_harness._from_spec import use_default_from_spec
+from pydantic_ai_harness._workspace import RequireWorkspace, WorkingDirWorkspace
 from pydantic_ai_harness.coder._instructions import (
     BENCHMARK_INSTRUCTIONS,
     Autonomy,
     coder_instructions,
     model_specific_instructions,
+    repo_context_notes,
 )
 from pydantic_ai_harness.compaction import ClearToolResults
+from pydantic_ai_harness.compaction._fallback_window import (
+    _FallbackWindowThreshold,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
+from pydantic_ai_harness.skills import Skills
+from pydantic_ai_harness.skills._loader import DiscoveryBudget
 from pydantic_ai_harness.sub_agents import SubAgents, TaskControl
 from pydantic_ai_harness.sub_agents._tasks import ASK_PARENT_TOOL_NAME
 from pydantic_ai_harness.sub_agents._toolset import CONTROL_TOOL_NAMES, CREATE_AGENT_TOOL_NAME, delegation_depth
-from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 if TYPE_CHECKING:
@@ -50,41 +70,79 @@ class _BoundToolOutputs(ToolOutputLimits[AgentDepsT]):
     id: str | None = None
 
     def get_toolset(self) -> None:
-        """Coder uses bounded truncation, so no spill-retrieval tool is needed."""
+        """No spill-query tools: spills are files in the run's workspace, which `Coder`'s `read_file` and `grep` read."""
         return None
 
 
-@dataclass
-class _DefaultCaching(AbstractCapability[AgentDepsT]):
-    """`Caching()` that yields to a `cache` value set before it, by the model, the agent, or a capability.
+class _CoderClearToolResults(ClearToolResults[AgentDepsT]):
+    """`ClearToolResults` that leaves the requests any capability may serve to the other strategies in the run.
 
-    Without `Caching`'s fixed id, so a `Caching` bound next to `Coder` is not combined away.
+    Core gives a request any capability may serve, like another `CompactionThreshold`'s, a `/compact` command's or
+    one the model asked for, to the first `compact_history` hook in capability order. Answering those while another
+    strategy is bound after `Coder` would make it run only when there's nothing left to clear, so it leaves them to
+    that strategy. A strategy listed before `Coder` was already asked and declined, so with only those, or none, it
+    answers them as a plain `ClearToolResults` does. A request scoped to it, like `Coder`'s own threshold's, and one
+    after the model rejected a request as too long, it always answers. A request scoped to other capabilities only
+    reaches it on their `fallback`, after they declined, and then it steps aside only for a strategy outside that scope.
     """
 
-    def get_model_settings(self) -> Callable[[RunContext[AgentDepsT]], ModelSettings]:
-        def unless_configured(ctx: RunContext[AgentDepsT]) -> ModelSettings:
-            return ModelSettings() if 'cache' in (ctx.model_settings or {}) else ModelSettings(cache=True)
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        if request.reason != 'context_overflow':
+            # A scoped request is matched by core's own rule: one for this capability, a wrapper around it, or the
+            # `Coder` that bundles it. One scoped elsewhere is a fallback whose scoped capabilities already declined.
+            scope = request.capabilities
+            if (scope is None or not _serves_compaction_for(self, scope)) and self._another_strategy(ctx, scope or ()):
+                return None
+        return await super().compact_history(ctx, request)
 
-        return unless_configured
+    def _another_strategy(self, ctx: RunContext[AgentDepsT], declined: Sequence[AbstractCapability[Any]]) -> bool:
+        """Whether core would still ask a strategy of the run, besides this one and `declined`, to compact.
 
+        Core asks the capabilities in dispatch order and stops at the first that compacts, so the strategies before
+        this one already declined: only the ones after it count. It walks the run's root capability the way core's
+        dispatch does, so a deferred strategy counts once it's loaded, including one in a deferred group or behind a
+        deferred wrapper, whose hook core skips until the group or wrapper is loaded.
+        """
+        root = ctx.root_capability
+        if root is None:  # pragma: lax no cover
+            return False
+        return self._serving_after_self(root, ctx, declined)
 
-@dataclass
-class _SetToolStrict(AbstractCapability[AgentDepsT]):
-    """Sets `strict` on the named tools that leave it unset.
+    def _serving_after_self(
+        self,
+        capability: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        declined: Sequence[AbstractCapability[Any]],
+    ) -> bool:
+        """Whether a strategy after this one in `capability`, which holds it, would be asked to compact."""
+        if capability is self or (cap_ctx := _ctx_for_active_cap(capability, ctx)) is None:
+            return False
+        # It holds this one, like the run's root, a group or a wrapper around `Coder`: look at what it holds, in
+        # dispatch order. A `ClearToolResults` holds nothing, so only a wrapper or a combined capability gets here.
+        if isinstance(capability, WrapperCapability):
+            return self._serving_after_self(capability.wrapped, cap_ctx, declined)
+        assert isinstance(capability, CombinedCapability)
+        children: Sequence[AbstractCapability[AgentDepsT]] = capability._dispatch  # pyright: ignore[reportPrivateUsage]
+        for index, child in enumerate(children):
+            if _serves_compaction_for(child, (self,)):
+                return self._serving_after_self(child, cap_ctx, declined) or any(
+                    self._would_compact(later, cap_ctx, declined) for later in children[index + 1 :]
+                )
+        return False  # pragma: lax no cover
 
-    Tool names are unique within an agent, so the names select `Coder`'s own tools and no tool bound next to it.
-    """
-
-    strict: bool
-    tool_names: frozenset[str]
-
-    async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        return [
-            replace(tool_def, strict=self.strict)
-            if tool_def.strict is None and tool_def.name in self.tool_names
-            else tool_def
-            for tool_def in tool_defs
-        ]
+    @staticmethod
+    def _would_compact(
+        capability: AbstractCapability[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
+        declined: Sequence[AbstractCapability[Any]],
+    ) -> bool:
+        """Whether core would ask `capability`, unless it's in `declined`, to compact, by its own dispatch rule."""
+        return (
+            capability._has_compact_history
+            and not _serves_compaction_for(capability, declined)
+            and (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None
+            and capability._handles_compact_history(cap_ctx)
+        )
 
 
 @dataclass
@@ -125,7 +183,7 @@ after the full-size upload.
 """
 
 MAX_OUTPUT_CHARS = 64000
-"""Characters kept from any tool result."""
+"""Characters of a tool result over which it is spilled to the workspace, and kept if the spill can't be written."""
 
 MAX_FILE_TOOL_RETRIES = 5
 """Consecutive retries each file tool allows before its execution errors come back as plain failures.
@@ -157,6 +215,17 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
 
     When there are any, they can differ between models, so running on a `FallbackModel` gets a warning.
     """
+    instruction_file_notes: tuple[str, str] | None = None
+    """The notes from `repo_context_notes`, or `None` when the texts say nothing about instruction files.
+
+    The texts keep their instruction-file sentences at every authority, so the cached prefix doesn't depend on the
+    workspace. The note that applies to a run goes in a block of its own,
+    `capability:coder_instructions:instruction_files`, with `on_change='append'`: it's empty when every instruction
+    file can be loaded, and a change of authority between runs of a conversation, such as Pax's `/trust`, appends the
+    new note, or its withdrawal, to the history instead of rewriting the instructions.
+    """
+    instruction_file_note: str = ''
+    """The note from `repo_context_notes` that applies to this run, set by `for_run`."""
     delegate: bool = False
 
     def __post_init__(self) -> None:
@@ -165,6 +234,15 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return [
             self.delegated_guidance if self.delegate else self.guidance,
+            *(
+                [
+                    InstructionPart(
+                        self.instruction_file_note, dynamic=True, name='instruction_files', on_change='append'
+                    )
+                ]
+                if self.instruction_file_notes is not None
+                else []
+            ),
             *self.model_specific,
         ]
 
@@ -172,9 +250,34 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
         if self.model_specific and isinstance(ctx.model, FallbackModel):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
-        if delegation_depth() <= 1:
+        note = ''
+        if self.instruction_file_notes is not None:
+            not_loaded, some_loaded = self.instruction_file_notes
+            zones = self._zone_authorities(ctx.workspace)
+            if ctx.workspace.authority == 'operator':
+                note = some_loaded if zones - {'operator'} else ''
+            else:
+                # A zone raised to `'operator'` can hold an instruction file `RepoContext` loads as instructions.
+                note = some_loaded if 'operator' in zones else not_loaded
+        delegate = delegation_depth() > 1
+        if not note and not delegate:
             return self
-        return replace(self, delegate=True)
+        return replace(self, instruction_file_note=note, delegate=delegate)
+
+    def _zone_authorities(self, workspace: Workspace) -> set[Authority]:
+        """The levels the entries of the workspace's `authority` mapping set.
+
+        Decided from configuration alone: no file is looked up and no workspace method is called, since `for_run`
+        runs before the run is authorized and a call could provision a sandbox. A zone at another level than the
+        workspace's may or may not cover an instruction file, so the note then only says the files may be kept out,
+        which is true either way. The configured zones are read from the workspace's private layers: the public
+        `lowest_authority_under` is async and resolves paths in the workspace, which is the call this avoids.
+        """
+        return {
+            level
+            for _, path_authority in workspace._authority_layers()  # pyright: ignore[reportPrivateUsage]
+            for level in path_authority.values()
+        }
 
 
 _FALLBACK_MODEL_WARNING = (
@@ -213,6 +316,23 @@ def _file_system(*, unrestricted: bool, max_image_side: int | None) -> FileSyste
     return file_system
 
 
+SKILL_FOLDERS: tuple[str, ...] = ('.agents/skills', '.claude/skills')
+"""The project folders `Coder` loads Agent Skills from, relative to the workspace's working directory.
+
+The first skill with a name wins, so `.agents` precedes `.claude`.
+"""
+
+
+_BUNDLED_SKILLS_BUDGET = DiscoveryBudget(
+    skill_directories=100, total_bytes=8 * 1024 * 1024, skill_bytes=1024 * 1024, frontmatter_bytes=64 * 1024
+)
+"""What `Coder`'s bundled `Skills` reads from a workspace in one load."""
+
+
+def _workspace_skills() -> Skills[AgentDepsT]:
+    return Skills[AgentDepsT]._bundled(SKILL_FOLDERS, budget=_BUNDLED_SKILLS_BUDGET)  # pyright: ignore[reportPrivateUsage]
+
+
 _CapabilityT = TypeVar('_CapabilityT', bound=AbstractCapability[Any])
 
 
@@ -245,9 +365,8 @@ class Coder(CombinedCapability[AgentDepsT]):
     """Autonomous coding with six tools, delegation, and context management, in the run's workspace.
 
     Files and commands go through `ctx.workspace`, and the project directory is
-    its working directory: attach `LocalWorkspace('.')` (or `WindowsWorkspace('.')`
-    on Windows) for a local checkout, or a sandbox provider's capability for
-    untrusted work, alongside `Coder()`. A run without a workspace fails at its
+    its working directory: pass `working_dir` for a local checkout, or attach a
+    sandbox provider's capability for untrusted work alongside `Coder()`. A run without a workspace fails at its
     start. Only the file tools stay inside the workspace root (unless
     `unrestricted_filesystem=True`); `shell` commands are unrestricted, not
     confined to the workspace root, and can outlive runs. When you need
@@ -255,7 +374,9 @@ class Coder(CombinedCapability[AgentDepsT]):
     `shell` calls, or `FileSystem` without `Shell`.
 
     Args:
-        workspace: Deprecated and ignored; attach a workspace capability instead.
+        working_dir: A directory on this machine to work in, through a `LocalWorkspace` (`WindowsWorkspace`
+            on Windows) of its own. For when the agent has no other workspace: a run that also has one fails
+            at its start.
         instructions: Appended to the default instructions.
         autonomy: How far the agent works on its own. This is guidance to the model, not a
             limit on its tools: nothing stops it from editing if it ignores the sentence.
@@ -272,7 +393,19 @@ class Coder(CombinedCapability[AgentDepsT]):
         repo_context: Include `RepoContext`. Pass `False` when the agent binds its
             own, so the instruction files are not loaded twice. Pass a
             `RepoContext` to use it in place of the bundled
-            `RepoContext(walk_up='repo_root')`; e.g. `RepoContext()` loads only the working directory's instruction files.
+            `RepoContext(walk_up='repo_root')`; e.g. `RepoContext(walk_up=None)` loads only the working directory's instruction files.
+        skills: Include `Skills` over the workspace's project folders, `.agents/skills` then `.claude/skills`
+            in its working directory, so the agent offers the Agent Skills the project ships. A missing
+            folder is skipped, and when two folders define the same skill name the earlier one wins, unless
+            only one of them is at `'operator'` authority, which then wins.
+            Each skill's authority comes from its `SKILL.md` in the workspace: a skill below `'operator'`
+            is offered as data through `list_skills` and `load_skill`, not in the catalog the model reads
+            as the operator's instructions. A skill at `'user'` is also listed in the conversation, and its
+            instructions arrive as framed data. Personal folders such as `~/.agents/skills` are not read; pass
+            a `Skills` naming them by absolute path (`~` is not expanded), e.g. `str(Path.home() / '.agents/skills')`
+            for a local workspace, to use it in place of the bundled one, or `False` to leave skills out.
+            An explicit `Skills` with the same capability ID, on the agent or the run, takes precedence over
+            automatic discovery.
         sub_agents: Add `delegate_task`, which hands a self-contained sub-task to a
             fresh run of the same agent `Coder` is bound to, including capabilities
             bound next to `Coder`. This requires binding `Coder` with
@@ -309,18 +442,18 @@ class Coder(CombinedCapability[AgentDepsT]):
             usage limit or the run's `timeout=` is about to stop the run. A `delegate_task` child shares
             the parent's budget and can still spend the last request on its own answer, causing the
             parent to raise. Pass a `WrapUpAtLimits` to use it in place of the bundled one, or `False`
-            to leave it out, such as when the agent binds its own (for example, after a capability like
-            `SummarizingCompaction` that spends from the run's usage before a request).
+            to leave it out, such as when the agent binds its own.
     """
 
     def __init__(
         self,
-        workspace: str | Path | None = None,
         *,
+        working_dir: str | Path | None = None,
         instructions: str | None = None,
         autonomy: Autonomy = 'high',
         unrestricted_filesystem: bool = False,
         repo_context: bool | RepoContext[AgentDepsT] = True,
+        skills: bool | Skills[AgentDepsT] = True,
         sub_agents: bool | SubAgents[AgentDepsT] = True,
         agent_folders: str | Sequence[str | Path] | None = None,
         task_control: TaskControl | None = None,
@@ -333,14 +466,6 @@ class Coder(CombinedCapability[AgentDepsT]):
         if autonomy not in get_args(Autonomy):
             raise ValueError(f'`autonomy` must be one of {", ".join(map(repr, get_args(Autonomy)))}, not {autonomy!r}.')
         delegation = _delegation(sub_agents=sub_agents, agent_folders=agent_folders, task_control=task_control)
-        if workspace is not None:
-            warn_argument_ignored(
-                'Coder',
-                'workspace',
-                "the project directory is the workspace's working directory; attach "
-                f'`LocalWorkspace({str(workspace)!r})` (or a sandbox) alongside `Coder()`.',
-                stacklevel=3,
-            )
         bundled_repo_context = (
             repo_context
             if isinstance(repo_context, RepoContext)
@@ -354,7 +479,9 @@ class Coder(CombinedCapability[AgentDepsT]):
             repo_context=bundled_repo_context,
         )
         capabilities: list[AbstractCapability[AgentDepsT]] = [
-            RequireWorkspace[AgentDepsT]('Coder'),
+            RequireWorkspace[AgentDepsT]('Coder')
+            if working_dir is None
+            else WorkingDirWorkspace[AgentDepsT]('Coder', working_dir),
             _CoderGuidance[AgentDepsT](
                 guidance,
                 delegated_guidance,
@@ -363,6 +490,7 @@ class Coder(CombinedCapability[AgentDepsT]):
                         autonomy=autonomy, delegate_tool=delegation.tool_name if delegation is not None else None
                     )
                 ),
+                repo_context_notes(bundled_repo_context),
             ),
             _file_system(unrestricted=unrestricted_filesystem, max_image_side=max_image_side),
             Shell[AgentDepsT](
@@ -375,6 +503,7 @@ class Coder(CombinedCapability[AgentDepsT]):
         ]
         if bundled_repo_context is not None:
             capabilities.append(bundled_repo_context)
+        capabilities.extend(_bundled(skills, _workspace_skills))
         tool_names = {*FILE_TOOL_NAMES, 'shell'}
         if delegation is not None:
             capabilities.append(delegation)
@@ -384,11 +513,23 @@ class Coder(CombinedCapability[AgentDepsT]):
                 tool_names |= {*CONTROL_TOOL_NAMES, ASK_PARENT_TOOL_NAME}
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
+        # Clearing a few results rewrites the cached prompt only to cross the threshold again soon. Wait until
+        # clearing frees a quarter of the history: at Anthropic's 1h cache-write price, reading a quarter less from
+        # cache repays a whole-prompt rewrite in about 76 requests. Past 90% of the window, clear whatever we can.
+        # The id keeps it in traces, which leave out a private piece without one, and apart from a standalone
+        # `ClearToolResults`.
+        clear_tool_results = _CoderClearToolResults[AgentDepsT](id='coder_clear_tool_results', min_clear_fraction=0.25)
         capabilities += [
-            ClearToolResults[AgentDepsT](max_fraction=0.7),
+            # 200k stands in for the window of a model that doesn't know its own, so Coder still compacts there.
+            # Only its own `ClearToolResults` compacts at 70%: a summarizer next to `Coder` keeps its own threshold,
+            # and the other requests go to the strategies next to `Coder`, if any, wherever they're listed.
+            _FallbackWindowThreshold(fraction=0.7, capability=clear_tool_results),
+            clear_tool_results,
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',
-                bands=[Band(over=MAX_OUTPUT_CHARS, action=Truncate(max_chars=MAX_OUTPUT_CHARS))],
+                bands=[
+                    Band(over=MAX_OUTPUT_CHARS, action=Spill(then=Truncate(max_chars=MAX_OUTPUT_CHARS))),
+                ],
             ),
             RepairToolArguments[AgentDepsT](),
             _ReportExhaustedRetries[AgentDepsT](),
@@ -402,3 +543,49 @@ class Coder(CombinedCapability[AgentDepsT]):
         if strict is not None:
             capabilities.append(_SetToolStrict[AgentDepsT](strict=strict, tool_names=frozenset(tool_names)))
         super().__init__(capabilities)
+
+    # Core reads this signature for the spec's JSON schema: a spec can turn the bundled parts on or off, but has no
+    # form for a configured part or a `TaskControl`, whose transport is a live object. `**kwargs`, which the schema
+    # leaves out, still passes a Python spec's `task_control` on. A configured part passed here from Python still
+    # loads, but is typed only on the constructor, so build `Coder(...)` for that.
+    # A subclass loads through the default `from_spec`.
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        working_dir: str | None = None,
+        instructions: str | None = None,
+        autonomy: Autonomy = 'high',
+        unrestricted_filesystem: bool = False,
+        repo_context: bool = True,
+        skills: bool = True,
+        sub_agents: bool = True,
+        agent_folders: str | Sequence[str] | None = None,
+        caching: bool = True,
+        strict: bool | None = False,
+        max_image_side: int | None = MAX_IMAGE_SIDE,
+        detect_loops: bool = True,
+        wrap_up_at_limits: bool = True,
+        **kwargs: Any,
+    ) -> Coder[Any]:
+        """Build from an agent spec, which can turn `Coder`'s bundled parts on or off but not configure them."""
+        return cls(
+            working_dir=working_dir,
+            instructions=instructions,
+            autonomy=autonomy,
+            unrestricted_filesystem=unrestricted_filesystem,
+            repo_context=repo_context,
+            skills=skills,
+            sub_agents=sub_agents,
+            agent_folders=agent_folders,
+            caching=caching,
+            strict=strict,
+            max_image_side=max_image_side,
+            detect_loops=detect_loops,
+            wrap_up_at_limits=wrap_up_at_limits,
+            **kwargs,
+        )
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, Coder)

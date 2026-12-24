@@ -200,6 +200,7 @@ def create_api_app(
             deps=deps,
             model_settings=model_settings,
             instructions=instructions,
+            infer_name=False,
         )
         return streaming_response
 

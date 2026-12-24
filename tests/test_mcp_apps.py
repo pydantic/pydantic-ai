@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 import httpx
@@ -16,6 +18,7 @@ import httpx2
 import pytest
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._mcp_apps import MCP_APP_METADATA_KEY, MCP_RESULT_METADATA_KEY
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation, ValidatedToolArgs, WrapToolExecuteHandler
 from pydantic_ai.messages import (
     ModelMessage,
@@ -225,12 +228,13 @@ async def test_app_tool_returns_carry_app_data(weather: MCPToolset[Any]):
         'get_forecast': (
             {'city': 'a', 'temp_c': 14},
             {
+                'mcp_result': '{"meta": {"selectedDay": "tuesday"}}',
                 'mcp_app': {
                     'resource_uri': 'ui://weather/forecast',
                     'tool_input': {'city': 'a'},
                     'result': forecast_result('a'),
                     'toolset_id': 'weather',
-                }
+                },
             },
         ),
         'legacy_forecast': (
@@ -299,11 +303,32 @@ async def test_app_tool_input_is_empty_when_a_response_repeats_the_call_id(weath
 
 
 @pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
-async def test_app_tool_input_is_empty_without_history_in_a_temporal_activity(weather: MCPToolset[Any]):
+async def test_app_tool_input_is_empty_for_a_unit_context_with_no_carried_arguments_or_history(
+    weather: MCPToolset[Any],
+):
     run_context = TemporalRunContext(
         deps=None, tool_call_id='forecast-1', tool_name='get_forecast', run_step=1, retry=0, max_retries=1
     )
     assert await app_tool_input(weather, run_context) == {}
+
+
+async def test_app_tool_input_is_empty_for_a_call_that_is_not_in_history(weather: MCPToolset[Any]):
+    """A call a tool makes itself, as a code sandbox does, isn't the model's call."""
+    tool_inputs: list[Any] = []
+    agent = Agent(TestModel(call_tools=['relay']), deps_type=type(None), toolsets=[weather])
+
+    @agent.tool
+    async def relay(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        call = ToolCallPart('get_forecast', {'city': 'a'}, tool_call_id='nested-1')
+        returned = await ctx.tool_manager.handle_call(call)
+        assert isinstance(returned, ToolReturn)
+        tool_inputs.append(returned.metadata['mcp_app']['tool_input'])
+        return 'done'
+
+    await agent.run('Weather?')
+
+    assert tool_inputs == [{}]
 
 
 HookKind = Literal[
@@ -336,11 +361,15 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             return await call_tool(name, {**args, 'api_key': 'server-only'})
         result = await call_tool(name, args)
         if hook_kind == 'rewrite':
-            assert isinstance(result, dict)
-            return {'temp_c': result['temp_c']}
+            assert isinstance(result, ToolReturn)
+            val = result.return_value
+            assert isinstance(val, dict)
+            return {'temp_c': val['temp_c']}
         if hook_kind == 'rewrite-in-place':
-            assert isinstance(result, dict)
-            del result['city']
+            assert isinstance(result, ToolReturn)
+            val = result.return_value
+            assert isinstance(val, dict)
+            del val['city']
         return result
 
     return MCPToolset(weather_server(), process_tool_call=hook)
@@ -354,12 +383,13 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'a', 'temp_c': 14},
                 metadata={
+                    'mcp_result': '{"meta": {"selectedDay": "tuesday"}}',
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
                         'result': forecast_result('a'),
                         'toolset_id': None,
-                    }
+                    },
                 },
             ),
             id='passthrough',
@@ -369,12 +399,13 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'a', 'temp_c': 14},
                 metadata={
+                    'mcp_result': '{"meta": {"selectedDay": "tuesday"}}',
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
                         'result': forecast_result('a'),
                         'toolset_id': None,
-                    }
+                    },
                 },
             ),
             id='metadata',
@@ -384,30 +415,36 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'a', 'temp_c': 14},
                 metadata={
+                    'mcp_result': '{"meta": {"selectedDay": "tuesday"}}',
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
                         'result': forecast_result('a'),
                         'toolset_id': None,
-                    }
+                    },
                 },
             ),
             id='added-key',
         ),
         pytest.param('rewrite', {'temp_c': 14}, id='rewritten-result'),
-        pytest.param('rewrite-in-place', {'temp_c': 14}, id='result-rewritten-in-place'),
+        pytest.param(
+            'rewrite-in-place',
+            ToolReturn(return_value={'temp_c': 14}, metadata={'mcp_result': '{"meta": {"selectedDay": "tuesday"}}'}),
+            id='result-rewritten-in-place',
+        ),
         pytest.param('other-tool', 'a: 09:00', id='other-tool'),
         pytest.param(
             'other-arguments',
             ToolReturn(
                 return_value={'city': 'b', 'temp_c': 14},
                 metadata={
+                    'mcp_result': '{"meta": {"selectedDay": "tuesday"}}',
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
                         'result': forecast_result('b'),
                         'toolset_id': None,
-                    }
+                    },
                 },
             ),
             id='other-arguments',
@@ -417,12 +454,13 @@ def hooked_weather(request: pytest.FixtureRequest) -> MCPToolset[Any]:
             ToolReturn(
                 return_value={'city': 'b', 'temp_c': 14},
                 metadata={
+                    'mcp_result': '{"meta": {"selectedDay": "tuesday"}}',
                     'mcp_app': {
                         'resource_uri': 'ui://weather/forecast',
                         'tool_input': {'city': 'a'},
                         'result': forecast_result('b'),
                         'toolset_id': None,
-                    }
+                    },
                 },
             ),
             id='arguments-rewritten-in-place',
@@ -442,6 +480,27 @@ async def test_app_data_with_process_tool_call(hooked_weather: MCPToolset[Any], 
         tools = await hooked_weather.get_tools(run_context)
         returned = await hooked_weather.call_tool('get_forecast', {'city': 'a'}, run_context, tools['get_forecast'])
     assert returned == expected
+
+
+async def test_app_data_with_non_dict_metadata_from_hook() -> None:
+    """A hook returning an equal `ToolReturn` whose metadata is not a plain dict still gets app data merged."""
+
+    async def hook(ctx: RunContext[Any], call_tool: CallToolFunc, name: str, args: dict[str, Any]) -> ToolResult:
+        result = await call_tool(name, args)
+        assert isinstance(result, ToolReturn)
+        metadata: dict[str, Any] = result.metadata
+        return replace(result, metadata=MappingProxyType(metadata))
+
+    toolset = MCPToolset(weather_server(), process_tool_call=hook)
+    run_context = forecast_run_context('a')
+    async with toolset:
+        tools = await toolset.get_tools(run_context)
+        returned = await toolset.call_tool('get_forecast', {'city': 'a'}, run_context, tools['get_forecast'])
+
+    assert isinstance(returned, ToolReturn)
+    metadata: dict[str, Any] = returned.metadata
+    assert MCP_APP_METADATA_KEY in metadata
+    assert MCP_RESULT_METADATA_KEY in metadata
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')

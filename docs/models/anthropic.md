@@ -20,6 +20,9 @@ To use [Anthropic](https://anthropic.com) through their API, go to [console.anth
 
 `AnthropicModelName` lists the latest Anthropic models for autocomplete. Any other model id the API accepts works too.
 
+!!! tip
+    For your own code, you can also use a [Claude subscription that includes Claude Code](claude-agent.md) instead of an API key: the `claude-agent:` prefix runs your agent on your logged-in Claude account through your own Claude Code. It's [for your own use only](claude-agent.md#claude-agent): use an API key for anything you offer to others.
+
 ## Environment variable
 
 Once you have the API key, you can set it as an environment variable:
@@ -49,7 +52,7 @@ agent = Agent(model)
 ```
 
 !!! note "Claude Opus 4.7 / 4.8 / 5 / 5.5 migration"
-    Anthropic's [Claude Opus migration guide](https://platform.claude.com/docs/en/about-claude/models/migration-guide) recommends removing `temperature`, `top_p`, and `top_k` from Opus 4.7, 4.8, 5, and 5.5 requests. Pydantic AI drops those keys automatically for `claude-opus-4-7`, `claude-opus-4-8`, `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5` and `claude-mythos-5`, including `extra_body` overrides.
+    Anthropic's [Claude Opus migration guide](https://platform.claude.com/docs/en/about-claude/models/migration-guide) recommends removing `temperature`, `top_p`, and `top_k` from Opus 4.7, 4.8, 5, and 5.5 requests. Pydantic AI drops those keys automatically for `claude-opus-4-7`, `claude-opus-4-8`, `claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-sonnet-5-6`, `claude-haiku-5-5`, `claude-fable-5` and `claude-mythos-5`, including `extra_body` overrides.
 
     The same guide also recommends re-evaluating `max_tokens` and any token-count assumptions when migrating from Opus 4.6, since Opus 4.7 introduced updated tokenization (carried into 4.8). If you rely on `count_tokens()` or `count_tokens_before_request`, verify your thresholds against the new model.
 
@@ -116,6 +119,8 @@ The `AsyncAnthropic` client that the provider builds also retries failed request
 
 Claude reads JPEG, PNG, GIF and WebP images, and an `image/jpg` file is sent as `image/jpeg`, the spelling the API accepts. An image of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance). `AnthropicModel` also takes PDF and plain-text documents, and no audio or video.
 
+An `ImageUrl` with `force_download=True` is labeled from the downloaded bytes when they are JPEG, PNG, GIF or WebP, unless you pass a `media_type` its URL doesn't imply, which is sent as passed. Other bytes keep the type the URL implies.
+
 ## Model settings
 
 You can customize model behavior using [`AnthropicModelSettings`][pydantic_ai.models.anthropic.AnthropicModelSettings]:
@@ -133,7 +138,7 @@ agent = Agent(model, model_settings=settings)
 ...
 ```
 
-Anthropic requires [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens], which thinking counts toward. When you don't set it, Pydantic AI sends the model's maximum output, like 64,000 on Claude Sonnet 4.5 or 128,000 on Claude Opus 5 and Claude Haiku 5.5, and streams the request behind the scenes, since a response that long can take more than 10 minutes. A [`timeout`][pydantic_ai.settings.ModelSettings.timeout] then limits the wait between streamed chunks rather than the whole response. A model whose maximum isn't known gets 16384, and models older than Claude Sonnet 4.5 get 4096, since they reject a request whose input plus `max_tokens` exceeds the context window. A `max_tokens` you set above a known maximum is lowered to it, since Anthropic rejects it, so the same setting works across models; a beta that raises the maximum, like `output-300k-2026-03-24` for Message Batches, leaves it alone. Models are recognized by name, so set `max_tokens` yourself if you reach one through a Bedrock ARN or a custom deployment name.
+Anthropic requires [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens], which thinking counts toward. When you don't set it, Pydantic AI sends the model's maximum output, like 64,000 on Claude Sonnet 4.5 or 128,000 on Claude Opus 5 and Claude Haiku 5.5, and streams the request behind the scenes, since a response that long can take more than 10 minutes. A [`timeout`][pydantic_ai.settings.ModelSettings.timeout] then limits the wait between streamed chunks rather than the whole response. A model whose maximum isn't known gets 16384, and models older than Claude Sonnet 4.5 get 4096, since they reject a request whose input plus `max_tokens` exceeds the context window. A `max_tokens` you set above a known maximum is lowered to it, since Anthropic rejects it, so the same setting works across models; a beta that raises the maximum, like `output-300k-2026-03-24` for Message Batches, leaves it alone. With unified [`thinking`][pydantic_ai.settings.ModelSettings.thinking], a `max_tokens` at or below the thinking budget can [lower the budget](../capabilities/thinking.md#provider-translation). The [`anthropic_fits_thinking_budget_to_max_tokens`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_fits_thinking_budget_to_max_tokens] profile flag controls this: it's on by default for Claude models on the Claude API (a plain `AsyncAnthropic` client, not a subclass like Foundry's), and you can set it in the model's `profile`. Models are recognized by name, so set `max_tokens` yourself if you reach one through a Bedrock ARN or a custom deployment name.
 
 ### Service tier
 
@@ -154,7 +159,7 @@ You can use Anthropic models through cloud platforms by passing a custom client 
 
 To use Claude models via [AWS Bedrock](https://aws.amazon.com/bedrock/claude/), follow the [Anthropic documentation](https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock) on how to set up a Bedrock client and then pass it to `AnthropicProvider`. Both the newer `AsyncAnthropicBedrockMantle` client (recommended by Anthropic, using the Messages API) and the legacy `AsyncAnthropicBedrock` client (using the `InvokeModel` API with ARN-versioned model IDs) are supported:
 
-```python {test="skip" typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
+```python {typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
 from anthropic import AsyncAnthropicBedrockMantle
 
 from pydantic_ai import Agent
@@ -186,7 +191,7 @@ With either client, a failed refresh of temporary AWS credentials raises a [`Mod
 
 To use Claude models via [Google Cloud Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-claude), follow the [Anthropic documentation](https://docs.anthropic.com/en/api/claude-on-vertex-ai) on how to set up an `AsyncAnthropicVertex` client and then pass it to `AnthropicProvider`:
 
-```python {test="skip" typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
+```python {typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
 from anthropic import AsyncAnthropicVertex
 
 from pydantic_ai import Agent
@@ -204,7 +209,7 @@ agent = Agent(model)
 
 To use Claude models via [Microsoft Foundry](https://ai.azure.com/), follow the [Anthropic documentation](https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry) on how to set up an `AsyncAnthropicFoundry` client and then pass it to `AnthropicProvider`:
 
-```python {test="skip"}
+```python
 from anthropic import AsyncAnthropicFoundry
 
 from pydantic_ai import Agent
@@ -228,6 +233,12 @@ See [Anthropic's Microsoft Foundry documentation](https://platform.claude.com/do
 Every platform verifies Claude's thinking signatures and redacted thinking, so they're sent back whichever client produced them, including [`BedrockConverseModel`](bedrock.md#claude-thinking-from-other-platforms) with a Claude model and a subclass of `AnthropicProvider` that only changes its `name`: all have the `anthropic` [canonical system](../message-history.md#sending-history-to-another-provider). Search, fetch and advisor results go along. Code execution results, and the container and file IDs they refer to, stay with the provider that ran them.
 
 Anthropic Files API file IDs and code execution container IDs aren't sent through the `AsyncAnthropicBedrock`, `AsyncAnthropicVertex` and `AsyncAnthropicFoundry` clients, where [`anthropic_accepts_file_and_container_ids`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_accepts_file_and_container_ids] is `False`: an Anthropic [`UploadedFile`][pydantic_ai.messages.UploadedFile] raises a [`UserError`][pydantic_ai.exceptions.UserError], a [`CodeExecutionTool`][pydantic_ai.native_tools.CodeExecutionTool]'s files aren't uploaded, and no container from the history is reused.
+
+## Tool call IDs
+
+The Claude API only accepts tool call IDs made of ASCII letters, digits, `_` and `-`, and rejects any other ID with a 400 error. Other providers' IDs can hold other characters: Gemini's, as an OpenAI-compatible gateway returns them, carry a base64 thought signature with `+`, `/` and `=` in it. A [message history](../message-history.md) started on another model, or a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] that switches to Claude, can contain such IDs.
+
+To keep these histories working, `AnthropicModel` sets [`restricts_tool_call_id_characters`][pydantic_ai.profiles.ModelProfile.restricts_tool_call_id_characters] for the plain `AsyncAnthropic` client, which also serves the [Pydantic AI Gateway](../gateway.md). Before each request, an ID with another character in it is replaced with a stable hash of it, and every other ID is sent unchanged. The stored message history keeps the original IDs. Every other client, `AsyncAnthropicAWS` (Claude Platform on AWS), both Bedrock clients (`AsyncAnthropicBedrockMantle` and `AsyncAnthropicBedrock`), `AsyncAnthropicVertex`, `AsyncAnthropicFoundry` and `AsyncAnthropicGoogleCloud`, hasn't been verified to reject these IDs, so it sends them as stored; pass `profile={'restricts_tool_call_id_characters': True}` to `AnthropicModel` for one that does.
 
 ## Task Budgets (Beta)
 
@@ -285,7 +296,7 @@ On Anthropic, `cache=True` (or a retention like `cache='1h'`) places cache break
 
 The Anthropic-specific way to use automatic caching is [`AnthropicModelSettings.anthropic_cache`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_cache]. This uses Anthropic's [automatic caching](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching#automatic-caching), passing a top-level `cache_control` parameter so the server automatically applies a cache breakpoint to the last cacheable block in each request:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -313,7 +324,7 @@ The `AsyncAnthropicBedrockMantle`, `AsyncAnthropicVertex` and `AsyncAnthropicFou
 
 Whether a model uses automatic caching comes from its [profile](overview.md#models-and-providers)'s `supports_auto_cache`, for both `anthropic_cache` and the unified `cache` setting. If Pydantic AI doesn't yet know that a model or platform supports it, set the flag yourself:
 
-```python {test="skip" typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
+```python {typecheck="skip - anthropic's __all__ omits this client, so pyright reports it as not exported"}
 from anthropic import AsyncAnthropicBedrock
 
 from pydantic_ai.models.anthropic import AnthropicModel
@@ -333,7 +344,7 @@ Setting it to `False` makes `anthropic_cache` use the per-block fallback, which 
 
 As an alternative to `anthropic_cache`, [`AnthropicModelSettings.anthropic_cache_messages`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_cache_messages] adds per-block `cache_control` to the last content block of the final message instead of using Anthropic's top-level automatic caching parameter. Use this with Anthropic-compatible gateways and proxies (such as MiniMax, OpenRouter, or LiteLLM) that accept the Anthropic message format but don't support top-level automatic caching:
 
-```python {test="skip"}
+```python
 from anthropic import AsyncAnthropic
 
 from pydantic_ai import Agent
@@ -358,6 +369,7 @@ agent = Agent(
 
 result = agent.run_sync('What is the capital of France?')
 print(result.output)
+#> The capital of France is Paris.
 ```
 
 You can also specify a custom TTL with `anthropic_cache_messages='1h'`. `anthropic_cache_messages` cannot be combined with `anthropic_cache`.
@@ -377,7 +389,7 @@ Anthropic rejects a request where a one-hour breakpoint comes after a five-minut
 
 Combine automatic caching with explicit breakpoints for maximum savings. Automatic caching handles the conversation, while explicit breakpoints pin system instructions and tool definitions:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -399,6 +411,7 @@ def search_docs(ctx: RunContext, query: str) -> str:
 
 result = agent.run_sync('Search for Python best practices')
 print(result.output)
+#> Follow PEP 8, write tests and use type hints.
 ```
 
 ### Smart Instruction Caching
@@ -407,7 +420,7 @@ When you use `anthropic_cache_instructions` with both static and dynamic [instru
 
 This means your stable, static instructions are cached efficiently, while dynamic instructions (which may change between requests) remain outside the cache boundary, so a change doesn't invalidate the cached static instructions. It does invalidate the cached conversation after them, so for instructions that change mid-conversation, use [`on_change='append'`](../agent.md#appending-instruction-changes), which appends each change to the history instead; [keep untrusted text out of instructions](../agent.md#untrusted-instruction-text).
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -428,6 +441,7 @@ def dynamic_context(ctx: RunContext[str]) -> str:  # (3)!
 
 result = agent.run_sync('What is your return policy?', deps='Alice')
 print(result.output)
+#> Alice, you can return any item within 30 days for a full refund.
 ```
 
 1. Static instructions are cached across requests.
@@ -438,7 +452,7 @@ print(result.output)
 
 Use manual `CachePoint` markers to control cache locations precisely:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent, CachePoint
 
 agent = Agent(
@@ -453,13 +467,14 @@ result = agent.run_sync([
     'First question'
 ])
 print(result.output)
+#> The documentation answers it in its first section.
 ```
 
 ### Accessing Cache Usage Statistics
 
 Access cache usage statistics via `result.usage`:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -483,7 +498,7 @@ print(f'Cache read tokens: {usage.cache_read_tokens}')
 
 When a request misses the cache unexpectedly, Anthropic's [cache diagnostics](https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics) can tell you why. Set [`AnthropicModelSettings.anthropic_cache_diagnostics`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_cache_diagnostics] to `True`, and each request names the most recent Anthropic response in the message history as the one to compare against. When the prompt prefix diverged, the response's [`provider_details`][pydantic_ai.messages.ModelResponse.provider_details] has a `'cache_diagnostics'` key with Anthropic's result, such as `{'cache_miss_reason': {'type': 'tools_changed', 'cache_missed_input_tokens': 3713}}`:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -503,6 +518,14 @@ if diagnostics and (reason := diagnostics['cache_miss_reason']):
 The `type` is one of `model_changed`, `system_changed`, `tools_changed`, `messages_changed`, `previous_message_not_found` or `unavailable`. The key is absent when Anthropic found no divergence, and holds `{'cache_miss_reason': None}` when the comparison hadn't finished yet.
 
 Diagnostics are free and don't affect caching, but they're off by default: Anthropic keeps a short-lived fingerprint of each request that asks for them (hashes and token counts, not prompt content), and rejects them for HIPAA-enabled organizations. They're only available on the Claude API, so the setting is ignored on Bedrock, Vertex AI and Microsoft Foundry.
+
+### Deferred tools and the cache prefix {#deferred-tools-and-the-cache-prefix}
+
+Some Anthropic models (the Claude 5.5 family and Opus 4.8, for example) add a one-time deferred-tools preamble to the prompt on the request where a conversation's first deferred tool is declared. That request misses the whole cached prefix, because the preamble sits ahead of the messages. To keep a capability load or a tool added mid-run from being that request, every request of a run that has a deferred capability with tools (a toolset or an MCP server, whose tools may be added later) declares one placeholder deferred tool, `pydantic_ai_deferred_tools`, so the preamble is in the prefix from the first request, and the real deferred tools, which are first declared when the capability loads, are read from cache. Measured on Claude Sonnet 5.5 and Opus 4.8, a request that declares deferred tools after the placeholder reads the full prefix from cache, where without it that request misses the whole prefix.
+
+The placeholder is sent only when the model takes standalone `defer_loading`, the run has no native tool search tool (its corpus already declares deferred tools), and the request has a tool that isn't deferred, which `load_capability` always is in these runs. It exists only on the wire: it is not in message history, the tools a run exposes or the tools other providers receive, and the model can't call it or see its name. Token counts include it. The name is reserved, like `load_capability`: a tool with that name raises a `UserError`.
+
+It costs about 93 cached tokens on the newer Claude models, written once and read on every request after, and nothing on older models such as Sonnet 4.6 and Haiku 4.5, which add no preamble. A conversation that never loads anything pays only that. A run without a deferred capability, or whose deferred capabilities only load instructions or settings, declares no placeholder.
 
 ### Cache Point Limits
 
@@ -524,7 +547,7 @@ Each setting uses **at most 1 cache point**, except `anthropic_cache_instruction
 
 Define an agent with automatic caching plus explicit breakpoints:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -561,7 +584,7 @@ When explicit cache points from all sources (settings + `CachePoint` markers) ex
 
 Define an agent with 2 explicit cache points from settings:
 
-```python {test="skip"}
+```python {test="skip - prints Anthropic's cache token counts, which a mocked model does not report"}
 from pydantic_ai import Agent, CachePoint
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -604,7 +627,7 @@ print(f'Cache read tokens: {usage.cache_read_tokens}')
 
 In a long conversation, every request normally sends the whole history again. With Anthropic's [message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads), Anthropic keeps the conversation and each request sends only what's new, which keeps time to first token low as the conversation grows. Set [`AnthropicModelSettings.anthropic_previous_message_id`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_previous_message_id] to `'auto'` to use them:
 
-```python {test="skip"}
+```python
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -651,7 +674,7 @@ Each response sent in a thread records `'thread_fingerprint'` in its [`provider_
 
 ## Carried-over thinking
 
-A [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from history that can't ride Anthropic's native reasoning channel — most often because its signature didn't survive your storage round trip — is sent as text in a `user` message of its own ahead of the assistant turn it came from, wrapped in an `<assistant_thinking>` tag. That is why a request can carry a `user` turn you never wrote. See [the thinking page](../capabilities/thinking.md#carried-over-thinking) for why the assistant turn is the wrong place for it, and for the opt-out.
+A [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] from history that can't ride Anthropic's native reasoning channel is handled by where it came from. Reasoning from another provider is left out of the request, since Anthropic refuses another model's as `reasoning_extraction`; your stored history keeps it. Reasoning from Anthropic, most often because its signature didn't survive your storage round trip, and reasoning with no `provider_name` are sent as text in a `user` message of its own ahead of the assistant turn it came from, wrapped in an `<assistant_thinking>` tag. That is why a request can carry a `user` turn you never wrote. See [the thinking page](../capabilities/thinking.md#carried-over-thinking) for why the assistant turn is the wrong place for it, and for the opt-outs.
 
 ## Token counting
 
@@ -704,7 +727,7 @@ See [mid-conversation system prompts](../message-history.md#mid-conversation-sys
 !!! note "Placement"
     Anthropic requires a system message to sit between a user turn and the model's reply, so Pydantic AI nudges the position when a history doesn't already satisfy that: an instruction arriving with no user content alongside it gets a minimal `.` user message to follow, and one that would land ahead of another user turn moves to just before the reply it governs. Neither changes which turn the instruction applies to — only where it sits on the wire.
 
-    Claude Sonnet 5.5 and Claude Haiku 5.5 accept the native entry, but Pydantic AI sends them the sealed `<system>` rendering instead (see [mid-conversation system prompts](../message-history.md#mid-conversation-system-prompts)). Haiku 5.5 followed it as well or better in every case measured: instruction changes, changes next to text that looks like one, and request-scoped prompts. Sonnet 5.5 credited the native entry to the user when asked who said what, and with the sealed rendering it attributed the application's instructions correctly and followed steering after a tool result more reliably. To use the native entry anyway, pass `profile={'supports_inline_system_prompts': True, 'needs_sealed_system_blocks': False}`.
+    Claude Sonnet 5.5 and Claude Haiku 5.5 accept the native entry, but Pydantic AI sends them the sealed `<system>` rendering instead (see [mid-conversation system prompts](../message-history.md#mid-conversation-system-prompts)). Haiku 5.5 followed it as well or better in every case measured: instruction changes, changes next to text that looks like one, and request-scoped prompts. Sonnet 5.5 credited the native entry to the user when asked who said what, and with the sealed rendering it attributed the application's instructions correctly and followed steering after a tool result more reliably. Claude Sonnet 5.6 honoured the native entry on 6 of 6 measured runs against an opposing top-level instruction, where Sonnet 5 and Sonnet 5.5 honoured it on none, so Sonnet 5.6 keeps the native entry. To use the native entry anyway, pass `profile={'supports_inline_system_prompts': True, 'needs_sealed_system_blocks': False}`.
 
     With the native entry, Claude Haiku 5.5 can read a system message that comes right after a tool result as part of the tool output and ignore it, as [Anthropic's docs](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#placement-after-tool-results) warn. That's where a loaded [on-demand capability](../capabilities/on-demand.md)'s instructions and an instruction change during a tool loop land, so there Pydantic AI ends those tool results with a short text block saying they end there and the system message comes from the application. The profile flag is [`anthropic_distrusts_system_after_tool_result`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_distrusts_system_after_tool_result].
 
@@ -716,7 +739,7 @@ Claude's `reasoning_extraction` classifier can refuse a conversation that repeat
 
 A [request-scoped](../message-history.md#request-scoped-system-prompts) `SystemPromptPart` (`scope='request'`) is sent as a [turn-scoped system message](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#turn-scoped-system-messages): a `{'role': 'system'}` entry with `clear_at: 'next_user_message'`, which the API stops rendering once a later user turn exists, including one that only carries tool results. Pydantic AI sends every one of them with every request, current or not, and adds the `mid-conversation-system-clear-at-2026-08-21` beta header for you.
 
-That matters most on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking), such as Claude Opus 5.5, Sonnet 5.5 and Fable 5.1 and 5.2: they tie each thinking block to the exact conversation it was produced in, so deleting an earlier reminder from a later request invalidates every thinking block after it, while a cleared one left in place doesn't. A cleared entry costs no input tokens and is never part of a cache key, so `anthropic_cache_messages` and `anthropic_cache` put their breakpoints on the content before it.
+That matters most on models with [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking), such as Claude Opus 5.5 and 5.6, Sonnet 5.5 and 5.6 and Fable 5.1 and 5.2: they tie each thinking block to the exact conversation it was produced in, so deleting an earlier reminder from a later request invalidates every thinking block after it, while a cleared one left in place doesn't. A cleared entry costs no input tokens and is never part of a cache key, so `anthropic_cache_messages` and `anthropic_cache` put their breakpoints on the content before it.
 
 Support follows mid-conversation system messages, on the same transports and models, plus Claude Sonnet 5.5 and Haiku 5.5: their lasting system messages are sealed `<system>` blocks, and a request-scoped prompt is the same sealed block inside the `clear_at` entry. Elsewhere, including on models that don't take the `system` role, a request-scoped prompt is sent as `<system>`-tagged user text with its own request only, and the cache breakpoint goes before it. To opt out of the beta on a model that has it, for example if your account doesn't have access, turn the profile flag off; request-scoped prompts are then sent only while they're current:
 
@@ -732,7 +755,7 @@ model = AnthropicModel(
 
 ## Fast mode
 
-Fast mode provides higher output tokens per second and is currently supported on **Claude Opus 4.6**, **Claude Opus 4.7**, **Claude Opus 4.8**, **Claude Opus 5**, **Claude Opus 5.5**, **Claude Fable 5.2**, and **Claude Mythos 5.2**. Anthropic lists it as generally available on Claude Fable 5.2, Mythos 5.2 and Opus 5.5, and as a research preview on Claude Opus 4.8 and 5. Set [`anthropic_speed`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_speed] to `'fast'` to enable it; Pydantic AI automatically adds the required `fast-mode-2026-02-01` beta. On unsupported models, `anthropic_speed='fast'` is ignored with a `UserWarning`. For pricing, rate limits, and the latest list of supported models, see the [Anthropic fast mode docs](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
+Fast mode provides higher output tokens per second and is currently supported on **Claude Opus 4.6**, **Claude Opus 4.7**, **Claude Opus 4.8**, **Claude Opus 5**, **Claude Opus 5.5**, **Claude Fable 5.2**, and **Claude Mythos 5.2**. Anthropic lists it as generally available on Claude Fable 5.2, Mythos 5.2 and Opus 5.5, and as a research preview on Claude Opus 4.8 and 5. Claude Opus 5.6 supports fast mode only on Claude Models on Google Cloud (the `AsyncAnthropicGoogleCloud` client, not `AsyncAnthropicVertex`); elsewhere `anthropic_speed='fast'` is ignored with a `UserWarning`. The Bedrock clients never send `speed` either. Set [`anthropic_speed`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_speed] to `'fast'` to enable it; Pydantic AI automatically adds the required `fast-mode-2026-02-01` beta. On unsupported models, `anthropic_speed='fast'` is ignored with a `UserWarning`. For pricing, rate limits, and the latest list of supported models, see the [Anthropic fast mode docs](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 
 ```python
 from pydantic_ai import Agent
@@ -777,7 +800,7 @@ Models that don't support data residency (Claude Opus 4.5, Sonnet 4.5, Haiku 4.5
 
 ## Forced tool choice
 
-Most Anthropic models let you force a tool call via [`tool_choice='required'`][pydantic_ai.settings.ModelSettings.tool_choice] (or a list of tool names), except while [extended thinking](../capabilities/thinking.md#anthropic) is enabled. [Adaptive thinking](../capabilities/thinking.md#adaptive-thinking-effort) accepts forcing, but Claude answers a forced tool choice without thinking. Anthropic documents **Claude Fable 5.1** and **5.2**, **Claude Mythos 5.1** and **5.2**, **Claude Opus 5.5**, and **Claude Sonnet 5.5** as rejecting a forced tool choice unconditionally, even without thinking, and Pydantic AI marks those with [`supports_forced_tool_choice=False`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice].
+Most Anthropic models let you force a tool call via [`tool_choice='required'`][pydantic_ai.settings.ModelSettings.tool_choice] (or a list of tool names), except while [extended thinking](../capabilities/thinking.md#anthropic) is enabled. [Adaptive thinking](../capabilities/thinking.md#adaptive-thinking-effort) accepts forcing, but Claude answers a forced tool choice without thinking. Anthropic documents **Claude Fable 5.1** and **5.2**, **Claude Mythos 5.1** and **5.2**, **Claude Opus 5.5** and **5.6**, and **Claude Sonnet 5.5** and **5.6** as rejecting a forced tool choice unconditionally, even without thinking, and Pydantic AI marks those with [`supports_forced_tool_choice=False`][pydantic_ai.profiles.ModelProfile.supports_forced_tool_choice].
 
 On a model that doesn't support forcing, or while extended thinking is enabled:
 
@@ -799,7 +822,7 @@ Anthropic compiles every strict schema in a request into a grammar that constrai
 
 [Prompted Output](../output.md#prompted-output) sends no schema for Anthropic to compile, so it is never affected.
 
-Anthropic counts its explicit limits on the number of strict tools, optional parameters, and parameters with union types across all strict schemas in the request combined, so strict function tools and a Native Output schema add up. In a Pydantic model, a field with a default is optional, and a field typed `X | None` or another union has a union type. Anthropic also rejects a recursive schema in strict mode, along with the other [unsupported features](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations).
+Anthropic counts its explicit limits on the number of strict tools, optional parameters, and parameters with union types across all strict schemas in the request combined, so strict function tools and a Native Output schema add up. In a Pydantic model, a field with a default is optional, and a field typed `X | None` or another union has a union type. Anthropic also rejects a recursive schema in strict mode, along with the other [unsupported features](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations). Claude Opus 5.6 and Sonnet 5.6 raise the limits on the Claude API: up to 256 strict tools, and no optional-parameter or union-parameter limits, as [Anthropic's schema rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits) document. Recursive schemas are still unsupported: the API rejects recursion through `$defs` or `definitions` with a 400. It accepts a reference to the root schema (`{'$ref': '#'}`), but the 5.5 and earlier models can't nest a value there, and on the 5.6 models a schema that requires endless nesting ends with `schema_enforcement_failed`. Pydantic AI refuses both before sending. Pydantic AI checks the raised limits on the plain `AsyncAnthropic` client, the transport they were verified on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits, theirs being unverified, as does `BedrockConverseModel`.
 
 Pydantic AI checks the explicit limits and recursion before it sends a request:
 
@@ -814,16 +837,32 @@ When the rejected schema is the Native Output that a bare structured `output_typ
 
 To stay within the limits, simplify the schema following [Anthropic's tips](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#tips-for-reducing-schema-complexity), such as making fields required and flattening nested models, and set `strict=True` only on the tools that need it. For a large output schema, wrap the output type in [`ToolOutput`][pydantic_ai.output.ToolOutput] without `strict=True` or in [`PromptedOutput`][pydantic_ai.output.PromptedOutput]: neither is compiled, so the model isn't constrained to the schema, and Pydantic AI validates its output and asks it to try again when validation fails.
 
+## Constraints in strict schemas {#strict-schema-constraints}
+
+Anthropic's strict-schema transformation moves constraints such as `pattern` or `minLength` into the field's description instead of the schema. Claude Opus 5.6 and Sonnet 5.6 go further: most schema keywords that aren't part of JSON Schema, such as the OpenAPI `nullable`, return a 400 in a strict schema or Native Output. The transformation removes those keywords too, so a schema you wrote yourself with `nullable` should use an `anyOf` with `{"type": "null"}` instead, as Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-keywords) describes. For a function or output tool with `strict=True`, Pydantic AI warns with an [`AnthropicLossyStrictSchemaWarning`][pydantic_ai.models.anthropic.AnthropicLossyStrictSchemaWarning] that names the tool and the keywords. The warning is silent for annotations such as `default` or `description`, and for a tool that goes out without `strict`, like one on a model without structured output.
+
+Function and output tools built from annotated functions or models still validate those constraints locally, and a failed validation goes back to the model as a [retry](../tools-advanced.md#tool-retries). Tools whose schema you wrote yourself (`Tool.from_schema`, `ToolDefinition`) and [external tools](../deferred-tools.md#external-tool-execution) get no such check. To drop the warning, remove the constraint or leave `strict` unset, or filter it by class:
+
+```python {title="silence_lossy_strict_schema_warning.py"}
+import warnings
+
+from pydantic_ai.models.anthropic import AnthropicLossyStrictSchemaWarning
+
+warnings.simplefilter('ignore', AnthropicLossyStrictSchemaWarning)
+```
+
+On Claude Opus 5.6 and Sonnet 5.6, a structured-output or strict-tool response can also end with the `schema_enforcement_failed` stop reason and output that doesn't match your schema. Anthropic's [guidance](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches) is to discard that response: don't run its tool calls, and leave it out of the conversation history. Pydantic AI keeps the response in the conversation history with all of its parts dropped — text, tool calls, and thinking alike — and it surfaces as `finish_reason='error'` (with the raw reason in `provider_details`), so a non-streaming run retries it, even when the output type allows `None`. Streaming is different: streamed events may already have yielded the broken output as partials before the stop reason arrives, and `get_output()` then raises [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] naming the finish reason instead of retrying, since `run_stream()` cannot retry a discarded response. Anthropic's [migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#schema-checks) recommends the same discard-and-retry, a limited number of times.
+
 ## Thinking block binding
 
-**Claude Fable 5.1** and **5.2**, **Claude Mythos 5.2**, **Claude Opus 5.5**, **Claude Sonnet 5.5**, and **Claude Haiku 5.5** bind each thinking block to the conversation prefix that produced it. Anthropic [documents a 400](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting) (`The block is bound to a different conversation`) when replaying history after `system`, `tools`, or earlier `messages` change. Two ordinary Pydantic AI features change the prefix:
+**Claude Fable 5.1** and **5.2**, **Claude Mythos 5.2**, **Claude Opus 5.5** and **5.6**, **Claude Sonnet 5.5** and **5.6**, and **Claude Haiku 5.5** bind each thinking block to the conversation prefix that produced it. Anthropic [documents a 400](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting) (`The block is bound to a different conversation`) when replaying history after `system`, `tools`, or earlier `messages` change. Two ordinary Pydantic AI features change the prefix:
 
 - a [dynamic instructions](../agent.md#instructions) function whose text differs between runs, unless it uses [`on_change='append'`](../agent.md#appending-instruction-changes), and
 - a [filtered toolset](../toolsets.md#filtering-tools) that advertises a new tool mid-conversation, unless the tool uses [deferred loading](../toolsets.md#deferred-loading).
 
 Both are the same instability that [costs you a provider's prompt cache](../capabilities/caching.md#what-invalidates-a-cache): a request prefix that changes between turns. The thinking block turns it into a 400 you can see; the cache turns it into a bill you can't — every request after the change re-sends the whole conversation at uncached rates, silently. Where the prefix can be held stable, that is worth more than handling the rejection.
 
-Claude Fable 5.2 and Claude Mythos 5.2 enforce the check on every account. On the other models, Anthropic enforces it for accounts created on or after 31 August 2026; for an older account it records the mismatch but returns the error only if the request sets `thinking.block_binding.prefix_mismatch_behavior`.
+Claude Fable 5.2, Claude Mythos 5.2, Claude Opus 5.6, and Claude Sonnet 5.6 enforce the check on every account. On the other models, Anthropic enforces it for accounts created on or after 31 August 2026; for an older account it records the mismatch but returns the error only if the request sets `thinking.block_binding.prefix_mismatch_behavior`.
 
 **Pydantic AI sets nothing by default**, so an older account keeps replaying its reasoning untouched on those models. Where the check is enforced, the rejected request is retried once with `prefix_mismatch_behavior='drop_block'`: the stale block is dropped, the run continues, and a [`AnthropicStaleThinkingBlockWarning`][pydantic_ai.models.anthropic.AnthropicStaleThinkingBlockWarning] explains what happened. **The model no longer sees that turn's reasoning** — the trade is one turn's thinking against a failed run. Models marked [`anthropic_binds_thinking_blocks=True`][pydantic_ai.profiles.anthropic.AnthropicModelProfile.anthropic_binds_thinking_blocks] are the only ones that retry. A request whose thinking type isn't `adaptive`, such as `anthropic_thinking={'type': 'between_tools'}`, is not retried, because Anthropic accepts `block_binding` only alongside adaptive thinking: keep that conversation's prefix stable instead.
 
@@ -902,7 +941,7 @@ The capability accepts:
 
 Alternatively, you can configure compaction directly via model settings using [`anthropic_context_management`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_context_management]:
 
-```python {title="anthropic_compaction_settings.py" test="skip"}
+```python {title="anthropic_compaction_settings.py"}
 from pydantic_ai import Agent
 from pydantic_ai.models.anthropic import AnthropicModelSettings
 
@@ -926,7 +965,7 @@ To compact on demand from an agent, add the [`NativeCompaction`](../capabilities
 
 To decide yourself when to compact without either, call [`compact_messages`][pydantic_ai.models.anthropic.AnthropicModel.compact_messages] on the model. It sends the conversation with Anthropic's [on-demand compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) parameter, which summarizes it instead of replying, and returns a [`ModelResponse`][pydantic_ai.messages.ModelResponse] holding one [`CompactionPart`][pydantic_ai.messages.CompactionPart]: a readable summary, with its signature in `provider_details`. Add it to the message history, and later requests send it in place of the messages before it:
 
-```python {title="anthropic_compact_messages.py" test="skip"}
+```python {title="anthropic_compact_messages.py" test="skip - compact_messages calls the Anthropic API, which a mocked model cannot do"}
 from pydantic_ai import Agent
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.anthropic import AnthropicModel

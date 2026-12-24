@@ -1,4 +1,4 @@
-"""The `workspaces` plugin's settings: named kinds of workspace, each a backend with its options."""
+"""The `worktrees` plugin's settings: named kinds of workspace, each a backend with its options."""
 
 from pathlib import Path
 from typing import Annotated, Literal
@@ -9,7 +9,7 @@ Teardown = Literal['remove', 'keep']
 """What destroying a workspace does to its checkout: remove it, or keep it on disk."""
 
 KindName = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9-]{0,31}$')]
-"""A kind's name, as `/workspaces create KIND` takes it."""
+"""A kind's name, as `/worktrees create KIND` takes it."""
 
 LOCAL_WORKTREE = 'local-worktree'
 
@@ -39,7 +39,7 @@ class WorktreeKind(BaseModel):
         ),
     )
     branch_prefix: str = Field(
-        default='clai-',
+        default='pax-',
         pattern=r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$',
         description="Each workspace's new branch is this prefix and the workspace's ID.",
     )
@@ -76,7 +76,7 @@ def _default_kinds() -> dict[str, WorktreeKind]:
 
 
 class WorkspacesSettings(BaseModel):
-    """The kinds of workspace `/workspaces create` and the orchestrator can make, by name."""
+    """The kinds of workspace `/worktrees create` and the orchestrator can make, by name."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 

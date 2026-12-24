@@ -31,6 +31,7 @@ except ImportError as _import_error:  # pragma: no cover
     ) from _import_error
 
 
+# TODO(v3): remove `GitHubProvider`
 @deprecated(
     '`GitHubProvider` is deprecated and will be removed in v3. GitHub Models was retired on 2026-07-30, '
     'so its inference API is no longer available. See https://docs.github.com/en/github-models.',

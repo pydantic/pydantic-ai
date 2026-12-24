@@ -29,7 +29,11 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileSystem
 from tests.harness._temporal import skip_temporal_sandbox_on_314
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), skip_temporal_sandbox_on_314]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-file-system-durable'),
+    skip_temporal_sandbox_on_314,
+]
 
 
 @workflow.defn

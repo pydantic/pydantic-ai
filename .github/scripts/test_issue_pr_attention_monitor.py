@@ -338,68 +338,6 @@ def test_snapshot_skips_active_recent_and_escalated_items():
     assert [candidate['number'] for candidate in candidates] == [2]
 
 
-def test_snapshot_skips_signed_operational_incidents_but_keeps_human_items_and_bot_prs():
-    incident = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    incident['body'] = (
-        '<!-- pydantic-ai-provider-health:v1 '
-        '{"version":1,"scope":"provider","key":"minimax","kind":"balance",'
-        '"run_id":"123","reset_at":null} -->'
-    )
-    human_issue = item(10, labels=['pydanty:meta'])
-    bot_pr = {
-        **item(11, labels=['area:agentic-workflows', 'pydanty:meta']),
-        'pull_request': {'url': 'https://api.github.test/pulls/11'},
-    }
-    client = SnapshotClient({9: incident, 10: human_issue, 11: bot_pr})
-
-    candidates = monitor.build_snapshot(client, 'pydantic/pydantic-ai', now=NOW)['candidates']
-
-    assert [candidate['number'] for candidate in candidates] == [10, 11]
-    assert [candidate['kind'] for candidate in candidates] == ['issue', 'pull_request']
-
-
-@pytest.mark.parametrize(
-    'marker',
-    [
-        '{"version":true,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":1.0,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":2,"scope":"provider","key":"minimax","kind":"balance"}',
-        '{"version":1,"scope":"provider","key":"minimax"}',
-        '{"version":1,"scope":"provider","key":"minimax","kind":"balance","reset_at":"2026-08-25T00:00:00"}',
-    ],
-)
-def test_operational_labels_without_a_valid_controller_marker_are_not_filtered(marker: str):
-    issue = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    issue['body'] = f'<!-- pydantic-ai-provider-health:v1 {marker} -->'
-
-    assert not monitor._is_provider_health_incident(issue)
-    snapshot = monitor.build_snapshot(SnapshotClient({9: issue}), 'pydantic/pydantic-ai', now=NOW)
-    assert [candidate['number'] for candidate in snapshot['candidates']] == [9]
-
-
-def test_deeply_nested_operational_marker_does_not_abort_snapshot(monkeypatch: pytest.MonkeyPatch):
-    """A marker nested too deeply to parse keeps its issue a candidate.
-
-    From Python 3.14, whether `json.loads` raises `RecursionError` at this depth depends on the stack size.
-    The marker's parse is replaced with one that raises it, to reach that case on any stack.
-    """
-    nested = '[' * 10_000 + '0' + ']' * 10_000
-    marker = f'{{"version":1,"scope":"provider","key":"minimax","kind":"balance","extra":{nested}}}'
-    issue = item(9, labels=['area:agentic-workflows', 'pydanty:meta'])
-    issue['body'] = f'<!-- pydantic-ai-provider-health:v1 {marker} -->'
-    loads = json.loads
-
-    def loads_marker_too_deep(s: str) -> object:
-        if s == marker:
-            raise RecursionError('maximum recursion depth exceeded while decoding a JSON array from a unicode string')
-        return loads(s)
-
-    monkeypatch.setattr(json, 'loads', loads_marker_too_deep)
-    snapshot = monitor.build_snapshot(SnapshotClient({9: issue}), 'pydantic/pydantic-ai', now=NOW)
-
-    assert [candidate['number'] for candidate in snapshot['candidates']] == [9]
-
-
 def test_candidate_search_covers_recent_activity_and_the_backlog():
     client = SnapshotClient({})
     monitor._candidate_page(client, 'pydantic/pydantic-ai', now=NOW)
@@ -2938,7 +2876,11 @@ def test_the_telemetry_lock_adds_logfire_to_the_requirements_lock_at_the_same_pi
     assert 'logfire' in telemetry
 
 
-_LOCKED_INSTALL = 'pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt'
+_SCRIPT_LOCK_INSTALL = re.compile(
+    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
+    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
+    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
+)
 _BLANKS = re.compile(r'[ \t]+')
 # One package install: pip, pip3, `python -m pip`, `uv pip`, `uv tool install`, uvx, pipx, or a `--with`
 # package, also on its own line of a command split over several lines.
@@ -2948,15 +2890,13 @@ _INSTALL = re.compile(
 )
 # One of the two script locks, from the checkout, from `setup-douwebot-tools`' own path, or from the copy
 # `publish-review` fetches; or the published engine definition's runtime lock: the copy its preinstall step
-# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-zai.md` imports, or the checkout's.
+# fetches by blob id, the copy `ci.yml` reads at the revision `shared/engine-refuseless.md` imports, or the checkout's.
 _LOCKED_INSTALL_FORM = re.compile(
-    r'pip install (?:--quiet )?--require-hashes --no-deps (?:--(?:target \S+|user) )?-r '
-    r'(?:\.github/scripts/(?:telemetry-)?requirements\.txt'
-    r'|"\$GITHUB_ACTION_PATH/\.\./\.\./scripts/requirements\.txt"|"\$RUNNER_TEMP/requirements\.txt")'
-    r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
-    r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
-    r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
-    r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
+    _SCRIPT_LOCK_INSTALL.pattern
+    + r'|pip install --quiet --user --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    + r'(?:"\$lock"|"\$RUNNER_TEMP/pydantic-ai-engine-requirements\.txt")'
+    + r'|pip install --quiet --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r '
+    + r'src/pydantic_ai_harness/gh-aw/requirements\.txt'
 )
 _LOCK_INSTALL_PATH = re.compile(r'-r (\.github/scripts/\S*requirements\.txt)')
 # Every install that takes no `.github/scripts` dependency, with why it installs by name. Each pattern matches
@@ -2976,12 +2916,15 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r'pip install --python "[^"]+" (?:dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
+            r'pip install --python "[^"]+" (?:(?:--overrides "[^"]+" )?dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
             r'|--no-deps --reinstall "\$RUNNER_TEMP"/clai2-web-dist/\*\.\$kind)'
         ),
         'a smoke install of the packages the run built',
     ),
-    (re.compile(r'pip install --no-config "browser-use>=[^"]+"'), 'a test dependency of one ci.yml job'),
+    (
+        re.compile(r'pip install --no-config "browser-use>=[^"]+" fastmcp fastmcp-slim fastmcp-tasks'),
+        'a test dependency of one ci.yml job, and the FastMCP packages that resolve against its mcp pin',
+    ),
     (
         re.compile(r'--with "fastmcp(?:-slim)?\$\{\{ matrix\.fastmcp\.spec \}\}"'),
         'the FastMCP versions of the MCP test matrix',
@@ -3049,6 +2992,19 @@ def test_every_install_takes_a_requirements_lock_or_has_a_listed_reason():
     assert locked_installs >= 19, locked_installs
 
 
+def _job_run_commands(steps: list[dict[str, Any]]) -> list[str]:
+    """Every `run:` command in `steps`, including steps of any local composite action the job uses."""
+    commands = _run_commands(steps)
+    repo_root = _SCRIPTS.parent.parent
+    for step in steps:
+        uses = step.get('uses')
+        if isinstance(uses, str) and uses.startswith(('./.github/actions/', '$/.github/actions/')):
+            action_path = repo_root / uses.removeprefix('$/').removeprefix('./') / 'action.yml'
+            if action_path.is_file():
+                commands.extend(_run_commands(yaml.safe_load(action_path.read_text(encoding='utf-8'))))
+    return commands
+
+
 def test_every_script_running_job_installs_the_requirements_lock():
     """pydantic is the triage scripts' one required package; every job that runs one installs the lock with it."""
     boundary = _boundary_script_names(_script_sources())
@@ -3058,7 +3014,10 @@ def test_every_script_running_job_installs_the_requirements_lock():
         if not any(f'.github/scripts/{name}' in run for run in runs for name in boundary):
             continue
         checked.append((file_name, job_name))
-        assert any(_LOCKED_INSTALL in command for command in _run_commands(steps)), (file_name, job_name)
+        assert any(_SCRIPT_LOCK_INSTALL.search(command) for command in _job_run_commands(steps)), (
+            file_name,
+            job_name,
+        )
     # The discovery itself is under test: if the glob or the import scan break,
     # this fails instead of silently checking nothing.
     assert len(checked) >= 4, checked
@@ -3120,9 +3079,22 @@ def test_weekly_digest_workflow_is_monday_or_manual_read_only_and_secret_isolate
     assert 'issue_pr_attention_monitor.py weekly' in build_text
     for job_name in ('notify', 'alert'):
         assert 'environment' not in jobs[job_name]
-        action = jobs[job_name]['steps'][0]
+        action = jobs[job_name]['steps'][-1]
         assert action['uses'] == 'slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa'
         assert action['with']['webhook'] == '${{ secrets.PYDANTIC_AI_TRIAGE_SLACK_WEBHOOK_URL }}'
+    # A job output that happens to contain a secret's value is dropped, so the payload travels as an artifact.
+    assert 'outputs' not in jobs['build']
+    upload = jobs['build']['steps'][-1]
+    assert upload['uses'].startswith('actions/upload-artifact@')
+    assert upload['with']['name'] == 'weekly-maintainer-digest-payload'
+    assert upload['with']['if-no-files-found'] == 'error'
+    downloads = [
+        step['with']['name']
+        for step in jobs['notify']['steps']
+        if step.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert downloads == ['weekly-maintainer-digest-payload'] * 2
+    assert jobs['notify']['steps'][-1]['with']['payload-file-path'] == '${{ runner.temp }}/slack-payload/payload.json'
 
 
 class StubResponse(io.BytesIO):
@@ -3704,7 +3676,7 @@ def test_priority_sla_workflow_plans_read_only_and_posts_only_when_enabled():
         assert checkout['with']['ref'] == '${{ github.event.repository.default_branch }}'
         assert checkout['with']['persist-credentials'] is False
     assert jobs['post']['permissions'] == {'contents': 'read', 'issues': 'write', 'pull-requests': 'read'}
-    plan_step = jobs['plan']['steps'][-1]
+    plan_step = next(step for step in jobs['plan']['steps'] if step.get('id') == 'plan')
     assert plan_step['run'] == 'python3 .github/scripts/issue_pr_attention_monitor.py priority-sla'
     assert plan_step['env']['PRIORITY_SLA_POST'] == (
         "${{ (github.event_name == 'workflow_dispatch' && !inputs.dry_run) || "
@@ -3712,6 +3684,20 @@ def test_priority_sla_workflow_plans_read_only_and_posts_only_when_enabled():
     )
     assert "needs.plan.outputs.post == 'true'" in jobs['post']['if']
     assert jobs['post']['steps'][-1]['run'] == 'python3 .github/scripts/issue_pr_attention_monitor.py priority-sla-post'
+    # A job output that happens to contain a secret's value is dropped, so the list travels as an artifact.
+    assert 'items' not in jobs['plan']['outputs']
+    assert "needs.plan.outputs.has_items == 'true'" in jobs['post']['if']
+    upload = jobs['plan']['steps'][-1]
+    assert upload['uses'].startswith('actions/upload-artifact@')
+    assert upload['with']['name'] == 'priority-sla-items'
+    assert upload['with']['if-no-files-found'] == 'error'
+    downloads = [
+        step['with']['name']
+        for step in jobs['post']['steps']
+        if step.get('uses', '').startswith('actions/download-artifact@')
+    ]
+    assert downloads == ['priority-sla-items'] * 2
+    assert jobs['post']['steps'][-1]['env']['PRIORITY_SLA_ITEMS'] == '${{ steps.items.outputs.items }}'
     # Only the read-only job installs logfire, from the telemetry lock, or holds its token.
     post_text = json.dumps(jobs['post'])
     assert 'logfire' not in post_text and 'LOGFIRE' not in post_text

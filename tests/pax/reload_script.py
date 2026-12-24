@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import io
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -61,13 +62,13 @@ async def main(root: Path, mode: str) -> None:
     updated_runtime = updated_runtime.replace("'Goodbye.'", "'Updated goodbye.'")
     commands = package / 'commands.py'
     commands.write_text(commands.read_text().replace('Use /help.', 'Use updated /help.'))
-    if mode == 'new_imports':
+    if mode == 'failures_and_new_imports':
         commands.write_text(commands.read_text() + '\nRELOAD_MARKER = "source graph"\n')
         (package / 'reload_bridge.py').write_text('from .commands import RELOAD_MARKER\n')
         updated += '\nfrom .reload_bridge import RELOAD_MARKER\nassert RELOAD_MARKER == "source graph"\n'
     session = package / 'runtime' / 'session.py'
     session.write_text(
-        session.read_text().replace('                        content,', "                        content + ' updated',")
+        session.read_text().replace('                    content,', "                    content + ' updated',")
     )
     plugin = root / 'reload_plugin.py'
     plugin.write_text(
@@ -76,7 +77,7 @@ async def main(root: Path, mode: str) -> None:
         'class Example(Plugin):\n'
         '    async def on_session_start(self, event):\n'
         '        assert isinstance(event, SessionStart)\n'
-        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')}\")\n"
+        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')} {event.reason}\")\n"
         '    async def on_session_end(self, event):\n'
         '        self.host.console.print("plugin end")\n'
         '    async def on_turn_start(self, event):\n'
@@ -90,27 +91,28 @@ async def main(root: Path, mode: str) -> None:
     store.save_plugin(declaration)
     store.save_plugin(PluginSettings(id='disabled', factory='must_not_be_imported', enabled=False))
     sys.path.append(str(root))
-    prompts = iter(
-        [
-            '/help',
-            '/set model test',
-            '/set display.thinking false',
-            '/theme github_light',
-            'first',
-            '/reload extra',
-            '/reload',
-            '/help',
-            '/missing',
-            '/example',
-            '/plugins list',
-            'second',
-            '/reload',
-            '/help',
-            'third',
-            '/new',
-            '/exit',
-        ]
-    )
+    prompt_list = [
+        '/help',
+        '/set model test',
+        '/set display.thinking false',
+        '/theme github_light',
+        'first',
+        '/reload extra',
+        *(['/reload', '/reload', '/reload', '/reload'] if mode == 'failures_and_new_imports' else ['/reload']),
+        '/help',
+        '/missing',
+        '/example',
+        '/plugins list',
+        'second',
+        '/reload',
+        '/help',
+        *(['/missing'] if mode == 'failures_and_new_imports' else []),
+        'third',
+        *(['/reload'] if mode == 'failures_and_new_imports' else []),
+        '/new',
+        '/exit',
+    ]
+    prompts = iter(prompt_list)
     labels: list[str] = []
     reloads = 0
 
@@ -140,21 +142,22 @@ async def main(root: Path, mode: str) -> None:
             text = next(prompts)
             if text == '/reload' and mode != 'unchanged':
                 reloads += 1
-                sys.path.insert(0, str(root))
-                pydantic_ai_pax.__path__.insert(0, str(package))
+                if reloads == 1:
+                    sys.path.insert(0, str(root))
+                    pydantic_ai_pax.__path__.insert(0, str(package))
                 app.write_text(updated)
                 runtime.write_text(updated_runtime)
-                if reloads == 1:
-                    if mode == 'syntax':
+                if mode == 'failures_and_new_imports':
+                    if reloads == 1:
                         app.write_text(updated + '\ninvalid syntax!\n')
-                    elif mode == 'import':
+                    elif reloads == 2:
                         (package / 'new_module.py').write_text('VALUE = 1\n')
                         app.write_text(updated + '\nfrom . import new_module\nraise RuntimeError("bad import")\n')
-                    elif mode == 'harness':
+                    elif reloads == 3:
                         app.write_text(
                             updated + '\nfrom pydantic_ai_harness.sub_agents import _missing_reload_symbol\n'
                         )
-                    elif mode == 'build':
+                    elif reloads == 4:
                         runtime.write_text(
                             updated_runtime.replace(
                                 '    commands = Commands(workspace=lambda: Path(session.workspace))',
@@ -225,8 +228,11 @@ async def main(root: Path, mode: str) -> None:
     assert '/reload: Reload Pax code without restarting' in text, text
     assert 'Usage: /reload' in text, text
     assert ('Goodbye.' if mode == 'unchanged' else 'Updated goodbye.') in text, text
-    assert text.count('plugin end') == 3, text
-    assert text.count('plugin start test False') == 2, text
+    expected_reloads = 6 if mode == 'failures_and_new_imports' else 2
+    assert text.count('plugin end') == expected_reloads + 1, text
+    assert text.count('plugin start test False') == expected_reloads, text
+    # Each `/reload`, failed or not, loads the plugin again in the session it ended in.
+    assert re.findall(r'plugin start \S+ \S+ (\w+)', text) == ['startup', *(['reloaded'] * expected_reloads)], text
     assert all(f'plugin turn {prompt}' in text for prompt in ('first', 'second', 'third')), text
     assert 'plugin command' in text, text
     assert 'disabled: must_not_be_imported (disabled)' in text, text
@@ -236,39 +242,39 @@ async def main(root: Path, mode: str) -> None:
     assert seen[0] == ['first'], seen
     assert seen[1] == [
         'first',
-        'second updated' if mode in ('success', 'custom', 'new_imports', 'stock') else 'second',
+        'second updated' if mode in ('custom', 'stock') else 'second',
     ], seen
     assert seen[2] == [*seen[1], 'third' if mode == 'unchanged' else 'third updated'], seen
     assert labels[-1] == ('> ' if mode == 'unchanged' else 'updated> ')
     assert store.load().model == 'test' and not store.load().thinking
     assert store.load().theme == 'github_light'
-    if mode in ('unchanged', 'success', 'custom', 'new_imports', 'stock'):
-        assert text.count('Pax reloaded. Conversation preserved.') == 2, text
-        assert ('Use /help.' if mode == 'unchanged' else 'Use updated /help.') in text, text
-    else:
-        assert text.count('Reload failed:') == 1, text
-        assert text.count('Pax reloaded. Conversation preserved.') == 1, text
+    assert text.count('Pax reloaded. Conversation preserved.') == 2, text
+    assert ('Use /help.' if mode == 'unchanged' else 'Use updated /help.') in text, text
+    if mode == 'failures_and_new_imports':
+        assert text.count('Reload failed:') == 4, text
         assert 'Use /help.' in text, text
         assert 'pydantic_ai_pax.new_module' not in sys.modules
-    assert ('Harness is not refreshed by /reload.' in text) == (mode == 'harness'), text
-    if mode == 'harness':
+        assert 'Harness is not refreshed by /reload.' in text, text
         assert '--resume to continue this session.' in text, text
         assert 'Keep the worktree if asked to remove it.' in text, text
+    else:
+        assert 'Reload failed:' not in text, text
+        assert 'Harness is not refreshed by /reload.' not in text, text
 
 
 async def transcript_reload(root: Path) -> None:
     """Reload live transcript instances, including their nested lines and Markdown streams."""
     import pydantic_ai_pax.app as app
-    from pydantic_ai_pax.runtime.reloading import reload_clai
+    from pydantic_ai_pax.runtime.reloading import reload_pax
     from pydantic_ai_pax.ui.prompt import prompt_transcript
 
-    transcript = prompt_transcript.TranscriptBuffer(max_lines=3, max_chars=100)
+    transcript = prompt_transcript.TranscriptBuffer(max_lines=6, max_chars=100)
     transcript.write('before\n')
 
     def render(*, source: str, width: int) -> str:
         return source + '\n'
 
-    block = transcript.markdown(render=render, width=80, changed=lambda: None)
+    block = transcript.markdown(render=render, width=80)
     block.extend('markdown')
     block.write('markdown\n')
     model = TestModel(call_tools=[], custom_output_text='hello')
@@ -276,7 +282,7 @@ async def transcript_reload(root: Path) -> None:
     output = io.StringIO()
     for _ in range(2):
         previous_type = type(transcript)
-        shell = reload_clai(
+        shell = reload_pax(
             lambda: app.create_shell(
                 agent,
                 deps=None,
@@ -304,6 +310,10 @@ async def transcript_reload(root: Path) -> None:
         assert Text.from_ansi('\n'.join(frame.rows)).plain.splitlines()[-2:] == ['notice', 'after']
 
 
-asyncio.run(
-    transcript_reload(Path(sys.argv[1])) if sys.argv[2] == 'transcript' else main(Path(sys.argv[1]), sys.argv[2])
-)
+async def _run(root: Path, mode: str) -> None:
+    await main(root, mode)
+    if mode == 'unchanged':
+        await transcript_reload(root)
+
+
+asyncio.run(_run(Path(sys.argv[1]), sys.argv[2]))

@@ -121,7 +121,6 @@ export const QuestionIcon = icon(
     <path d="M12 17h.01" />
   </>,
 )
-export const SparkIcon = icon(<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6" />)
 export const CodeIcon = icon(
   <>
     <path d="m8 7-5 5 5 5" />

@@ -1,4 +1,4 @@
-"""A running subagent's own figures on the status row, and the main run's once it settles."""
+"""A running sub-agent's own figures on the status row, and the main run's once it settles."""
 
 import asyncio
 import io
@@ -22,6 +22,7 @@ from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.tasks import Tasks
 from pydantic_ai_pax.ui.rendering.status import Status
 from pydantic_ai_pax.ui.rendering.theme import INFO, MUTED
+from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.test_tasks import task
 
 
@@ -82,7 +83,7 @@ def test_row_shows_the_subagent_then_restores_the_main_run() -> None:
         workspace='/srv/app',
         context_tokens=30_000,
         status_segments=(lambda: 'plugin',),
-        subagent=lambda: shown[0] if shown else None,
+        sub_agent=lambda: shown[0] if shown else None,
     )
     assert status.text() == (
         'context: 8k/200k tokens | ~0 streamed tokens | running: grep (Explore [abcd1234]) | plugin'
@@ -108,7 +109,7 @@ async def test_foreground_delegation_takes_the_row_until_it_settles(tmp_path: Pa
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         request = messages[0]
         assert isinstance(request, ModelRequest)
-        prompt = next(part.content for part in request.parts if isinstance(part, UserPromptPart))
+        prompt = sent_texts([request])[0]
         if prompt == 'child':
             yield 'child '
             child_started.set()
@@ -120,7 +121,7 @@ async def test_foreground_delegation_takes_the_row_until_it_settles(tmp_path: Pa
             yield 'done'
 
     ui = tasks()
-    status = Status(model='main', subagent=ui.focused)
+    status = Status(model='main', sub_agent=ui.focused)
     session = Session(
         create_stock_agent(FunctionModel(stream_function=stream, profile={'context_window': 64_000})),
         deps=None,
@@ -152,4 +153,4 @@ def test_shell_status_row_follows_its_tasks(tmp_path: Path) -> None:
         project=ProjectSettings(),
         headless=True,
     )
-    assert shell.status.subagent == shell.tasks.focused
+    assert shell.status.sub_agent == shell.tasks.focused

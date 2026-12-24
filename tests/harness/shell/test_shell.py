@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import signal
@@ -26,7 +27,7 @@ import sniffio
 from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, DynamicCapability, LocalWorkspace
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -34,9 +35,12 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunDurability
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -60,8 +64,10 @@ from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
-from .._tool_calls import call_tool
+from .._tool_calls import call_tool, scripted_model
+from ._context import bounded_until, parse_command_id as _parse_command_id
 
 
 def _env_toolset(
@@ -99,6 +105,24 @@ def _shell_toolset(
         persist_cwd=False,
         allow_interactive=False,
     )
+
+
+async def test_start_command_declares_that_it_starts_a_background_command(tmp_path: Path) -> None:
+    """`RequireVerification` reads this key, and `BackgroundTools` reads `background`, which must stay unset."""
+    toolset = ShellToolset(
+        allowed_commands=[],
+        denied_commands=[],
+        denied_operators=[],
+        default_timeout=10,
+        max_output_chars=50_000,
+        persist_cwd=False,
+        allow_interactive=False,
+        tools=['start_command'],
+    )
+    tools = await toolset.get_tools(_ctx(tmp_path))
+    metadata = tools['start_command'].tool_def.metadata
+    assert metadata is not None
+    assert metadata['starts_background_command'] is True and 'background' not in metadata
 
 
 async def test_command_tools_declare_temporal_budget(tmp_path: Path) -> None:
@@ -150,13 +174,12 @@ async def _call_shell_tool(toolset: ShellToolset[None], working_dir: Path, name:
     ctx = _ctx(working_dir)
     tools = await toolset.get_tools(ctx)
     result = await toolset.call_tool(name, tool_args, ctx, tools[name])
+    if isinstance(result, ToolReturn):
+        # A cap below the truncation marker's length leaves a bare tail, which comes back marked `truncated`.
+        assert result.metadata == {'truncated': True}
+        result = result.return_value
     assert isinstance(result, str)
     return result
-
-
-def _parse_command_id(result: str) -> str:
-    assert 'ID: ' in result, f'Expected "ID: " in result: {result!r}'
-    return result.split('ID: ')[1].strip()
 
 
 async def _check_until(ts: ShellToolset[None], working_dir: Path, command_id: str, expected: str) -> str:
@@ -418,6 +441,17 @@ class TestCommandValidation:
             allow_interactive=False,
         )
         assert ts._first_denied_operator('echo hello') is None  # pyright: ignore[reportPrivateUsage]
+
+    def test_empty_denied_operator_does_not_mask_others(self) -> None:
+        ts = Shell[None](denied_operators=['', ';']).get_toolset()
+        with pytest.raises(PermissionError, match="';' is not allowed"):
+            ts._check_command('echo a; echo b')  # pyright: ignore[reportPrivateUsage]
+        ts._check_command('echo a')  # pyright: ignore[reportPrivateUsage]
+
+    def test_only_empty_denied_operators_deny_nothing(self) -> None:
+        ts = Shell[None](denied_operators=['', '']).get_toolset()
+        assert ts._first_denied_operator('echo a; echo b > out') is None  # pyright: ignore[reportPrivateUsage]
+        ts._check_command('echo a; echo b > out')  # pyright: ignore[reportPrivateUsage]
 
     def test_first_denied_operator_empty_list(self, toolset: ShellToolset[None]) -> None:
         assert toolset._first_denied_operator('echo hi | cat') is None  # pyright: ignore[reportPrivateUsage]
@@ -774,7 +808,8 @@ class TestDurableCwd:
 class TestCancelledRunCwd:
     async def test_worker_interruption_retains_cwd_for_recovery(self, shell_dir: Path) -> None:
         shell = Shell(persist_cwd=True)
-        ctx = _ctx(shell_dir)
+        # The capability state an agent run supplies, which `wrap_run` marks itself in.
+        ctx = _ctx(shell_dir).with_capability_state()
         ctx.run_id = 'interrupted-run'
         toolset = shell.get_toolset()
         await toolset.run_command(ctx, 'cd subdir')
@@ -795,6 +830,153 @@ class TestCancelledRunCwd:
         assert str(shell_dir / 'subdir') in await fresh.run_command(ctx, 'pwd')
 
 
+class TestCompletedRunCwd:
+    @pytest.mark.parametrize(
+        ('deferred', 'recorded_before', 'left'),
+        [
+            pytest.param(True, False, 0, id='loaded-mid-run'),
+            pytest.param(False, False, 0, id='always-on'),
+            pytest.param(True, True, 1, id='loaded-mid-run-recorded-before-the-change'),
+        ],
+    )
+    async def test_a_completed_run_removes_its_saved_directory(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool, recorded_before: bool, left: int
+    ) -> None:
+        """A run that completes removes the directory it saved, also for a copy loaded mid-run (#18392).
+
+        Such a copy gets no `wrap_run`, which removes it for an always-on one, so before this its file was left behind.
+        A run a durable engine recorded before the change replays without the removal, as it ran then. Not a VCR test:
+        the model is scripted, and it's about the workspace state the run leaves.
+        """
+        if recorded_before:
+
+            async def _patched(self: RunDurability, patch_id: str) -> bool:
+                return patch_id != 'pydantic_ai_harness:shell_clear_cwd_on_deactivate'
+
+            monkeypatch.setattr(RunDurability, '_patched', _patched)
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        load: list[tuple[str, dict[str, object]]] = [('load_capability', {'id': 'shell'})] if deferred else []
+        agent = Agent(
+            scripted_model([*load, ('run_command', {'command': 'cd subdir'}), ('count_saved', {})]),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=deferred)],
+        )
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert len(list(state_dir.iterdir())) == left
+
+    def test_persisting_the_directory_declares_its_replay_patch_for_the_run_to_ask_as_it_starts(self) -> None:
+        """A durable engine asks a patch first at the same point of every run, so the declaration is pinned here.
+
+        Not a VCR test: it checks a declared durable trait, which no model request exercises outside a durable engine.
+        """
+        assert Shell[None](persist_cwd=True).durable_traits().deferred_replay_patches == (
+            'pydantic_ai_harness:shell_clear_cwd_on_deactivate',
+        )
+        assert Shell[None]().durable_traits().deferred_replay_patches == ()
+
+    async def test_a_failed_run_keeps_the_saved_directory_of_a_copy_loaded_mid_run(self, shell_dir: Path) -> None:
+        """As for an always-on copy, a worker taking over the run may still need it. Not a VCR test: scripted model."""
+        agent = Agent(
+            scripted_model(
+                [('load_capability', {'id': 'shell'}), ('run_command', {'command': 'cd subdir'}), ('fail', {})]
+            ),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=True)],
+        )
+
+        @agent.tool_plain
+        def fail() -> str:
+            raise RuntimeError('the run fails')
+
+        with pytest.raises(RuntimeError, match='the run fails'):
+            await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert len(list((shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state').iterdir())) == 1
+
+    async def test_a_copy_unloaded_and_loaded_again_carries_on_in_its_saved_directory(self, shell_dir: Path) -> None:
+        """Unloading isn't the run ending, so the directory stays for a later load, which removes it at the run's end.
+
+        Not a VCR test: scripted model.
+        """
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        agent = Agent(
+            scripted_model(
+                [
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'cd subdir'}),
+                    ('stop_using_the_shell', {}),
+                    ('count_saved', {}),
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'pwd'}),
+                ]
+            ),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', persist_cwd=True, defer_loading=True)],
+        )
+
+        @agent.tool
+        def stop_using_the_shell(ctx: RunContext[None]) -> str:
+            ctx.unload_capability('shell')
+            return 'unloaded'
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert f'[stdout]\n{(shell_dir / "subdir").resolve()}\n' in result.output
+        assert 'saved working directory was lost' not in result.output
+        assert list(state_dir.iterdir()) == []
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_a_copy_a_per_step_factory_drops_for_a_step_carries_on_in_its_saved_directory(
+        self, shell_dir: Path
+    ) -> None:
+        """A step without it deactivates it, but the run isn't ending: the directory stays for the step returning it.
+
+        Not a VCR test: scripted model.
+        """
+        state_dir = shell_dir / '.pydantic-ai-harness' / 'shell' / 'run-state'
+        saved: list[int] = []
+        shell = Shell[None](id='shell', persist_cwd=True, defer_loading=True)
+        agent = Agent(
+            scripted_model(
+                [
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'cd subdir'}),
+                    ('count_saved', {}),
+                    # Left out for a step, it's unloaded, so the model loads it again.
+                    ('load_capability', {'id': 'shell'}),
+                    ('run_command', {'command': 'pwd'}),
+                ]
+            ),
+            deps_type=type(None),
+            # The third request, where the model counts the saved directories, runs without the shell.
+            capabilities=[DynamicCapability(lambda ctx: None if ctx.run_step == 3 else shell, per_run_step=True)],
+        )
+
+        @agent.tool_plain
+        def count_saved() -> str:
+            saved.append(len(list(state_dir.iterdir())))
+            return 'counted'
+
+        result = await agent.run('go', workspace=LocalWorkspaceBackend(shell_dir))
+        assert saved == [1]
+        assert f'[stdout]\n{(shell_dir / "subdir").resolve()}\n' in result.output
+        assert 'saved working directory was lost' not in result.output
+        assert list(state_dir.iterdir()) == []
+
+
 class TestSameRunConcurrentCwd:
     async def test_last_completed_command_wins(self, persist_toolset: ShellToolset[None], shell_dir: Path) -> None:
         (shell_dir / 'other').mkdir()
@@ -807,14 +989,14 @@ class TestSameRunConcurrentCwd:
         async def run_a() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-a; while [ ! -f release-a ]; do sleep 0.01; done; cd subdir'
+                    ctx, f'touch started-a; {bounded_until("[ -f release-a ]")}; cd subdir'
                 )
             )
 
         async def run_b() -> None:
             results.append(
                 await persist_toolset.run_command(
-                    ctx, 'touch started-b; while [ ! -f started-a ]; do sleep 0.01; done; cd other'
+                    ctx, f'touch started-b; {bounded_until("[ -f started-a ]")}; cd other'
                 )
             )
             b_finished.set()
@@ -1143,8 +1325,18 @@ class TestRunCommand:
             persist_cwd=False,
             allow_interactive=False,
         )
-        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout_seconds=0.5)
+        result = await ts.run_command(_ctx(shell_dir), 'sleep 10', timeout=0.5)
         assert 'timed out after 0.5s' in result
+
+    def test_run_command_schema_says_timeout_and_still_takes_timeout_seconds(self) -> None:
+        """Not a VCR test: it asserts the published argument schema and its validation alias, which no recording pins."""
+        toolset = Shell[None]().get_toolset()
+        assert isinstance(toolset, ShellToolset)
+        schema = toolset.tools['run_command'].function_schema
+        assert set(schema.json_schema['properties']) == {'command', 'timeout'}
+        description = schema.json_schema['properties']['timeout']['description']
+        assert description == 'Maximum seconds to wait (default: the configured timeout).'
+        assert schema.validator.validate_python({'command': 'ls', 'timeout_seconds': 1})['timeout'] == 1
 
     async def test_persist_cwd_disabled_no_update(self, shell_dir: Path) -> None:
         ts = ShellToolset(
@@ -1473,6 +1665,34 @@ class TestBackgroundCommands:
         tools = await ts.get_tools(ctx)
         assert await ts.call_tool('number', {}, ctx, tools['number']) == 42
 
+    async def test_tool_return_dispatch_handles_string_and_non_string_values(self, shell_dir: Path) -> None:
+        ts = _secret_toolset(max_output_chars=40)
+        non_string = ToolReturn(123, metadata={'exit_code': 9})
+
+        def structured() -> ToolReturn[int]:
+            return non_string
+
+        def masked() -> ToolReturn[str]:
+            return ToolReturn(f'{"x" * 50}{_SECRET}-tail', metadata={'exit_code': 3})
+
+        ts.add_function(structured)
+        ts.add_function(masked)
+        ctx = _ctx(shell_dir)
+        tools = await ts.get_tools(ctx)
+
+        passthrough = await ts.call_tool('structured', {}, ctx, tools['structured'])
+        assert passthrough is non_string
+        assert passthrough == ToolReturn(123, metadata={'exit_code': 9})
+
+        result = await ts.call_tool('masked', {}, ctx, tools['masked'])
+        assert isinstance(result, ToolReturn)
+        assert isinstance(result.return_value, str)
+        assert len(result.return_value) <= 40
+        assert result.return_value.endswith('[REDACTED:TMP_TOKEN]-tail')
+        assert _SECRET not in result.return_value
+        # The cap is below the marker's length, so the cut tail is flagged beside the exit code the tool set.
+        assert result.metadata == {'exit_code': 3, 'truncated': True}
+
     async def test_start_and_check_finished(self, shell_dir: Path) -> None:
         ts = ShellToolset(
             allowed_commands=[],
@@ -1707,7 +1927,6 @@ class TestEdgeCases:
 class TestShellCapability:
     def test_default_construction(self) -> None:
         shell = Shell()
-        assert shell.cwd is None
         assert shell.default_timeout == 30.0
         assert 'rm' in shell.denied_commands
 
@@ -1793,11 +2012,11 @@ async def _tools_offered_to_model(cwd: Path, *, shell_first: bool) -> tuple[dict
 
 
 class TestCodeModeInterop:
-    """`run_command` and `start_command` take a command line, so CodeMode leaves them native.
+    """CodeMode leaves every command tool native.
 
-    Folding them into `run_code` would make the model write a Monty script whose argument is a
-    shell script quoted as a Python string. The command-id tools carry no command line, so they
-    stay sandboxed like any other tool.
+    Folding `run_command` or `start_command` into `run_code` would make the model write a Monty script whose
+    argument is a shell script quoted as a Python string. `check_command` and `stop_command` stay beside
+    `start_command`, so a background command's id never crosses between a tool result and generated code.
     """
 
     @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
@@ -1807,24 +2026,10 @@ class TestCodeModeInterop:
             pytest.skip('Agent.run() requires asyncio')
         tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
 
-        assert 'run_command' in tools
-        assert 'start_command' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def run_command' not in catalog
-        assert 'async def start_command' not in catalog
-
-    @pytest.mark.parametrize('shell_first', [True, False], ids=['shell-first', 'code-mode-first'])
-    async def test_command_id_tools_are_still_sandboxed(self, tmp_path: Path, shell_first: bool) -> None:
-
-        if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
-            pytest.skip('Agent.run() requires asyncio')
-        tools, catalog = await _tools_offered_to_model(tmp_path, shell_first=shell_first)
-
-        assert 'check_command' not in tools
-        assert 'stop_command' not in tools
         assert 'run_code' in tools
-        assert 'async def check_command' in catalog
-        assert 'async def stop_command' in catalog
+        for name in ('run_command', 'start_command', 'check_command', 'stop_command'):
+            assert name in tools
+            assert f'async def {name}' not in catalog
 
 
 class TestStopEscalation:
@@ -1920,10 +2125,10 @@ class _RecordingKill(LocalWorkspaceBackend):
 
 
 class _NeverReady(LocalWorkspaceBackend):
-    """A local backend whose launcher never tells the wrapper to start the command.
+    """A local backend whose wrapper waits for a `release` file the launcher never creates, instead of `handle`.
 
     With `launcher_alive`, the wrapper is handed a PID that outlives the launcher (this process),
-    so it keeps waiting; otherwise the launcher exits like one cancelled before `launch.ready`.
+    so it keeps waiting; otherwise the launcher exits before the wrapper starts the command, as a cancelled one does.
     """
 
     def __init__(self, working_dir: str | Path, *, launcher_alive: bool = True) -> None:
@@ -1939,7 +2144,7 @@ class _NeverReady(LocalWorkspaceBackend):
         timeout: float | None = None,
     ) -> CommandResult:
         assert not isinstance(command, str)  # the launch and the signals, each `sh -c <script> ...`
-        script = command[2].replace(': > "$dir/launch.ready"\n', '')
+        script = command[2].replace('"$dir/handle" ]', '"$dir/release" ]')
         if self.launcher_alive:
             script = script.replace('"$limit" $$ <', f'"$limit" {os.getpid()} <')
         command = [*command[:2], script, *command[3:]]
@@ -1967,7 +2172,7 @@ class TestSignalling:
         await _wait_for_exit(job.pid)
 
     async def test_stop_before_the_command_starts_never_starts_it(self, shell_dir: Path) -> None:
-        # Without `launch.ready` the wrapper waits forever, so the stop always lands before the command.
+        # Without `release` the wrapper waits forever, so the stop always lands before the command.
         backend = _NeverReady(shell_dir)
         ts = _shell_toolset(shell_dir)
         ctx = _run_context(Workspace(backend))
@@ -1984,7 +2189,7 @@ class TestSignalling:
         command_id = _parse_command_id(await ts.start_command(ctx, 'echo started'))
         job = await _job(ts, ctx, command_id)
         (Path(job.directory) / 'stop').touch()
-        (Path(job.directory) / 'launch.ready').touch()
+        (Path(job.directory) / 'release').touch()
         with anyio.fail_after(30):
             while (status := await job.status())[0]:
                 await anyio.sleep(0.05)  # pragma: lax no cover
@@ -1993,7 +2198,7 @@ class TestSignalling:
         await job.cleanup()
 
     async def test_a_launcher_gone_before_start_never_starts_the_command(self, shell_dir: Path) -> None:
-        # A launch cancelled before `launch.ready` must not leave its detached wrapper waiting forever.
+        # A launch cancelled before it publishes `handle` must not leave its detached wrapper waiting forever.
         ts = _shell_toolset(shell_dir)
         ctx = _run_context(Workspace(_NeverReady(shell_dir, launcher_alive=False)))
         command_id = _parse_command_id(await ts.start_command(ctx, 'echo started'))
@@ -2596,7 +2801,8 @@ class TestShellSecretEnv:
             {'command': f'printf "%s%s" "$TMP_TOKEN" "$(printf "%{16_003 - len(_SECRET) + 3}s")"'},
         )
         assert output.startswith('[... output truncated, ')
-        assert '123abc' not in output
+        # The job's log paths sit under a random hex directory, which can itself contain `123abc`.
+        assert '123abc' not in re.sub(r'shell/[0-9a-f]+/', 'shell/<job>/', output)
 
     async def test_persistent_tail_does_not_split_overlapping_secrets(self, tmp_path: Path) -> None:
         # The cut lands after `X`; moving it past `SHORT` lands inside `LONG`, which also starts before it.
@@ -2777,7 +2983,7 @@ class TestDetachedJobRoundTrip:
             result = await call_tool(
                 [Shell[None](tools=['run_command'], denied_commands=[])],
                 'run_command',
-                {'command': wait, 'timeout_seconds': 10},
+                {'command': wait, 'timeout': 10},
                 workspace=LocalWorkspaceBackend(tmp_path),
             )
             assert 'exit code' not in result and 'timed out' not in result
@@ -2867,7 +3073,100 @@ class _WindowsCommandsBackend:
         raise NotImplementedError
 
 
+_POWERSHELL_SINGLE_QUOTES = ("'", '\u2018', '\u2019', '\u201a', '\u201b')
+
+
+def _read_powershell_literal(text: str) -> tuple[str, str]:
+    """The value of the single-quoted PowerShell string `text` starts with, and the text after that string.
+
+    PowerShell ends a single-quoted string at any of `_POWERSHELL_SINGLE_QUOTES` not followed by another one.
+    """
+    assert text[0] in _POWERSHELL_SINGLE_QUOTES
+    value: list[str] = []
+    index = 1
+    while True:
+        if text[index] in _POWERSHELL_SINGLE_QUOTES:
+            if text[index + 1 : index + 2] not in _POWERSHELL_SINGLE_QUOTES:
+                break
+            index += 1
+        value.append(text[index])
+        index += 1
+    return ''.join(value), text[index + 1 :]
+
+
+class _RecordsLaunchers(_WindowsCommandsBackend):
+    """A `'windows'` workspace in `root` that records each job launcher and reports it failed, without running it.
+
+    Every other command, the file operations that set up the job base directory, succeeds.
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.launchers: list[str] = []
+
+    async def working_dir(self) -> str:
+        return self.root
+
+    async def realpath(self, path: str) -> str:
+        return path
+
+    async def run(
+        self,
+        command: WorkspaceCommand,
+        *,
+        shell: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> CommandResult:
+        if isinstance(command, str) and command.startswith('$dir = '):
+            self.launchers.append(command)
+            return CommandResult(exit_code=1, stdout='', stderr='not run')
+        return CommandResult(exit_code=0, stdout='', stderr='')
+
+
 class TestShellOnWindowsWorkspace:
+    @pytest.mark.parametrize('quote', _POWERSHELL_SINGLE_QUOTES)
+    async def test_the_launcher_keeps_any_single_quote_inside_its_strings(self, quote: str) -> None:
+        """PowerShell ends a single-quoted string at a typographic single quote too, so the launcher doubles each kind.
+
+        It reads the launcher script instead of running it, so the quoting is checked on every platform: the end-to-end
+        test in `tests/harness/coder/test_windows.py` runs only in the Windows CI job.
+        """
+        command = f'Write-Output "it{quote}s {quote}{quote}"; exit 3'
+        backend = _RecordsLaunchers(f'C:\\it{quote}s')
+        await call_tool(
+            [Shell[None](tools=['start_command'])], 'start_command', {'command': command}, workspace=backend
+        )
+        [launcher] = backend.launchers
+        directory, rest = _read_powershell_literal(launcher.removeprefix('$dir = '))
+        assert directory.startswith(f'C:\\it{quote}s') and rest.startswith('\n$exclusive = ')
+        script, rest = _read_powershell_literal(rest.split('\n$script = ', 1)[1])
+        assert command in script and rest.startswith('\n$supervisor = ')
+
+    async def test_the_wrapper_starts_the_command_only_once_the_handle_is_published(self) -> None:
+        """A launch killed between a separate start signal and the handle left a running command no retry could find.
+
+        It reads the launcher script instead of running it, as the test above does; the end-to-end tests in
+        `tests/harness/coder/test_windows.py` start, attach to and stop jobs through it in the Windows CI job.
+        """
+        backend = _RecordsLaunchers('C:\\work')
+        await call_tool(
+            [Shell[None](tools=['start_command'])], 'start_command', {'command': 'Write-Output hi'}, workspace=backend
+        )
+        [launcher] = backend.launchers
+        supervisor, rest = _read_powershell_literal(launcher.split('\n$supervisor = ', 1)[1])
+        _, launch_body = _read_powershell_literal(rest.split('\n$stop = ', 1)[1])
+        assert 'launch.ready' not in launcher
+        assert "$handle = Join-Path $dir 'handle'" in supervisor
+        assert 'while (-not (Test-Path -LiteralPath $handle))' in supervisor
+        publish = launch_body.index('Move-Item -LiteralPath "$handle.tmp" -Destination $handle')
+        # The wrapper has published its status, and every other job file is written, before the handle is renamed in.
+        assert launch_body.index("'status.json'") < publish
+        assert launch_body.rindex('[IO.File]::WriteAllText((Join-Path $dir') < publish
+        assert launch_body.index('[IO.File]::WriteAllText("$handle.tmp"') < publish
+        # Printed before the command can start, so nothing it writes into the launcher's output comes first.
+        assert launch_body.index('[Console]::Out.Write("$($wrapper.Id) -")') < publish
+
     async def test_tools_name_powershell_and_leave_out_run_command(self) -> None:
         """`run_command` wraps commands in `sh`, and the `shell` description would otherwise teach `tail` and `kill`."""
         offered: dict[str, str | None] = {}
@@ -2896,6 +3195,17 @@ at its timeout, or truncated long output, read the log or status file (e.g.
 `Get-Content -Tail` in a later shell call) and stop the process tree with the
 stop command the result names. Commands run in PowerShell, not `sh`. No notification arrives when a background job finishes.\
 """)
+
+
+async def test_start_command_still_starts_a_command_under_background_tools(tmp_path: Path) -> None:
+    """`BackgroundTools` runs a tool marked `background` as a background task; `start_command` is not one."""
+    output = await call_tool(
+        [Shell[None](denied_commands=[], tools=['start_command']), BackgroundTools()],
+        'start_command',
+        {'command': 'true'},
+        workspace=LocalWorkspaceBackend(tmp_path),
+    )
+    assert output.startswith("Started background command: 'true'")
 
 
 class _RefusedReads(_WindowsCommandsBackend):
@@ -2967,3 +3277,19 @@ class TestJobStatusReads:
         with pytest.raises(type(error)) as exc_info:
             await self._job_on(backend).status()
         assert (exc_info.value, backend.reads) == (error, reads)
+
+
+async def test_a_cap_below_the_marker_keeps_the_shell_exit_code_beside_the_truncated_flag(tmp_path: Path) -> None:
+    agent = Agent(
+        scripted_model([('shell', {'command': 'echo hello world'})]),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), Shell[None](denied_commands=[], tools=['shell'], max_output_chars=5)],
+    )
+    result = await agent.run('go')
+    [metadata] = [
+        part.metadata
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'shell'
+    ]
+    assert metadata == {'exit_code': 0, 'truncated': True}

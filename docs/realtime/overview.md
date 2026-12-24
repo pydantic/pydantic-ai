@@ -1,5 +1,5 @@
 ---
-description: "Build voice agents with Pydantic AI realtime: live speech-to-speech conversations over the OpenAI Realtime API, Gemini Live, xAI, Azure, Eleven Realtime and ElevenLabs Agents, with your tools."
+description: "Build voice agents with Pydantic AI realtime: live speech-to-speech conversations over the OpenAI Realtime API, Gemini Live, xAI, Azure, ElevenLabs, and Fish Audio, with your tools."
 ---
 
 # Realtime (speech-to-speech)
@@ -157,6 +157,7 @@ and quirks:
 | [Google Gemini](gemini.md) | ✓ | ✓ | Vertex `gemini-live-2.5-flash` only | ✗ | [Opt-in](tools.md#concurrent-tool-execution) on native-audio, `gemini-3.8-live`, and `gemini-4-live`; always on for extended thinking | Native-audio and most 3.x models | ✓, with a `reconnect` policy |
 | [xAI](xai.md) | ✓ | ✗ | ✗ | ✗ | ✓ | `grok-voice-latest` and `-think-` models | Replays local history |
 | [ElevenLabs](elevenlabs.md) | ✓ | ✗ | Agents only (toggle-gated) | ✗ | ✗ | ✗ | Eleven Realtime: replays local history (Agents: ✗) |
+| [Fish Audio](fishaudio.md) | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
 
 For portable branching, inspect [`RealtimeModel.profile`][pydantic_ai.realtime.RealtimeModel.profile]
 or [`RealtimeSession.profile`][pydantic_ai.realtime.RealtimeSession.profile]: the
@@ -199,7 +200,7 @@ realtime = agent.realtime(
 ```
 
 Voices and detailed controls are provider-specific — `openai_voice`, `google_voice`, `xai_voice`,
-`elevenlabs_voice`, `elevenlabs_agents_voice_id` and friends live on the corresponding provider settings classes, with defaults and limitations on
+`elevenlabs_voice`, `elevenlabs_agents_voice_id`, `fishaudio_agents_voice_id` and friends live on the corresponding provider settings classes, with defaults and limitations on
 the provider pages.
 
 The agent's regular `model_settings` and capability `get_model_settings()` contributions do not
@@ -255,7 +256,7 @@ instead of a single `user_prompt`:
 | [Event stream](events.md) | ✓ — iterate the session, or attach [`ProcessEventStream`][pydantic_ai.capabilities.ProcessEventStream] |
 | `output_type` and output validators | ✗ — [delegate to a text agent](tools.md#delegating-work-during-a-call) |
 | Graph node and model-request hooks (e.g. `before_model_request`) | ✗ — no agent graph |
-| History processors at seeding | ✗ — [preprocess before opening](capabilities.md#seeded-history-is-not-processed) |
+| History processors at seeding | ✓ — [once, before connecting](capabilities.md#processing-seeded-history) |
 | `event_stream_handler` parameter | ✗ — use [`ProcessEventStream`][pydantic_ai.capabilities.ProcessEventStream] |
 
 See [Capabilities and hooks](capabilities.md) for the full mapping, and
@@ -282,11 +283,10 @@ fit for a product, two alternatives sit outside it:
 | Limitation | Tracking |
 | --- | --- |
 | SIP is not built in; bridge a phone call through a provider such as Twilio. | [Twilio Media Streams](deployment.md#twilio-media-streams) |
-| Gemini Live, Eleven Realtime, and ElevenLabs Agents keep the tools a session opened with, so `defer_loading=True` tools and tool-contributing deferred capabilities are [rejected](capabilities.md#deferred-capability-loading) there. Elsewhere they're [revealed mid-session](tools.md#tools-revealed-mid-session). | [#7191](https://github.com/pydantic/pydantic-ai/issues/7191) |
+| Gemini Live, Eleven Realtime, ElevenLabs Agents, and Fish Audio Agents keep the tools a session opened with, so `defer_loading=True` tools and tool-contributing deferred capabilities are [rejected](capabilities.md#deferred-capability-loading) there. Elsewhere they're [revealed mid-session](tools.md#tools-revealed-mid-session). | [#7191](https://github.com/pydantic/pydantic-ai/issues/7191) |
 | Realtime-specific exchange hooks are not yet available; use [run and tool hooks](capabilities.md) and [session events](events.md). | [#7190](https://github.com/pydantic/pydantic-ai/issues/7190) |
 | Provider resumption handles cannot be persisted and resumed in another process. | [#7302](https://github.com/pydantic/pydantic-ai/issues/7302) |
 | Dynamic native-tool functions are resolved once at connect, and a dynamic toolset or `prepare_tools` hook that changes the function tools between turns doesn't change what the model is offered. | [#7251](https://github.com/pydantic/pydantic-ai/issues/7251) |
-| History processors do not transform `message_history` before realtime seeding; [preprocess it](capabilities.md#seeded-history-is-not-processed) before opening the session when filtering or redaction is required. | [#7299](https://github.com/pydantic/pydantic-ai/issues/7299) |
 | A session can't pause for tool approval: a [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] handler resolves each request [during the call](tools.md#deferred-and-approval-required-tools), which can include awaiting a person's answer. | [#7301](https://github.com/pydantic/pydantic-ai/issues/7301) |
 | Realtime [`enqueue()`](tools.md#enqueuing-prompts) accepts text (a `str` or [`TextContent`][pydantic_ai.messages.TextContent]) and system prompt parts, which are joined into one live-input turn; multimodal content and model responses are unsupported. | [#7300](https://github.com/pydantic/pydantic-ai/issues/7300) |
 | GPT-Live sends no end-of-turn frame, so `RealtimeTurnCompleteEvent` is inferred from silence rather than read off the wire. | [GPT-Live turn boundary](openai.md#the-turn-boundary-is-inferred) |
