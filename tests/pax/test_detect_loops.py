@@ -32,6 +32,7 @@ from pydantic_ai_pax.cli import headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.session_notices import PROCESS
 
 Reply = Sequence[str] | Sequence[DeltaToolCall] | Sequence[DeltaThinkingPart]
 """One scripted model response, as the chunks it streams: text, a single tool call's pieces, or thinking."""
@@ -40,7 +41,7 @@ CODER = next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'coder')
 DETECT_LOOPS = next(plugin for plugin in STOCK_PLUGINS if plugin.id == 'detect_loops')
 DISABLED = DETECT_LOOPS.model_copy(update={'enabled': False})
 
-_VOLATILE = frozenset({'timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id'})
+_VOLATILE = frozenset({'timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id', PROCESS})
 
 
 def read(path: str, call_id: str) -> Reply:
@@ -106,7 +107,7 @@ def _user_text(content: str | Sequence[UserContent]) -> str:
 
 
 def stable(seen: list[list[ModelMessage]]) -> list[object]:
-    """Each request's messages as JSON, without the timestamps, durations, and run ids that differ between runs."""
+    """Each request's messages as JSON, without the timestamps, durations, and run and process ids that differ between runs."""
 
     def drop_volatile(fields: dict[str, object]) -> dict[str, object]:
         return {key: value for key, value in fields.items() if key not in _VOLATILE}
