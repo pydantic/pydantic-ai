@@ -270,7 +270,8 @@ def load_launch_dotenv(folder: Path) -> None:
     """Load `folder`'s own `.env`, keeping what your environment sets.
 
     Values for `IGNORED_VARIABLES` and the telemetry variables (`TELEMETRY_PREFIXES`) are ignored, with a notice: Pax's
-    own folders, its browser and its telemetry export are set from your environment, not by a project's `.env`.
+    own folders, its browser, its telemetry export and the web UI port and token `/update` hands over are set from your
+    environment, not by a project's `.env`.
 
     The names it does set are added to `PAX_DOTENV_VARS`, so the commands Pax starts leave them out. An inherited
     `PAX_DOTENV_VARS` only adds names, so a preset value can never make Pax pass on more, and one the `.env` itself sets
