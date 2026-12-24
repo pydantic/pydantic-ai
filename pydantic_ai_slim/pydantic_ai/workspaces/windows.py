@@ -101,7 +101,7 @@ _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 def make_directory_private(directory: str) -> None:
     """Give only its owner, SYSTEM and Administrators access to `directory` and what it holds, on Windows.
 
-    Existing contents lose the access they inherited, except those with a protected ACL of their own.
+    Existing contents lose the access they inherited, but keep any granted on them directly.
     Raises `PermissionError` when `directory` is a symlink or junction, or belongs to another account.
     A filesystem without ACLs, such as exFAT, is left as it is.
     """
@@ -124,7 +124,7 @@ def make_directory_private(directory: str) -> None:
     text = wintypes.LPWSTR()
     try:
         # `FileAttributeTagInfo`: the attributes, then the reparse tag. Only a tag with the name surrogate bit leads
-        # elsewhere; OneDrive's folders have another.
+        # elsewhere; OneDrive's folders have another. The call fails only on a filesystem without reparse points.
         tag_info = (wintypes.DWORD * 2)()
         kernel32.GetFileInformationByHandleEx(handle, 9, tag_info, ctypes.sizeof(tag_info))
         if tag_info[0] & 0x400 and tag_info[1] & 0x20000000:
@@ -136,7 +136,8 @@ def make_directory_private(directory: str) -> None:
             handle, 1, information, ctypes.byref(owner), None, None, None, ctypes.byref(current)
         ):  # pragma: no cover - the handle has `READ_CONTROL`
             raise OSError(None, 'could not read the owner', directory, status)
-        # `WinWorldSid`, which Windows reports as the owner on a filesystem without ACLs.
+        # `WinWorldSid`, which Windows reports as the owner on a filesystem without ACLs. Elsewhere, only a privileged
+        # account can make Everyone the owner.
         if not (advapi32.IsWellKnownSid(owner, 1) or _is_current_account(owner)):
             raise PermissionError(errno.EACCES, 'is not owned by the current user; refusing to use it', directory)
 
@@ -147,11 +148,12 @@ def make_directory_private(directory: str) -> None:
         if 'P' in flags and entries == _PRIVATE_DACL.partition('(')[2]:
             return
 
-        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(_PRIVATE_DACL, 1, ctypes.byref(private), None)
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            _PRIVATE_DACL, 1, ctypes.byref(private), None
+        ):  # pragma: no cover - the descriptor is fixed
+            raise OSError(errno.EINVAL, 'invalid security descriptor', _PRIVATE_DACL)
         dacl, present, defaulted = ctypes.c_void_p(), wintypes.BOOL(), wintypes.BOOL()
         advapi32.GetSecurityDescriptorDacl(private, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))
-        if not dacl:  # pragma: no cover - the descriptor is fixed; a null DACL would let everyone in
-            raise OSError(errno.EINVAL, 'invalid security descriptor', _PRIVATE_DACL)
         # Unlike `SetFileSecurityW`, this updates what existing contents inherit: Windows doesn't check a parent
         # directory's ACL when a file in it is opened by its full path.
         information = _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION
