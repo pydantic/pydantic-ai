@@ -57,6 +57,7 @@ with try_import() as openai_available:
     from .mock_openai import MockOpenAI, get_mock_chat_completion_kwargs
 
 with try_import() as bedrock_available:
+    from botocore.config import Config
     from botocore.hooks import HierarchicalEmitter
     from botocore.session import get_session
 
@@ -148,6 +149,7 @@ async def test_bedrock_converse_sends_the_json_string_field(allow_model_requests
             endpoint_url='https://bedrock.stub',
             events=HierarchicalEmitter(),
             service_model=get_session().get_service_model('bedrock-runtime'),
+            config=Config(),
         )
 
         def converse(self, **kwargs: Any) -> None:

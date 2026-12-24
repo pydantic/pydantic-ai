@@ -204,7 +204,9 @@ async def test_bedrock_client_property_can_be_reassigned(bedrock_provider: Bedro
     model = BedrockConverseModel('us.amazon.nova-micro-v1:0', provider=bedrock_provider)
     assert model.client is bedrock_provider.client
 
-    new_client = cast(Any, SimpleNamespace(meta=SimpleNamespace(endpoint_url='https://bedrock-runtime.example.com')))
+    new_client = cast(
+        Any, SimpleNamespace(meta=SimpleNamespace(endpoint_url='https://bedrock-runtime.example.com', config=Config()))
+    )
     model.client = new_client
     assert model.client is new_client
     assert model.base_url == 'https://bedrock-runtime.example.com'

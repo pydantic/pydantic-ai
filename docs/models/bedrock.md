@@ -543,7 +543,7 @@ Once all 40 are taken, a request waits for a free thread, both to be sent and to
 
 To allow more requests at once, raise `max_pool_connections` in the boto3 client's `Config` above 40. The client then gets that many threads per event loop for its own calls, apart from the ones sync tools share:
 
-```python {title="bedrock_pool_size.py"}
+```python {title="bedrock_pool_size.py" run_agent="agent"}
 import boto3
 from botocore.config import Config
 
@@ -558,7 +558,7 @@ agent = Agent(model)
 
 A pool of 40 or fewer connections never gets threads of its own: the client keeps using the shared threads. The pool only takes effect while AnyIO's default limiter is at least 40 and smaller than the pool. If your application lowered that limit below 40, the lower limit applies to Bedrock calls too. If it raised the limit to or past the pool size, the shared threads already allow as many requests as the pool does. The limit's size is read for each request, so changing it later takes effect on the next request; a stream keeps the limiter it opened with.
 
-The limit is per client and per event loop, so three clients with pools of 100 on one loop can block up to 300 worker threads at once for Bedrock calls, besides the threads sync tools share. Size your pools accordingly. To cap how many requests run at once instead of raising the thread count, wrap the model in [`ConcurrencyLimitedModel`](overview.md#http-request-concurrency).
+The limit is per client and per event loop, so three clients with pools of 100 on one loop can block up to 300 worker threads at once for Bedrock calls, besides the threads sync tools share. Size your pools accordingly. To cap how many requests run at once instead of raising the thread count, wrap the model in [`ConcurrencyLimitedModel`][pydantic_ai.ConcurrencyLimitedModel].
 
 To raise the shared limit instead, for sync tools as well, set it at startup, from inside the event loop. A client whose pool is no larger than this limit uses the shared threads:
 

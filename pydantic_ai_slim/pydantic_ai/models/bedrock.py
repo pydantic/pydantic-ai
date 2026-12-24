@@ -382,19 +382,18 @@ def _register_call_handlers(client: BedrockRuntimeClient) -> None:
             )
 
 
-_thread_limiters: RunVar[WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityLimiter]] = RunVar(
+_THREAD_LIMITERS: RunVar[WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityLimiter]] = RunVar(
     '_bedrock_thread_limiters'
 )
 
 
 def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | None:
-    """What limits how many worker threads `client` blocks at once on this event loop, or `None` for AnyIO's default.
+    """What limits `client`'s worker threads on this event loop, or `None` for AnyIO's default limiter.
 
-    A client whose `max_pool_connections` is above 40 and larger than AnyIO's default limiter gets a limiter of that
-    size, as each request in flight takes one of both. The size is read on every call, so changing the default limiter later takes
-    effect on the next request: lowering it below 40 puts the client back on the shared limiter, and raising it to at
-    least the pool size does the same. A stream keeps the limiter it opened with. The limiter is kept per client and
-    per event loop, and reused for as long as the guard above holds.
+    A request takes its token from this limiter only, replacing the default. A client gets a limiter of size
+    `max_pool_connections` when that is above 40 and above the default limiter's size. The default's size is read on
+    every call, so lowering it below 40, or raising it to the pool size, puts the client back on the shared limiter
+    from the next request; a stream keeps the limiter it opened with. Limiters are kept per client and per event loop.
     """
     # The installed `Config` stub declares `max_pool_connections` only as a constructor parameter, not an attribute.
     pool_size: object = getattr(client.meta.config, 'max_pool_connections', None)
@@ -404,10 +403,10 @@ def _thread_limiter(client: BedrockRuntimeClient) -> anyio.CapacityLimiter | Non
     ):
         return None
     try:
-        limiters = _thread_limiters.get()
+        limiters = _THREAD_LIMITERS.get()
     except LookupError:
         limiters: WeakKeyDictionary[BedrockRuntimeClient, anyio.CapacityLimiter] = WeakKeyDictionary()
-        _thread_limiters.set(limiters)
+        _THREAD_LIMITERS.set(limiters)
     if (limiter := limiters.get(client)) is None:
         limiter = limiters[client] = anyio.CapacityLimiter(pool_size)
     return limiter
@@ -1585,7 +1584,7 @@ class BedrockConverseModel(Model[BaseClient]):
             _model_name=self.model_name,
             _model_profile=cast(BedrockModelProfile, self.profile),
             _event_stream=response['stream'],
-            _thread_limiter=_thread_limiter(self.client),
+            _limiter=_thread_limiter(self.client),
             _provider_name=self._provider.name,
             _model_id_namespace=self._provider.model_id_namespace,
             _provider_url=self.base_url,
@@ -2737,7 +2736,7 @@ class BedrockStreamedResponse(StreamedResponse):
     _provider_url: str
     _timestamp: datetime = field(default_factory=_utils.now_utc)
     _provider_response_id: str | None = None
-    _thread_limiter: anyio.CapacityLimiter | None = None
+    _limiter: anyio.CapacityLimiter | None = None
     _usage_received: bool | None = field(default=False, init=False)
     _tool_ids: dict[int, str] = field(default_factory=dict[int, str], init=False)
     # Bedrock streams native tool returns as deltas, which the parts manager doesn't support, so each is built up here
@@ -2771,7 +2770,7 @@ class BedrockStreamedResponse(StreamedResponse):
                 self.provider_response_id = self._provider_response_id
 
             chunk: ConverseStreamOutputTypeDef
-            async for chunk in _AsyncIteratorWrapper(self._event_stream, self._thread_limiter):
+            async for chunk in _AsyncIteratorWrapper(self._event_stream, self._limiter):
                 for event in self._map_chunk(chunk):
                     yield event
 
