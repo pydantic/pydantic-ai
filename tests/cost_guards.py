@@ -494,6 +494,10 @@ SHARED_DEPENDENCIES = {
     # Several `tests/harness` modules import it, and it parses the source of every capability package.
     # `tests/conftest.py` ignores `tests/harness` without `pydantic_ai_harness`.
     'tests.harness._contracts': 'pydantic_ai_harness',
+    # Several test modules import these shared test helpers and Anthropic types at module scope.
+    'tests.conftest': 'pytest',
+    'anthropic.types.beta': 'anthropic',
+    'tests.models.test_anthropic': 'anthropic',
 }
 """Each module imported before collection, with the module whose absence means it is not imported."""
 
