@@ -7,10 +7,10 @@ import hashlib
 import json
 import re
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypeVar, TypeVarTuple
 
 import anyio.to_thread
 from pydantic import TypeAdapter, ValidationError
@@ -56,6 +56,7 @@ from pydantic_ai.messages import (
     UserContent,
     UserPromptPart,
     post_compaction_window,
+    repair_messages,
     sanitize_messages,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -79,6 +80,9 @@ __all__ = (
     '_EditableTranscript',
 )
 
+
+_T = TypeVar('_T')
+_Ts = TypeVarTuple('_Ts')
 
 _WORKSPACE_TRANSCRIPT_AUTHOR: Final = 'workspace transcript file'
 _MODEL_API_AUTHOR: Final = 'model API'
@@ -172,6 +176,29 @@ class _TranscriptReadResult:
     status: Literal['missing', 'oversized', 'unchanged', 'ok']
     data_b64: str | None = None
     size_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _RequestStamp:
+    """The request fields core changes when it merges the request with a neighbour, such as the meter's."""
+
+    timestamp: datetime | None
+    run_id: str | None
+    conversation_id: str | None
+
+
+@dataclass(frozen=True)
+class _EarlierHistory:
+    """Recognizes the file an earlier run left for this history, without holding its content."""
+
+    start: int
+    """The fewest messages the file can hold."""
+    shas: list[str]
+    """Hashes of the file holding the first `start`, `start + 1`, ... messages."""
+    stamps: list[_RequestStamp | None]
+    """One per message, `None` for a response."""
+    part_count: int
+    size_bytes: int
 
 
 @dataclass
@@ -709,6 +736,64 @@ def _dump_messages(messages: Sequence[ModelMessage]) -> bytes:
     return b'[\n' + _dump_message_lines(cleaned) + b'\n]\n'
 
 
+def _describe_earlier_history(cleaned: Sequence[ModelMessage]) -> _EarlierHistory | None:
+    """Describe the file an earlier run can have left, or `None` when no response shows there was one.
+
+    The file ends before the last response's tool calls if that run paused on them, and after that response otherwise.
+    """
+    last = next((i for i in range(len(cleaned) - 1, -1, -1) if isinstance(cleaned[i], ModelResponse)), None)
+    if last is None:
+        return None
+    start = last if last and _tool_call_ids(cleaned[last]) else last + 1
+    prefix = b'[\n' + _dump_message_lines(cleaned[:start])
+    digest = hashlib.sha256(prefix)
+    size_bytes = len(prefix)
+    shas: list[str] = []
+    for message in (None, *cleaned[start:]):
+        if message is not None:
+            line = b',\n' + _dump_message_lines([message])
+            digest.update(line)
+            size_bytes += len(line)
+        closed = digest.copy()
+        closed.update(b'\n]\n')
+        shas.append(closed.hexdigest())
+    return _EarlierHistory(
+        start=start,
+        shas=shas,
+        stamps=[
+            _RequestStamp(m.timestamp, m.run_id, m.conversation_id) if isinstance(m, ModelRequest) else None
+            for m in cleaned
+        ],
+        part_count=sum(len(m.parts) for m in cleaned),
+        size_bytes=size_bytes,
+    )
+
+
+def _match_earlier_history(raw: bytes, earlier: _EarlierHistory) -> tuple[int, bytes] | None:
+    """How many messages past `earlier.start` the file `raw` holds, and its bytes as this run would write them.
+
+    Core merges adjacent requests in the history a run starts from, so the file is repaired the same way and given the
+    merged requests' stamps. The hash then has to match exactly, so an edited file never does.
+    """
+    # Merging keeps every part, so the file can't hold more messages or parts than the history has parts.
+    on_disk, _, _ = _parse_bounded(raw, earlier.part_count, earlier.part_count)
+    if on_disk is None:
+        return None
+    merged = repair_messages(on_disk, repair_last_response=False)
+    extra = len(merged) - earlier.start
+    if not 0 <= extra < len(earlier.shas):
+        return None
+    restamped = _dump_messages(
+        [
+            message
+            if stamp is None
+            else replace(message, timestamp=stamp.timestamp, run_id=stamp.run_id, conversation_id=stamp.conversation_id)
+            for message, stamp in zip(merged, earlier.stamps)
+        ]
+    )
+    return (extra, restamped) if _sha256(restamped) == earlier.shas[extra] else None
+
+
 def _find_response_index(
     messages: Sequence[ModelMessage],
     turn_tool_call_ids: tuple[str, ...] | None,
@@ -767,8 +852,8 @@ def _validate_request_returns(
     return None, not remaining_calls
 
 
-def _tool_call_ids(response: ModelResponse) -> set[str]:
-    return {part.tool_call_id for part in response.parts if isinstance(part, ToolCallPart)}
+def _tool_call_ids(message: ModelMessage) -> set[str]:
+    return {part.tool_call_id for part in message.parts if isinstance(part, ToolCallPart)}
 
 
 def _unanswered_calls_error(remaining_calls: set[str], *, saw_request: bool) -> _EditProblem:
@@ -915,27 +1000,32 @@ def _with_revert_note(
     return reverted
 
 
-async def _parse_edit(
-    ctx: RunContext[AgentDepsT], raw: bytes, trusted_prefix: Sequence[ModelMessage]
-) -> tuple[list[ModelMessage] | None, str | None, _EditProblem | None]:
-    """`_parse_edited_messages` on a worker thread, so a large transcript doesn't hold up the event loop.
+async def _off_loop(ctx: RunContext[Any], func: Callable[[*_Ts], _T], *args: *_Ts) -> _T:
+    """Run `func` on a worker thread, so a large transcript doesn't hold up the event loop.
 
     Inline where the engine spec says the durable container's loop can't be woken from another thread, as Azure Durable
-    Task's and Temporal's say: a worker thread's result could never reach it. Parsing inline is still deterministic,
-    as it depends only on `raw` and `trusted_prefix`, so a replay takes the same path.
+    Task's and Temporal's say: a worker thread's result could never reach it. Running inline is still deterministic,
+    as `func` depends only on `args`, so a replay takes the same path.
     """
     if not ctx.durability.thread_wakeable_loop:
-        return _parse_edited_messages(raw, trusted_prefix)
-    return await anyio.to_thread.run_sync(_parse_edited_messages, raw, trusted_prefix, abandon_on_cancel=True)
+        return func(*args)
+    return await anyio.to_thread.run_sync(func, *args, abandon_on_cancel=True)
 
 
 def _parse_edited_messages(
     raw: bytes,
     trusted_prefix: Sequence[ModelMessage],
 ) -> tuple[list[ModelMessage] | None, str | None, _EditProblem | None]:
+    """Parse an edited transcript, bounded by the history it replaces."""
+    return _parse_bounded(raw, len(trusted_prefix), sum(len(message.parts) for message in trusted_prefix))
+
+
+def _parse_bounded(
+    raw: bytes, message_count: int, part_count: int
+) -> tuple[list[ModelMessage] | None, str | None, _EditProblem | None]:
     """Check JSON depth and message/part bounds via a streaming scan before decoding `ModelMessage` objects."""
-    max_messages = max(_MAX_EDITED_MESSAGES, len(trusted_prefix))
-    max_parts = max(_MAX_EDITED_PARTS, sum(len(message.parts) for message in trusted_prefix))
+    max_messages = max(_MAX_EDITED_MESSAGES, message_count)
+    max_parts = max(_MAX_EDITED_PARTS, part_count)
     if (bound_error := _check_json_bounds(raw, _MAX_EDITED_JSON_DEPTH, max_messages, max_parts)) is not None:
         return None, 'invalid_structure', bound_error
     try:
@@ -976,8 +1066,12 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         conversation_id: str | None,
         append_to_sha: str | None = None,
         append_base_bytes: int = 0,
+        earlier: _EarlierHistory | None = None,
     ) -> _TranscriptWriteResult | None:
-        """Persist `messages` (or append newly added messages when `append_to_sha` matches) inside a durable unit."""
+        """Persist `messages` inside a durable unit, or append them to the file `append_to_sha` or `earlier` describes.
+
+        Returns `None` without writing when the file isn't the one described.
+        """
         workspace_path = await _prepare_transcript_path(ctx.workspace, configured_path, conversation_id)
         if append_to_sha is not None:
             status, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, append_base_bytes)
@@ -989,6 +1083,16 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
             ):
                 return None
             raw = existing[:-3] + b',\n' + _dump_message_lines(_strip_request_scoped_parts(messages)) + b'\n]\n'
+        elif earlier is not None:
+            # The file repeats what merging dropped, such as instructions, so it can be larger than this history.
+            max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, 2 * earlier.size_bytes)
+            _, existing, _ = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
+            matched = None if existing is None else await _off_loop(ctx, _match_earlier_history, existing, earlier)
+            if matched is None:
+                return None
+            extra, raw = matched
+            if added := messages[extra:]:
+                raw = raw[:-3] + b',\n' + _dump_message_lines(added) + b'\n]\n'
         else:
             raw = _dump_messages(messages)
         label = (
@@ -1041,6 +1145,15 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
                 append_to_sha=state.saved_sha,
                 append_base_bytes=state.saved_bytes,
             )
+        elif (
+            # Without durable payloads to keep small, a full write is cheaper than recognizing the file.
+            ctx.durability.active
+            and state.saved_sha is None
+            and (earlier := _describe_earlier_history(cleaned)) is not None
+        ):
+            written = await self._write_transcript_op(
+                ctx, cleaned[earlier.start :], self.transcript_path, ctx.conversation_id, earlier=earlier
+            )
         if written is None:
             written = await self._write_transcript_op(ctx, cleaned, self.transcript_path, ctx.conversation_id)
         assert written is not None
@@ -1088,7 +1201,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
         trusted_prefix, tail = _extract_tail(messages, state.turn_tool_call_ids, state.saved_len, anchor=anchor)
         if parsed is None:
-            edited, reason, problem = await _parse_edit(ctx, raw, trusted_prefix)
+            edited, reason, problem = await _off_loop(ctx, _parse_edited_messages, raw, trusted_prefix)
             if edited is None:
                 assert reason is not None and problem is not None
                 return await self._reject_edit(ctx, state, messages, display_path, reason, problem)
@@ -1179,7 +1292,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         state.workspace_path = candidate_path
         state.saved_len = len(prefix)
         state.saved_bytes = len(prefix_bytes)
-        on_disk, reason, problem = await _parse_edit(ctx, raw, messages)
+        on_disk, reason, problem = await _off_loop(ctx, _parse_edited_messages, raw, messages)
         if on_disk is None:
             assert reason is not None and problem is not None
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)
