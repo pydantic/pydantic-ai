@@ -241,14 +241,19 @@ def test_sessions_compact_rewrites_full_reference_snapshots_as_deltas(run_cli: C
             await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=turn, messages=history))
 
     asyncio.run(save_whole_history())
-    with closing(sqlite3.connect(database)) as conn:
+    with closing(sqlite3.connect(database)) as conn, conn:
         before = conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0]
+        # And a checkpoint of another run as Pax saved it before 0.58, so both passes have something to report.
+        conn.execute(
+            'INSERT INTO snapshots (run_id, step_index, timestamp, messages) VALUES (?, ?, ?, ?)',
+            ('r0', 0, '2026-01-01T00:00:00+00:00', '[]'),
+        )
 
     result = run_cli('sessions', 'compact')
     assert result.returncode == 0
     assert result.stdout == (
-        'Snapshots rewritten as deltas of later ones: 2. To return the freed space to the disk, close every Pax '
-        f"and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
+        'Stored checkpoints and messages compacted: 1. Snapshots rewritten as deltas of later ones: 2. To return the '
+        f"freed space to the disk, close every Pax and run `sqlite3 sessions.db 'VACUUM'` in {database.parent}.\n"
     )
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM snapshot_message_refs').fetchone()[0] < before
