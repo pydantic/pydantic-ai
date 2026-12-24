@@ -1550,7 +1550,24 @@ def _content_snapshot(content: str | Sequence[Any]) -> object:
 
 def _content_unchanged(content: str | Sequence[Any], snapshot: object) -> bool:
     """Whether `content` still has the items `_content_snapshot` recorded, item by item."""
-    return content == snapshot if isinstance(content, str) else list(content) == snapshot
+    if isinstance(content, str) or not isinstance(snapshot, list):
+        return content == snapshot
+    items = list(content)
+    recorded = cast(list[Any], snapshot)
+    return len(items) == len(recorded) and all(map(_same_item, items, recorded))
+
+
+def _same_item(item: Any, recorded: Any) -> bool:
+    """Whether `item` is what `recorded` copied, every dataclass field compared.
+
+    Not `==`: it skips the fields declared with `compare=False`, such as a `FileUrl`'s `_identifier`, which some
+    models send in the user turn.
+    """
+    if not is_dataclass(recorded):
+        return item == recorded
+    return type(item) is type(recorded) and all(
+        getattr(item, each.name) == getattr(recorded, each.name) for each in fields(recorded)
+    )
 
 
 def _hook_content_held(result: Any, handed: tuple[object, object] | None, capability_id: str) -> Any:
