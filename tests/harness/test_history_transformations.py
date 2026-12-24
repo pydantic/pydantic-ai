@@ -827,6 +827,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.messages._close_out_dangling_tool_calls',
             'pydantic_ai.messages._merge_consecutive_messages',
             'pydantic_ai.messages._clean_message_history',
+            'pydantic_ai._agent_graph._history_to_start',
         ],
         _REPAIR,
     ),
