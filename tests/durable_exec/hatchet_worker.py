@@ -149,7 +149,7 @@ def _reporting_undecodable_replies() -> Generator[None]:
 
     def deserialize_or_report(serialized_message: bytes, deserializer: Callable[[bytes], Any] | None) -> Any:
         message = deserialize(serialized_message, deserializer)
-        if message is None and deserializer is not None:  # pragma: no cover - only on a corrupt reply
+        if message is None and deserializer is not None:
             _logger.error(
                 'Undecodable gRPC reply for %s in thread %s: %d bytes, gzip magic %s, head %s, tail %s',
                 getattr(deserializer, '__qualname__', repr(deserializer)),
