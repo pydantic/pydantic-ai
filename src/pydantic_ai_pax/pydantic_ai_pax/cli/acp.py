@@ -280,9 +280,16 @@ class _RetiredResources:
             self.close(session_id, resources)
 
     def close(self, session_id: str, resources: _SessionResources) -> None:
-        task = asyncio.get_running_loop().create_task(resources.close('exit'))
+        task = asyncio.get_running_loop().create_task(self._close(resources))
         self.closing[task] = session_id
         task.add_done_callback(self.closing.pop)
+
+    async def _close(self, resources: _SessionResources) -> None:
+        """Report a failure on stderr: the request that replaced the resources has already been answered."""
+        try:
+            await resources.close('exit')
+        except Exception as exc:  # noqa: BLE001 -- plugin and model teardown can raise anything.
+            print(f"Closing a resumed session's replaced resources failed: {exc!r}", file=sys.stderr)
 
     async def wait_closed(self, session_id: str) -> None:
         if tasks := [task for task, owner in self.closing.items() if owner == session_id]:

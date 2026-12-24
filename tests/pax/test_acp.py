@@ -29,7 +29,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPRouter
+from pydantic_ai_harness.experimental.acp import ACPRouter, ACPv2Session
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, open_acp_router
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -1378,6 +1378,73 @@ async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
             assert events[:4] == ['load', 'load', 'close', 'load']
             await conn.close_session(session_id=session.session_id)
             assert events == ['load', 'load', 'close', 'load', 'close', 'close']
+
+
+async def test_v2_a_failure_closing_replaced_resources_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Replaced resources that fail to close are reported on stderr, and the session goes on.
+
+    Not a VCR test: no model request is made.
+    """
+    close = SessionPlugins.close
+    failures = ['boom']
+
+    async def failing_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        await close(self, reason)
+        if failures:
+            raise RuntimeError(failures.pop())
+
+    monkeypatch.setattr(SessionPlugins, 'close', failing_close)
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(tmp_path))
+            for _ in range(2):
+                await conn.resume_session(session_id=session.session_id, cwd=str(tmp_path))
+            await conn.close_session(session_id=session.session_id)
+    assert "Closing a resumed session's replaced resources failed: RuntimeError('boom')" in capsys.readouterr().err
+
+
+async def test_v2_overlapping_resumes_use_the_last_ones_folder_and_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of two overlapping resumes, the last to finish supplies both the session's folder and its resources.
+
+    Not a VCR test: `TestModel` drives the run, and what is pinned is which resources it runs on.
+    """
+    folders = {name: tmp_path / name for name in ('first', 'second')}
+    for folder in folders.values():
+        folder.mkdir()
+    opened: list[str] = []
+    building = asyncio.Event()
+    release = asyncio.Event()
+    open_session_agent = pax_acp._open_session_agent  # pyright: ignore[reportPrivateUsage]
+
+    async def gated_open(session: ACPv2Session, **kwargs: object) -> object:
+        opened.append(Path(session.cwd).name)
+        building.set()
+        await release.wait()
+        return await open_session_agent(session, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(tmp_path))
+            monkeypatch.setattr(pax_acp, '_open_session_agent', gated_open)
+            first = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(folders['first'])))
+            await asyncio.wait_for(building.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            second = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(folders['second'])))
+            # Answered after the second resume was received.
+            await conn.list_sessions()
+            release.set()
+            await first
+            await second
+            assert opened == ['first', 'second']
+            [info] = (await conn.list_sessions()).sessions
+            assert info.cwd == str(folders['second'])
 
 
 async def test_v2_a_close_during_a_resume_closes_the_rebuilt_resources(
