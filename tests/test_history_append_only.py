@@ -32,7 +32,6 @@ from pydantic_ai.capabilities import (
     Capability,
     CombinedCapability,
     Hooks,
-    Instrumentation,
     NativeTool,
     PrepareTools,
     ProcessHistory,
@@ -53,7 +52,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
-from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import NATIVE_TOOL_TYPES
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
@@ -83,7 +81,7 @@ from .append_only import (
     ui_imports_successful,
 )
 from .capability_cases import CASES, CORE_CAPABILITY_PACKAGES, Unbuildable
-from .conftest import try_import
+from .conftest import Instrumented, try_import
 
 # The module is skipped without the provider extras, so this needs no flag of its own.
 with try_import():
@@ -822,7 +820,7 @@ async def test_checks_report_what_they_catch(
 
 
 async def test_inject_clock_keeps_the_request_parameters_adapter_buildable(
-    monkeypatch: pytest.MonkeyPatch, allow_model_requests: None
+    monkeypatch: pytest.MonkeyPatch, instrumented: Instrumented, allow_model_requests: None
 ) -> None:
     """An instrumented run under the injected clock doesn't leave the fallback request-parameters adapter cached.
 
@@ -830,15 +828,13 @@ async def test_inject_clock_keeps_the_request_parameters_adapter_buildable(
     then fails on `XSearchTool`'s `datetime` fields, and the adapter cache keeps that failure under the clean
     registry key (#20212).
     """
+    capability, exporter = instrumented(True)
     _model_request_parameters_adapter.cache_clear()
     try:
-        clock = inject_clock(monkeypatch)
-        await run_conversation(
-            'anthropic',
-            [Instrumentation(settings=InstrumentationSettings(include_content=True))],
-            Scenario(),
-            clock,
-        )
+        with monkeypatch.context() as mp:
+            clock = inject_clock(mp)
+            await run_conversation('anthropic', [capability], Scenario(), clock)
+        assert any('model_request_parameters' in (span.attributes or {}) for span in exporter.get_finished_spans())
         assert _model_request_parameters_adapter(tuple(NATIVE_TOOL_TYPES.values())) is not ANY_ADAPTER
     finally:
         _model_request_parameters_adapter.cache_clear()
