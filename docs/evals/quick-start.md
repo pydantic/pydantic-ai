@@ -29,6 +29,12 @@ For OpenTelemetry tracing and Logfire integration:
 pip install 'pydantic-evals[logfire]'
 ```
 
+For the optional [pytest plugin](how-to/pytest.md#use-the-eval-marker):
+
+```bash
+pip install 'pydantic-evals[pytest]'
+```
+
 ## Quick Start
 
 While evaluations are typically used to test AI systems, the Pydantic Evals framework works with any function call. To demonstrate the core functionality, we'll start with a simple, deterministic example.

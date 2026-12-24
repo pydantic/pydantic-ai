@@ -8,6 +8,7 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
+from types import ModuleType, new_class
 from typing import Any, ClassVar
 
 import anyio
@@ -577,6 +578,38 @@ def test_redefined_event_class_replaces_registration():
     assert type(adapter.validate_python({'event_kind': 'custom', 'name': 'redefined', 'value': 1})) is type(second)
 
 
+def _define_report_event(fields: dict[str, type], defaults: dict[str, object]) -> type[CustomEvent]:
+    """Define `ReportEvent` in this module with `fields`, as an edited class defined again would be."""
+
+    def body(namespace: dict[str, Any]) -> None:
+        namespace.update({'__module__': __name__, '__annotations__': dict(fields), **defaults})
+
+    cls = new_class('ReportEvent', (CustomEvent,), {}, body)
+    assert issubclass(cls, CustomEvent)
+    return dataclass(kw_only=True)(cls)
+
+
+def test_an_event_made_before_its_class_was_redefined_with_other_fields_is_saved_as_it_is():
+    """An event whose class was defined again with an added field is saved with its own fields, as parts are (#19736).
+
+    Custom events go through a family schema with no late-registration config, so this covers that path too.
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    old = _define_report_event({'note': str}, {})(note='kept')  # pyright: ignore[reportCallIssue]
+    new_cls = _define_report_event({'note': str, 'count': int}, {'count': 0})
+    try:
+        adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+        dumped = adapter.dump_python(old, mode='json')
+        assert dumped['name'] == 'report'
+        assert dumped['note'] == 'kept'
+        assert 'count' not in dumped
+        reloaded = adapter.validate_python(dumped)
+        assert type(reloaded) is new_cls
+        assert (getattr(reloaded, 'note'), getattr(reloaded, 'count')) == ('kept', 0)
+    finally:
+        CUSTOM_EVENT_TYPES.pop('report', None)
+
+
 def test_replay_isolation_keeps_the_canonical_event_class():
     """A durable runtime re-executing app modules doesn't hand the host a class it can't recognize.
 
@@ -671,6 +704,87 @@ def test_replay_isolation_canonicalizes_an_init_false_field():
     finally:
         set_replay_isolation_guard(lambda: False)
         CUSTOM_EVENT_TYPES.pop('init_false', None)
+
+
+def test_class_first_registered_in_a_sandbox_keeps_no_module(monkeypatch: pytest.MonkeyPatch):
+    """A class first registered under a replay isolation guard doesn't leave its module to resolve annotations with.
+
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    module = ModuleType('sandbox_only_module')
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = textwrap.dedent("""
+        from __future__ import annotations
+        from dataclasses import dataclass
+        from typing import Any
+        from pydantic_ai.messages import CustomEvent
+
+        @dataclass(kw_only=True)
+        class SandboxOnlyEvent(CustomEvent, name='sandbox_only'):
+            payload: Any = None
+    """)
+    set_replay_isolation_guard(lambda: True)
+    try:
+        exec(source, module.__dict__)
+        monkeypatch.delitem(sys.modules, module.__name__)
+        with pytest.warns(UserWarning, match="SandboxOnlyEvent .* can't be built"):
+            pydantic.TypeAdapter(CustomEvent)
+    finally:
+        set_replay_isolation_guard(lambda: False)
+        CUSTOM_EVENT_TYPES.pop('sandbox_only', None)
+
+
+def test_host_build_does_not_borrow_a_recorded_module(monkeypatch: pytest.MonkeyPatch):
+    """Without a replay isolation guard, a class whose module left `sys.modules` degrades instead of borrowing it.
+
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
+    module = ModuleType('host_recorded_module')
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = textwrap.dedent("""
+        from __future__ import annotations
+        from dataclasses import dataclass
+        from typing import Any
+        from pydantic_ai.messages import CustomEvent
+
+        @dataclass(kw_only=True)
+        class HostRecordedEvent(CustomEvent, name='host_recorded'):
+            payload: Any = None
+    """)
+    try:
+        exec(source, module.__dict__)
+        monkeypatch.delitem(sys.modules, module.__name__)
+        with pytest.warns(UserWarning, match="HostRecordedEvent .* can't be built"):
+            pydantic.TypeAdapter(CustomEvent)
+    finally:
+        CUSTOM_EVENT_TYPES.pop('host_recorded', None)
+
+
+def test_base_from_a_module_stand_in_that_takes_no_weak_reference(monkeypatch: pytest.MonkeyPatch):
+    """A class registers when a base's `__module__` names a `sys.modules` entry that isn't a module.
+
+    Not a VCR test: it's about class registration, and makes no model request.
+    """
+
+    class StandIn:
+        # Leaves out `__weakref__`.
+        __slots__ = ('__dict__',)
+
+    monkeypatch.setitem(sys.modules, 'stand_in_module', StandIn())
+
+    class Mixin:
+        pass
+
+    Mixin.__module__ = 'stand_in_module'
+    try:
+
+        @dataclass(kw_only=True)
+        class MixedInEvent(CustomEvent, Mixin, name='mixed_in'):
+            done: int = 0
+
+        assert CUSTOM_EVENT_TYPES['mixed_in'] is MixedInEvent
+    finally:
+        CUSTOM_EVENT_TYPES.pop('mixed_in', None)
 
 
 async def test_event_delivered_while_tool_still_running():

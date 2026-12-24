@@ -4,10 +4,11 @@ from __future__ import annotations as _annotations
 
 import os
 
+import httpx2
 import pytest
 
 from ...conftest import RequestCapture, try_import
-from ..test_anthropic import MockAnthropic, completion_message
+from ..mock_anthropic import MockAnthropic, completion_message
 
 with try_import() as imports_successful:
     from anthropic import AsyncAnthropic, AsyncAnthropicBedrock, AsyncAnthropicBedrockMantle
@@ -39,6 +40,11 @@ def _bedrock_api_key() -> str | None:
         if os.environ.get('AWS_ACCESS_KEY_ID')
         else os.environ.get('AWS_BEARER_TOKEN_BEDROCK', 'test-bedrock-token')
     )
+
+
+def reject_request(request: httpx2.Request) -> httpx2.Response:
+    """For a test that only reads the request, so that no response has to be built."""
+    return httpx2.Response(400, json={'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'no'}})
 
 
 @pytest.fixture

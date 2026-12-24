@@ -232,6 +232,10 @@ class LLMJudge(Evaluator[object, object, object]):
     If you do not specify a model, it uses the default model for judging. This starts as 'openai:gpt-5.2', but can be
     overridden by calling [`set_default_judge_model`][pydantic_evals.evaluators.llm_as_a_judge.set_default_judge_model].
 
+    A judge score must be between `0.0` and `1.0`. A score outside that range makes the evaluator fail: it is recorded
+    as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure] and the pass/fail verdict from the same judge
+    call is dropped. With `score=False`, the score is not checked.
+
     A judge whose profile has `supports_text_output=False` returns only the typed pass/fail verdict. Its reason is
     unavailable, and its score is `1.0` for pass or `0.0` for fail.
     """
@@ -297,13 +301,22 @@ class LLMJudge(Evaluator[object, object, object]):
 
         if self.score is not False:
             default_name = f'{evaluation_name}_score' if include_both else evaluation_name
-            _update_combined_output(output, grading_output.score, grading_output.reason, self.score, default_name)
+            _update_combined_output(
+                output, self._require_unit_score(grading_output.score), grading_output.reason, self.score, default_name
+            )
 
         if self.assertion is not False:
             default_name = f'{evaluation_name}_pass' if include_both else evaluation_name
             _update_combined_output(output, grading_output.pass_, grading_output.reason, self.assertion, default_name)
 
         return output
+
+    @staticmethod
+    def _require_unit_score(score: float) -> float:
+        # Extracted to keep `evaluate` under the cognitive complexity limit; inlined it measures 15 -> 18.
+        if score < 0.0 or score > 1.0:
+            raise ValueError(f'Judge returned score {score}, outside the 0.0 to 1.0 range')
+        return score
 
     def build_serialization_arguments(self):
         return _serialize_model_as_string(super().build_serialization_arguments())

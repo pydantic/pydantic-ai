@@ -1,9 +1,11 @@
 from __future__ import annotations as _annotations
 
-import os
 from typing import overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
+from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles._special_tokens import special_token_route_profile
@@ -33,6 +35,8 @@ else:
 class CrusoeProvider(_OpenAISDKProvider):
     """Provider for Crusoe Serverless Inference API."""
 
+    credential_env_vars = ('CRUSOE_API_KEY',)
+
     @property
     def name(self) -> str:
         return 'crusoe'
@@ -60,12 +64,18 @@ class CrusoeProvider(_OpenAISDKProvider):
         }
 
         profile = None
+        route_profile = None
 
         model_name = model_name.lower()
         if '/' in model_name:
             vendor, model_name = model_name.split('/', 1)
             if vendor in vendor_to_profile:
                 profile = vendor_to_profile[vendor](model_name)
+            if vendor == 'qwen':
+                # Qwen's chat template takes a system message only at index 0, so Crusoe rejects a second leading
+                # one with "System message must be at the beginning."
+                # See https://github.com/pydantic/pydantic-ai/issues/15376.
+                route_profile = OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False)
 
         # `json_schema_transformer` is a fallback (the model family's profile wins if it sets one), as
         # `CrusoeProvider` is always used with `OpenAIChatModel`, which used to unconditionally use
@@ -76,6 +86,7 @@ class CrusoeProvider(_OpenAISDKProvider):
             OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
             profile,
             ModelProfile(supports_json_schema_output=True, supports_json_object_output=True),
+            route_profile,
             special_token_route_profile('crusoe', model_name),
         )
 
@@ -83,10 +94,12 @@ class CrusoeProvider(_OpenAISDKProvider):
     def __init__(self, *, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None) -> None: ...
+    def __init__(self, *, api_key: str | SecretStr, base_url: str | None = None) -> None: ...
 
     @overload
-    def __init__(self, *, api_key: str, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
+    def __init__(
+        self, *, api_key: str | SecretStr, base_url: str | None = None, http_client: _OpenAIHTTPClient
+    ) -> None: ...
 
     @overload
     def __init__(self, *, base_url: str | None = None, http_client: _OpenAIHTTPClient) -> None: ...
@@ -97,7 +110,7 @@ class CrusoeProvider(_OpenAISDKProvider):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
+        api_key: str | SecretStr | None = None,
         base_url: str | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
@@ -111,7 +124,8 @@ class CrusoeProvider(_OpenAISDKProvider):
             openai_client: An existing `AsyncOpenAI` client to use. If provided, `api_key`, `base_url` and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
-        api_key = api_key or os.getenv('CRUSOE_API_KEY')
+        api_key = secret_value(api_key)
+        api_key = api_key or self.credential_from_env()
         if not api_key and openai_client is None:
             raise UserError(
                 'Set the `CRUSOE_API_KEY` environment variable or pass it via '

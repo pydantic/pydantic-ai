@@ -14,6 +14,7 @@ pytest.importorskip('aws_durable_execution_sdk_python')
 from typing import Any, Self
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import DynamicCapability, Toolset
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -140,6 +141,28 @@ class TestDynamicToolset:
         dynamic = DynamicToolset[object](Resolver())
         with pytest.raises(UserError, match='unique `id`'):
             Agent(double_then_done(), name='d', toolsets=[dynamic], capabilities=[AWSLambdaDurability()])
+
+
+class TestDynamicCapability:
+    def test_resume_does_not_rerun_the_tool(self) -> None:
+        """The capability's tools reach the run through the `DynamicToolset` it contributes, so their calls are steps."""
+        resolver = Resolver()
+        agent = Agent(
+            double_then_done(),
+            name='d',
+            capabilities=[DynamicCapability(lambda ctx: Toolset(resolver(ctx)), id='doubler'), AWSLambdaDurability()],
+        )
+
+        first = FakeDurableContext()
+        run_durable(lambda: agent.run('double 21'), context=first)
+        assert 'd__dynamic_toolset__doubler.call_tool:double' in first.step_names
+
+        resumed = FakeDurableContext(journal=first.operations)
+        result = run_durable(lambda: agent.run('double 21'), context=resumed)
+
+        assert result.output == 'doubled'
+        assert resumed.invoked == []
+        assert resolver.calls == [21]
 
 
 class TestMultipleDynamicToolsets:

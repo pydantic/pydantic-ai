@@ -8,6 +8,7 @@ async-context lifecycle (observing the `docker` commands it runs).
 from __future__ import annotations
 
 import math
+import site
 import stat
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,9 @@ from pydantic_ai_harness.localstack import LocalStack, LocalStack as Exported, L
 from tests.harness._recording_durability import RecordingDurability
 
 from ._http_server import HttpResponse, http_server, refused_tcp_port
+
+_HOME_INSTALL_VARIABLES = ('PYTHONUSERBASE', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'MISE_CONFIG_DIR')
+"""Where an `aws` installed under the home directory finds its files."""
 
 
 def _toolset(
@@ -321,6 +325,60 @@ class TestAwsCli:
         assert home not in credentials_file.parents
         assert not credentials_file.parent.exists()
         assert not home.exists()
+
+    async def test_cli_home_is_the_per_command_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The CLI must not read the user's `~/.aws/cli/alias`, whose `!` aliases run a shell command."""
+        home = tmp_path / 'home'
+        monkeypatch.setenv('HOME', str(home))
+        monkeypatch.setenv('USERPROFILE', str(home))
+        stub = _make_stub(tmp_path, 'printf "%s\\n" "$HOME" "$USERPROFILE" "$AWS_CONFIG_FILE"')
+
+        result = await _toolset(aws_cli_path=stub).aws_cli('s3 ls')
+
+        cli_home, profile, config_file = (Path(line) for line in result.removeprefix('[stdout]\n').splitlines())
+        assert cli_home == profile == config_file.parent
+        assert cli_home != home
+        assert not cli_home.exists()
+
+    @pytest.mark.parametrize(
+        ('variable', 'under_home'),
+        [
+            # `None`: the user base this Python uses, which depends on the platform.
+            pytest.param('PYTHONUSERBASE', None, id='pip-user'),
+            pytest.param('ASDF_DATA_DIR', ('.asdf',), id='asdf'),
+            pytest.param('MISE_DATA_DIR', ('.local', 'share', 'mise'), id='mise-data'),
+            pytest.param('MISE_CONFIG_DIR', ('.config', 'mise'), id='mise-config'),
+        ],
+    )
+    async def test_an_aws_installed_under_home_still_finds_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, under_home: tuple[str, ...] | None
+    ) -> None:
+        """A `pip --user` CLI or an asdf or mise shim starts from the real home, which the moved `HOME` hides."""
+        home = tmp_path / 'home'
+        monkeypatch.setenv('HOME', str(home))
+        for name in (*_HOME_INSTALL_VARIABLES, 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'):
+            monkeypatch.delenv(name, raising=False)
+        expected = site.getuserbase() if under_home is None else str(home.joinpath(*under_home))
+        stub = _make_stub(tmp_path, f'printf "%s" "${variable}"')
+
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == f'[stdout]\n{expected}'
+
+        # One the agent's environment sets is kept.
+        monkeypatch.setenv(variable, '/opt/chosen')
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == '[stdout]\n/opt/chosen'
+
+    @pytest.mark.parametrize(
+        ('xdg', 'variable'), [('XDG_DATA_HOME', 'MISE_DATA_DIR'), ('XDG_CONFIG_HOME', 'MISE_CONFIG_DIR')]
+    )
+    async def test_mise_follows_the_xdg_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, xdg: str, variable: str
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        monkeypatch.setenv(xdg, '/srv/xdg')
+        monkeypatch.delenv(variable, raising=False)
+        stub = _make_stub(tmp_path, f'printf "%s" "${variable}"')
+
+        assert await _toolset(aws_cli_path=stub).aws_cli('s3 ls') == '[stdout]\n/srv/xdg/mise'
 
     async def test_stdin_is_closed(self, tmp_path: Path) -> None:
         """A command that reads stdin, like `s3 cp - s3://bucket/key`, sees EOF instead of hanging."""

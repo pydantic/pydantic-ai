@@ -17,6 +17,7 @@ from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.profiles.google import (
     GoogleJsonSchemaTransformer,
     GoogleOpenAPISchemaTransformer,
+    google_interactions_model_profile,
     google_model_profile,
 )
 
@@ -322,6 +323,8 @@ def test_model_profile_image_model():
         ('gemini-4-argon', False),
         ('gemini-4-carbon', False),
         ('gemini-4-hydrogen', False),
+        ('gemini-4-neon', False),
+        ('gemini-helium', True),
         # `gemini-3.1-flash-lite-image` does accept `MINIMAL` — its levels are `minimal, high`.
         ('gemini-3.1-flash-lite-image', True),
         ('gemini-3-flash-preview', True),
@@ -343,6 +346,7 @@ def test_model_profile_minimal_thinking_level_matches_model_prefix():
     ('model_name', 'expected'),
     [
         ('gemini-3.1-flash-lite-image', frozenset(('MINIMAL', 'HIGH'))),
+        ('gemini-nano-banana-3', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
         ('gemini-3.7-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
         ('gemini-3.8-flash', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
         ('gemini-3.1-pro-preview', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
@@ -350,6 +354,8 @@ def test_model_profile_minimal_thinking_level_matches_model_prefix():
         ('gemini-4-argon', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
         ('gemini-4-carbon', frozenset(('LOW', 'MEDIUM', 'HIGH'))),
         ('gemini-4-hydrogen', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+        ('gemini-4-neon', frozenset(('LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
+        ('gemini-helium', frozenset(('MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH'))),
         ('gemma-4-31b-it', frozenset(('MINIMAL', 'HIGH'))),
         ('gemma-4-26b-a4b-it', frozenset(('MINIMAL', 'HIGH'))),
         # Models supporting the default levels carry no level set.
@@ -384,3 +390,58 @@ def test_gemma_thinking_support(model_name: str, supports_thinking: bool):
     assert profile.get('google_supports_thinking_level') is supports_thinking
     assert profile.get('thinking_always_enabled') is False
     assert profile.get('google_supports_strict_tool_definition') is False
+
+
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'gemini-3.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3.6-flash',
+        'gemini-3.7-flash',
+        'gemini-3.8-flash',
+        'gemini-4',
+        'gemini-4-argon',
+        # Resource-name spellings of a documented model are the same model.
+        'models/gemini-3.8-flash',
+        'publishers/google/models/gemini-3.6-flash',
+    ],
+)
+def test_google_sampling_params_ignored_on_documented_models(model_name: str):
+    profile = google_model_profile(model_name)
+    assert profile is not None
+    assert profile.get('google_ignores_sampling_params') is True
+
+
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'gemini-2.0-flash',
+        'gemini-2.5-flash',
+        'gemini-3.0-flash',
+        'gemini-3.1-flash',
+        # A non-Flash Gemini 3.6 name is outside Google's documented list.
+        'gemini-3.6-pro',
+        'brand-new-model-name',
+    ],
+)
+def test_google_sampling_params_sent_on_uncovered_models(model_name: str):
+    profile = google_model_profile(model_name)
+    assert profile is not None
+    assert profile.get('google_ignores_sampling_params', False) is False
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'ignores_sampling_params'),
+    [
+        ('gemini-3.8-flash', True),
+        ('models/gemini-3.8-flash', True),
+        ('gemini-2.5-flash', False),
+    ],
+)
+def test_google_interactions_declares_sampling_params_on_documented_models(
+    model_name: str, ignores_sampling_params: bool
+):
+    assert google_interactions_model_profile(model_name).get('google_ignores_sampling_params', False) is (
+        ignores_sampling_params
+    )

@@ -146,6 +146,8 @@ class Failure:
     # First lines of failures tied to no test, such as the node a crashed worker was running, and why a report
     # was read only in part. Untrusted too.
     details: list[str] = field(default_factory=list[str])
+    # What the legs showed when none reported a failure, though the canary job did not succeed.
+    note: str = ''
 
 
 @dataclass
@@ -156,6 +158,9 @@ class Observation:
     failures: dict[str, Failure]
     # Every leg finished its test session, so a signature missing from `failures` passed.
     complete: bool
+    # The Python version of each leg that uploaded a report, and how many legs those reports say the run had.
+    reported: list[str] = field(default_factory=list[str])
+    expected: int = 0
 
 
 @dataclass
@@ -239,6 +244,8 @@ def collect(reports: Path, root: Path) -> Observation:
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
         complete=complete and totals == {len(legs)},
+        reported=[python for python, _ in legs],
+        expected=max(totals, default=0),
     )
 
 
@@ -430,6 +437,8 @@ def _by_bot(item: Issue | Comment) -> bool:
 
 
 def _counts(failure: Failure) -> str:
+    if failure.note:
+        return failure.note
     pythons = ', '.join(sorted(failure.pythons))
     count = len(failure.tests)
     tests = f'; {count} failing test{"" if count == 1 else "s"}' if count else ''
@@ -576,7 +585,10 @@ def _issue_body(
     sections = [
         _hidden(Marker(run_id=run.run_id, status='failing', signature=signature)),
         f'The {run.link} failed on `main`: `{signature}` ({_counts(failure)}).',
-        'The canary installs the newest versions our declared dependency ranges allow, so a fresh install of our '
+        'No leg reported a failure, so this run does not show a broken dependency. Check the canary jobs in the '
+        'run for why.'
+        if failure.note
+        else 'The canary installs the newest versions our declared dependency ranges allow, so a fresh install of our '
         'packages hits this today. Migrate and raise the floor, or cap the affected requirement until the '
         'migration lands. Do not skip or suppress the failing tests.',
     ]
@@ -610,7 +622,9 @@ def main() -> int:
     parser.add_argument('--tested-at', type=dt.datetime.fromisoformat, required=True, help='tested commit time')
     args = parser.parse_args()
     result: str = args.result
-    if result not in ('success', 'failure'):
+    # A leg that hits `timeout-minutes` ends the canary job as `cancelled`. Cancelling the whole run never gets here:
+    # the report job's `!cancelled()` skips it. A skipped canary ran nothing.
+    if result == 'skipped':
         print(f'canary result {result!r}: nothing to report')
         return 0
     token = os.environ.get('GITHUB_TOKEN')
@@ -629,8 +643,16 @@ def main() -> int:
         # Only a green run proves every leg passed; a leftover report cannot contradict it.
         observation = Observation(failures={}, complete=True)
     elif not observation.failures:
-        # Every leg that reported claims success, so a missing leg failed: nothing here passed.
-        observation = Observation(failures={'canary run fails with no readable report': Failure()}, complete=False)
+        # Every leg that reported claims success, yet the job did not: nothing here passed.
+        reported = observation.reported
+        if not reported:
+            note = 'no leg left a report'
+        elif (missing := observation.expected - len(reported)) > 0:
+            note = f'{missing} of {observation.expected} legs left no report; Python {", ".join(reported)} passed'
+        else:
+            note = f'all {len(reported)} legs reported success, though the canary job ended `{result}`'
+        failure = Failure(note=note)
+        observation = Observation(failures={'canary run fails with no readable report': failure}, complete=False)
     log = reconcile(attention.GitHubClient(token), run, observation, read_moved(args.reports))
     for line in log or ['nothing to report']:
         print(line)

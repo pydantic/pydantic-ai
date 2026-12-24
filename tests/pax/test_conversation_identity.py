@@ -324,7 +324,7 @@ async def test_plugin_resumes_a_saved_conversation(tmp_path: Path) -> None:
     host = PluginHost(name='resumer', console=Console(file=StringIO()), settings={}, conversation=session)
     Resumer.target = saved.conversation_id
     loaded = load_plugin(Resumer, host)
-    await loaded.dispatch(SessionStart(agent=session.agent, settings=Settings()))
+    await loaded.dispatch(SessionStart(agent=session.agent))
     assert Recorder.seen == [('resumed', saved.conversation_id, f'Resumed earlier work ({saved.conversation_id}).')]
     assert session.messages == saved.messages
     assert events == [ConversationChanged(conversation_id=saved.conversation_id, title='earlier work')]

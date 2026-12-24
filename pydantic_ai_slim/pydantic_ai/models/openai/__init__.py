@@ -7,6 +7,7 @@ from ..._removed_names import removed_names_getattr
 try:
     from openai import NOT_GIVEN as NOT_GIVEN, omit
 
+    from ._chat_completions import LenientChatCompletion, LenientChatCompletionChunk
     from ._chat_model import OpenAIChatModel
     from ._chat_streaming import OpenAIStreamedResponse
     from ._citations import (
@@ -38,6 +39,8 @@ __all__ = (
     'OpenAIPromptCacheOptions',
     'OpenAIModelName',
     'OpenAIStreamedResponse',
+    'LenientChatCompletion',
+    'LenientChatCompletionChunk',
     'OpenAIResponsesStreamedResponse',
     'OpenAICompaction',
     'MCP_SERVER_TOOL_CONNECTOR_URI_SCHEME',

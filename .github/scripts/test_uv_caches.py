@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 GITHUB = Path(__file__).parents[1]
 SETUP_UV = 'astral-sh/setup-uv'
-LOCAL_SETUP_UV = './.github/actions/setup-uv'
+LOCAL_SETUP_UV = '$/.github/actions/setup-uv'
 ON_MAIN = "${{ github.ref == 'refs/heads/main' }}"
 
 

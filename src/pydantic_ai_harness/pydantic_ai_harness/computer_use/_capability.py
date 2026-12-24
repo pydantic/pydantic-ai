@@ -6,17 +6,16 @@ import logging
 import math
 import weakref
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
-from contextvars import ContextVar
+from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import KW_ONLY, dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 import anyio
 import anyio.lowlevel
 from pydantic import Field
 
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityState, durable_operation
 from pydantic_ai.computer_use import (
     COMPUTER_KIND,
     Click,
@@ -38,16 +37,17 @@ from pydantic_ai.computer_use import (
 from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     BinaryImage,
+    InstructionPart,
     ModelResponse,
     ToolCallPart,
     ToolReturn,
 )
 from pydantic_ai.native_tools import ComputerTool
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
-from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
+from pydantic_ai_harness.computer_use._display import SupportsRestartReporting, tracing_display_start
 from pydantic_ai_harness.computer_use._events import ActionsPerformedEvent, DisplayRestartedEvent
 from pydantic_ai_harness.computer_use._png import latest_screenshot_size, png_size
 from pydantic_ai_harness.computer_use._protocol import (
@@ -61,7 +61,6 @@ from pydantic_ai_harness.computer_use._protocol import (
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
     from pydantic_ai.agent.abstract import AgentModelSettings
-    from pydantic_ai.run import AgentRunResult
 
 _logger = logging.getLogger(__name__)
 
@@ -81,15 +80,21 @@ the screen.\
 """Sent only to a run that has a tool that runs shell commands."""
 
 
-def _shell_instructions(ctx: RunContext[Any]) -> str | None:
-    """`_SHELL_INSTRUCTIONS`, when the run has a tool that runs shell commands."""
+def _shell_instructions(ctx: RunContext[Any]) -> InstructionPart:
+    """`_SHELL_INSTRUCTIONS`, while the run has a tool that runs shell commands, and nothing otherwise.
+
+    A shell tool can join the run later, for example a tool whose `prepare` adds it after the first request, or a
+    toolset that grows, so the block appends the change to the history instead of rewriting the instructions the
+    conversation started with.
+    """
     # Such a tool names its command argument and that argument's language in its metadata, as `Shell`'s tools do.
     # `Permissions` reads the same fields.
-    for tool in ctx.tools.values():
-        metadata = tool.metadata or {}
-        if metadata.get('code_arg_language') == 'shell' and isinstance(metadata.get('code_arg_name'), str):
-            return _SHELL_INSTRUCTIONS
-    return None
+    has_shell = any(
+        (metadata := tool.metadata or {}).get('code_arg_language') == 'shell'
+        and isinstance(metadata.get('code_arg_name'), str)
+        for tool in ctx.tools.values()
+    )
+    return InstructionPart(_SHELL_INSTRUCTIONS if has_shell else '', dynamic=True, name='shell', on_change='append')
 
 
 _ACTIONS_DESCRIPTION = 'The actions to run, in order.'
@@ -116,13 +121,12 @@ _SETTLE_INTERVAL_SECONDS = 0.05
 
 @dataclass
 class _RunPressedButtons:
-    """The mouse buttons a run has pressed. Its `computer` calls keep this record, and its `wrap_run` releases them.
+    """The mouse buttons this activation pressed. Its `computer` calls keep this record; `on_deactivate` releases them.
 
     The run's hooks can't read the pressed buttons from the messages. They see the messages only as the run began, and
     a run the caller stops early may end before its last call's result is in them.
     """
 
-    run_id: str | None
     pressed: list[MouseButton] = field(default_factory=list[MouseButton])
     """The buttons that the last successful call said are still pressed. The next call starts with these."""
     maybe_pressed: list[MouseButton] = field(default_factory=list[MouseButton])
@@ -133,21 +137,6 @@ class _RunPressedButtons:
     They are kept by ID, not by the response's place in the messages, because compaction can rewrite the messages and
     put a later response in the same place.
     """
-
-
-_RUN_PRESSED_BUTTONS: ContextVar[_RunPressedButtons | None] = ContextVar('_RUN_PRESSED_BUTTONS', default=None)
-"""The buttons of the run whose `wrap_run` releases them at its end.
-
-It isn't kept on the run's `for_run` copy of the capability. A durable engine runs the tool from the toolset the agent
-was built with, so the tool belongs to that instance, not to the run's copy.
-"""
-
-
-def _this_runs_pressed_buttons(ctx: RunContext[Any]) -> _RunPressedButtons | None:
-    """This run's buttons, or `None` if its `wrap_run` didn't run, as for a capability loaded mid-run."""
-    run_buttons = _RUN_PRESSED_BUTTONS.get()
-    # A record with another run's ID belongs to an outer run, such as the run whose tool started this one.
-    return run_buttons if run_buttons is not None and run_buttons.run_id == ctx.run_id else None
 
 
 _NO_DISPLAY = (
@@ -173,8 +162,6 @@ class _CallInputs:
     """Whether the actions to run differ from the ones the model asked for."""
     pressed_at_start: list[MouseButton]
     """The mouse buttons the last call that succeeded said are still pressed."""
-    buttons_outlive_call: bool
-    """Whether buttons left pressed stay pressed until the run ends, rather than being released when the call ends."""
     approved_by_person: bool = False
     """Whether a person approved the call because its provider asked for a confirmation."""
 
@@ -221,13 +208,13 @@ class _FailedCall:
         return UserError(self.message)
 
 
-def _record_presses_for_run_end(ctx: RunContext[Any], actions: list[ComputerToolAction]) -> None:
+def _record_presses_for_release(run_buttons: _RunPressedButtons | None, actions: list[ComputerToolAction]) -> None:
     """Add the buttons that `actions` press to the run's buttons that may be pressed.
 
     A call cut off after acting can't say which buttons are pressed. A call that finishes replaces them with the
     buttons it says may be pressed.
     """
-    if (run_buttons := _this_runs_pressed_buttons(ctx)) is not None:
+    if run_buttons is not None:
         run_buttons.maybe_pressed.extend(action.button for action in actions if isinstance(action, MouseDown))
 
 
@@ -402,6 +389,14 @@ def _required_display(ctx: RunContext[Any]) -> Display:
     return display
 
 
+def _tracing_display_start(ctx: RunContext[Any]) -> AbstractContextManager[None]:
+    """Trace a display start or restart in this block as `computer_use display start`, on `ctx`'s run.
+
+    Starting runs Xvfb and may install packages, which can take minutes, often before the first model request.
+    """
+    return tracing_display_start(lambda: ctx.instrumentation.open_span('computer_use display start'))
+
+
 async def _read_display_size(display: Display) -> tuple[int, int]:
     try:
         return await display.display_size()
@@ -466,6 +461,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     The model has to accept images to see the screen. One that can't gets a note in place of each screenshot.
     """
 
+    telemetry_namespace = 'computer_use'
+
     _: KW_ONLY
 
     settle_seconds: float = 2
@@ -483,13 +480,24 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = 'computer_use'
-    """The capability's fixed ID. An agent controls one screen, so it has one `ComputerUse`."""
+    """The capability's fixed ID. An agent controls one screen, so it has one `ComputerUse`.
+
+    It also makes the `shell` instruction block addressable, so a change to it is appended to the history. Without
+    one, core can't append changes to the block and rewrites the instructions instead.
+    """
 
     description: str | None = (
         'See and control the screen of the computer you work on. Load it when the work needs the screen: using a '
         "program's window, checking what the screen shows, or doing what the user asked to be done on the screen."
     )
     """What the model reads about the capability before it loads it, when `defer_loading=True` defers it."""
+
+    _pressed: ClassVar[CapabilityState[_RunPressedButtons]] = CapabilityState(_RunPressedButtons, scope='activation')
+    """The buttons this activation pressed, which `on_deactivate` releases.
+
+    The run holds it, not the instance: a durable engine runs the tool from the toolset the agent was built with, and
+    that instance reads the same value as the run's copy.
+    """
 
     def __post_init__(self) -> None:
         if not (0 <= self.settle_seconds < math.inf):
@@ -505,6 +513,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             sequential=True,
             prepare=_omit_on_read_only_workspace,
             tool_kind=COMPUTER_KIND,
+            # The model has to look at the screenshot itself, so code that calls tools leaves this one to the model.
+            annotations=ToolAnnotations(model_facing=True),
             # It returns a screenshot, which has no schema to describe.
             include_return_schema=False,
             # The tool reads the run's messages and model in workflow code. Only the work on the screen is a durable
@@ -522,11 +532,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         ],
     ) -> ToolReturn:
         found_call = _find_computer_call(ctx)
-        run_buttons = _this_runs_pressed_buttons(ctx)
-        buttons_outlive_call = run_buttons is not None
-        # Without the run's record, as for a capability loaded mid-run, each call releases its own buttons, and
-        # this record is never read.
-        run_buttons = run_buttons or _RunPressedButtons(run_id=ctx.run_id)
+        run_buttons = self._pressed(ctx)
         response_index = found_call[0] if found_call else None
         # The model chose a response's calls together, so once one fails the rest would act on a screen it didn't
         # expect.
@@ -548,7 +554,6 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             # A call left a plain `ToolCallPart` had arguments that didn't validate, so a hook replaced them.
             actions_changed=part is not None and (not isinstance(part, ComputerCallPart) or part.actions != actions),
             pressed_at_start=list(run_buttons.pressed),
-            buttons_outlive_call=buttons_outlive_call,
             # Past the check above, a flagged call is an approved one.
             approved_by_person=confirmation is not None,
         )
@@ -557,7 +562,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         # call's own presses are added once its actions start running.
         run_buttons.pressed = []
         run_buttons.maybe_pressed = [*maybe_pressed_before, *call_inputs.pressed_at_start]
-        outcome = await self._perform_call(ctx, actions, call_inputs)
+        outcome = await self._perform_call(ctx, actions, call_inputs, run_buttons)
         if isinstance(outcome, _FailedCall):
             run_buttons.maybe_pressed = [*maybe_pressed_before, *outcome.left_pressed(call_inputs, actions)]
             raise outcome.error()
@@ -573,12 +578,16 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
         return tool_return
 
     async def _perform_call(
-        self, ctx: RunContext[AgentDepsT], actions: list[ComputerToolAction], call_inputs: _CallInputs
+        self,
+        ctx: RunContext[AgentDepsT],
+        actions: list[ComputerToolAction],
+        call_inputs: _CallInputs,
+        run_buttons: _RunPressedButtons,
     ) -> tuple[ToolReturn, list[MouseButton]] | _FailedCall:
         """Run the call on the display: here, or as a durable unit in a durable run."""
         if not ctx.in_durable_context:
             # Run here, so an error keeps its traceback.
-            return await self._perform_call_on_display(ctx, actions, call_inputs)
+            return await self._perform_call_on_display(ctx, actions, call_inputs, run_buttons)
         try:
             outcome = await self._perform_call_durably(ctx, actions, call_inputs)
         except UserError:
@@ -586,7 +595,7 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             raise
         except BaseException as e:
             # The durable step failed, timed out, lost its worker or was cancelled, after any number of actions ran.
-            _record_presses_for_run_end(ctx, actions)
+            _record_presses_for_release(run_buttons, actions)
             if isinstance(e, Exception):
                 raise ToolFailed(_INTERRUPTED) from e
             raise
@@ -596,46 +605,57 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     async def _perform_call_durably(
         self, ctx: RunContext[AgentDepsT], actions: list[ComputerToolAction], call_inputs: _CallInputs
     ) -> tuple[ToolReturn, list[MouseButton]] | _FailedCall:
-        """Everything a call does on the screen, as one durable step: the result and the buttons still pressed."""
+        """Everything a call does on the screen, as one durable step: the result and the buttons still pressed.
+
+        It can't read the run's record of pressed buttons, which stays in the durable container: if the step doesn't
+        return, the container records the call's presses itself.
+        """
         try:
-            return await self._perform_call_on_display(ctx, actions, call_inputs)
+            return await self._perform_call_on_display(ctx, actions, call_inputs, None)
         except (ToolFailed, WorkspaceUnavailableError, UserError) as e:
             return _FailedCall.carry(e)
 
     async def _perform_call_on_display(
-        self, ctx: RunContext[AgentDepsT], actions: list[ComputerToolAction], call_inputs: _CallInputs
+        self,
+        ctx: RunContext[AgentDepsT],
+        actions: list[ComputerToolAction],
+        call_inputs: _CallInputs,
+        run_buttons: _RunPressedButtons | None,
     ) -> tuple[ToolReturn, list[MouseButton]] | _FailedCall:
-        display = _required_display(ctx)
-        if ctx.workspace.ref is None:
-            # Reading the size creates a new environment, so this call also takes the lock for that environment's ref.
-            await _read_display_size(display)
-        # Read the size while this call holds the screen, so a call that waited sees the size the previous call left.
-        async with _holding_screen(ctx, display):
-            runner = _ActionRunner(display, list(call_inputs.pressed_at_start), self.settle_seconds)
-            try:
-                # Also starts a display that stopped, before anything acts.
-                width, height = await _read_display_size(display)
-                seen = call_inputs.screenshot_size
-                if seen is not None and seen != (width, height) and any(map(_action_positions, actions)):
-                    # The model's positions are on a screenshot of another size, so they'd land in the wrong place.
-                    raise ToolFailed(
-                        f'The screen is now {width}x{height}, but the latest screenshot is {seen[0]}x{seen[1]}, so '
-                        'no action ran. Take a screenshot before giving positions.'
-                    )
-                # A backend would move a position outside the screen to the screen's edge and act there.
-                if refused := _off_screen_refusal(actions, width, height):
-                    raise ModelRetry(refused)
-                _record_presses_for_run_end(ctx, actions)
-                return await self._act_and_look(runner, actions, call_inputs)
-            except (ToolFailed, ModelRetry) as e:
-                # A failed call releases every button that may be pressed, so only a successful call reports any.
-                released, stuck = await _release_buttons_after_failure(runner)
-                message = f'{e.message.rstrip(".")}. {released}' if released else e.message
-                return _FailedCall(message, 'retry' if isinstance(e, ModelRetry) else 'tool', maybe_pressed=stuck)
-            except BaseException:
-                # Cancelled, such as by the tool's timeout, or the workspace was lost.
-                await _release_buttons(display, runner.pressed)
-                raise
+        with _tracing_display_start(ctx):
+            display = _required_display(ctx)
+            if ctx.workspace.ref is None:
+                # Reading the size creates a new environment, so this call also takes the lock for that
+                # environment's ref.
+                await _read_display_size(display)
+            # Read the size while this call holds the screen, so a call that waited sees the size the previous call
+            # left.
+            async with _holding_screen(ctx, display):
+                runner = _ActionRunner(display, list(call_inputs.pressed_at_start), self.settle_seconds)
+                try:
+                    # Also starts a display that stopped, before anything acts.
+                    width, height = await _read_display_size(display)
+                    seen = call_inputs.screenshot_size
+                    if seen is not None and seen != (width, height) and any(map(_action_positions, actions)):
+                        # The model's positions are on a screenshot of another size, so they'd land in the wrong place.
+                        raise ToolFailed(
+                            f'The screen is now {width}x{height}, but the latest screenshot is {seen[0]}x{seen[1]}, so '
+                            'no action ran. Take a screenshot before giving positions.'
+                        )
+                    # A backend would move a position outside the screen to the screen's edge and act there.
+                    if refused := _off_screen_refusal(actions, width, height):
+                        raise ModelRetry(refused)
+                    _record_presses_for_release(run_buttons, actions)
+                    return await self._act_and_look(runner, actions, call_inputs)
+                except (ToolFailed, ModelRetry) as e:
+                    # A failed call releases every button that may be pressed, so only a successful call reports any.
+                    released, stuck = await _release_buttons_after_failure(runner)
+                    message = f'{e.message.rstrip(".")}. {released}' if released else e.message
+                    return _FailedCall(message, 'retry' if isinstance(e, ModelRetry) else 'tool', maybe_pressed=stuck)
+                except BaseException:
+                    # Cancelled, such as by the tool's timeout, or the workspace was lost.
+                    await _release_buttons(display, runner.pressed)
+                    raise
 
     async def _act_and_look(
         self, runner: _ActionRunner, actions: list[ComputerToolAction], call_inputs: _CallInputs
@@ -654,10 +674,6 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             summary.append('This call was changed before it ran.')
         if error is None:
             summary.append(f'Ran {_plural(len(actions), "action")}.')
-            if not call_inputs.buttons_outlive_call:
-                # Loaded mid-run through `defer_loading=True`, after the run's `wrap_run` hooks were chosen. No run end
-                # will release the buttons, so release them now.
-                runner.pressed = await _release_buttons(runner.display, runner.pressed)
         else:
             result['error'] = error
             summary.extend(_failure_summary(actions, performed, error))
@@ -709,7 +725,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             # Once there's a screenshot, the display isn't read, so a reply that doesn't use the screen doesn't start
             # it. Whether it's read depends only on the messages, so a durable run reads it at the same steps on replay.
             return ComputerTool(display_size=latest_size, optional=True)
-        size = await self._read_display_size_durably(ctx)
+        # A native tool function gets the run's context, not this capability's, which tracing the display start needs.
+        size = await self._read_display_size_durably(ctx._attributed_to(self))  # pyright: ignore[reportPrivateUsage]
         if isinstance(size, _FailedCall):
             if size.error_type == 'tool':
                 return None  # the call itself will report the display's error
@@ -720,35 +737,32 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
     async def _read_display_size_durably(self, ctx: RunContext[AgentDepsT]) -> tuple[int, int] | _FailedCall:
         """The display's size, as its own durable step, because the request's tools are prepared in workflow code."""
         try:
-            width, height = await _read_display_size(_required_display(ctx))
+            with _tracing_display_start(ctx):
+                width, height = await _read_display_size(_required_display(ctx))
         except (ToolFailed, WorkspaceUnavailableError, UserError) as e:
             return _FailedCall.carry(e)
         return width, height
 
-    async def wrap_run(self, ctx: RunContext[AgentDepsT], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
-        """Release any mouse buttons still pressed when the run ends, however it ends, even if the caller stops it."""
-        run_buttons = _RunPressedButtons(ctx.run_id)
-        token = _RUN_PRESSED_BUTTONS.set(run_buttons)
-        try:
-            return await handler()
-        finally:
-            _RUN_PRESSED_BUTTONS.reset(token)
-            pressed: list[MouseButton] = list(dict.fromkeys([*run_buttons.pressed, *run_buttons.maybe_pressed]))
-            if pressed:
-                with anyio.CancelScope(shield=True):
-                    try:
-                        await self._release_buttons_at_run_end(ctx, pressed)
-                    except Exception:
-                        # The run's result matters more than a button left pressed on the screen.
-                        _logger.warning(
-                            'Could not release the mouse buttons %s when the run ended', pressed, exc_info=True
-                        )
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Release any mouse buttons still pressed when the run ends, however it ends, or when this is unloaded.
+
+        That covers a copy loaded mid-run with `defer_loading=True`, which keeps buttons pressed between calls too.
+        """
+        run_buttons = self._pressed(ctx)
+        pressed: list[MouseButton] = list(dict.fromkeys([*run_buttons.pressed, *run_buttons.maybe_pressed]))
+        if pressed:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self._release_buttons_on_deactivate(ctx, pressed)
+                except Exception:
+                    # The run's result matters more than a button left pressed on the screen.
+                    _logger.warning('Could not release the mouse buttons %s on deactivation', pressed, exc_info=True)
 
     @durable_operation('release')
-    async def _release_buttons_at_run_end(self, ctx: RunContext[AgentDepsT], pressed: list[MouseButton]) -> None:
+    async def _release_buttons_on_deactivate(self, ctx: RunContext[AgentDepsT], pressed: list[MouseButton]) -> None:
         display = _required_display(ctx)
         try:
-            with anyio.move_on_after(_RELEASE_TIMEOUT_SECONDS):
+            with anyio.move_on_after(_RELEASE_TIMEOUT_SECONDS), _tracing_display_start(ctx):
                 async with _holding_screen(ctx, display):
                     await _release_buttons(display, pressed)
         except WorkspaceUnavailableError:

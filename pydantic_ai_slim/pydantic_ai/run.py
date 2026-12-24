@@ -20,6 +20,7 @@ from pydantic_graph.step import NodeStep
 
 from . import (
     _agent_graph,
+    _run_user,
     _utils,
     exceptions,
     messages as _messages,
@@ -29,7 +30,6 @@ from ._compaction_requests import RequestedCompaction
 from ._enqueue import (
     EnqueueContent,
     PendingMessage,
-    PendingMessagePlacement,
     PendingMessagePriority,
     PendingMessageQueue,
 )
@@ -37,16 +37,19 @@ from ._instrumentation import current_otel_traceparent
 from ._run_context import (
     CustomEventT,
     no_workspace,
+    run_step_scope,
 )
 from ._run_conversation import conversation_from_state, full_history, keep_full_history
 from .capabilities._pending_messages import drain_pending_messages_at_end
 from .conversation import Conversation
+from .messages import PendingMessagePlacement as PendingMessagePlacement
 from .output import OutputDataT
 from .tools import AgentDepsT, DeferredToolRequests
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
     from .agent.abstract import EventStreamHandler
+    from .capabilities.abstract import AbstractCapability
     from .result import FinalResult
     from .workspaces import Workspace
 
@@ -357,6 +360,15 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result.__dict__['_workspace'] = self._graph_run.deps.workspace
         return result
 
+    @property
+    def workspace(self) -> Workspace:
+        """The [`Workspace`][pydantic_ai.workspaces.Workspace] this run works in, chosen before its first request.
+
+        It is the workspace tools use through `ctx.workspace`, and [`result`][pydantic_ai.agent.AgentRun.result]
+        carries the same object once the run ends. A run without a workspace has a placeholder.
+        """
+        return self._graph_run.deps.workspace
+
     def all_messages(self) -> list[_messages.ModelMessage]:
         """Return all messages for the run so far.
 
@@ -521,7 +533,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         try:
             task = [self._node_to_task(node)]
             try:
-                task = await self._graph_run.next(task)
+                # The tasks of the model request and tool call nodes, and the function tool tasks the latter starts,
+                # claim the step's run work (`claim_run_work()`), so a `RunContext.cancel()` from them lands at the
+                # caller's next `await`; other tasks they start are left alone.
+                with self.ctx.deps.cancellation.running_work():
+                    task = await self._graph_run.next(task)
             except StopAsyncIteration:
                 pass
             return self._task_to_node(task)
@@ -530,6 +546,30 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             del self
 
     async def _wrap_and_advance_streaming(
+        self,
+        run_context: RunContext[AgentDepsT],
+        node: _agent_graph.AgentNode[AgentDepsT, Any],
+        step_fn: Callable[
+            [_agent_graph.AgentNode[AgentDepsT, Any]],
+            Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
+        ],
+        events_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+        """Run the post-stream portion of the node lifecycle with this run's `user_id` bound, as a step of the run.
+
+        As `_run_node_with_hooks` does.
+        """
+        try:
+            with (
+                _run_user.bind_user_id(self.ctx.state.user_id),
+                run_step_scope(run_context, self.ctx.deps.step_context_values),
+            ):
+                return await self._wrap_and_advance_streaming_unbound(run_context, node, step_fn, events_handler)
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, run_context, node, step_fn, events_handler
+
+    async def _wrap_and_advance_streaming_unbound(
         self,
         run_context: RunContext[AgentDepsT],
         node: _agent_graph.AgentNode[AgentDepsT, Any],
@@ -571,7 +611,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         _utils.raise_if_cancelling()
         pre_hook_result = result
         result = await cap.after_node_run(run_context, node=node, result=result)
-        result = drain_pending_messages_at_end(run_context, result)
+        result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(result, End):
+            # An ending run records the unloads still queued at the end of its history.
+            await _agent_graph.record_queued_unload_tools(self.ctx)
+        result = await drain_pending_messages_at_end(run_context, result)
 
         # If a capability hook or the pending-message drain changed the result, sync the graph
         # runner state so agent_run.result correctly reflects whether the run is finished.
@@ -592,6 +636,43 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
         ],
         events_handler: EventStreamHandler[AgentDepsT] | None = None,
+        *,
+        can_continue: bool = True,
+    ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
+        """Run the node's lifecycle with this run's `user_id` as what a run started from it inherits.
+
+        Bound for the node alone rather than for the run's lifetime, so interleaved runs, or one driven from
+        another task, each start nested runs as their own user. The node is a step of the run (see `run_step_scope`):
+        its run context, and what the run's `wrap_run` and `before_run` set, are current for the node alone too, so
+        each step of each run sees that run's own, and the caller's code between steps sees its own.
+
+        Without `can_continue`, the caller ends the run whatever the node returns, so content still queued as it ends
+        stays queued rather than being drained into a model request that never runs.
+        """
+        run_context = _agent_graph.build_run_context(self.ctx)
+        try:
+            with (
+                _run_user.bind_user_id(self.ctx.state.user_id),
+                run_step_scope(run_context, self.ctx.deps.step_context_values),
+            ):
+                return await self._run_node_with_hooks_unbound(
+                    run_context, node, step_fn, events_handler, can_continue=can_continue
+                )
+        finally:
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, run_context, node, step_fn, events_handler
+
+    async def _run_node_with_hooks_unbound(
+        self,
+        run_context: RunContext[AgentDepsT],
+        node: _agent_graph.AgentNode[AgentDepsT, Any],
+        step_fn: Callable[
+            [_agent_graph.AgentNode[AgentDepsT, Any]],
+            Awaitable[_agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]],
+        ],
+        events_handler: EventStreamHandler[AgentDepsT] | None = None,
+        *,
+        can_continue: bool = True,
     ) -> _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]]:
         """Run the complete node lifecycle inside `wrap_node_run`.
 
@@ -605,7 +686,6 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         # (idempotently) for the `run_stream()` path, which fires `before_node_run` separately.
         try:
             self.ctx.deps.cancellation.bind()
-            run_context = _agent_graph.build_run_context(self.ctx)
             cap = self.ctx.deps.root_capability
 
             async def lifecycle(
@@ -635,14 +715,19 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 _utils.raise_if_cancelling()
                 return result
 
-            async with self._deliver_rejection_on_failure(events_handler):
+            async with self._deliver_settled_events_on_failure(events_handler):
                 if cap._has_wrap_node_run:  # pyright: ignore[reportPrivateUsage]
                     result = await cap.wrap_node_run(run_context, node=node, handler=lifecycle)
                 else:
                     result = await lifecycle(node)
             # After every capability hook, `wrap_node_run` included, so a message a hook enqueued while
-            # the run was ending still gets its turn instead of being lost.
-            result = drain_pending_messages_at_end(run_context, result)
+            # the run was ending still gets its turn instead of being lost. In-flight work the run waits for
+            # before it ends queues its results first.
+            result = await self.ctx.deps.in_flight._after_step(run_context, result)  # pyright: ignore[reportPrivateUsage]
+            if isinstance(result, End):
+                # An ending run records the unloads still queued at the end of its history.
+                await _agent_graph.record_queued_unload_tools(self.ctx)
+            result = await drain_pending_messages_at_end(run_context, result, can_continue=can_continue)
             if not self._graph_reflects(result):
                 self._sync_graph_state(result)
             await self._deliver_leftover_events(result, events_handler)
@@ -742,43 +827,61 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result: _agent_graph.AgentNode[AgentDepsT, Any] | End[FinalResult[Any]],
         events_handler: EventStreamHandler[AgentDepsT] | None,
     ) -> None:
-        """When a deferred-tool pause recorded queued content, deliver the events emitted after the last node stream.
+        """When the run ends with queued content settled, deliver the events emitted after the last node stream.
 
-        The `EnqueuedMessagesEvent` for the recorded content is one. A run that ends any other way, or pauses with
-        nothing queued, leaves the buffer as it always has.
+        That's the `EnqueuedMessagesEvent` for content a deferred-tool pause recorded, and the one for content the
+        final drain skipped as already in history (`already_in_history`), whose owner settles it on that event. A run
+        that ends any other way leaves the buffer as it always has.
         """
-        if (
-            isinstance(result, End)
-            and isinstance(result.data.output, DeferredToolRequests)
-            and any(isinstance(event, _messages.EnqueuedMessagesEvent) for event in self.ctx.state.event_stream_buffer)
+        if not isinstance(result, End):
+            return
+        pause = isinstance(result.data.output, DeferredToolRequests)
+        if any(
+            isinstance(event, _messages.EnqueuedMessagesEvent) and (pause or event.already_in_history)
+            for event in self.ctx.state.event_stream_buffer
         ):
             await self._deliver_buffered_events(events_handler)
 
     @asynccontextmanager
-    async def _deliver_rejection_on_failure(
+    async def _deliver_settled_events_on_failure(
         self, events_handler: EventStreamHandler[AgentDepsT] | None
     ) -> AsyncGenerator[None]:
-        """When an error escapes the block after a response was rejected, deliver the rejection before it propagates.
+        """When an error escapes the block, deliver the buffered events that settle something before it propagates.
 
         A rejection decided after the request step's stream closed, like a `ModelRetry` that `wrap_model_request`
         raises after its handler returned, waits in the buffer for the next request's stream. When the error ends
-        the run instead, as a retry that uses up the output retry budget does, no such stream comes. Any other
-        failure leaves the buffer as is.
+        the run instead, as a retry that uses up the output retry budget does, no such stream comes, so the buffer is
+        delivered.
+
+        So does the `EnqueuedMessagesEvent` for content a drain skipped as already in history (`already_in_history`),
+        when the run fails before the model request whose stream would deliver it, as a `before_model_request` hook
+        that raises makes it. Its owner settles the content on that event, and the copy in history is the delivered
+        one whether or not the run fails. Only those events are delivered: content the failed request took in is lost
+        with it unless the host saves it, so its owner must not see it delivered. Any other failure leaves the buffer
+        as is.
         """
         try:
             yield
         except Exception:
-            if any(
-                isinstance(event, _messages.ModelResponseRejectedEvent) for event in self.ctx.state.event_stream_buffer
-            ):
+            buffer = self.ctx.state.event_stream_buffer
+            if any(isinstance(event, _messages.ModelResponseRejectedEvent) for event in buffer):
                 await self._deliver_buffered_events(events_handler)
+            elif any(_settles_held_content(event) for event in buffer):
+                await self._deliver_buffered_events(events_handler, only=_settles_held_content)
             raise
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
             del self, events_handler
 
-    async def _deliver_buffered_events(self, events_handler: EventStreamHandler[AgentDepsT] | None) -> None:
-        """Deliver the events buffered after the run's last node stream closed.
+    async def _deliver_buffered_events(
+        self,
+        events_handler: EventStreamHandler[AgentDepsT] | None,
+        *,
+        only: Callable[[_messages.AgentStreamEvent], bool] | None = None,
+    ) -> None:
+        """Deliver the events buffered after the run's last node stream closed, or with `only`, those it accepts.
+
+        Events `only` rejects stay buffered, in order.
 
         Listeners such as a capability's `@on_event` method see them through the capability chain, as they see a
         node's events, and so does `events_handler`, the run's stream handler. Without either, the events stay
@@ -790,13 +893,24 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         capability = self.ctx.deps.root_capability
         if events_handler is None and not (capability.has_wrap_run_event_stream or capability.has_on_event):
             return
-        stream = _agent_graph.leftover_event_stream(self.ctx)
-        try:
-            events = [event async for event in stream]
-        finally:
-            await _utils.aclose_if_supported(stream)
-        if events_handler is not None:
-            await events_handler(_agent_graph.build_run_context(self.ctx), _agent_graph.buffered_events(events))
+        run_context = _agent_graph.build_run_context(self.ctx)
+        # Delivered from a node's lifecycle, or as an error ends the run: a step of the run either way.
+        with run_step_scope(run_context, self.ctx.deps.step_context_values):
+            buffer = self.ctx.state.event_stream_buffer
+            selected: list[_messages.AgentStreamEvent] | None = None
+            if only is not None:
+                selected = []
+                kept: list[_messages.AgentStreamEvent] = []
+                for event in buffer:
+                    (selected if only(event) else kept).append(event)
+                buffer[:] = kept
+            stream = _agent_graph.leftover_event_stream(self.ctx, selected)
+            try:
+                events = [event async for event in stream]
+            finally:
+                await _utils.aclose_if_supported(stream)
+            if events_handler is not None:
+                await events_handler(run_context, _agent_graph.buffered_events(events))
 
     async def _stream_and_advance(
         self,
@@ -888,9 +1002,9 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             )
         if isinstance(event, _messages.CapabilityEvent):
             raise exceptions.UserError(
-                'Capability events belong to capabilities and can only be emitted from a capability hook or '
-                'capability-contributed tool. Application code should emit a `CustomEvent`; it can re-emit a '
-                'received capability event as one.'
+                'Capability events belong to capabilities and can only be emitted from a capability hook, '
+                "capability-contributed tool or capability's wrapper toolset. Application code should emit a "
+                '`CustomEvent`; it can re-emit a received capability event as one.'
             )
         self._graph_run.state.event_stream_buffer.append(event)
         return event
@@ -943,7 +1057,14 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         self._graph_run.state.pending_messages.append(pending)
         return pending.enqueue_id
 
-    def request_compaction(self, *, reason: _messages.CompactionReason = 'manual', focus: str | None = None) -> None:
+    def request_compaction(
+        self,
+        *,
+        reason: _messages.CompactionReason = 'manual',
+        focus: str | None = None,
+        capability: AbstractCapability[Any] | None = None,
+        fallback: bool = False,
+    ) -> None:
         """Ask for the message history to be compacted before the run's next model request attempt.
 
         Like [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction], from outside the run:
@@ -954,16 +1075,26 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         it, keeping the more important reason and every focus, as `RunContext.request_compaction` describes. To
         compact before the run's first request, pass `compact=` to the run method instead.
 
+        A request made directly with `capability=` isn't kept in stored run state, so it's lost if the run is stored and
+        resumed before the next model request (for example across an approval wait). A threshold scoped with
+        `capability=` asks again after a restore, so it's unaffected.
+
         Args:
             reason: Why compaction is needed, passed on to the hooks and the compaction events.
             focus: What the compaction should keep, like the argument to a `/compact` command.
+            capability: The capability to compact with, or `None` for any of them, as
+                [`RunContext.request_compaction`][pydantic_ai.tools.RunContext.request_compaction] describes.
+            fallback: Let the other capabilities compact when `capability` declines. Only valid with `capability`.
 
         Raises:
-            UserError: If the run has ended, since there's no next request to compact for.
+            UserError: If the run has ended, since there's no next request to compact for, or if `fallback` is set
+                without `capability`.
         """
         if self._result_override is not None or self._graph_run.output is not None:
             raise exceptions.UserError('The run has ended, so there is no next request to compact for.')
-        self._graph_run.state.compaction_requests.request(RequestedCompaction(reason=reason, focus=focus))
+        self._graph_run.state.compaction_requests.request(
+            RequestedCompaction.scoped(reason=reason, focus=focus, capability=capability, fallback=fallback)
+        )
 
     def dequeue(self, enqueue_id: str) -> bool:
         """Remove a message queued with [`enqueue`][pydantic_ai.run.AgentRun.enqueue] before it's delivered.
@@ -1034,7 +1165,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         Raises:
             UserError: If the run's event loop can't be reached from the calling thread or loop, as
                 with a run inside a Temporal workflow cancelled from outside it (see
-                [Temporal cancellation](../durable_execution/temporal.md#cancellation)). The run is
+                [Temporal cancellation](../harness/temporal.md#cancellation)). The run is
                 left untouched.
         """
         self.ctx.deps.cancellation.cancel()
@@ -1043,6 +1174,11 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         result = self._graph_run.output
         result_repr = '<run not finished>' if result is None else repr(result.output)
         return f'<{type(self).__name__} result={result_repr} usage={self.usage}>'
+
+
+def _settles_held_content(event: _messages.AgentStreamEvent) -> bool:
+    """Whether `event` settles content a drain skipped because the history the run started from already holds it."""
+    return isinstance(event, _messages.EnqueuedMessagesEvent) and event.already_in_history
 
 
 def _appended_messages_data(data: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 1.0 removes `SecretPrompt`, the protocol of the deprecated `prompt_api_key` `prompt=` parameter, which nothing else takes.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19633"
+}

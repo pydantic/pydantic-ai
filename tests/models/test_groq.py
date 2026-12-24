@@ -51,6 +51,7 @@ from pydantic_ai import (
     UserPromptPart,
 )
 from pydantic_ai.capabilities import AbstractCapability, NativeTool, WebSearch
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.models import ModelRequestParameters, ToolDefinition
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, ToolOutput
@@ -69,7 +70,7 @@ with try_import() as imports_successful:
         Choice as ChunkChoice,
         ChoiceDelta,
     )
-    from groq.types.chat.chat_completion_message import ChatCompletionMessage
+    from groq.types.chat.chat_completion_message import ChatCompletionMessage, ExecutedTool
     from groq.types.chat.chat_completion_message_tool_call import Function
     from groq.types.completion_usage import CompletionUsage
 
@@ -542,6 +543,59 @@ async def test_no_delta(allow_model_requests: None):
         assert result.is_complete
 
 
+@pytest.mark.parametrize('returns', [False, True], ids=['call', 'return'])
+async def test_stream_releases_held_text_before_an_executed_tool(allow_model_requests: None, returns: bool):
+    """Groq can't be made to end a content chunk on a partial thinking tag just before an executed tool, so the chunks are synthesized."""
+    executed_tool = ExecutedTool(
+        arguments='{"query": "x"}', index=0, type='search', output='result' if returns else None
+    )
+    expected_tool_part = (
+        NativeToolReturnPart(
+            tool_name='web_search',
+            content='result',
+            tool_call_id=IsStr(),
+            timestamp=IsDatetime(),
+            provider_name='groq',
+        )
+        if returns
+        else NativeToolCallPart(tool_name='web_search', args={'query': 'x'}, tool_call_id=IsStr(), provider_name='groq')
+    )
+    stream = text_chunk('<thi'), chunk([ChoiceDelta(executed_tools=[executed_tool])]), chunk([])
+    mock_client = MockGroq.create_mock_stream(stream)
+    m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
+
+    async with m.request_stream([ModelRequest.user_text_prompt('')], None, ModelRequestParameters()) as response:
+        events = [event async for event in response]
+
+    assert [event.part for event in events if isinstance(event, PartStartEvent)] == [
+        TextPart(content='<thi'),
+        expected_tool_part,
+    ]
+
+
+async def test_stream_releases_held_text_before_a_failed_tool_call(allow_model_requests: None):
+    """Groq can't be made to end a content chunk on a partial thinking tag just before `tool_use_failed`, so the chunks are synthesized."""
+    error = {
+        'message': 'Tool call validation failed',
+        'type': 'invalid_request_error',
+        'code': 'tool_use_failed',
+        'failed_generation': '{"name": "get_weather", "arguments": {"city": "Paris"}}',
+    }
+    exception = APIError(
+        'Tool call validation failed', httpx.Request('POST', 'https://api.groq.com'), body={'error': error}
+    )
+    mock_client = MockGroq.create_mock_stream([text_chunk('<thi'), exception])
+    m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
+
+    async with m.request_stream([ModelRequest.user_text_prompt('')], None, ModelRequestParameters()) as response:
+        events = [event async for event in response]
+
+    assert [event.part for event in events if isinstance(event, PartStartEvent)] == [
+        TextPart(content='<thi'),
+        ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id=IsStr()),
+    ]
+
+
 async def test_extra_headers(allow_model_requests: None, groq_api_key: str):
     # This test doesn't do anything, it's just here to ensure that calls with `extra_headers` don't cause errors, including type.
     m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(api_key=groq_api_key))
@@ -921,8 +975,12 @@ async def test_audio_as_binary_content_input(allow_model_requests: None, media_t
 
     base64_content = b'//uQZ'
 
-    with pytest.raises(NotImplementedError, match='Only images are supported for BinaryContent in Groq user prompts'):
+    with pytest.raises(
+        NotImplementedError, match='Only images are supported for BinaryContent in Groq user prompts'
+    ) as exc_info:
         await agent.run(['hello', BinaryContent(data=base64_content, media_type=media_type)])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'audio_input'
 
 
 async def test_uploaded_file_input(allow_model_requests: None):
@@ -931,8 +989,10 @@ async def test_uploaded_file_input(allow_model_requests: None):
     m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
     agent = Agent(m)
 
-    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Groq user prompts'):
+    with pytest.raises(NotImplementedError, match='UploadedFile is not supported in Groq user prompts') as exc_info:
         await agent.run(['hello', UploadedFile(file_id='file-123', provider_name='anthropic')])
+    assert isinstance(exc_info.value, ModelFeatureUnsupportedError)
+    assert exc_info.value.feature == 'uploaded_file_input'
 
 
 async def test_image_as_binary_content_input(
