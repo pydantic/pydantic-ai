@@ -1,0 +1,90 @@
+# description: Imports the top-level modules of the examples package daily on each Python version it supports and opens an issue when a scheduled run fails.
+name: Examples nightly
+
+# `ci.yml` type-checks `examples/` on every pull request but does not import it, so an example that
+# breaks only at import shows up here. The docs snippets are separate: `test-examples` in `ci.yml` runs
+# them on every pull request.
+
+on:
+  schedule:
+    - cron: "53 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: examples-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  COLUMNS: 150
+  UV_FROZEN: "1"
+  UV_PYTHON_PREFERENCE: only-managed
+  # As in `ci.yml`: authenticates the Git fetches uv makes for Git-sourced dependencies.
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: url.https://x-access-token:${{ github.token }}@github.com/.insteadOf
+  GIT_CONFIG_VALUE_0: https://github.com/
+
+jobs:
+  import-examples:
+    name: import examples on ${{ matrix.python-version }}
+    # The image `test-all-extras` in `ci.yml` runs on: the `all-extras` uv cache it saves is keyed by the runner's OS.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # No 3.15: the examples need packages that are skipped there (see `examples/pyproject.toml`).
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Restores `test-all-extras`'s cache, which only that job saves.
+      - uses: $/.github/actions/setup-uv
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-suffix: all-extras
+          save-cache: false
+
+      - run: uv run --all-extras python tests/import_examples.py
+
+  report:
+    needs: [import-examples]
+    # Only the scheduled run files an issue; a manual run's result is on its own page.
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Examples nightly is failing'
+          # `--search` matches words rather than the phrase, so it narrows the listing and
+          # the exact title is compared here.
+          number="$(gh issue list --state open --search "${title} in:title" \
+            --json number,title --jq ".[] | select(.title == \"${title}\") | .number" | head -n 1)"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: ${RUN_URL}"
+            exit 0
+          fi
+
+          cat > "${RUNNER_TEMP}/nightly.md" <<EOF
+          The scheduled import of the \`examples/\` package failed on \`main\`: ${RUN_URL}
+
+          \`tests/import_examples.py\` imports each top-level module of \`examples/pydantic_ai_examples\` and stops at the first one that fails, so the last module its log names is the broken one. Pull requests type-check the examples but do not import them.
+
+          Close this issue once a nightly run passes.
+          EOF
+          # `pydanty:skip` keeps pydanty from triaging it: the run page already shows what failed.
+          gh issue create --title "${title}" --body-file "${RUNNER_TEMP}/nightly.md" \
+            --assignee dsfaccini --label pydanty:skip

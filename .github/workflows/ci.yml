@@ -2087,23 +2087,14 @@ jobs:
       # requests run every leg.
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
-        # No 3.15: the examples need duckdb and datasets, which are skipped there (see `examples/pyproject.toml`).
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        # A pull request imports the examples on the oldest and newest versions only (see the
-        # `test` job's matrix).
-        pull_request: ["${{ github.event_name == 'pull_request' && 'true' || 'false' }}"]
-        exclude:
-          - pull_request: "true"
-            python-version: "3.12"
-          - pull_request: "true"
-            python-version: "3.13"
+        # The two versions that collect coverage. `examples-nightly.yml` imports the `examples/` package.
+        python-version: ["3.11", "3.14"]
     env:
       CI: true
       BLOCKBUSTER_ENABLED: false
       # `tests/test_examples.py` runs here in parallel with `test-all-extras` on both coverage versions
       # (3.11 and 3.14), type-checking the docs examples with pyright on 3.14.
       TYPECHECK_EXAMPLES: ${{ matrix.python-version == '3.14' }}
-      COLLECT_COVERAGE: ${{ matrix.python-version == '3.14' || matrix.python-version == '3.11' }}
       # Match `test-all-extras`: skip the prefix check's per-test overhead on 3.11's legacy tracer.
       FUNCTION_MODEL_PREFIX_CHECK: ${{ matrix.python-version != '3.11' }}
     steps:
@@ -2119,10 +2110,7 @@ jobs:
           cache-suffix: all-extras
           save-cache: false
 
-      - run: uv run --all-extras python tests/import_examples.py
-
       - name: run the docs examples
-        if: env.COLLECT_COVERAGE == 'true'
         shell: bash
         run: |
           mkdir -p .coverage
@@ -2133,13 +2121,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-docs-examples
 
       - name: combine coverage files
-        if: env.COLLECT_COVERAGE == 'true'
         run: uv run --all-packages --all-extras coverage combine
         env:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-docs-examples
 
       - name: store coverage files
-        if: env.COLLECT_COVERAGE == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.python-version }}-docs-examples

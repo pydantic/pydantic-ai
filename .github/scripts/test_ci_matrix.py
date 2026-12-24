@@ -38,7 +38,7 @@ LANE_VARS = (
     'TYPECHECK_EXAMPLES',
     'DURABLE_EXEC_MANIFEST_FRESHNESS',
 )
-REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions', 'test-examples')
+REDUCED_JOBS = ('test', 'test-all-extras', 'test-durable-exec', 'test-lowest-versions')
 # The `classify` outputs of each route a change can take through the test jobs: the full one, and the narrower
 # ones for a change confined to `pydantic-ai-harness` (and `pydantic-ai-pax`) or to `pydantic-ai-pax`.
 ROUTES = {
@@ -365,13 +365,12 @@ def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route:
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
-@pytest.mark.parametrize('job_name', ('test', 'test-examples'))
-def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
+def test_pull_requests_test_the_oldest_and_newest_python():
     versions = sorted(
-        {_text(leg['python-version']) for leg in _expand(job_name, 'merge_group')},
+        {_text(leg['python-version']) for leg in _expand('test', 'merge_group')},
         key=lambda v: tuple(map(int, v.split('.'))),
     )
-    reduced = {_text(leg['python-version']) for leg in _expand(job_name, 'pull_request')}
+    reduced = {_text(leg['python-version']) for leg in _expand('test', 'pull_request')}
 
     assert {versions[0], versions[-1]} <= reduced
 

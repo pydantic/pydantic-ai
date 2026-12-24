@@ -965,7 +965,7 @@ job's environment, or all but a few packages of it, restores that job's key with
 `save-cache: false`. Only the job whose environment holds the others' saves the shared key, because
 the first save fixes the key's contents. `test-all-extras` saves the `all-extras` key at each
 Python, about 3 GB each below Python 3.14, and `quality`, `workflow-checks`, `docs-only`,
-`test-examples` and `test-harness-browser-use` restore it.
+`test-examples` and `test-harness-browser-use` restore it. So does `examples-nightly.yml`.
 
 setup-uv puts the runner's OS in the key, so a job that restores another job's key must run on that
 job's image: on another one it never finds the key and downloads the whole environment again. For
