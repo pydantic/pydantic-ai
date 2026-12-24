@@ -799,7 +799,7 @@ async def skill_source(workspace: Workspace, skill_file: str) -> WorkspaceSource
     usually carries the skill's name, which the user wrote.
 
     `Skills` uses this for the model's own loads; a host that sends a skill itself, such as for a `/command`, can call
-    it to give the skill the same authority.
+    it to give the skill's file the same authority.
 
     Args:
         workspace: The workspace the skill was read from.
