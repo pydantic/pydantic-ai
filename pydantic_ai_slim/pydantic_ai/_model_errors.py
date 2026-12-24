@@ -110,6 +110,8 @@ _CONTEXT_WINDOW_MESSAGES = (
     'maximum context length',
     'reduce the length of the messages',
     'exceeded max context length',
+    'exceeds the available context window',
+    'exceeds the context window',
 )
 """How OpenAI-compatible APIs that send no `context_length_exceeded` code word an overflow
 (OpenRouter, vLLM, Groq, Ollama Cloud)."""
