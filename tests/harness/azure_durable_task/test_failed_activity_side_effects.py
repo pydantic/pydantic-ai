@@ -194,32 +194,41 @@ class TestFailedActivitySideEffects:
         [
             pytest.param(RetryModelRequest, id='retry-model-request'),
             pytest.param(lambda: ModelAPIError('primary', 'unavailable'), id='model-api-error'),
-            pytest.param(lambda: WorkspaceTimeoutError('slow'), id='non-retryable'),
         ],
     )
-    def test_an_error_decided_on_by_its_class_drops_them(
+    def test_a_tool_s_model_error_carries_them_too(
         self, durable_worker: InMemoryWorker, make_error: Callable[[], Exception]
     ) -> None:
-        """An error the retry policy and the run decide on by its class ends its activity as before, without what the
-        tool enqueued and emitted.
-
-        An error a retry can't fix completes its activity with the error, and any other fails it without the property.
+        """A tool's model error fails its activity as a `TaskFailedError` with its own type, as any other error does,
+        and the property beside it carries what the tool enqueued and emitted.
 
         Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
         """
         error_class = type(make_error())
         run = enqueue_then_raise(make_error)
         with registered_agent(durable_worker, run.agent):
-            assert user_prompts(durable_worker, run) == ['go']
-        for failed in failed_activities(durable_worker):
-            assert without_the_property(failed)
+            assert user_prompts(durable_worker, run) == ['go', _ENQUEUED]
+        [failed] = failed_activities(durable_worker)
+        assert property_paths(failed) == [[_PROPERTY]]
         assert run.recovered
         for error in run.recovered:
-            if isinstance(error, task.TaskFailedError):
-                assert error.details.is_caused_by(error_class)
-                assert without_the_property(error.details)
-            else:
-                assert isinstance(error, error_class)
+            assert isinstance(error, task.TaskFailedError)
+            assert error.details.is_caused_by(error_class)
+            assert without_the_property(error.details)
+
+    def test_a_non_retryable_error_drops_them(self, durable_worker: InMemoryWorker) -> None:
+        """An error a retry can't fix completes its activity with the error, as before, without what the tool enqueued
+        and emitted.
+
+        Not a VCR test: it reads the history a `FunctionModel` run records through the SDK's own failure details.
+        """
+        run = enqueue_then_raise(lambda: WorkspaceTimeoutError('slow'))
+        with registered_agent(durable_worker, run.agent):
+            assert user_prompts(durable_worker, run) == ['go']
+        assert failed_activities(durable_worker) == []
+        assert run.recovered
+        for error in run.recovered:
+            assert isinstance(error, WorkspaceTimeoutError)
 
     def test_a_configured_provider_without_properties_keeps_them(self) -> None:
         """A configured provider that has no properties for the error leaves the side effects property alone.

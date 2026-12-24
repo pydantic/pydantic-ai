@@ -42,7 +42,7 @@ from pydantic_ai.durable_exec._toolset import (
     failed_unit_side_effects,
     load_failed_unit_side_effects,
 )
-from pydantic_ai.exceptions import ModelAPIError, RetryModelRequest, UserError
+from pydantic_ai.exceptions import UserError
 
 from .._model_errors import (
     ModelErrorCrossing,
@@ -306,13 +306,6 @@ The property is stored in the orchestration history with the activity's failure 
 a tool that enqueued a file, fails the activity without them, as a body whose side effects can't be dumped as JSON does.
 """
 
-_DECIDED_BY_TYPE = (RetryModelRequest, ModelAPIError)
-"""The errors an activity fails with without what their body enqueued and emitted.
-
-The retry policy and the run decide on them by their class: a request for another model attempt and a model error. An
-error a retry can't fix doesn't fail the activity at all, as `_recorded_failure` records it as the activity's result.
-"""
-
 _FAILED_UNIT_PROPERTY_ATTRIBUTE = '_pydantic_ai_harness_failed_unit_property'
 """The attribute of an activity's error with the exception property `_FailedUnitPropertiesProvider` records for it."""
 
@@ -321,11 +314,12 @@ def _carry_failed_unit_side_effects(error: Exception, side_effects: object | Non
     """Have the failure details of the activity that fails with `error` carry what its body enqueued and emitted.
 
     `_FailedUnitPropertiesProvider` records them as an exception property when the SDK builds the failure details, as
-    one JSON string: the SDK stores a property's numbers as floats. An error decided on by its class
-    (`_DECIDED_BY_TYPE`), or side effects whose encoding is over the limit, fail the activity without them.
+    one JSON string: the SDK stores a property's numbers as floats. The property is out of band, so the error keeps
+    its type and message whatever its class. Side effects whose encoding is over the limit fail the activity without
+    them, and an error a retry can't fix doesn't get here, as `_recorded_failure` records it as the activity's result.
     """
     error.__dict__.pop(_FAILED_UNIT_PROPERTY_ATTRIBUTE, None)
-    if side_effects is None or isinstance(error, _DECIDED_BY_TYPE):
+    if side_effects is None:
         return
     # `json.dumps` without an indent writes a single line.
     encoded = json.dumps(side_effects)
