@@ -13,9 +13,9 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from pydantic_ai._state_parts import _fresh  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import override_now_utc
 from pydantic_ai.durable_exec._record_ids import replay_stable_record_ids
-from pydantic_ai._state_parts import _fresh  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import DataCapabilityPart, OperatorSource, StatePart
 
 START = datetime(2020, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
