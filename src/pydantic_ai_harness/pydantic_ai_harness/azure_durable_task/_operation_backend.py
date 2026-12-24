@@ -376,8 +376,9 @@ class _FailedUnitPropertiesProvider:
 
     It keeps the properties of the provider the worker was configured with, if any. The side effects property is set
     only on the error `_carry_failed_unit_side_effects` marked, and taken out of the configured provider's properties,
-    so only this module puts it in failure details: it's only read at the top level of a failure's properties. It never raises: the SDK drops every property of an
-    error whose provider raised. Under a worker's own data converter it records no side effects at all.
+    so only this module puts it in failure details: it's only read at the top level of a failure's properties. It
+    never raises: the SDK drops every property of an error whose provider raised. Under a worker's own data converter
+    it records no side effects at all.
     """
 
     def __init__(self, wrapped: ExceptionPropertiesProvider | None, logger: logging.Logger, *, carries: bool) -> None:
