@@ -122,6 +122,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
             r'|models/instrumented|embeddings/instrumented|images/instrumented|transcription/instrumented'
             r'|realtime/_instrumentation)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/logfire/.*'
+            r'|src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/_logfire\.py'
             r'|src/pydantic_ai_pax/pydantic_ai_pax/runtime/agent_instrumentation\.py'
         ),
         diff_tokens=re.compile(r'otel_|include_content|gen_ai\.|set_attribute|record_exception|span_name|_span\('),
