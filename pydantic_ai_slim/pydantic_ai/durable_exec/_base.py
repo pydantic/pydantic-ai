@@ -37,7 +37,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import CallToolsNode, set_agent_graph_sleep
-from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
+from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._request_settings import merge_request_settings, resolve_request_settings
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context, tool_function_scope
@@ -174,9 +174,12 @@ from ._toolset import (
     ToolConfig,
     apply_unit_side_effects,
     call_dynamic_tool,
+    carrying_unit_side_effects,
     discovered_fingerprint_of,
+    failed_unit_side_effects,
     get_dynamic_tools,
     guard_run_context,
+    load_failed_unit_side_effects,
     opts_out_of_durable_unit,
     record_tool_call_result,
     resolve_tool_durable_config,
@@ -1246,7 +1249,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            with recording_unit_side_effects() as effects:
+                            with carrying_unit_side_effects() as effects:
                                 result = await call_declaration(
                                     declaration,
                                     recovered,
@@ -1266,7 +1269,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             model_id=params.model_id,
                         )
                         usage_before = copy.copy(durable_ctx.usage)
-                        with recording_unit_side_effects() as effects:
+                        with carrying_unit_side_effects() as effects:
                             result = await call_declaration(declaration, recovered, params=semantic_params)
                     return CapabilityOperationResult(
                         value=result, usage_delta=durable_ctx.usage - usage_before, side_effects=effects or None
@@ -1382,12 +1385,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         model_id = ctx.model_id if ctx.model_id is not None else self._find_model_id(cast('Model[Any]', model))
         usage_before = copy.copy(ctx.usage)
         with unit_bodies_run_here() as run_here:
-            result = cast(
-                CapabilityOperationResult[Any],
-                await self._bound_capability_operations[key](
-                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
-                ),
-            )
+            async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                result = cast(
+                    CapabilityOperationResult[Any],
+                    await self._bound_capability_operations[key](
+                        CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
+                    ),
+                )
         await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
         usage_delta = ctx.usage - usage_before
@@ -2299,6 +2303,33 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return unwrap_recorded_tool_call_result(payload)
         return unwrap_tool_call_result(payload)
 
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        """What the durable unit body that raised `error` enqueued and emitted, taken off the error.
+
+        Found on the error itself on engines that raise it in this process, or a copy of it (see
+        `carrying_unit_side_effects`). Engines that raise their own error for a unit that failed on another worker
+        override this to read them from it.
+        """
+        payload = failed_unit_side_effects(error)
+        return None if payload is None else load_failed_unit_side_effects(payload)
+
+    @asynccontextmanager
+    async def _delivering_failed_unit_side_effects(
+        self, ctx: RunContext[AgentDepsT], run_here: set[str]
+    ) -> AsyncGenerator[None]:
+        """Around a call to a durable unit, queue what its body enqueued and emitted before it raised, then re-raise.
+
+        So the error a run recovers from, such as with an `on_tool_execute_error` hook, leaves the messages and events
+        of the tool or durable operation that raised it, as outside durable execution. A replay gets the same error
+        from the engine, so it delivers them again. Only the attempt the engine gives up on counts: an attempt the
+        engine retries isn't the unit's outcome.
+        """
+        try:
+            yield
+        except Exception as error:
+            await apply_unit_side_effects(ctx, self._failed_unit_side_effects(error), run_here=run_here)
+            raise
+
     async def _recorded_tool_result(
         self, payload: CallToolResult, ctx: RunContext[AgentDepsT], *, run_here: set[str]
     ) -> Any:
@@ -2498,9 +2529,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> Any:
             tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await call_tool(
-                    ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await call_tool(
+                        ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
+                    )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         async def validate_args_operation(
@@ -2513,9 +2545,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         ) -> None:
             tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await validate_args(
-                    ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await validate_args(
+                        ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
+                    )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableFunctionToolset(
@@ -2603,16 +2636,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await call_tool(
-                    DynamicToolsetCallToolParams(
-                        name,
-                        tool_args=tool_args,
-                        ctx=ctx,
-                        tool_def=tool.tool_def,
-                        discovered_fingerprint=discovered_fingerprint_of(tool),
-                    ),
-                    config=config,
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await call_tool(
+                        DynamicToolsetCallToolParams(
+                            name,
+                            tool_args=tool_args,
+                            ctx=ctx,
+                            tool_def=tool.tool_def,
+                            discovered_fingerprint=discovered_fingerprint_of(tool),
+                        ),
+                        config=config,
+                    )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         async def validate_args_operation(
@@ -2624,16 +2658,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> None:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await validate_args(
-                    DynamicToolsetCallToolParams(
-                        name,
-                        tool_args=tool_args,
-                        ctx=ctx,
-                        tool_def=tool.tool_def,
-                        discovered_fingerprint=discovered_fingerprint_of(tool),
-                    ),
-                    config=config,
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await validate_args(
+                        DynamicToolsetCallToolParams(
+                            name,
+                            tool_args=tool_args,
+                            ctx=ctx,
+                            tool_def=tool.tool_def,
+                            discovered_fingerprint=discovered_fingerprint_of(tool),
+                        ),
+                        config=config,
+                    )
             await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableDynamicToolset(
@@ -2801,9 +2836,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             config: Any,
         ) -> Any:
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
-                payload = await call_tool(
-                    ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
-                )
+                async with self._delivering_failed_unit_side_effects(ctx, run_here):
+                    payload = await call_tool(
+                        ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
+                    )
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableMCPToolset(

@@ -40,7 +40,8 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetKind,
     ToolsetValidateToolArgumentsId,
 )
-from pydantic_ai.durable_exec._toolset import DurableToolsetBase
+from pydantic_ai._enqueue import UnitSideEffects
+from pydantic_ai.durable_exec._toolset import DurableToolsetBase, load_failed_unit_side_effects
 from pydantic_ai.durable_exec._utils import disable_threads, has_retry_on_model_errors, managed_model_scope
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -81,6 +82,7 @@ from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
     ChildWorkflowOperationConfig,
     TemporalWrapperToolset,
+    failed_unit_side_effects_from_details,
     is_child_workflow_metadata,
     resolve_tool_activity_config,
     temporalize_toolset as _default_temporalize_toolset,
@@ -123,6 +125,9 @@ _REPLAY_STABLE_WORKSPACE_TOKEN_PATCH = 'pydantic_ai:replay_stable_workspace_toke
 
 _BATCHED_EVENT_DISPATCH_PATCH = 'pydantic_ai:batched_event_dispatch'
 """`workflow.patched()` ID marking histories in which tool call events that became ready together share one event-handler activity."""
+
+_FAILED_UNIT_SIDE_EFFECTS_PATCH = 'pydantic_ai:failed_unit_side_effects'
+"""`workflow.patched()` ID marking histories in which a unit that failed delivered what its body enqueued and emitted."""
 
 _DEFAULT_NON_RETRYABLE_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
     ModelRequestRejectedError,
@@ -625,6 +630,17 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _bound_operation_registrations(self, *operations: object) -> list[Callable[..., Any]]:
         return [cast(Any, operation).registration for operation in operations]
+
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        if (effects := super()._failed_unit_side_effects(error)) is not None:
+            return effects
+        if (payload := failed_unit_side_effects_from_details(error)) is None:
+            return None
+        # A history recorded by a workflow that didn't deliver them replays without them: a worker that ran the
+        # activity on newer code can have added the detail to a failure the workflow's original run ignored.
+        if workflow.in_workflow() and not workflow.patched(_FAILED_UNIT_SIDE_EFFECTS_PATCH):
+            return None
+        return load_failed_unit_side_effects(payload)
 
     def _tool_call_payload_errors(self, tool_name: str):
         return tool_result_payload_errors(tool_name)

@@ -12,7 +12,7 @@ import anyio
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
@@ -21,8 +21,10 @@ from pydantic_ai._run_context import tool_function_scope
 from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
+    FAILED_UNIT_SIDE_EFFECTS_KEY,
     CallToolResult,
     DurableToolsetBase,
+    failed_unit_side_effects,
     resolve_tool_durable_config,
     unwrap_tool_call_result,
     wrap_tool_call_result,
@@ -255,6 +257,70 @@ def non_retryable_subclasses_as_application_errors(
         if next_retry_delay is None:
             raise
         raise ApplicationError(str(error), type=type(error).__name__, next_retry_delay=next_retry_delay) from error
+
+
+def with_failed_unit_side_effects(error: Exception) -> ApplicationError | None:
+    """`error` as an `ApplicationError` that carries what the unit's body enqueued and emitted before it raised, if anything.
+
+    The body's error crosses to the workflow as a failure, which keeps its class name, message and details, but not
+    the attribute `carrying_unit_side_effects` set. So they ride as one more detail, after any the error already has,
+    which the workflow reads back with `failed_unit_side_effects_from_details`. The class name, the message and the
+    error it was raised from are what Temporal reports for an exception it converts itself, so a retry policy and a
+    workflow that catches the error see the same failure as without the detail.
+    """
+    payload = failed_unit_side_effects(error)
+    if payload is None:
+        return None
+    detail = {FAILED_UNIT_SIDE_EFFECTS_KEY: payload}
+    if isinstance(error, ApplicationError):
+        carried = ApplicationError(
+            error.message,
+            *error.details,
+            detail,
+            type=error.type,
+            non_retryable=error.non_retryable,
+            next_retry_delay=error.next_retry_delay,
+            category=error.category,
+        )
+    else:
+        carried = ApplicationError(str(error), detail, type=type(error).__name__)
+    carried.__cause__ = error.__cause__
+    return carried.with_traceback(error.__traceback__)
+
+
+@contextmanager
+def failed_unit_side_effects_as_details() -> Generator[None]:
+    """In a durable unit's activity, raise an error that ends a body that enqueued or emitted with those as a detail.
+
+    See `with_failed_unit_side_effects`. Any other error is raised unchanged.
+    """
+    try:
+        yield
+    except Exception as error:
+        if (carried := with_failed_unit_side_effects(error)) is None:
+            raise
+        raise carried from error.__cause__
+
+
+def failed_unit_side_effects_from_details(error: BaseException) -> Any | None:
+    """In the workflow, what a unit's body enqueued and emitted before the error its activity or child workflow failed with.
+
+    Looked up on `error` and the errors it was raised from, as the workflow may raise a rebuilt error, like a
+    `RetryModelRequest`, from the activity's.
+    """
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ActivityError | ChildWorkflowError) and isinstance(
+            cause := current.cause, ApplicationError
+        ):
+            for detail in cause.details:
+                if isinstance(detail, dict) and FAILED_UNIT_SIDE_EFFECTS_KEY in detail:
+                    return cast(dict[str, Any], detail)[FAILED_UNIT_SIDE_EFFECTS_KEY]
+            return None
+        current = current.__cause__
+    return None
 
 
 @contextmanager

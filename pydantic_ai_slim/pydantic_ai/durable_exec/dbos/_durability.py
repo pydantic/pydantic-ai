@@ -17,12 +17,13 @@ import anyio
 from dbos import DBOS, SetWorkflowID, SetWorkflowTimeout
 from dbos._context import DBOSContext, get_local_dbos_context
 from dbos._error import (
+    DBOSMaxStepRetriesExceeded,
     DBOSPatchNondeterminismError,
 )
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
-from pydantic_ai._enqueue import unit_bodies_run_here
+from pydantic_ai._enqueue import UnitSideEffects, unit_bodies_run_here
 from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
@@ -462,10 +463,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 ),
                 ctx.deps,
             )
-            payload = await _call_child_workflow(
-                call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
-            )
             # The child workflow rebuilds its run context, so its tool delivered no events live here.
+            async with self._delivering_failed_unit_side_effects(ctx, run_here=set()):
+                payload = await _call_child_workflow(
+                    call_tool_workflow, args, ctx=ctx, timeout=config.get('workflow_timeout_sec')
+                )
             return await self._recorded_tool_result(payload, ctx, run_here=set())
 
         self._child_workflow_toolsets[toolset_id] = DurableFunctionToolset(
@@ -551,6 +553,13 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _rolls_up_child_workflow_usage(self) -> bool:
         return rolls_up_child_workflow_usage()
+
+    def _failed_unit_side_effects(self, error: Exception) -> UnitSideEffects | None:
+        # A step that used up its retries raises DBOS's own error, with each attempt's: the last one is the step's
+        # outcome, and the earlier attempts' side effects are dropped with them, as a retried attempt's are.
+        if isinstance(error, DBOSMaxStepRetriesExceeded) and error.errors:
+            return super()._failed_unit_side_effects(error.errors[-1])
+        return super()._failed_unit_side_effects(error)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         # Probed here, before the run installs its dispatchers, as `_dispatches_wrapped_capability_operations_in_run`
@@ -675,7 +684,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
         # unit re-applies them as a step's would.
         with unit_bodies_run_here() as run_here:
-            payload = await run(record)
+            # Queued and emitted as the tool's own call would have, not as this capability.
+            async with self._delivering_failed_unit_side_effects(replace(ctx, _capability=None), run_here):
+                payload = await run(record)
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
