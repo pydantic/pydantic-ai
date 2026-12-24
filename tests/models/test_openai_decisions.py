@@ -3013,9 +3013,9 @@ async def test_bare_fan_out_instructions_stay_the_question_without_a_developer_m
     assert result.output == ['a', 'b']
     (body,) = sent_bodies(captured)
     assert body['input'] == 'Help!'
-    assert [json.loads(q['instructions']) for q in body['questions']] == [
-        {'question': 'Which tags apply?', 'option': 'a'},
-        {'question': 'Which tags apply?', 'option': 'b'},
+    assert [q['instructions'] for q in body['questions']] == [
+        'Question: Which tags apply?\nOption: a',
+        'Question: Which tags apply?\nOption: b',
     ]
 
 
@@ -3045,7 +3045,7 @@ async def test_bare_output_route_then_fill_sends_its_instructions_as_the_questio
     ]
     assert fill_body['input'] == 'Charged twice.'
     (fill_question,) = fill_body['questions']
-    assert json.loads(fill_question['instructions'])['question'] == question
+    assert f'Question: {question}' in fill_question['instructions'].splitlines()
 
 
 async def test_without_instructions_the_prompt_is_the_whole_input(allow_model_requests: None):
@@ -3055,10 +3055,10 @@ async def test_without_instructions_the_prompt_is_the_whole_input(allow_model_re
 
     (body,) = sent_bodies(captured)
     assert body['input'] == 'Help!'
-    assert [json.loads(q['instructions']) for q in body['questions']] == [
-        {'field': 'urgent', 'question': 'Does this need a reply within the hour?'},
-        {'field': 'tags', 'question': 'Which tags apply?', 'option': 'a'},
-        {'field': 'tags', 'question': 'Which tags apply?', 'option': 'b'},
+    assert [q['instructions'] for q in body['questions']] == [
+        'Question: Does this need a reply within the hour?',
+        'Question: Which tags apply?\nOption: a',
+        'Question: Which tags apply?\nOption: b',
     ]
 
 
