@@ -432,6 +432,15 @@ those tools. A run recorded before replays with the wrapper applied as is. Asked
 resolved, and only when one of them is a deferred capability that can wrap the toolset.
 """
 
+LOWERED_WRAPPER_TOOLS_PATCH = 'pydantic_ai:lowered_wrapper_tools'
+"""Patch ID marking durable histories in which the tools a lowered capability's wrapper toolset adds are lowered.
+
+A history recorded before offered the tools a capability below `'operator'` adds in `get_wrapper_toolset` as native tool
+definitions, so its recorded tool calls name them directly, where a run after it offers them through the capability's
+gate tool. A run recorded before replays with them native. Asked once a run's capabilities are resolved, and only when
+one of them is below `'operator'` and can wrap the toolset.
+"""
+
 REFUSE_OUTPUT_WHILE_PENDING_PATCH = 'pydantic_ai:refuse_output_while_pending'
 """Patch ID marking durable histories in which an output tool call is refused while work runs or content is queued.
 

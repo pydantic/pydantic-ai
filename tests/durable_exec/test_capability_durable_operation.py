@@ -97,6 +97,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
+from pydantic_ai.toolsets._definition_gate import gate_tool_name
 from pydantic_ai.ui._adapter import _DefaultUIVisibility  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.usage import RequestUsage, RunUsage
 
@@ -4501,6 +4503,53 @@ async def test_deferred_wrapper_gate_is_a_replay_patch(
     units = _units(agent, PatchRecordingDurability)
     assert units[:2] == ['patch:pydantic_ai:deferred_wrapper_gate', 'wrapper_leaves__model.request']
     assert units.count('patch:pydantic_ai:deferred_wrapper_gate') == 1
+
+
+def _offered_tool_names(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart(' '.join(sorted(tool.name for tool in info.function_tools)))])
+
+
+@pytest.mark.parametrize(
+    ('patched', 'output'),
+    [
+        pytest.param(True, 'agent_tool ' + gate_tool_name('wrapper-tool', GateWording()), id='lowered'),
+        pytest.param(False, 'agent_tool wrapper_tool', id='recorded-before'),
+    ],
+)
+async def test_lowering_a_lowered_capabilitys_wrapper_tools_is_a_replay_patch(patched: bool, output: str) -> None:
+    """A durable run recorded before the tools a lowered capability's wrapper adds were lowered replays with them native.
+
+    Not a VCR test: it observes the patch an engine is asked and the tools offered in-process, with no provider exchange
+    to record.
+    """
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool().with_authority('none'),
+        PatchRecordingDurability(patched=patched),
+        respond=_offered_tool_names,
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    assert _units(agent, PatchRecordingDurability).count('patch:pydantic_ai:lowered_wrapper_tools') == 1
+
+
+async def test_lowered_wrapper_tools_patch_is_asked_only_with_a_lowered_wrapper() -> None:
+    """A run whose capabilities below `'operator'` don't wrap the toolset records no patch marker.
+
+    Not a VCR test: it observes the patches an engine is asked in-process, with no provider exchange to record.
+    """
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(),
+        AbstractCapability[None]().with_authority('none'),
+        PatchRecordingDurability(patched=False),
+        respond=_offered_tool_names,
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'agent_tool wrapper_tool'
+    assert not any(unit.startswith('patch:') for unit in _units(agent, PatchRecordingDurability))
 
 
 async def test_deferred_wrapper_gate_is_asked_only_with_a_deferred_wrapper() -> None:

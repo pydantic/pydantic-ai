@@ -492,7 +492,8 @@ class _CapabilityAuthority:
     capability sends mid-conversation, including its tools' `ToolReturn.content`, its instructions, which below
     `'operator'` reach the model as [framed data](../capabilities/custom.md#lowered-instructions) instead of as
     instructions, and the tool definitions it supplies through `get_toolset`. Below `'operator'`, those tools share
-    one gate tool and their catalog is stated as data. Tools added through `get_wrapper_toolset` stay native.
+    one gate tool and their catalog is stated as data, as are the tools it adds or renames through
+    `get_wrapper_toolset`.
     Below `'operator'` its model request hooks can't write the model's turn either: a response
     they make up raises `UserError`, and a `ModelRetry` they raise sends its message as the capability's own text. It
     doesn't cap its tools' return values: review or leave those out yourself.
@@ -846,6 +847,18 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return False
 
     @property
+    def _wrapper_toolset_rewrites_only_framework_text(self) -> bool:
+        """Whether `get_wrapper_toolset` changes the definitions it passes through only with text Pydantic AI writes.
+
+        `BackgroundTools` does: it adds its `run_in_background` argument to the schemas of the tools it passes
+        through. Below `'operator'`, a wrapper that rewrites a definition it passes through is refused, unless Pydantic
+        AI's own packages declare this for it, since that text isn't the capability's.
+
+        Private: a core contract with the harness capabilities that declare it.
+        """
+        return False
+
+    @property
     def _moves_tools_behind_its_own(self) -> bool:
         """Whether `get_wrapper_toolset` moves the agent's tools behind tools it adds, which stay callable through them.
 
@@ -1052,7 +1065,9 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         names, descriptions and input schemas are stated in its block as data at that authority (see
         [definitions written below the operator](../toolsets.md#definition-authority)), so they also stay out of
         Code Mode's catalog. The gate tool is named for the capability's `id`, else its toolset's, else its class.
-        Tools added through `get_wrapper_toolset` stay native. The ceiling doesn't cover tool return values.
+        The tools it adds or renames through `get_wrapper_toolset` are offered through the gate tool too, and its
+        wrapper may not rewrite the definitions of the tools it passes through. The ceiling doesn't cover tool return
+        values.
         To keep all of a capability's tools native, leave it at `'operator'`.
         On a container or wrapper, it lowers the whole subtree: each capability inside keeps the lower of its own
         authority and `authority`.

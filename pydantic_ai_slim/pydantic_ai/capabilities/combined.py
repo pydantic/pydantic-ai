@@ -58,7 +58,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset, CombinedToolset
 from pydantic_ai.toolsets._capability_owned import CapabilityOwnedToolset, capability_wrapper_toolset
-from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, WrappedToolsMarker
+from pydantic_ai.toolsets._deferred_wrapper import DeferredWrapperToolset, LoweredWrapperToolset, WrappedToolsMarker
 from pydantic_ai.toolsets._definition_authority import lower_definitions
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
@@ -736,23 +736,7 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         wrapped = toolset
         any_wrapped = False
         for capability in reversed(self._dispatch):
-            # A group member is itself to its wrapper, as to its hooks.
-            member = capability.wrapped if isinstance(capability, _GroupMember) else capability
-            if capability.defer_loading is True and _gates_deferred_wrappers.get():
-                # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that
-                # hides or guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden
-                # until the load, or skips a wrapper that only moves the agent's tools behind its own.
-                marker = WrappedToolsMarker(wrapped)
-                result = capability_wrapper_toolset(member, marker)
-                if result is not None:
-                    result = DeferredWrapperToolset(
-                        result,
-                        capability=capability,
-                        key=marker.key,
-                        skip_until_loaded=capability._wrapper_toolset_only_relocates_tools,
-                    )
-            else:
-                result = capability_wrapper_toolset(member, wrapped)
+            result = _capability_wrapper_toolset(capability, wrapped)
             if result is not None:
                 wrapped = result
                 any_wrapped = True
@@ -1919,6 +1903,150 @@ def _gating_deferred_wrappers(gate: bool) -> Generator[None]:
         yield
     finally:
         _gates_deferred_wrappers.reset(token)
+
+
+def _capability_wrapper_toolset(
+    capability: AbstractCapability[AgentDepsT], toolset: AbstractToolset[AgentDepsT]
+) -> AbstractToolset[AgentDepsT] | None:
+    """The wrapper toolset one of a `CombinedCapability`'s capabilities puts around `toolset`, gated as it needs.
+
+    A deferred capability's is gated on its load, and the tools one below `'operator'` adds are lowered to its
+    authority.
+    """
+    # A group member is itself to its wrapper, as to its hooks.
+    member = capability.wrapped if isinstance(capability, _GroupMember) else capability
+    gates = capability.defer_loading is True and _gates_deferred_wrappers.get()
+    # Read from the member itself, which `with_authority` may have lowered below its group, as `get_toolset` does.
+    authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
+    lowers = _lowers_its_wrapper_tools(capability) and _lowers_wrapper_tools.get()
+    if not (gates or lowers):
+        return capability_wrapper_toolset(member, toolset)
+    marker = WrappedToolsMarker(toolset)
+    result = capability_wrapper_toolset(member, marker)
+    if result is None:
+        return None
+    if gates:
+        # Unlike a wrapper model, a deferred capability's wrapper keeps applying before it loads: one that hides or
+        # guards the agent's tools must not stop doing so. The gate keeps the tools it adds hidden until the load, or
+        # skips a wrapper that only moves the agent's tools behind its own.
+        result = DeferredWrapperToolset(
+            result,
+            capability=capability,
+            key=marker.key,
+            skip_until_loaded=capability._wrapper_toolset_only_relocates_tools,  # pyright: ignore[reportPrivateUsage]
+        )
+    if lowers:
+        # The tools it adds carry no more authority than the capability, as those from `get_toolset` don't.
+        result = LoweredWrapperToolset(
+            result,
+            capability=capability,
+            key=marker.key,
+            authority=authority,
+            refuses_rewrites=not _framework_wrapper_rewrites_only_framework_text(capability),
+        )
+    return result
+
+
+_lowers_wrapper_tools: ContextVar[bool] = ContextVar('pydantic_ai.capabilities.lowers_wrapper_tools', default=True)
+"""Whether `CombinedCapability.get_wrapper_toolset` lowers the tools a capability below `'operator'` adds there.
+
+`False` only while building the toolset of a durable run recorded before they were lowered: see
+`_lowering_wrapper_tools`.
+"""
+
+
+@contextmanager
+def _lowering_wrapper_tools(lower: bool) -> Generator[None]:
+    """Lower the tools a capability below `'operator'` adds in its wrapper toolset, or, with `lower=False`, don't.
+
+    A durable run recorded before offered such tools as native tool definitions, so it replays that way.
+    """
+    token = _lowers_wrapper_tools.set(lower)
+    try:
+        yield
+    finally:
+        _lowers_wrapper_tools.reset(token)
+
+
+def _wraps_toolset_while_lowered(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s tree holds a capability below `'operator'` that can wrap the run's toolset."""
+    if isinstance(capability, WrapperCapability):
+        return _wraps_toolset_while_lowered(capability.wrapped)
+    return isinstance(capability, CombinedCapability) and any(
+        (child._can_wrap_toolset and _lowers_its_wrapper_tools(child)) or _wraps_toolset_while_lowered(child)  # pyright: ignore[reportPrivateUsage]
+        for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def _lowers_its_wrapper_tools(capability: AbstractCapability[Any]) -> bool:
+    """Whether the tools `capability` adds in its wrapper toolset are lowered: whether it's below `'operator'`.
+
+    Not when its wrapper is one of Pydantic AI's own that only move the agent's tools behind tools they add (code mode,
+    a tool bridge): what those tools describe is the agent's tools, whose definitions stay the operator's, and the
+    framework writes the rest.
+    """
+    return (
+        capability._effective_authority != 'operator'  # pyright: ignore[reportPrivateUsage]
+        and not _framework_wrapper_only_relocates_tools(capability)
+    )
+
+
+_RELOCATING_WRAPPER_MODULES = ('pydantic_ai.', 'pydantic_ai_harness.')
+"""The packages whose declarations about what a wrapper does to the agent's tools count for authority."""
+
+
+def _framework_wrapper_only_relocates_tools(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s wrapper toolset only relocates the agent's tools, by Pydantic AI's own declaration.
+
+    `_wrapper_toolset_only_relocates_tools` is a property any subclass can override, so a capability below `'operator'`
+    could claim it to keep the tools it adds native. Here only the declarations made in Pydantic AI's own packages
+    count, down through the wrappers and containers whose declaration is the one of what they hold.
+    """
+    declared = getattr(type(capability), '_wrapper_toolset_only_relocates_tools', None)
+    if not (
+        isinstance(declared, property)
+        and declared.fget is not None
+        and declared.fget.__module__.startswith(_RELOCATING_WRAPPER_MODULES)
+    ):
+        return False
+    if isinstance(capability, WrapperCapability):
+        return capability._wrapper_toolset_only_relocates_tools and _framework_wrapper_only_relocates_tools(  # pyright: ignore[reportPrivateUsage]
+            capability.wrapped
+        )
+    if isinstance(capability, CombinedCapability):
+        return capability._wrapper_toolset_only_relocates_tools and all(  # pyright: ignore[reportPrivateUsage]
+            _framework_wrapper_only_relocates_tools(child)
+            for child in capability._dispatch  # pyright: ignore[reportPrivateUsage]
+            if child._can_wrap_toolset  # pyright: ignore[reportPrivateUsage]
+        )
+    return capability._wrapper_toolset_only_relocates_tools  # pyright: ignore[reportPrivateUsage]
+
+
+def _framework_wrapper_rewrites_only_framework_text(capability: AbstractCapability[Any]) -> bool:
+    """Whether `capability`'s wrapper toolset rewrites the definitions it passes through only with Pydantic AI's text.
+
+    By Pydantic AI's own declaration, as for `_framework_wrapper_only_relocates_tools`, down through the wrappers and
+    containers that delegate their wrapper toolset to what they hold.
+    """
+    capability_type = type(capability)
+    if (
+        isinstance(capability, WrapperCapability)
+        and capability_type.get_wrapper_toolset is WrapperCapability.get_wrapper_toolset
+    ):
+        return _framework_wrapper_rewrites_only_framework_text(capability.wrapped)
+    if (
+        isinstance(capability, CombinedCapability)
+        and capability_type.get_wrapper_toolset is CombinedCapability.get_wrapper_toolset
+    ):
+        wrapping = [child for child in capability._dispatch if child._can_wrap_toolset]  # pyright: ignore[reportPrivateUsage]
+        return bool(wrapping) and all(map(_framework_wrapper_rewrites_only_framework_text, wrapping))
+    declared = getattr(capability_type, '_wrapper_toolset_rewrites_only_framework_text', None)
+    return (
+        isinstance(declared, property)
+        and declared.fget is not None
+        and declared.fget.__module__.startswith(_RELOCATING_WRAPPER_MODULES)
+        and capability._wrapper_toolset_rewrites_only_framework_text  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 def _wraps_toolset_while_deferred(capability: AbstractCapability[Any]) -> bool:
