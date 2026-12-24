@@ -7,9 +7,9 @@ they start in, whatever the session's workspace is: `cli/cli.py` loads it at sta
 and `app._decide_trust` right after you answer Yes at a trust question about the folder's trust scope. Otherwise it
 says it is not loaded.
 
-A `.env` never changes where Pax keeps its own files, which browser it launches, or where it sends telemetry, so the
-variables that set them (`IGNORED_VARIABLES` and `TELEMETRY_PREFIXES`) are read from your environment only, and the
-trust decision is read before any `.env` loads.
+A `.env` never changes where Pax keeps its own files, which browser it launches, where it sends telemetry, or the port
+and token of a web UI it serves again after `/update`, so the variables that set them (`IGNORED_VARIABLES` and
+`TELEMETRY_PREFIXES`) are read from your environment only, and the trust decision is read before any `.env` loads.
 
 The names a `.env` sets are recorded in `PAX_DOTENV_VARS` (`DOTENV_VARS_ENV`), so the environment
 `runtime.git_command.without_api_keys` builds for commands can leave them out: the `.env` is Pax's own configuration.
@@ -36,13 +36,20 @@ PATH_VARIABLES = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE', 'H
 BROWSER_AND_TELEMETRY_VARIABLES = ('CHROME_PATH', 'LOGFIRE_BASE_URL')
 """The browser binary the `browser` plugin launches, and the Logfire endpoint the `observability` plugin sends to."""
 
-IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES)
+WEB_HANDOFF_VARIABLES = ('PAX_RELAUNCH_WEB', 'CLAI_RELAUNCH_WEB')
+"""The port and token of the web UI that `/update` hands to the new build, which serves it again (`cli/cli.py`).
+
+The new build reads them after the first build loaded the `.env`, so one set there would choose them (#19182).
+"""
+
+IGNORED_VARIABLES = (*PATH_VARIABLES, *BROWSER_AND_TELEMETRY_VARIABLES, *WEB_HANDOFF_VARIABLES)
 """What a `.env` cannot set: your environment still can."""
 
 _IGNORED_BECAUSE = {
     **dict.fromkeys(PATH_VARIABLES, "a `.env` cannot move Pax's own folders"),
     'CHROME_PATH': 'a `.env` cannot pick the browser Pax launches',
     'LOGFIRE_BASE_URL': 'a `.env` cannot pick where Pax sends telemetry',
+    **dict.fromkeys(WEB_HANDOFF_VARIABLES, 'a `.env` cannot pick the port and token Pax serves the web UI on'),
 }
 """Why each of `IGNORED_VARIABLES` is ignored, for the notice that says so."""
 
