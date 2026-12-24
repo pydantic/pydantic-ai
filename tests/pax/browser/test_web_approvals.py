@@ -1,14 +1,14 @@
 """`/permissions` in the shipped page: the mode chip, and the approval card a held command waits on."""
 
 import asyncio
-import io
 import json
 import re
 import subprocess
 import time
 from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import CoroutineType
 
 import pytest
 from anyio.from_thread import start_blocking_portal
@@ -55,7 +55,7 @@ class Approvals:
     url: str
     session: str
     folder: Path
-    fleet: Fleet
+    fleet: Fleet = field(repr=False)
     """The in-process fleet serving this session, for diagnosing a card that never appeared."""
 
 
@@ -131,23 +131,30 @@ async def send(page: Page, approvals: Approvals, text: str) -> None:
 
 
 def _server_state(approvals: Approvals) -> str:
-    """Live server state for a card that never appeared, collected on the portal loop.
+    """Live server state for a card that missed its deadline, collected on the portal loop.
 
     The snapshot's `running` is only the channel flag `run_started` sets; `turning` is the live
-    state, so both are reported, with the portal loop's task stacks naming the await a turn is on.
+    state, so both are reported. Each portal task's coroutine chain is walked via `cr_await`, one
+    line per coroutine, ending at the awaitable it waits on.
     """
     fleet = approvals.fleet
     runtime = fleet.runtimes['held']
     snapshot = fleet.service.session(approvals.session).snapshot()
     subjects = [q.approval.subject if q.approval else None for q in snapshot.questions]
     kinds = [item.kind for item in snapshot.items[-3:]]
-    stacks = io.StringIO()
-    for task in asyncio.all_tasks():
-        task.print_stack(file=stacks)
+    lines: list[str] = []
+    for task in asyncio.all_tasks() - {asyncio.current_task()}:
+        lines.append(task.get_name())
+        awaited: object = task.get_coro()
+        while isinstance(awaited, CoroutineType) and awaited.cr_frame is not None:
+            code = awaited.cr_code
+            lines.append(f'  {code.co_filename}:{awaited.cr_frame.f_lineno} in {code.co_qualname}')
+            awaited = awaited.cr_await
+        lines.append(f'  waiting on {awaited!r}')
     return (
         f'server questions={subjects}; channel running={snapshot.running}; runtime turning={runtime.turning}; '
         f'session running={runtime.session.running}; queued={len(snapshot.queue)}; last item kinds: {kinds}\n'
-        f'portal task stacks:\n{stacks.getvalue()[:5000]}'
+        + '\n'.join(lines)
     )
 
 
@@ -159,11 +166,10 @@ async def _expect_card(page: Page, approvals: Approvals) -> Locator:
     except AssertionError as error:
         started = time.monotonic()
         note = approvals.fleet.portal.call(_server_state, approvals)
+        took = time.monotonic() - started
+        error.add_note(f'card missed its deadline: {note}\nstate read took {took:.2f}s')
         visible = await card.is_visible()
-        error.add_note(
-            f'card never appeared: {note}\nstate read took {time.monotonic() - started:.2f}s; '
-            f'card visible after the read: {visible}'
-        )
+        error.add_note(f'card visible after the read: {visible}')
         raise
     return card
 
