@@ -660,6 +660,45 @@ class TestPeerNetworkConformance:
         assert _peer_texts(result.all_messages()) == ['s:waiting', 's:now', 's:idle-1', 's:idle-2', 's:idle-3']
         assert await net.list_pending('bob') == []
 
+    async def test_held_when_idle_messages_leave_room_for_asap(self, kind: str, tmp_path: Path) -> None:
+        """Not a VCR test: `FunctionModel` drives the run, and what is pinned is which request reads each message."""
+        net = _make_network(kind, tmp_path)
+        seen: list[list[str]] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent = str(messages)
+            seen.append([text for text in ('idle-1', 'idle-2', 'now') if text in sent])
+            if len(seen) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {}, tool_call_id='tc')])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            FunctionModel(model_fn, stream_function=_stream_fn(model_fn)),
+            name='bob',
+            capabilities=[Peers(net, tools=(), max_received_per_request=2)],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            messages: list[tuple[str, DeliveryPriority]] = [
+                ('idle-1', 'when_idle'),
+                ('idle-2', 'when_idle'),
+                ('now', 'asap'),
+            ]
+            for text, priority in messages:
+                await net.deliver(
+                    sender=PeerSender(id='s', handle='s'),
+                    recipient='bob',
+                    text=text,
+                    idempotency_key=text,
+                    priority=priority,
+                )
+            return 'done'
+
+        await agent.run('go')
+        assert seen == [[], ['now'], ['idle-1', 'idle-2', 'now']]
+        assert await net.list_pending('bob') == []
+
     async def test_retry_model_request_does_not_prematurely_ack(self, kind: str, tmp_path: Path) -> None:
         net = _make_network(kind, tmp_path)
         await net.deliver(
