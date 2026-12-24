@@ -241,7 +241,7 @@ def _rebuild_model_error(model_error: dict[str, Any]) -> BaseException | None:
     return rebuilt
 
 
-def _rebuild_error(error: TaskRunError, *, failed_units: bool = True) -> BaseException | None:
+def _rebuild_error(error: TaskRunError, *, failed_units: bool) -> BaseException | None:
     """The error a task encoded in its failure message, rebuilt with its original type, if it encoded one.
 
     Without `failed_units`, a unit's error that carries what it enqueued and emitted isn't rebuilt: a durable task

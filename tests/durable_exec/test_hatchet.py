@@ -2729,7 +2729,7 @@ def test_failed_unit_side_effects_cross_in_the_task_failure_up_to_a_size(size: i
         assert raised.value is error
         return
     assert type(raised.value).__name__ == '_FailedUnitError'
-    rebuilt = _rebuild_error(TaskRunError(str(raised.value), '_FailedUnitError', 'trace', None))
+    rebuilt = _rebuild_error(TaskRunError(str(raised.value), '_FailedUnitError', 'trace', None), failed_units=True)
     assert isinstance(rebuilt, TaskRunError)
     assert (rebuilt.exc, rebuilt.exc_type, rebuilt.trace) == ('failed', 'RuntimeError', 'trace')
     assert getattr(rebuilt, FAILED_UNIT_SIDE_EFFECTS_KEY) == side_effects
@@ -2778,7 +2778,7 @@ def test_task_failure_that_cannot_be_rebuilt_crosses_as_itself(message: str):
     A unit test: every task encodes its errors in full, with a kind this version rebuilds.
     """
     error = TaskRunError(message, 'NonRetryableError', '', None)
-    assert _rebuild_error(error) is None
+    assert _rebuild_error(error, failed_units=True)
 
 
 @pytest.mark.parametrize(
@@ -2796,7 +2796,9 @@ def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutpu
     mark_streamed_before_failing(error, streamed)
     if output_mode is not None:
         mark_resolved_output_mode(error, output_mode)
-    rebuilt = _rebuild_error(TaskRunError(_model_error_message(error), 'NonRetryableError', '', None))
+    rebuilt = _rebuild_error(
+        TaskRunError(_model_error_message(error), 'NonRetryableError', '', None), failed_units=True
+    )
     assert rebuilt is not None
     assert streamed_before_failing(rebuilt) == streamed
     assert resolved_output_mode(rebuilt) == output_mode
@@ -2812,14 +2814,16 @@ def test_model_error_keeps_its_attempt_timing():
     error = ModelHTTPError(status_code=503, model_name='primary', body='unavailable')
     mark_attempt_timing(error, timing)
     message = _model_error_message(error)
-    rebuilt = _rebuild_error(TaskRunError(message, 'NonRetryableError', '', None))
+    rebuilt = _rebuild_error(TaskRunError(message, 'NonRetryableError', '', None), failed_units=True)
     assert rebuilt is not None
     assert attempt_timing(rebuilt) == timing
 
     prefix, _, encoded = message.partition(':')
     payload = json.loads(encoded)
     del payload['payload']['attempt_timing']
-    older = _rebuild_error(TaskRunError(f'{prefix}:{json.dumps(payload)}', 'NonRetryableError', '', None))
+    older = _rebuild_error(
+        TaskRunError(f'{prefix}:{json.dumps(payload)}', 'NonRetryableError', '', None), failed_units=True
+    )
     assert isinstance(older, ModelHTTPError)
     assert attempt_timing(older) is None
 
