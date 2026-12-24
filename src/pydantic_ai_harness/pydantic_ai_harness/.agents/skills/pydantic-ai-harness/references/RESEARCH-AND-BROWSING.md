@@ -42,6 +42,12 @@ native search, or whose native search can't apply the `include_domains`/`exclude
 `WebSearch`'s native options, and `WebFetch(local=ExaSearch().web_fetch_tool())` for core `WebFetch`. Each of the four has both
 methods; `KeenableSearch().web_search_tool()` is the keyless fallback. `KeenableSearch` has no `native` flag.
 
+Sources from your own tools: the four search capabilities return sources as `ToolReturn.metadata['sources']`,
+a list of `{'url': ..., 'title': ...}` records read from `ToolReturnPart.metadata` (never sent to the model, so
+put source text the model should cite in `return_value`). A user-defined tool can return sources in the same
+shape, and one loop over `ToolReturnPart.metadata['sources']` renders both; `TextPart.citations` stays
+provider-populated.
+
 ## Researcher
 
 A combined capability: default research instructions, `WebSearch(local=True)`, `WebFetch(local=True)`,

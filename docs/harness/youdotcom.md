@@ -154,6 +154,8 @@ for message in result.all_messages():
                     print(source['url'], source['title'])
 ```
 
+Your own tools can return sources in this same shape: [Sources from Your Own Tools](tool-sources.md).
+
 ## Instructions
 
 `YouSearch` adds short research guidance to the system prompt: search wide
