@@ -582,6 +582,7 @@ Only that deeper value becomes text, so a file the tool returned next to it, suc
 downloads, is still sent as a file and its URL isn't.
 """
 
+
 def _escaped(value: Any, depth: int = 0) -> Any:
     """*value* with the `<` of each tag the record is written in escaped, or *value* itself when it spells none.
 
