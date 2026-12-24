@@ -535,7 +535,10 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
     The record's `<summary>` and `<quote>` elements are parsed from the model's reply, so a tool that returned text
     spelling them could get the model to copy a forged quote into it. That's any function tool return or retry feedback,
     whatever its content (text, a value sent as JSON, which leaves `<` as it is, or a text file the model reads as
-    text), and a capability part at `'none'` authority, such as a background tool's result or a sub-agent's report.
+    text), a user prompt in a request of tool returns, which is how core stores the `ToolReturn.content` of a tool no
+    capability contributes, and a capability part at `'none'` authority, such as a background tool's result or a
+    sub-agent's report. A prompt the user typed into such a request is escaped too, as the two can't be told apart;
+    that costs the user nothing, since a forged quote of the user can't speak with more than the user's authority.
     Only a message holding such text changes: the rest keeps the conversation's bytes, so the record request still
     reads the prompt cache up to it.
 
@@ -544,8 +547,6 @@ def _without_record_lookalikes(messages: list[ModelMessage]) -> list[ModelMessag
     `StatePart`, which the application sets, since only the kind's own code knows how to rewrite what it renders.
     A native tool's result, such as a fetched page, isn't escaped yet: it's in a model response, and some adapters
     send it back tied to provider ids or encrypted fields, so rewriting it needs checking per adapter (#20050).
-    Nor is the `ToolReturn.content` of a tool no capability contributes: core stores it as a plain user prompt, which
-    can't be told apart from text the user typed (#20053).
     Not `neutralize_tags` on these tags registered with `register_tag`: registration is process-wide, so every
     frame `wrap` renders would escape them and every capability part spelling them, such as HTML with a `<summary>`,
     would get a lookalike note, changing the conversation's own requests too.
@@ -558,18 +559,22 @@ def _without_message_lookalikes(message: ModelMessage) -> ModelMessage:
     """*message* with its parts' record tags escaped, or *message* itself when none spells one."""
     if not isinstance(message, ModelRequest):
         return message
-    parts = [_without_part_lookalikes(part) for part in message.parts]
+    tool_returns = any(isinstance(part, ToolReturnPart) for part in message.parts)
+    parts = [_without_part_lookalikes(part, tool_returns) for part in message.parts]
     return message if all(new is old for new, old in zip(parts, message.parts)) else replace(message, parts=parts)
 
 
-def _without_part_lookalikes(part: ModelRequestPart) -> ModelRequestPart:
-    """*part* with its record tags escaped when it carries text from outside the conversation, else *part* itself."""
+def _without_part_lookalikes(part: ModelRequestPart, tool_returns: bool) -> ModelRequestPart:
+    """*part* with its record tags escaped when it carries text from outside the conversation, else *part* itself.
+
+    *tool_returns* says whether *part*'s request holds tool returns, so a user prompt in it is a tool's content.
+    """
     if isinstance(part, CapabilityPart):
         content: object = getattr(part, 'content', None)
         # Only where `content` is what the model reads, as it is unless a kind renders something else.
         if effective_authority(part) != 'none' or part.model_content() is not content:
             return part
-    elif isinstance(part, ToolReturnPart | RetryFeedbackPart):
+    elif isinstance(part, ToolReturnPart | RetryFeedbackPart) or (tool_returns and isinstance(part, UserPromptPart)):
         content = part.content
     else:
         return part
