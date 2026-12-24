@@ -1420,8 +1420,8 @@ loads from code on the next prompt: its instructions are appended to the convers
 conversation's plugin modes in the same settings database. Each request also saves, in its
 message's metadata, which plugins its instructions were built with. A plugin enabled elsewhere while
 this conversation was closed isn't among them, so resuming appends it too, as does a fork whose
-history ends before the load. A history that saved none, from Pax 1.0.0 or earlier or compacted down
-to a summary, takes every plugin loaded at its next request into the instructions, which can change
+history ends before the load. A history that saved none, from a Pax that did not record them or compacted
+down to a summary, takes every plugin loaded at its next request into the instructions, which can change
 the cached prefix once. Reloading it appends what changed; disabling it appends a withdrawal
 note, which doesn't remove the earlier text from the history. Only a capability that contributes
 instructions alone joins the group; one returned as a function, deferred itself, with tools,

@@ -27,8 +27,8 @@ class PromptPlugins(AbstractCapability[AgentDepsT]):
         return request_context
 
 
-def prompt_plugins(messages: Sequence[ModelMessage]) -> list[str] | None:
-    """The plugins the latest request was sent with; `None` when none was saved, as before Pax 1.0.1."""
+def saved_prompt_plugins(messages: Sequence[ModelMessage]) -> list[str] | None:
+    """The plugins the latest request was sent with; `None` when no request saved them."""
     return next(
         (
             message.metadata[PROMPT_PLUGINS]

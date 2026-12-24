@@ -384,7 +384,7 @@ async def test_a_fork_keeps_the_prefix_of_its_source(tmp_path: Path, truncated: 
     await session.loader.close('exit')
 
 
-@pytest.mark.moves_cache_prefix(reason='Pax 1.0.0 saved no prompt plugins, so the plugin counts as one of them.')
+@pytest.mark.moves_cache_prefix(reason='The history saved no prompt plugins, so the plugin counts as one of them.')
 async def test_a_history_without_saved_prompt_plugins_takes_those_of_its_next_request(tmp_path: Path) -> None:
     model, [first] = live(tmp_path)
     await first.loader.load_all()

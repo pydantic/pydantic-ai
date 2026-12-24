@@ -128,7 +128,7 @@ from pydantic_ai_pax.plugins.process_plugins import (
 )
 from pydantic_ai_pax.plugins.sign_in import SignInMethod
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError, PluginGuard
-from pydantic_ai_pax.runtime.prompt_plugins import PromptPlugins, prompt_plugins
+from pydantic_ai_pax.runtime.prompt_plugins import PromptPlugins, saved_prompt_plugins
 from pydantic_ai_pax.runtime.server_failures import ServerFailures
 from pydantic_ai_pax.runtime.session import agent_capabilities
 from pydantic_ai_pax.ui import telemetry
@@ -690,7 +690,7 @@ class SessionPlugins(Generic[DepsT]):
         """Whether the history records `name`'s load, or requests sent without it; one that says neither counts it in."""
         if group_id(name) in self._recorded_loads():
             return True
-        sent = prompt_plugins(self._conversation.messages) if self._conversation is not None else None
+        sent = saved_prompt_plugins(self._conversation.messages) if self._conversation is not None else None
         return sent is not None and name not in sent
 
     def _recorded_loads(self) -> Generator[str]:
