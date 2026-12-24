@@ -181,8 +181,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     misses.
 
     Also accepts a sync/async `(ctx: RunContext) -> list[str]` resolved lazily once
-    per run (bounded by `navigation_timeout_ms`; `[]` denies all, invalid returns
-    raise `UserError`).
+    per run (an async function is bounded by `navigation_timeout_ms`; `[]` denies
+    all, invalid returns raise `UserError`).
 
     For anything this does not express -- a denylist, apex-only matching, locking
     down every request type, a rule of your own -- pass an `EgressPolicy` as
@@ -198,8 +198,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     `from_spec`, since a policy can carry arbitrary code.
 
     Also accepts a sync/async `(ctx: RunContext) -> EgressPolicy` resolved lazily
-    once per run (bounded by `navigation_timeout_ms`; invalid returns raise
-    `UserError`).
+    once per run (an async function is bounded by `navigation_timeout_ms`; invalid
+    returns raise `UserError`).
     """
 
     block_private_addresses: bool = True
@@ -265,8 +265,8 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     and out of logs, and discard it when the session expires.
 
     Also accepts a sync/async `(ctx: RunContext) -> StorageState | None` resolved
-    lazily once per run (bounded by `navigation_timeout_ms`; `None` skips saved
-    state, any other non-`dict` raises `UserError`).
+    lazily once per run (an async function is bounded by `navigation_timeout_ms`;
+    `None` skips saved state, any other non-`dict` raises `UserError`).
 
     An object rather than a path so the capability never assumes a filesystem it
     can read: agents often run where the local disk is neither durable nor

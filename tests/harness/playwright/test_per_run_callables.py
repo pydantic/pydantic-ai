@@ -591,18 +591,27 @@ class TestMultiTenantCallables:
         )
 
     def test_get_instructions_is_cache_stable_for_dynamic_egress(self) -> None:
-        def noop(ctx: RunContext[str]) -> None:
-            return None  # pragma: no cover
+        def domains(ctx: RunContext[str]) -> list[str]:
+            raise AssertionError  # pragma: no cover
+
+        def state(ctx: RunContext[str]) -> StorageState | None:
+            raise AssertionError  # pragma: no cover
+
+        def cdp(ctx: RunContext[str]) -> str:
+            raise AssertionError  # pragma: no cover
+
+        def pol(ctx: RunContext[str]) -> EgressPolicy:
+            raise AssertionError  # pragma: no cover
 
         ctx_a = RunContext(deps='a', model=TestModel(), usage=RunUsage())
         ctx_b = RunContext(deps='b', model=TestModel(), usage=RunUsage())
         for cap in (
-            PlaywrightBrowser[str](allowed_domains=noop, storage_state=noop, cdp_url=noop),  # pyright: ignore[reportArgumentType]
-            PlaywrightBrowser[str](policy=noop),  # pyright: ignore[reportArgumentType]
+            PlaywrightBrowser[str](allowed_domains=domains, storage_state=state, cdp_url=cdp),
+            PlaywrightBrowser[str](policy=pol),
         ):
             t_a, t_b = cap.get_instructions()(ctx_a), cap.get_instructions()(ctx_b)
             assert t_a is not None and t_a == t_b and 'application-defined network policy' in t_a
-        static_text = PlaywrightBrowser[str](allowed_domains=['example.com'], storage_state=noop).get_instructions()(
+        static_text = PlaywrightBrowser[str](allowed_domains=['example.com'], storage_state=state).get_instructions()(
             ctx_a
         )
         assert static_text is not None and 'Allowed domains: example.com' in static_text
