@@ -1414,6 +1414,7 @@ jobs:
       # Everything under `tests/durable_exec` and every test marked `temporal` runs in
       # `test-durable-exec` instead: those tests pin xdist groups around real local servers, so
       # the chains they form would otherwise be this job's critical-path floor.
+      # The background `free`/`df` log below shows how close a shard gets to the runner's limits.
       - name: run tests
         shell: bash
         run: |
@@ -1424,6 +1425,9 @@ jobs:
             unset COVERAGE_PROCESS_START
             runner=(pytest)
           fi
+          (while sleep 30; do echo; echo "::group::resources $(date -u +%T)"; free -m; df -h / "$RUNNER_TEMP"; echo "::endgroup::"; done) &
+          logger=$!
+          trap 'kill "$logger" 2>/dev/null || true' EXIT
           # On 3.11 and 3.14, `tests/test_examples.py` runs in parallel in `test-examples` instead.
           # On 3.12 and 3.15 (non-coverage, non-budget legs), 3.11/3.13/3.14 already cover doc
           # examples, so only 3.13 runs `tests/test_examples.py` here (under the 8s test/collect budgets).
