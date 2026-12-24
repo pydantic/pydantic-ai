@@ -4692,7 +4692,7 @@ def test_a_model_feature_unsupported_error_crosses_as_itself_and_is_never_retrie
 
     Every retry policy lists `UserError` as non-retryable, so an activity raising it isn't retried even when
     `non_retryable_model_errors` lists none. The workflow-level fallback past such a model is tested in
-    `test_durability.py`; this pins the failure the activity raises.
+    `test_durability_models.py`; this pins the failure the activity raises.
     """
     error = ModelFeatureUnsupportedError('gpt-test', 'native_output', 'Native structured output is not supported.')
     with pytest.raises(ApplicationError) as raised:
