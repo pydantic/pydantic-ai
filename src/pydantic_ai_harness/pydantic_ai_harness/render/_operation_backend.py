@@ -218,8 +218,8 @@ def _with_recorded_events(side_effects: Any, recorder: EffectRecorder) -> Any:
 def _restore_failed_unit(error: TaskRunError) -> None:
     """Restore the operation's own message in Render's `error`, with what the operation enqueued and emitted on it.
 
-    `RenderWorkflows` delivers what's on it. Parsing never raises: an encoding cut short or otherwise invalid restores the text after the marker as the message,
-    without them.
+    `RenderWorkflows` delivers what's on it. Parsing never raises: an encoding cut short or otherwise invalid restores
+    the text after the marker as the message, without them.
     """
     prefix = f'{_SUBTASK_FAILED}{_FAILED_UNIT_MARKER}'
     message = str(error)
