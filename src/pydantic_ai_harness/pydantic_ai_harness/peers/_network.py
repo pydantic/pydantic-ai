@@ -8,22 +8,16 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 import anyio
-from typing_extensions import deprecated
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
-from pydantic_ai_harness.peers._inbox import (
-    LocalPeerInbox,  # pyright: ignore[reportDeprecated]
-    _LocalPeerInbox,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai_harness.peers._inbox import InMemoryInbox
 from pydantic_ai_harness.peers._types import (
     MAX_MESSAGE_BYTES,
     MAX_PENDING,
     DeliveryStatus,
-    PeerConnection,  # pyright: ignore[reportDeprecated]
     PeerDelivery,
     PeerEndpoint,
     PeerInfo,
@@ -50,7 +44,7 @@ def _message_id(sender_id: str, key: str) -> str:
 @dataclass
 class _Mailbox:
     info: PeerInfo
-    inbox: _LocalPeerInbox
+    inbox: InMemoryInbox
     registered: bool = True
     lock: anyio.Lock = field(default_factory=anyio.Lock)
     owner_run_id: str | None = None
@@ -91,19 +85,6 @@ class _InMemoryEndpoint:
 
     async def release(self, run_id: str, *, claim_token: str | None = None) -> None:
         await self.network._release(self.address, run_id, claim_token=claim_token)  # pyright: ignore[reportPrivateUsage]
-
-
-@dataclass(kw_only=True)
-class _LegacyJoinedConnection:
-    """Deprecated `PeerConnection` view returned by `InMemoryPeerNetwork.join()`."""
-
-    _endpoint: PeerEndpoint
-
-    async def peers(self) -> Sequence[PeerInfo]:
-        return await self._endpoint.list_peers()
-
-    async def send(self, recipient: str, text: str, *, key: str, reply_to: str | None = None) -> PeerDelivery:
-        return await self._endpoint.send(recipient, text, idempotency_key=key, reply_to=reply_to)
 
 
 class InMemoryPeerNetwork:
@@ -171,8 +152,8 @@ class InMemoryPeerNetwork:
         if not member.registered and member.owner_run_id is None and not pending:
             del self._members[address]
 
-    def _new_inbox(self, *, accepting: bool = True) -> _LocalPeerInbox:
-        return _LocalPeerInbox(
+    def _new_inbox(self, *, accepting: bool = True) -> InMemoryInbox:
+        return InMemoryInbox(
             max_pending=self._max_pending,
             max_message_bytes=self._max_message_bytes,
             accepting=accepting,
@@ -190,7 +171,6 @@ class InMemoryPeerNetwork:
         waiting_for: str = '',
         status_since: datetime | None = None,
         accepting: bool = True,
-        inbox: _LocalPeerInbox | None = None,
     ) -> PeerEndpoint:
         resolved_handle = address if handle is None else handle
         existing = self._members.get(address)
@@ -212,13 +192,9 @@ class InMemoryPeerNetwork:
         if existing is not None:
             existing.info = info
             existing.registered = True
-            if inbox is not None:
-                existing.inbox = inbox
-            else:
-                existing.inbox.accepting = accepting
+            existing.inbox.accepting = accepting
         else:
-            box_inbox = inbox if inbox is not None else self._new_inbox(accepting=accepting)
-            self._members[address] = _Mailbox(info=info, inbox=box_inbox, registered=True)
+            self._members[address] = _Mailbox(info=info, inbox=self._new_inbox(accepting=accepting), registered=True)
         self._by_handle[resolved_handle] = address
         return _InMemoryEndpoint(network=self, address=address)
 
@@ -314,39 +290,6 @@ class InMemoryPeerNetwork:
             member.batches.clear()
             await self._prune_mailbox_if_idle(address, member)
 
-    @deprecated(
-        '`InMemoryPeerNetwork.join()` is deprecated; pass `Peers(network, address=...)` directly '
-        '(or call `await network.register(address)` / `network.endpoint(address)`). '
-        'It will be removed in a future major release.',
-        category=HarnessDeprecationWarning,
-    )
-    def join(
-        self,
-        *,
-        handle: str,
-        inbox: LocalPeerInbox | None = None,  # pyright: ignore[reportDeprecated]
-        workspace: str = '',
-        title: str = '',
-    ) -> PeerConnection:  # pyright: ignore[reportDeprecated]
-        """Deprecated: use `Peers(network, address=...)` or `network.register()` / `network.endpoint()` instead."""
-        return _LegacyJoinedConnection(
-            _endpoint=self._join_internal(handle=handle, inbox=inbox, workspace=workspace, title=title)
-        )
-
-    def _join_internal(
-        self, *, handle: str, inbox: _LocalPeerInbox | None = None, workspace: str = '', title: str = ''
-    ) -> PeerEndpoint:
-        accepting = inbox is not None
-        box_inbox = inbox if inbox is not None else self._new_inbox(accepting=accepting)
-        return self._register_sync(
-            uuid4().hex,
-            handle=handle,
-            inbox=box_inbox,
-            workspace=workspace,
-            title=title,
-            accepting=accepting,
-        )
-
     async def list_pending(self, address: str) -> list[PeerMessage]:
         """Undelivered messages waiting for `address`, oldest first."""
         member = self._members.get(address)
@@ -408,8 +351,6 @@ class InMemoryPeerNetwork:
                 await self._prune_mailbox_if_idle(recipient, member)
                 return delivery
             status: DeliveryStatus = 'delivered' if member.owner_run_id is not None else 'queued'
-            if delivery.status == 'delivered' and member.owner_run_id is None:
-                return delivery
             return replace(delivery, status=status)
 
     async def _list_peers_for(self, address: str) -> list[PeerInfo]:
@@ -419,10 +360,9 @@ class InMemoryPeerNetwork:
                 continue
             if self._allow_discover is not None and not self._allow_discover(address, peer_addr):
                 continue
-            running = member.owner_run_id is not None or member.inbox.running
             if member.info.status == 'waiting':
                 effective_status: PeerStatus = 'waiting'
-            elif member.info.status == 'running' or running:
+            elif member.info.status == 'running' or member.owner_run_id is not None:
                 effective_status = 'running'
             else:
                 effective_status = 'idle'

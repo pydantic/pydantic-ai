@@ -13,6 +13,7 @@ from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -25,11 +26,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness import CodeMode
-from pydantic_ai_harness.compaction import ClearToolResults, pin
+from pydantic_ai_harness.compaction import ClearToolResults, DeduplicateFileReads, pin
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.compaction._compact import compacted
 
 CLEARED = '[tool result cleared]'
+SUPERSEDED = '[superseded file read]'
 _BLOBS_CODE = 'total = 0\nfor i in range(2):\n    total += len(await read_blob(i=i))\nprint(total)'
 
 
@@ -518,6 +520,117 @@ class TestClearToolResultsTargeting:
         ]['properties']
         assert params['placeholder'] == snapshot({'title': 'Placeholder', 'type': 'string'})
         assert {'tools', 'keep_turns', 'keep_pairs', 'exclude_tools'} <= set(params)
+
+
+def _file_key(call: ToolCallPart) -> str | None:
+    return call.args_as_dict().get('path') if call.tool_name == 'read_file' else None
+
+
+def _read(tool_call_id: str, path: str) -> list[ModelMessage]:
+    return [_call('read_file', tool_call_id, f'{{"path": "{path}"}}'), _return('read_file', tool_call_id, path)]
+
+
+async def test_leaves_results_deduplicate_file_reads_cleared_and_the_other_way_round():
+    """Neither strategy clears a result the other cleared again, so a pass with nothing new to clear declines."""
+    clear = ClearToolResults[None](keep_pairs=2)
+    dedupe = DeduplicateFileReads[None](file_key=_file_key)
+    messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'b.py'), *_read('r3', 'a.py')]
+
+    cleared = await compacted(clear, messages)
+    assert _contents(cleared) == {'r1': CLEARED, 'r2': 'b.py', 'r3': 'a.py'}
+    # `r1` is superseded by `r3`, but `ClearToolResults` already cleared it.
+    assert await compacted(dedupe, cleared) is cleared
+
+    deduped = await compacted(dedupe, [*cleared, *_read('r4', 'b.py')])
+    assert _contents(deduped) == {'r1': CLEARED, 'r2': SUPERSEDED, 'r3': 'a.py', 'r4': 'b.py'}
+    # `r1` and `r2` fall outside the two kept pairs, and both are already cleared.
+    assert await compacted(clear, deduped) is deduped
+
+
+async def test_deduplicate_file_reads_leaves_a_result_cleared_with_a_placeholder_function():
+    messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'a.py')]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1, placeholder=_call_id_placeholder), messages)
+    assert _contents(cleared) == {'r1': '[r1]', 'r2': 'a.py'}
+    # `r1` is superseded by `r2`, but `ClearToolResults` already cleared it with its function.
+    assert await compacted(DeduplicateFileReads[None](file_key=_file_key), cleared) is cleared
+
+
+async def test_clear_tool_inputs_blanks_the_call_of_a_result_deduplicate_file_reads_cleared():
+    """The result keeps its placeholder and isn't counted again, but its call's arguments are still blanked."""
+    messages: list[ModelMessage] = [_user('go'), *_read('r1', 'a.py'), *_read('r2', 'a.py')]
+    deduped = await compacted(DeduplicateFileReads[None](file_key=_file_key), messages)
+    assert _contents(deduped) == {'r1': SUPERSEDED, 'r2': 'a.py'}
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1, clear_tool_inputs=True), deduped)
+
+    assert _contents(cleared) == {'r1': SUPERSEDED, 'r2': 'a.py'}
+    calls = {
+        part.tool_call_id: part.args
+        for message in cleared
+        if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart)
+    }
+    assert calls == {'r1': '{}', 'r2': '{"path": "a.py"}'}
+    [note] = [
+        part.content
+        for message in cleared
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, CompactionPart)
+    ]
+    assert note == '1 earlier tool result was cleared to save context. Call the tool again if you need its result.'
+
+
+async def test_clear_tool_inputs_alone_adds_no_note():
+    """A pass that would only blank call arguments, with no note to keep, declines rather than note zero results."""
+    marked = {
+        'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+        'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+    }
+    messages: list[ModelMessage] = [
+        _user('go'),
+        _call('read_file', 'r1', '{"path": "a.py"}'),
+        _return('read_file', 'r1', SUPERSEDED, metadata=marked),
+        *_read('r2', 'a.py'),
+    ]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1, clear_tool_inputs=True), messages)
+
+    assert cleared is messages
+    assert not any(isinstance(part, CompactionPart) for message in cleared for part in message.parts)
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        pytest.param('[tool result pruned] grep matched build fingerprints only', id='pruned'),
+        pytest.param(
+            'id=doc-1 title=First result\n'
+            '[2500 characters of this tool result were removed by compaction. Call the tool again if you need them.]',
+            id='truncated',
+        ),
+    ],
+)
+async def test_clears_a_pruned_summary_or_a_truncated_head(content: str):
+    """`PruneToolResults` and `RelevanceCompaction` mark what they leave as cleared, but it's still cleared later."""
+    marked = {'pydantic-ai-harness.compaction.cleared-tool-result.v1': True}
+    messages: list[ModelMessage] = [
+        _user('go'),
+        _call('grep', 'g1'),
+        _return('grep', 'g1', content, metadata=marked),
+        _call('grep', 'g2'),
+        _return('grep', 'g2', 'g2 result'),
+    ]
+
+    cleared = await compacted(ClearToolResults[None](keep_pairs=1), messages)
+
+    assert _contents(cleared) == {'g1': CLEARED, 'g2': 'g2 result'}
+    assert _returns(cleared)['g1'].metadata == {
+        'pydantic-ai-harness.compaction.cleared-tool-result.v1': True,
+        'pydantic-ai-harness.compaction.cleared-by-placeholder.v1': True,
+    }
 
 
 @pytest.mark.parametrize('placeholder', [CLEARED, _call_id_placeholder])

@@ -80,6 +80,9 @@ from ...output import StructuredOutputMode
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.anthropic import (
     _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_TOOLS,  # pyright: ignore[reportPrivateUsage]
+    _STANDARD_MAX_STRICT_UNION_PARAMETERS,  # pyright: ignore[reportPrivateUsage]
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
     AnthropicCodeExecutionToolVersion,
@@ -150,6 +153,7 @@ try:
         AsyncAnthropicBedrock,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicBedrockMantle,  # pyright: ignore[reportPrivateImportUsage]
         AsyncAnthropicFoundry,
+        AsyncAnthropicGoogleCloud,
         AsyncAnthropicVertex,  # pyright: ignore[reportPrivateImportUsage]
         AsyncStream,
         Omit,
@@ -334,6 +338,7 @@ try:
     from ._response import (
         FINISH_REASON_MAP,
         compaction_provider_details,
+        discard_schema_enforcement_failed_parts,
         last_pass_input_tokens,
         map_usage,
         mark_continuation_context_input_tokens,
@@ -509,6 +514,27 @@ _COUNT_TOKENS_SERVER_TOOLS_UNVERIFIED_CLIENTS = (
 # Anthropic's explicit strict-schema limits were verified live on the Messages API and on both Bedrock clients. Vertex
 # and Foundry weren't reachable with our credentials, so they keep sending such requests for the API to judge.
 _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (AsyncAnthropicFoundry, AsyncAnthropicVertex)
+# Claude 5.6's raised strict-schema limits were verified live only on the plain `AsyncAnthropic` client (the
+# Claude API, the Pydantic AI Gateway's proxied plain client included). The Google Cloud, Bedrock, Bedrock
+# Mantle, and Claude Platform on AWS (`AsyncAnthropicAWS`, an `AsyncAnthropic` subclass) clients keep the
+# standard limits until theirs are verified.
+_RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS = (
+    AsyncAnthropicAWS,
+    AsyncAnthropicBedrock,
+    AsyncAnthropicBedrockMantle,
+    AsyncAnthropicGoogleCloud,
+)
+# Fast mode is documented for these models on Claude Models on Google Cloud but not on the Claude API, where
+# the API rejects `speed: 'fast'`; the Google Cloud client opts them back in.
+# https://platform.claude.com/docs/en/build-with-claude/fast-mode
+_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS = ('claude-opus-5-6',)
+
+
+def _google_cloud_supports_fast_speed(model_name: str) -> bool:
+    """Whether fast mode is documented for `model_name` on Claude Models on Google Cloud."""
+    return model_name.startswith(_GOOGLE_CLOUD_ONLY_FAST_SPEED_MODELS)
+
+
 # Citations route the `20260209` and `20260318` web tools to direct calls on the direct API, where uncited sandbox
 # results were reproduced and the direct calls recorded. Foundry and Claude Platform on AWS (`AsyncAnthropicAWS`, an
 # `AsyncAnthropic` subclass) also send those versions but aren't verified to accept `allowed_callers` with citations,
@@ -554,7 +580,9 @@ _ANTHROPIC_COMPACT_EDIT_TYPE = 'compact_20260112'
 
 LatestAnthropicModelNames = Literal[
     'claude-fable-5-2',
+    'claude-opus-5-6',
     'claude-opus-5-5',
+    'claude-sonnet-5-6',
     'claude-sonnet-5-5',
     'claude-haiku-5-5',
     'claude-opus-4-8',
@@ -932,6 +960,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     _supported_media_types = {'document': frozenset({'application/pdf', 'text/plain'})}
+    # The Messages API takes `tool_use` and `tool_result` blocks on a request without `tools`, so a history's tool
+    # calls, including another provider's native tool calls sent as function tool calls, need no stubs, unlike on
+    # Converse.
+    # Recorded in `test_claude_toolset_calls_go_back_to_a_request_without_the_computer_tool` (harness computer use) and
+    # `test_gemini_web_search_continued_on_claude_without_tools` (`tests/models/test_native_tool_history_live.py`).
 
     _model_name: AnthropicModelName = field(repr=False)
     _provider: Provider[AsyncAnthropicClient] = field(repr=False)
@@ -1151,6 +1184,8 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
 
         Anthropic's strict-schema limits are only checked on the clients they were verified on, and a user whose
         Vertex or Foundry deployment is known to enforce them can opt in with `anthropic_enforces_strict_schema_limits`.
+        Claude 5.6's raised limits are likewise only kept on the plain `AsyncAnthropic` client they were verified
+        on; the Google Cloud, Bedrock, Bedrock Mantle, and Claude Platform on AWS clients keep the standard limits.
 
         `ComputerTool` is left out of `supported_native_tools` on the Vertex AI, Foundry and Claude Platform on AWS
         clients, where it is unverified. A user who has checked it there can add it to `supported_native_tools`.
@@ -1179,6 +1214,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         other client class, the `AsyncAnthropic` subclasses included, keeps `AnthropicJsonSchemaTransformer`, and so
         does a provider whose profile sets another transformer. `profile` drops it again when the resolved
         `supports_json_schema_output` is off.
+
+        `anthropic_supports_fast_speed` is off for Claude Opus 5.6 in the shared profile, because the Claude
+        API rejects `speed: 'fast'` on it (400, verified live, with and without the `fast-mode-2026-02-01`
+        beta), where Opus 5.5 accepts it; the Pydantic AI Gateway relays the same rejection (verified live).
+        Anthropic documents fast mode for Opus 5.6 on Claude Models on Google Cloud first, so the Google
+        Cloud client opts the models listed there back in; every other client keeps the profile's value.
         """
         client = self._provider.client
         if 'deprecation' in profile and isinstance(client, _OWN_DEPRECATION_SCHEDULE_CLIENTS):
@@ -1190,6 +1231,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 and not is_gateway_provider(self._provider)
             ),
         )
+        profile = self._with_google_cloud_fast_speed(profile)
         if 'anthropic_count_tokens_accepts_server_tools' not in profile:
             profile = merge_profile(
                 profile,
@@ -1217,8 +1259,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     anthropic_supports_message_threads=not isinstance(client, _MESSAGE_THREADS_UNSUPPORTED_CLIENTS)
                 ),
             )
-        if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
-            profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        profile = self._strict_schema_limits_profile_defaults(profile, client)
         if isinstance(client, _COMPUTER_UNSUPPORTED_CLIENTS):
             profile = merge_profile(
                 profile,
@@ -1267,6 +1308,39 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 # https://github.com/pydantic/pydantic-ai/issues/14062
                 AnthropicModelProfile(restricts_tool_call_id_characters=type(client) is AsyncAnthropic),
             )
+        return profile
+
+    def _strict_schema_limits_profile_defaults(
+        self, profile: ModelProfile, client: AsyncAnthropicClient
+    ) -> ModelProfile:
+        """Turn the strict-schema limit checks off on the clients they were not verified on.
+
+        Vertex and Foundry keep the standard limits unchecked; the Google Cloud, Bedrock, Bedrock Mantle, and
+        Claude Platform on AWS clients keep the standard limits checked, because Claude 5.6's raised limits
+        were verified live only on the plain `AsyncAnthropic` client.
+        """
+        if isinstance(client, _STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
+            profile = merge_profile(profile, AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False))
+        if isinstance(client, _RAISED_STRICT_SCHEMA_LIMITS_UNVERIFIED_CLIENTS):
+            profile = merge_profile(
+                profile,
+                AnthropicModelProfile(
+                    anthropic_max_strict_tools=_STANDARD_MAX_STRICT_TOOLS,
+                    anthropic_max_strict_optional_parameters=_STANDARD_MAX_STRICT_OPTIONAL_PARAMETERS,
+                    anthropic_max_strict_union_parameters=_STANDARD_MAX_STRICT_UNION_PARAMETERS,
+                ),
+            )
+        return profile
+
+    def _with_google_cloud_fast_speed(self, profile: ModelProfile) -> ModelProfile:
+        """Opt fast mode back in for the models Anthropic documents it for on Claude Models on Google Cloud.
+
+        The shared profile excludes Claude Opus 5.6 because the Claude API rejects `speed: 'fast'` on it;
+        Anthropic documents fast mode for it on Claude Models on Google Cloud first, so the Google Cloud
+        client enables it for the listed models. Every other client keeps the profile's value.
+        """
+        if isinstance(self.client, AsyncAnthropicGoogleCloud) and _google_cloud_supports_fast_speed(self._model_name):
+            return merge_profile(profile, AnthropicModelProfile(anthropic_supports_fast_speed=True))
         return profile
 
     def _classifies_schema_too_complex(self) -> bool:
@@ -2846,7 +2920,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         raw_finish_reason = response.stop_reason
         finish_reason = FINISH_REASON_MAP.get(raw_finish_reason) if raw_finish_reason else None
         model_response = ModelResponse(
-            parts=items,
+            parts=discard_schema_enforcement_failed_parts(items, raw_finish_reason),
             usage=map_usage(response, self._provider.name, self._provider.base_url, self._model_name),
             model_name=response.model,
             provider_response_id=response.id,
@@ -3930,7 +4004,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 assistant_content_params.append(thinking_param)
 
     def _replays_native_tool_part(
-        self, message: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
     ) -> bool:
         """Whether a server-side tool call or result in history is sent back.
 
@@ -3939,10 +4013,12 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         state kept by the account that ran them, such as a container, so they only go back to the same provider.
         They're judged by `provider_name` alone, not by `accepts_server_state`, until a live check against two
         endpoints shows whether an endpoint rejects blocks from another: the one exception to judging server-side
-        state by endpoint. The container itself is judged by endpoint in `_get_container`.
+        state by endpoint. The container itself is judged by endpoint in `_get_container`. A part that isn't
+        this model's own (`Model._owns_native_tool_part`) and isn't sent back goes as a function tool call
+        (`Model._native_tool_parts_as_tool_calls`).
         """
         if part.tool_name in _STATELESS_NATIVE_TOOL_KINDS:
-            return self.accepts_stateless_artifacts(message, part)
+            return self.accepts_stateless_artifacts(response, part)
         return part.provider_name == self.system
 
     def _map_native_tool_call_part(

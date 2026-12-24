@@ -9,7 +9,6 @@ from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, Comp
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import target_window
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
@@ -29,6 +28,7 @@ from pydantic_ai_harness.compaction._shared import (
     rebuild_with_cleared,
     user_turn_starts,
 )
+from pydantic_ai_harness.compaction._summary import MigratesLegacySummaries
 
 _FRACTION_CEILING = 0.9
 """Share of the serving model's context window past which `min_clear_fraction` no longer applies.
@@ -41,18 +41,8 @@ can. It's above `CompactionThreshold`'s default `0.85`, so past that threshold a
 
 
 @reject_trigger_fields(*TRIGGER_FIELDS)
-@positional_args_deprecated(
-    'max_messages',
-    'max_tokens',
-    'keep_pairs',
-    'placeholder',
-    'exclude_tools',
-    'clear_tool_inputs',
-    'min_clear_tokens',
-    'tokenizer',
-)
 @dataclass
-class ClearToolResults(AbstractCapability[AgentDepsT]):
+class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[AgentDepsT]):
     """Zero-cost in-place clearing of old tool results.
 
     Replaces the content of the oldest tool *results* with a short placeholder while
@@ -213,7 +203,12 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         clear_return_positions, clear_input_positions = self._positions(clearable, start)
         cleared = [*rebuild_with_cleared(older, clear_return_positions, clear_input_positions, self.placeholder), *kept]
         count = cleared_count(messages, cleared)
-        if not count or self._reclaims_too_little(request, cleared, start):
+        # A call whose result another strategy already cleared still has its arguments blanked. The note only counts
+        # results, so a pass that only blanks arguments keeps the latest note as it is, and declines without one.
+        inputs_cleared = latest is not None and any(
+            before is not after for before, after in zip(older, cleared) if isinstance(before, ModelResponse)
+        )
+        if not (count or inputs_cleared) or self._reclaims_too_little(request, cleared, start):
             return None
         compacted, part = with_cleared_note(cleared, count)
         return handler_result(self.strategy_id, request, compacted, part)

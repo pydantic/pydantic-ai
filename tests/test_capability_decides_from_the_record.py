@@ -91,7 +91,7 @@ DECISION_SITES: dict[Site, str] = {
         '`effective_authority` then applies, and never raises what the file may do'
     ),
     (HARNESS + 'repo_context/_capability.py', 'RepoContext.for_run', AUTHORITY_READ): _BUILDS_A_WORKSPACE,
-    (HARNESS + 'repo_context/_capability.py', 'RepoContext.before_run', AUTHORITY_READ): (
+    (HARNESS + 'repo_context/_capability.py', 'RepoContext._load_run_context', AUTHORITY_READ): (
         "UNVERIFIED: loads an instruction file into the operator's instructions only when its path is at "
         "`'operator'` in the workspace when it is read; the level comes from `authority_of`, as a `WorkspaceSource` "
         "would record it, not from the file's text (#18167 moves this onto one workspace primitive)"
@@ -119,12 +119,12 @@ DECISION_SITES: dict[Site, str] = {
         "instead of in the application's voice: a filter that can only lower the file, never a decision that "
         'grants anything'
     ),
-    (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._notice', AUTHORITY_READ): (
-        "records the least trusted of the changed files' `WorkspaceSource`s as the notice's source: it chooses "
+    (HARNESS + 'report_stale_files/_capability.py', 'ReportStaleFiles._statement', AUTHORITY_READ): (
+        "records the least trusted of the stale files' `WorkspaceSource`s as the statement's source: it chooses "
         'the record, and can only lower it'
     ),
     (HARNESS + 'report_stale_files/_capability.py', '_render', FRAME_MATCH): (
-        "keeps a path that looks like a framework frame out of the notice's operator-voice text, counting it "
+        "keeps a path that looks like a framework frame out of the statement's operator-voice text, counting it "
         'instead: a filter that only removes text, never a decision that grants anything'
     ),
     (HARNESS + 'skills/_capability.py', 'Skills.for_run', AUTHORITY_READ): _SKILL_LISTED_AS_DATA,
