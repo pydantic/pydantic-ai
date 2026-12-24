@@ -780,13 +780,16 @@ def _match_earlier_history(raw: bytes, earlier: _EarlierHistory) -> tuple[int, b
     Core merges adjacent requests in the history a run starts from, so the file is repaired the same way and given the
     merged requests' stamps. The hash then has to match exactly, so an edited file never does.
     """
+    if (sha := _sha256(raw)) in earlier.shas:
+        return earlier.shas.index(sha), raw
     # Merging keeps every part, so the file can't hold more messages or parts than the history has parts.
     on_disk, _, _ = _parse_bounded(raw, earlier.part_count, earlier.part_count)
     if on_disk is None:
         return None
     merged = repair_messages(on_disk, repair_last_response=False)
     extra = len(merged) - earlier.start
-    if not 0 <= extra < len(earlier.shas):
+    repaired_more = sum(len(m.parts) for m in merged) != sum(len(m.parts) for m in on_disk)
+    if repaired_more or not 0 <= extra < len(earlier.shas):
         return None
     restamped = _dump_messages(
         [
@@ -1114,13 +1117,16 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         earlier: _EarlierHistory | None = None,
     ) -> _TranscriptReadResult:
         """Read `transcript.json` up to `max_bytes`, returning bytes only when neither its hash nor `earlier` matches."""
-        status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, max_bytes)
+        read_limit = max_bytes if earlier is None else max(max_bytes, earlier.max_file_bytes)
+        status, raw, size_bytes = await _read_transcript_bytes(ctx.workspace, workspace_path, read_limit)
         if status != 'ok' or raw is None:
             return _TranscriptReadResult(status=status, size_bytes=size_bytes)
         if _sha256(raw) == expected_sha or (
             earlier is not None and await _off_loop(ctx, _match_earlier_history, raw, earlier) is not None
         ):
             return _TranscriptReadResult(status='unchanged', size_bytes=size_bytes)
+        if size_bytes > max_bytes:
+            return _TranscriptReadResult(status='oversized', size_bytes=size_bytes)
         return _TranscriptReadResult(
             status='ok',
             data_b64=base64.b64encode(raw).decode('ascii'),
@@ -1281,8 +1287,7 @@ class _EditableTranscript(AbstractCapability[AgentDepsT]):
         prefix = _strip_request_scoped_parts(messages[:anchor])
         prefix_bytes = _dump_messages(prefix)
         earlier = _describe_earlier_history(_strip_request_scoped_parts(messages))
-        assert earlier is not None
-        max_bytes = earlier.max_file_bytes
+        max_bytes = max(_MAX_EDITED_TRANSCRIPT_BYTES, len(prefix_bytes))
         read = await self._read_transcript_op(ctx, candidate_path, max_bytes, _sha256(prefix_bytes), earlier=earlier)
         if read.status == 'oversized':
             display_path = resolve_transcript_path(self.transcript_path, ctx.conversation_id)

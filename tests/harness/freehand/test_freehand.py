@@ -2198,8 +2198,19 @@ class TestFreehandEditableTranscript:
         assert len(notes5) == 1
         assert 'maximum depth' in notes5[0]
 
+        # An otherwise unchanged file with an orphaned tool return is rejected, not repaired.
+        orphaned = json.loads(ModelMessagesTypeAdapter.dump_json(history[:1]))
+        orphaned[0]['parts'].append(json.loads(ModelMessagesTypeAdapter.dump_json(history))[2]['parts'][0])
+        (tmp_path / 'orphaned_resume.json').write_text(json.dumps(orphaned), encoding='utf-8')
+        agent_orphaned = Agent(
+            TestModel(call_tools=[], custom_output_text='ok'),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path='orphaned_resume.json', meter=False)],
+        )
+        [orphaned_note] = _note_texts((await agent_orphaned.run(message_history=history)).all_messages())
+        assert 'tool return(s) without preceding tool call' in orphaned_note
+
         # 6. File exceeds maximum size on resume -> rejected via stat/capped read without decoding.
-        (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 20_000 + ']', encoding='utf-8')
+        (tmp_path / 'oversized_resume.json').write_text('[' + ' ' * 2048 + ']', encoding='utf-8')
         with monkeypatch.context() as mp:
             mp.setattr('pydantic_ai_harness.freehand._transcript._MAX_EDITED_TRANSCRIPT_BYTES', 512)
             agent_oversized = Agent(
