@@ -81,6 +81,7 @@ class PendingMessageDrainCapability(AbstractCapability[Any]):
         """
         if resumes_suspended_response(request_context):
             return request_context
+        await run_queue(ctx).collect_incoming(ctx, at_end=False)
         previous = request_context.messages
         request_context = deliver_asap_messages(ctx, request_context)
         keep_mirroring(previous, request_context)
@@ -201,10 +202,13 @@ async def drain_pending_messages_at_end(
     # as they do at a `PendingModelResponse` pause, whose history must end on the pending response.
     # Either way the queue is closed, so `enqueue` raises once the run has ended.
     if isinstance(result.data.output, PendingModelResponse):
-        run_queue(ctx).close()
+        queue = run_queue(ctx)
+        queue.drain_incoming_on_pause(ctx)
+        queue.close()
         return result
     if isinstance(result.data.output, DeferredToolRequests):
         queue = run_queue(ctx)
+        queue.drain_incoming_on_pause(ctx)
         recorded = skip_already_held(ctx, queue.drain_at_pause() or [])
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=True)
         _record_at_pause(ctx, recorded)
@@ -213,6 +217,7 @@ async def drain_pending_messages_at_end(
     queue = run_queue(ctx)
     if not can_continue:
         # The redirect would never run, so the messages stay queued rather than being lost. The run ends.
+        queue.drain_incoming_on_pause(ctx)
         queue.close()
         _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
         return result
@@ -222,10 +227,16 @@ async def drain_pending_messages_at_end(
     # its final response) gets delivered before `'when_idle'` messages, and the
     # agent gets another turn rather than terminating with the message lost.
     while True:
-        leftover_asap, when_idle = queue.drain_at_end()
+        read_count = await queue.collect_incoming(ctx, at_end=True)
+        leftover_asap, when_idle = queue.drain_at_end(
+            close_if_empty=read_count == 0,
+            on_empty=lambda: queue.close_incoming_if_empty(ctx),
+        )
         drained = [*leftover_asap, *when_idle]
         if not drained:
-            # `drain_at_end` closed the queue under its lock, so nothing enqueued from another thread is stranded.
+            if not queue.is_closed:
+                # A batch made entirely of duplicates must not close the run while unread messages may remain.
+                continue
             # Such as from a tool the model called next to its output tool: the run ends, so it's recorded now.
             _record_capability_unloads_at_end(ctx, queue.pop_capability_loads(), pause=False)
             return result
