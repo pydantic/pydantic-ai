@@ -7906,6 +7906,30 @@ async def test_clamp_keeps_history_clamped_when_the_request_holds_copies():
     assert not any(isinstance(p, UserPromptPart) and p.content == 'TEMP' for m in stored for p in m.parts)
 
 
+class _GoogleResult(TypedDict):
+    id: str
+
+
+class _GoogleCall(_GoogleResult):
+    args: dict[str, JsonValue]
+
+
+class _GooglePart(TypedDict, total=False):
+    """The fields of a Gemini content part the wire test reads."""
+
+    functionCall: _GoogleCall
+    functionResponse: _GoogleResult
+    thoughtSignature: str
+
+
+class _GoogleContent(TypedDict):
+    parts: list[_GooglePart]
+
+
+class _GoogleBody(TypedDict):
+    contents: list[_GoogleContent]
+
+
 class _CountsArgs(TypedDict):
     counts: dict[str, int]
 
@@ -7928,17 +7952,28 @@ class _WireBlock(TypedDict, total=False):
 
 def _paired_calls_history(provider_name: str) -> list[ModelMessage]:
     """A small plain call and two oversized typed ones, whose shape can and can't be kept, each with its return."""
-    signed: dict[str, Any] = {
-        'provider_name': provider_name,
-        'provider_details': {'thought_signature': 'c2lnbmVk'},
-    }
+    signature = {'thought_signature': 'c2lnbmVk'}
     return [
         ModelRequest(parts=[UserPromptPart('run both')]),
         ModelResponse(
             parts=[
                 ToolCallPart('t', {'a': 1}, tool_call_id='call_small', id='fc_small', provider_name=provider_name),
-                RunCodeCallPart('run_code', {'code': 'y' * 5_000}, tool_call_id='call_big', id='fc_big', **signed),
-                _CountsCallPart('count', _COUNTS, tool_call_id='call_map', id='fc_map', **signed),
+                RunCodeCallPart(
+                    'run_code',
+                    {'code': 'y' * 5_000},
+                    tool_call_id='call_big',
+                    id='fc_big',
+                    provider_name=provider_name,
+                    provider_details=signature,
+                ),
+                _CountsCallPart(
+                    'count',
+                    _COUNTS,
+                    tool_call_id='call_map',
+                    id='fc_map',
+                    provider_name=provider_name,
+                    provider_details=signature,
+                ),
             ],
             provider_name=provider_name,
         ),
@@ -8038,7 +8073,7 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_google_wire(allow_mod
     Not a VCR test: it compares the outbound `contents` across two runs and a restore to show a stable prefix,
     which a frozen cassette can't show.
     """
-    bodies: list[dict[str, Any]] = []
+    bodies: list[_GoogleBody] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
@@ -8052,11 +8087,11 @@ async def test_clamped_call_keeps_its_pairing_and_a_stable_google_wire(allow_mod
     before, after = (body['contents'] for body in bodies)
     assert after[: len(before)] == before
     parts = [part for content in before for part in content['parts']]
-    calls = [part for part in parts if 'functionCall' in part]
+    calls = [part['functionCall'] for part in parts if 'functionCall' in part]
     results = [part['functionResponse']['id'] for part in parts if 'functionResponse' in part]
-    assert [call['functionCall']['id'] for call in calls] == results == ['call_small', 'call_big', 'call_map']
-    assert [call['functionCall']['args'] for call in calls] == [{'a': 1}, code, counts]
-    assert [call['thoughtSignature'] for call in calls[1:]] == ['c2lnbmVk', 'c2lnbmVk']
+    assert [call['id'] for call in calls] == results == ['call_small', 'call_big', 'call_map']
+    assert [call['args'] for call in calls] == [{'a': 1}, code, counts]
+    assert [part.get('thoughtSignature') for part in parts if 'functionCall' in part][1:] == ['c2lnbmVk'] * 2
 
 
 # ---------------------------------------------------------------------------

@@ -80,7 +80,7 @@ def _summary(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     raise UnexpectedModelBehavior('invalid summary')
 
 
-def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+def _answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     return ModelResponse(parts=[TextPart('done')])
 
 
