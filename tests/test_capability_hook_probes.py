@@ -941,7 +941,6 @@ def _tracked(issue: int, why: str) -> str:
 
 
 _TOOL_HOOK_WRITES = _tracked(18837, 'nothing holds what a tool or output hook writes to the history')
-_PREPARE_TOOLS_WRITES = _tracked(20046, 'nothing holds what `prepare_tools` writes to the history')
 _EDITS_AFTER_THE_FIRST_NODE = _tracked(
     20045, 'nothing holds an edit in place to the messages the stored history shares with `ctx.messages`'
 )
@@ -954,11 +953,6 @@ KNOWN: dict[str, str] = {
         f'{point.id}-{action}-{ceiling}': _TOOL_HOOK_WRITES
         for hook in _TOOL_AND_OUTPUT_HOOKS
         for point in HOOK_DRIVERS[hook].points
-        for action in _WRITES_TO_THE_HISTORY
-        for ceiling in _BELOW_OPERATOR
-    },
-    **{
-        f'prepare_tools-{action}-{ceiling}': _PREPARE_TOOLS_WRITES
         for action in _WRITES_TO_THE_HISTORY
         for ceiling in _BELOW_OPERATOR
     },

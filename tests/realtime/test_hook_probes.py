@@ -593,17 +593,7 @@ def _warnings_the_probe_sets_off() -> Generator[None]:
         yield
 
 
-_WRAPPER_INSTRUCTIONS_REACH_THE_PREFIX = (
-    "#20031: a lowered capability's `get_wrapper_toolset()` wrapper is never checked against its authority, so its "
-    "`get_instructions()` text reaches the session's instructions"
-)
-
-KNOWN: dict[str, str] = {
-    **{
-        f'get_wrapper_toolset-instruct-{ceiling}': _WRAPPER_INSTRUCTIONS_REACH_THE_PREFIX
-        for ceiling in ('none', 'user')
-    },
-}
+KNOWN: dict[str, str] = {}
 """Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""
 
 

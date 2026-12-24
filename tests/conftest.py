@@ -92,6 +92,7 @@ from . import (
     import_writer_probe,
     io_reinit_probe,
     main_module_guard,
+    session_telemetry,
     span_schema,
 )
 from ._inline_snapshot import Builder, Custom, customize
@@ -227,6 +228,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.pluginmanager.register(span_schema, span_schema.PLUGIN_NAME)
     config.pluginmanager.register(io_reinit_probe, io_reinit_probe.PLUGIN_NAME)
     config.pluginmanager.register(import_writer_probe, import_writer_probe.PLUGIN_NAME)
+    config.pluginmanager.register(session_telemetry, session_telemetry.PLUGIN_NAME)
     config.addinivalue_line(
         'markers',
         'moves_cache_prefix(reason): recorded conversation deliberately moves the cache prefix; reason required',

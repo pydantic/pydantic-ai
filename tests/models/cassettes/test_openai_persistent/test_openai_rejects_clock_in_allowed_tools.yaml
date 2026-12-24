@@ -1,0 +1,98 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "870"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6.3-astra
+        stream: false
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: start
+        reasoning:
+          experimental:
+            persistent:
+              deadline: 24h
+          context: all_turns
+        store: false
+        tool_choice:
+          type: allowed_tools
+          mode: required
+          tools:
+          - type: function
+            name: final_result
+          - type: clock
+        tools:
+        - name: get_weather
+          parameters:
+            additionalProperties: false
+            properties:
+              city:
+                type: string
+            required:
+            - city
+            type: object
+          type: function
+          description: null
+          strict: true
+        - name: final_result
+          parameters:
+            properties:
+              utc_time:
+                description: The current UTC time as HH:MM:SS.
+                type: string
+            required:
+            - utc_time
+            type: object
+            additionalProperties: false
+          type: function
+          description: The final response which ends this conversation
+          strict: true
+        - type: clock
+  response:
+    status: 400
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      connection:
+      - keep-alive
+      content-length:
+      - "399"
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "24"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+    body:
+      type: json
+      content:
+        error:
+          message: "Invalid value: 'clock'. Supported values are: 'file_search', 'web_search', 'web_search_preview', 'image_generation', 'computer', 'computer_use_preview', 'code_interpreter', 'programmatic_tool_calling', 'function', 'mcp', 'shell', 'container_web_search', 'custom', and 'apply_patch'."
+          type: invalid_request_error
+          param: tool_choice.tools[1]
+          code: invalid_value
+  recorded_at: 2026-12-24T14:45:39.531617+00:00

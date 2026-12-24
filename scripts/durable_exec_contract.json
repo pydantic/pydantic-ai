@@ -486,13 +486,19 @@
     },
     "UnitSideEffects": {
       "engines": [
-        "durable_exec"
+        "dbos",
+        "durable_exec",
+        "temporal"
       ],
       "kinds": [
-        "annotation_only"
+        "annotation_only",
+        "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>"
       ]
     },
     "UnitSideEffects.capability_state": {
@@ -558,7 +564,6 @@
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
@@ -2253,7 +2258,8 @@
     },
     "RunContext.tool_manager": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "hatchet"
       ],
       "kinds": [
         "attribute_read"
@@ -2264,7 +2270,8 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext.__init__",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::DurableRunContext._expose_field",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_dispatched_tool_def",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::guard_run_context"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::guard_run_context",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run"
       ]
     },
     "RunContext.tool_name": {
@@ -9594,13 +9601,15 @@
     },
     "ToolManager.get_parallel_execution_mode": {
       "engines": [
-        "durable_exec"
+        "durable_exec",
+        "hatchet"
       ],
       "kinds": [
         "attribute_read"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.before_node_run"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.before_node_run",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run"
       ]
     },
     "ToolManager.get_tool_def": {
@@ -9635,17 +9644,6 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.before_node_run"
-      ]
-    },
-    "_parallel_execution_mode_ctx_var": {
-      "engines": [
-        "hatchet"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>"
       ]
     },
     "run_tool_calls_sequentially": {

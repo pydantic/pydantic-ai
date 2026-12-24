@@ -97,8 +97,10 @@ class IPythonCodeMode(AbstractCapability[AgentDepsT]):
     """A kernel to keep across agent runs, with its state.
 
     Unset, each run starts its own kernel when the model first runs code and shuts it down when the
-    run ends. Pass an `IPythonKernel` to share one kernel across the runs of a conversation; you own
-    it and shut it down.
+    run ends. With a `LocalWorkspace` or `WindowsWorkspace`, that kernel runs in the workspace's working
+    directory with the environment the workspace gives commands, not the agent process's. Pass an
+    `IPythonKernel` to share one kernel across the runs of a conversation; you own it and shut it down,
+    and it keeps the `cwd` and `env` you give it.
     """
 
     id: str | None = field(default='ipython_code_mode', kw_only=True)

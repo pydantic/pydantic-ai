@@ -1598,18 +1598,21 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 try:
                     # Even a barrier (or sole) call runs as a task, so events it emits
                     # surface to stream consumers while it is still executing.
-                    async for item in _iter_completed_or_buffered(
-                        list(tasks_by_index.values()), self.ctx.state.event_stream_buffer
-                    ):
-                        if not isinstance(item, asyncio.Task):
-                            # A buffered run event; `parallel_ordered_events` only defers
-                            # function-tool result events, so this streams live in both modes
-                            # (same split as the exhaustive path).
-                            yield item
-                        elif not ordered_events and (
-                            event := self._settle_call(item, index_by_task[item], tool_calls, results)
-                        ):
-                            yield event
+                    # Closed on the way out, also when the body raises or is cancelled, so its waiter is removed
+                    # now rather than whenever the generator is garbage collected.
+                    async with aclosing(
+                        _iter_completed_or_buffered(list(tasks_by_index.values()), self.ctx.state.event_stream_buffer)
+                    ) as items:
+                        async for item in items:
+                            if not isinstance(item, asyncio.Task):
+                                # A buffered run event; `parallel_ordered_events` only defers
+                                # function-tool result events, so this streams live in both modes
+                                # (same split as the exhaustive path).
+                                yield item
+                            elif not ordered_events and (
+                                event := self._settle_call(item, index_by_task[item], tool_calls, results)
+                            ):
+                                yield event
                     # Under `parallel_ordered_events`, settle the segment in emission order once every task is
                     # done; in the other modes nothing is left unsettled here. Ordering the results here rather
                     # than as tasks complete is the whole point of the mode: it also pins which sibling's
@@ -2296,13 +2299,17 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                     for i in segment
                 ]
                 try:
-                    async for item in _iter_completed_or_buffered(tasks, self.ctx.state.event_stream_buffer):
-                        if not isinstance(item, asyncio.Task):
-                            # A buffered run event; `parallel_ordered_events` only defers
-                            # function-tool result events, so this streams live in both modes.
-                            yield item
-                        elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
-                            yield event
+                    # Closed on the way out, as in the graceful path.
+                    async with aclosing(
+                        _iter_completed_or_buffered(tasks, self.ctx.state.event_stream_buffer)
+                    ) as items:
+                        async for item in items:
+                            if not isinstance(item, asyncio.Task):
+                                # A buffered run event; `parallel_ordered_events` only defers
+                                # function-tool result events, so this streams live in both modes.
+                                yield item
+                            elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
+                                yield event
                 except BaseException as e:
                     await cancel_and_drain(
                         *tasks,
