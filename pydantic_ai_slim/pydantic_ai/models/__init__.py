@@ -3014,7 +3014,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         if pending is None or frame_at is None or (pending is _StateAnnouncement and other_frame):
             return pending
-        timestamp = request.timestamp or _utils.now_utc()
+        timestamp = request.timestamp or _UNDATED_SUMMARY_TIME
         # The framework's fixed wording.
         parts.insert(
             frame_at,
@@ -5955,7 +5955,7 @@ def _insert_instruction_restatement(
         return messages
     request_index, request = found
     # The instruction prefix the run already sends at operator authority, restated as it is.
-    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _utils.now_utc())
+    restatement = system_voice(OperatorText(instructions), timestamp=request.timestamp or _UNDATED_SUMMARY_TIME)
     at = next(
         (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
         len(request.parts),
